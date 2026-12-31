@@ -61,6 +61,11 @@ pub struct CurveStyle {
     pub histbase: f64,
     pub legend_color: Color32,
     pub precision: Option<usize>,
+    pub value_format: egui_charts::scales::StudyFormat,
+    pub trackprice: bool,
+    /// A positive logical offset extends past the received window: omit the
+    /// terminal price line/tag rather than present a clipped value as latest.
+    pub future_clipped: bool,
 }
 pub fn adjacent(a: &CurvePoint, b: &CurvePoint) -> bool {
     a.value.is_some() && b.value.is_some() && b.logical == a.logical.saturating_add(1)
@@ -269,10 +274,38 @@ fn gradient_area(painter: &Painter, a: Pos2, b: Pos2, top: f32, bottom: f32, col
     }
     painter.add(Shape::mesh(mesh));
 }
+/// Price tracking is tied to the latest displayed source row, not the most
+/// recent main-bar index (which is empty for negative offsets). Never substitute
+/// an older finite row for an explicit missing/hidden/unknown future terminal.
+pub fn tracked_value(points: &[CurvePoint], style: &CurveStyle) -> Option<(f64, Color32)> {
+    if !style.trackprice || style.future_clipped {
+        return None;
+    }
+    let point = points.last()?;
+    let value = point.value.filter(|v| v.is_finite())?;
+    (point.color != Color32::TRANSPARENT).then_some((value, point.color))
+}
+
 #[derive(Clone)]
 pub struct CurveRenderer(pub CurveStyle);
 impl Primitive for CurveRenderer {
     fn draw(&self, painter: &Painter, view: &PrimitiveView<'_>, pass: PrimitivePass) {
+        if pass == PrimitivePass::Above {
+            if let Some((value, color)) = tracked_value(view.custom_points::<CurvePoint>(), &self.0)
+            {
+                let rect = view.mapping.rect;
+                let y = view.mapping.price_to_y(value);
+                if y.is_finite() && rect.y_range().contains(y) {
+                    paint_path(
+                        painter,
+                        &[Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                        Stroke::new(1., color),
+                        LineStyle::Dashed,
+                    );
+                }
+            }
+            return;
+        }
         let expected = if self.0.behind_chart {
             PrimitivePass::Below
         } else {

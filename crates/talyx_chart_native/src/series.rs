@@ -1,6 +1,6 @@
 //! Backend-computed indicator and comparison rows are keyed by the Talyx display time,
 //! independently of the widget's current viewport, never recomputed or forward-filled.
-use crate::feed::MAX_BARS;
+use crate::feed::{Feed, MAX_BARS};
 use crate::wire::{ComparisonFrame, IndicatorFrame, PriceFormat, RowOp, WireError};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -167,4 +167,47 @@ impl ComparisonData {
         }
         Ok(())
     }
+}
+
+/// Resolve Pine plot offsets in logical-bar space, never timestamp arithmetic.
+/// The web seriesOutput first filters source indices using barCount-show_last.
+/// Projected/nonuniform historical times are read directly from the target bar.
+/// Future logical slots without a received chart bar are not synthesized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlotRow {
+    pub source_time: i64,
+    pub target_time: i64,
+    pub logical: usize,
+}
+pub fn plot_rows(feed: &Feed, meta: &Value) -> (Vec<PlotRow>, bool) {
+    let times = feed.bars().map(|b| b.time).collect::<Vec<_>>();
+    let offset = meta.get("offset").and_then(Value::as_i64).unwrap_or(0);
+    let first = meta
+        .get("show_last")
+        .and_then(Value::as_u64)
+        .map(|n| {
+            times
+                .len()
+                .saturating_sub(usize::try_from(n).unwrap_or(usize::MAX))
+        })
+        .unwrap_or(0);
+    let mut rows = Vec::with_capacity(times.len() - first);
+    let mut future = false;
+    for (source, &source_time) in times.iter().enumerate().skip(first) {
+        let target = source as i128 + offset as i128;
+        if target < 0 {
+            continue; // same as the original LWC clipping before logical zero
+        }
+        if target >= times.len() as i128 {
+            future = true;
+            continue;
+        }
+        let logical = target as usize;
+        rows.push(PlotRow {
+            source_time,
+            target_time: times[logical],
+            logical,
+        });
+    }
+    (rows, future)
 }

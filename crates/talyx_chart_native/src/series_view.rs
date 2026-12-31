@@ -2,12 +2,12 @@
 use crate::{
     feed::Feed,
     rich_view::{RichView, is_curve, plan as rich_plan},
-    series::{IndicatorData, RowData},
+    series::{IndicatorData, RowData, plot_rows},
 };
 use eframe::egui::Color32;
 use egui_charts::{
     ChartType,
-    model::{Bar, BarColors, SeriesScale},
+    model::{Bar, BarColors, SeriesDisplayFormat, SeriesFormat, SeriesScale},
     scales::{DefaultPriceFormatter, PriceScaleMode},
     widget::{Chart, PaneId, SeriesId, SeriesOptions},
 };
@@ -144,18 +144,11 @@ impl ExternalView {
                         .unwrap_or(false);
                     // Curves are handled by the native custom-data renderer, including
                     // explicit gaps, steps and area. Only direct columns are left here.
-                    // Other geometry/stack/offset/format cases remain explicitly pending.
+                    // Stacking, inverted columns and special no-scale remain pending.
                     if str_at(meta, "kind") != Some("plot")
                         || !columns
-                        || meta.get("offset").and_then(Value::as_i64).unwrap_or(0) != 0
-                        || meta
-                            .get("show_last")
-                            .and_then(Value::as_i64)
-                            .is_some_and(|n| n > 0)
                         || meta.get("stackWith").is_some_and(|v| !v.is_null())
-                        || meta.get("trackprice").and_then(Value::as_bool) == Some(true)
                         || meta.get("invert").and_then(Value::as_bool) == Some(true)
-                        || matches!(str_at(meta, "format"), Some("volume" | "percent"))
                         || data.no_scale && pane == "price"
                     {
                         pending += 1;
@@ -187,7 +180,7 @@ impl ExternalView {
                         .get("precision")
                         .and_then(Value::as_u64)
                         .and_then(|v| u32::try_from(v).ok());
-                    let options = SeriesOptions {
+                    let mut options = SeriesOptions {
                         name: name.into(),
                         color,
                         width,
@@ -204,7 +197,46 @@ impl ExternalView {
                         ),
                         ..Default::default()
                     };
-                    let bars = indicator_bars(feed, data, plot, dynamic, user, script, fallback);
+                    let (bars, future_clipped) =
+                        indicator_bars(feed, data, meta, plot, dynamic, user, script, fallback);
+                    if future_clipped {
+                        pending += 1;
+                    }
+                    let show_terminal = !future_clipped
+                        && bars.last().is_some_and(|b| {
+                            !b.is_whitespace()
+                                && b.colors.as_ref().and_then(|c| c.color).unwrap_or(color)
+                                    != Color32::TRANSPARENT
+                        });
+                    options.style.last_value_visible = show_terminal;
+                    options.style.price_line_visible = show_terminal
+                        && meta.get("trackprice").and_then(Value::as_bool) == Some(true);
+                    let mut precision = precision;
+                    if let Some(kind) = match str_at(meta, "format") {
+                        Some("volume") => Some(SeriesFormat::Volume),
+                        Some("percent") => Some(SeriesFormat::Percentage),
+                        _ => None,
+                    } {
+                        let mut format = SeriesDisplayFormat::default();
+                        format.kind = kind;
+                        // Native signed compact volume uses K/M/B; the original range-sensitive
+                        // decimal precision is intentionally not claimed as pixel parity.
+                        format.precision = if kind == SeriesFormat::Volume {
+                            2
+                        } else {
+                            precision
+                                .or_else(|| {
+                                    (pane == "price")
+                                        .then(|| feed.price_format.as_ref().map(|f| f.precision))
+                                        .flatten()
+                                })
+                                .unwrap_or(2)
+                                .min(12) as u8
+                        };
+                        format.min_move = 10f64.powi(-i32::from(format.precision));
+                        options.style.display_format = Some(format);
+                        precision = None; // do not override specialized format with decimal-only formatter
+                    }
                     desired.push(PlannedSeries {
                         key: Key::Indicator(id.into(), plot.into()),
                         pane: pane.into(),
@@ -374,35 +406,41 @@ fn plot_color(user: Option<&str>, script: Option<&str>, fallback: Color32) -> Co
 fn indicator_bars(
     feed: &Feed,
     data: &IndicatorData,
+    meta: &Value,
     plot: &str,
     dynamic: bool,
     user: Option<&str>,
     script: Option<&str>,
     fallback: Color32,
-) -> Vec<Bar> {
-    let mut bars = values_to_bars(feed, &data.rows, plot);
-    if !dynamic {
-        return bars;
-    }
-    for bar in &mut bars {
-        if bar.is_whitespace() {
-            continue;
-        }
-        let raw = data.color(plot, bar.time.timestamp_millis());
-        let own = raw
-            .and_then(|value| {
-                if value.is_array() {
-                    value.get(0).and_then(Value::as_str)
-                } else {
-                    value.as_str()
-                }
-            })
-            .or(script);
-        let mut colors = BarColors::default();
-        colors.color = Some(plot_color(user, own, fallback));
-        bar.colors = Some(Box::new(colors));
-    }
-    bars
+) -> (Vec<Bar>, bool) {
+    let (rows, future) = plot_rows(feed, meta);
+    let bars = rows
+        .into_iter()
+        .filter_map(|row| {
+            let time = chrono::DateTime::from_timestamp_millis(row.target_time)?;
+            let Some(value) = data.rows.value(plot, row.source_time) else {
+                return Some(Bar::whitespace(time));
+            };
+            let mut bar = Bar::new(time, value, value, value, value, 0.0);
+            if dynamic {
+                let raw = data.color(plot, row.source_time);
+                let own = raw
+                    .and_then(|value| {
+                        if value.is_array() {
+                            value.get(0).and_then(Value::as_str)
+                        } else {
+                            value.as_str()
+                        }
+                    })
+                    .or(script);
+                let mut colors = BarColors::default();
+                colors.color = Some(plot_color(user, own, fallback));
+                bar.colors = Some(Box::new(colors));
+            }
+            Some(bar)
+        })
+        .collect();
+    (bars, future)
 }
 pub(crate) fn parse_color(s: &str) -> Option<Color32> {
     let h = s.strip_prefix('#')?;

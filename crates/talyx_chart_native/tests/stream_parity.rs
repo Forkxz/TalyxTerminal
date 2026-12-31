@@ -1216,3 +1216,203 @@ fn custom_curve_keeps_distinct_projected_display_times_within_one_minute() {
         vec![Some(1.), None, Some(3.), Some(4.)]
     );
 }
+
+#[test]
+fn actual_pyne_offset_window_format_and_tracking_golden() {
+    use eframe::egui::{Color32, Pos2, Rect};
+    use egui_charts::{
+        model::{BarData, SeriesFormat},
+        scales::StudyFormat,
+        widget::{Chart, SeriesId},
+    };
+    use talyx_chart_native::{
+        curve_view::{CurvePoint, tracked_value},
+        rich_view::{RichContent, plan},
+        series_view::ExternalView,
+    };
+    let mut f = Feed::default();
+    for line in include_str!("fixtures/pine_offset_golden.ndjson").lines() {
+        frame(&mut f, serde_json::from_str(line).unwrap()).unwrap();
+    }
+    let times = f.bars().map(|b| b.time).collect::<Vec<_>>();
+    assert_eq!(times.len(), 160);
+    let panes = [
+        ("price".into(), 2.),
+        ("offset".into(), 1.),
+        ("percent".into(), 1.),
+        ("amount".into(), 1.),
+        ("columns".into(), 1.),
+    ];
+    let (plans, pending) = plan(&f, &panes);
+    assert_eq!(pending, 1); // missing positive future slots, not silent extrapolation
+    assert_eq!(plans.len(), 4);
+    let curve = |name: &str| {
+        let RichContent::Curve { points, style } =
+            &plans.iter().find(|p| p.key.1 == name).unwrap().content
+        else {
+            panic!()
+        };
+        (points, style)
+    };
+    let (past, past_style) = curve("Past Window");
+    // show_last applied to SOURCE rows 136..159 before -3 offset.
+    assert_eq!(past.len(), 24);
+    assert_eq!(
+        (
+            past[0].logical,
+            past[0].time.timestamp_millis(),
+            past[0].value
+        ),
+        (133, times[133], Some(0.25))
+    );
+    assert_eq!(past[0].color, Color32::from_rgb(76, 175, 80));
+    assert_eq!(past[3].value, None);
+    assert_eq!(past.last().unwrap().logical, 156);
+    assert_eq!(
+        tracked_value(past, past_style),
+        Some((6.25, Color32::from_rgb(242, 54, 69)))
+    );
+    let (future, future_style) = curve("Future Window");
+    assert_eq!(future.len(), 20);
+    assert_eq!(
+        (
+            future[0].logical,
+            future[0].time.timestamp_millis(),
+            future[0].value
+        ),
+        (140, times[140], Some(4.25))
+    );
+    assert_eq!(future.last().unwrap().logical, 159);
+    assert!(future_style.future_clipped);
+    assert!(tracked_value(future, future_style).is_none());
+    let (pct, pct_style) = curve("Percent");
+    assert_eq!(pct.len(), 36);
+    assert_eq!(pct_style.value_format, StudyFormat::Percent);
+    assert_eq!(pct_style.precision, Some(1));
+    assert_eq!(tracked_value(pct, pct_style).unwrap().0, 4.75);
+    let (volume, volume_style) = curve("Volume Curve");
+    assert_eq!(volume.len(), 35);
+    assert_eq!(volume_style.value_format, StudyFormat::Volume);
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.count(), 5);
+    assert_eq!(view.pending_outputs, 1);
+    let past_id = view.rich.curve_series("offset", "Past Window").unwrap();
+    let pct_id = view.rich.curve_series("percent", "Percent").unwrap();
+    let volume_id = view.rich.curve_series("amount", "Volume Curve").unwrap();
+    assert_eq!(chart.custom_points::<CurvePoint>(past_id), past);
+    let pct_study = chart.indicators().find(|(id, _)| *id == pct_id).unwrap().1;
+    assert_eq!(pct_study.format_value(4.75), "4.8%");
+    let vol_study = chart
+        .indicators()
+        .find(|(id, _)| *id == volume_id)
+        .unwrap()
+        .1;
+    assert_eq!(vol_study.format_value(-12345.), "-12.35K");
+    let (columns_id, options) = chart
+        .series()
+        .find(|(_, opts)| opts.name == "Volume Columns")
+        .unwrap();
+    assert_eq!(
+        options.style.display_format.unwrap().kind,
+        SeriesFormat::Volume
+    );
+    assert!(options.style.price_line_visible);
+    let columns = chart.bars(columns_id);
+    assert_eq!(columns.len(), 30);
+    assert_eq!(
+        (columns[0].time.timestamp_millis(), columns[0].close),
+        (times[128], 12000.)
+    );
+    assert_eq!(
+        columns[0].colors.as_ref().unwrap().color,
+        Some(Color32::from_rgb(242, 54, 69))
+    );
+    assert_eq!(columns.last().unwrap().time.timestamp_millis(), times[157]);
+    // New forming row advances the window and reveals exactly one previously
+    // unresolved +4 value at the received timestamp. Before its indicator
+    // frame arrives, negative terminal is whitespace, never stale tracking.
+    let t = times[159] + 60000;
+    frame(
+        &mut f,
+        json!({"type":"update","bar":bar(t,100.),"replay":false}),
+    )
+    .unwrap();
+    chart.set_data(SeriesId::MAIN, f.bars().filter_map(render_bar).collect());
+    view.sync(&mut chart, &f);
+    assert_eq!(
+        view.rich.curve_series("offset", "Past Window"),
+        Some(past_id)
+    );
+    let p = chart.custom_points::<CurvePoint>(past_id);
+    assert_eq!((p[0].logical, p[0].value), (134, Some(1.25)));
+    assert_eq!(p.last().unwrap().value, None);
+    let future_id = view.rich.curve_series("offset", "Future Window").unwrap();
+    let future = chart.custom_points::<CurvePoint>(future_id);
+    assert_eq!(future.last().unwrap().time.timestamp_millis(), t);
+    assert_eq!(future.last().unwrap().value, Some(7.25)); // source 156 now has a real target
+    frame(&mut f,json!({"type":"indicator","instanceId":"offset","op":"update","time":[t],
+        "values":{"Past Window":[99.],"Future Window":[103.]}, "colors":{"Past Window":["#0088ff"]}})).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(
+        chart
+            .custom_points::<CurvePoint>(past_id)
+            .last()
+            .unwrap()
+            .value,
+        Some(99.)
+    );
+    let ctx = eframe::egui::Context::default();
+    let mut output = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(1200., 850.))),
+            ..Default::default()
+        },
+        |ui| {
+            chart.show(ui);
+        },
+    );
+    assert!(!output.shapes.is_empty());
+    output.textures_delta.clear();
+}
+
+#[test]
+fn logical_offsets_clip_unknown_sessions_and_show_last_zero() {
+    use talyx_chart_native::series::plot_rows;
+    let mut f = Feed::default();
+    let times = [60000, 60001, 180000, 180002];
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            times.iter().map(|&t| bar(t, 11.)).collect(),
+            json!({}),
+        ),
+    )
+    .unwrap();
+    let (rows, pending) = plot_rows(&f, &json!({"offset":-2,"show_last":3}));
+    assert!(!pending);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].source_time, rows[0].target_time, rows[0].logical),
+        (180000, 60000, 0)
+    );
+    assert_eq!((rows[1].source_time, rows[1].target_time), (180002, 60001));
+    let (rows, pending) = plot_rows(&f, &json!({"offset":2}));
+    assert!(pending);
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.source_time, r.target_time))
+            .collect::<Vec<_>>(),
+        vec![(60000, 180000), (60001, 180002)]
+    );
+    let (rows, pending) = plot_rows(&f, &json!({"show_last":0,"offset":25}));
+    assert!(rows.is_empty() && !pending);
+    let (rows, pending) = plot_rows(&f, &json!({"offset":i64::MAX}));
+    assert!(rows.is_empty() && pending);
+    let (rows, pending) = plot_rows(&f, &json!({"offset":i64::MIN}));
+    assert!(rows.is_empty() && !pending);
+}

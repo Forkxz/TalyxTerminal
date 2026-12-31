@@ -3,13 +3,14 @@
 use crate::{
     curve_view::{CurveMode, CurvePoint, CurveRenderer, CurveStyle},
     feed::Feed,
-    series::IndicatorData,
+    series::{IndicatorData, plot_rows},
     series_view::parse_color,
 };
 use chrono::{DateTime, Utc};
 use eframe::egui::{Color32, Painter, Pos2, Shape, Stroke};
 use egui_charts::{
     model::{Bar, LineStyle, PriceLine, SeriesScale},
+    scales::StudyFormat,
     studies::StudyScale,
     widget::{
         Chart, CustomPoint, PaneId, PriceLineId, Primitive, PrimitivePass, PrimitiveView, SeriesId,
@@ -264,14 +265,9 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
                 local
             };
             let content = if is_curve(meta) {
-                if meta.get("offset").and_then(Value::as_i64).unwrap_or(0) != 0
-                    || meta
-                        .get("show_last")
-                        .and_then(Value::as_i64)
-                        .is_some_and(|n| n > 0)
-                    || meta.get("stackWith").is_some_and(|v| !v.is_null())
-                    || meta.get("trackprice").and_then(Value::as_bool) == Some(true)
-                    || matches!(text(meta, "format"), Some("volume" | "percent"))
+                if meta.get("stackWith").is_some_and(|v| !v.is_null())
+                    || (text(meta, "format") == Some("volume")
+                        && meta.get("invert").and_then(Value::as_bool) == Some(true))
                 {
                     pending += 1;
                     continue;
@@ -299,13 +295,16 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
                 let legend_color = color(user, own, fallback).unwrap_or(Color32::TRANSPARENT);
                 let dynamic = meta.get("dynamic").and_then(Value::as_bool) == Some(true);
                 let invert = meta.get("invert").and_then(Value::as_bool) == Some(true);
-                let points = feed
-                    .bars()
-                    .enumerate()
-                    .filter_map(|(logical, bar)| {
-                        let time = DateTime::from_timestamp_millis(bar.time)?;
+                let (rows, future_clipped) = plot_rows(feed, meta);
+                if future_clipped {
+                    pending += 1;
+                }
+                let points = rows
+                    .into_iter()
+                    .filter_map(|row| {
+                        let time = DateTime::from_timestamp_millis(row.target_time)?;
                         let raw = if dynamic {
-                            data.color(plot, bar.time)
+                            data.color(plot, row.source_time)
                         } else {
                             None
                         };
@@ -332,10 +331,10 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
                         };
                         Some(CurvePoint {
                             time,
-                            logical,
+                            logical: row.logical,
                             value: data
                                 .rows
-                                .value(plot, bar.time)
+                                .value(plot, row.source_time)
                                 .map(|p| if invert { -p } else { p }),
                             color: line,
                             fill_color: fill,
@@ -351,7 +350,16 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
                 let precision = meta
                     .get("precision")
                     .and_then(Value::as_u64)
-                    .map(|x| x.min(16) as usize);
+                    .map(|x| x.min(16) as usize)
+                    .or_else(|| {
+                        (text(meta, "format") == Some("percent") && pane == "price")
+                            .then(|| {
+                                feed.price_format
+                                    .as_ref()
+                                    .map(|f| f.precision.min(12) as usize)
+                            })
+                            .flatten()
+                    });
                 RichContent::Curve {
                     points,
                     style: CurveStyle {
@@ -360,6 +368,13 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
                         width,
                         line_style,
                         precision,
+                        value_format: match text(meta, "format") {
+                            Some("percent") => StudyFormat::Percent,
+                            Some("volume") => StudyFormat::Volume,
+                            _ => precision.map_or(StudyFormat::Price, StudyFormat::Fixed),
+                        },
+                        trackprice: meta.get("trackprice").and_then(Value::as_bool) == Some(true),
+                        future_clipped,
                         histbase: meta.get("histbase").and_then(Value::as_f64).unwrap_or(0.),
                         legend_color,
                     },
@@ -586,8 +601,10 @@ impl RichView {
                                 && (entry.plan.content == plan.content
                                     || chart.set_custom_data(*id, points.clone()))
                             {
-                                if hide_curve_tag(old_points) != hide_curve_tag(points) {
-                                    update_curve_tag(chart, *id, points);
+                                if hide_curve_tag(old_points, style)
+                                    != hide_curve_tag(points, style)
+                                {
+                                    update_curve_tag(chart, *id, points, style);
                                 }
                                 entry.plan = plan;
                                 continue;
@@ -631,10 +648,7 @@ impl RichView {
                                 .with_overlay(true)
                                 .with_color(style.legend_color)
                                 .with_scale(StudyScale::Shared(scale))
-                                .with_value_format(style.precision.map_or(
-                                    egui_charts::scales::StudyFormat::Price,
-                                    egui_charts::scales::StudyFormat::Fixed,
-                                ))
+                                .with_value_format(style.value_format)
                         },
                         CurveRenderer(style.clone()),
                     );
@@ -646,7 +660,7 @@ impl RichView {
                         continue;
                     }
                     chart.set_indicator_user_edit_enabled(id, false);
-                    update_curve_tag(chart, id, points);
+                    update_curve_tag(chart, id, points, style);
                     Mounted::Curve(id)
                 }
                 RichContent::Hline(line) => {
@@ -748,18 +762,32 @@ fn constant_bars(feed: &Feed, price: f64) -> Vec<Bar> {
         .collect()
 }
 
-fn hide_curve_tag(points: &[CurvePoint]) -> bool {
-    points
-        .last()
-        .is_none_or(|p| p.value.is_none() || p.color == Color32::TRANSPARENT)
+fn hide_curve_tag(points: &[CurvePoint], style: &CurveStyle) -> bool {
+    style.future_clipped
+        || points
+            .last()
+            .is_none_or(|p| p.value.is_none() || p.color == Color32::TRANSPARENT)
 }
-fn update_curve_tag(chart: &mut Chart, id: SeriesId, points: &[CurvePoint]) {
-    let hide = hide_curve_tag(points);
+fn update_curve_tag(chart: &mut Chart, id: SeriesId, points: &[CurvePoint], style: &CurveStyle) {
+    let hide = hide_curve_tag(points, style);
     if let Some(study) = chart.indicator_mut(id) {
         let mut settings = study.settings();
         let wanted = if hide { vec![0] } else { vec![] };
-        if settings.untagged_plots != wanted {
+        // The custom renderer paints trackprice at the actual shifted terminal.
+        // The native study's price line reads the last main bar instead.
+        let track = vec![];
+        let precision = if style.value_format == StudyFormat::Volume {
+            None
+        } else {
+            style.precision
+        };
+        if settings.untagged_plots != wanted
+            || settings.price_line_plots != track
+            || settings.precision != precision
+        {
             settings.untagged_plots = wanted;
+            settings.price_line_plots = track;
+            settings.precision = precision;
             let _ = study.apply_settings(&[], settings);
         }
     }
