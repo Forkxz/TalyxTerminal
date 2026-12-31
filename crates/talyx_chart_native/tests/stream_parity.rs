@@ -1571,3 +1571,142 @@ fn fill_mixed_plot_hline_and_zero_window_guard_index_bounds() {
     assert!(band("zero").is_empty());
     assert!(band("extreme-fill").iter().all(|p| p.bounds.is_none()));
 }
+
+#[test]
+fn actual_patched_pyne_worker_point_markers_preserve_web_modes() {
+    use eframe::egui::{Color32, Pos2};
+    use egui_charts::{model::BarData, scales::StudyFormat, widget::Chart};
+    use talyx_chart_native::{
+        curve_view::{
+            CurveMode, CurvePoint, curve_path, curve_segments, marker_indices, tracked_value,
+        },
+        rich_view::{RichContent, plan},
+        series_view::ExternalView,
+    };
+    let mut f = Feed::default();
+    for line in include_str!("fixtures/pine_marker_golden.ndjson").lines() {
+        frame(&mut f, serde_json::from_str(line).unwrap()).unwrap();
+    }
+    let times = f.bars().map(|b| b.time).collect::<Vec<_>>();
+    let panes = [
+        ("price".into(), 2.),
+        ("points".into(), 1.),
+        ("steps".into(), 1.),
+    ];
+    let (plans, pending) = plan(&f, &panes);
+    assert_eq!(pending, 1); // only the three unknown future Cross slots
+    assert_eq!(plans.len(), 4);
+    let curve = |name: &str| {
+        let RichContent::Curve { points, style } =
+            &plans.iter().find(|p| p.key.1 == name).unwrap().content
+        else {
+            panic!()
+        };
+        (points, style)
+    };
+    let (circles, style) = curve("Circles");
+    assert_eq!(style.mode, CurveMode::Circles);
+    assert_eq!(style.marker_radius, Some(4.));
+    assert_eq!(circles.len(), 48);
+    assert_eq!(
+        (
+            circles[0].logical,
+            circles[0].time.timestamp_millis(),
+            circles[0].value
+        ),
+        (110, times[110], Some(8.))
+    );
+    assert_eq!(circles[0].color, Color32::from_rgb(76, 175, 80));
+    assert_eq!(circles[45].value, None); // source 157
+    assert_eq!(circles[46].value, Some(9.)); // explicit color=na is not numeric whitespace
+    assert_eq!(circles[46].color, Color32::TRANSPARENT);
+    let indices = marker_indices(circles, style, 0..48);
+    assert_eq!(indices.first(), Some(&47)); // newest painted first
+    assert!(indices.contains(&0) && !indices.contains(&45) && !indices.contains(&46));
+    assert!(curve_segments(circles, style.mode, 0..48).is_empty());
+    assert_eq!(
+        tracked_value(circles, style),
+        Some((10., Color32::from_rgb(242, 54, 69)))
+    );
+
+    let (cross, style) = curve("Cross");
+    assert_eq!(style.mode, CurveMode::Cross);
+    assert_eq!(style.marker_radius, Some(3.)); // same round marker as circles
+    assert_eq!(cross.len(), 37);
+    assert_eq!(
+        (
+            cross[0].logical,
+            cross[0].time.timestamp_millis(),
+            cross[0].value
+        ),
+        (123, times[123], Some(20.))
+    );
+    assert!(style.future_clipped);
+    assert!(curve_segments(cross, style.mode, 0..37).is_empty());
+    assert_eq!(marker_indices(cross, style, 0..2), vec![1, 0]);
+
+    let (hidden, style) = curve("Hidden Points");
+    assert_eq!(style.marker_radius, None);
+    assert!(marker_indices(hidden, style, 0..36).is_empty());
+    assert!(curve_segments(hidden, style.mode, 0..36).is_empty());
+    assert_eq!(CurveMode::Cross.marker_radius(-1.), None);
+    assert_eq!(CurveMode::Circles.marker_radius(0.), None);
+
+    let (step, style) = curve("Step Diamonds");
+    assert_eq!(style.mode, CurveMode::StepDiamond);
+    assert_eq!(style.marker_radius, Some(3.)); // LWC default lineWidth/2+2
+    assert_eq!(style.value_format, StudyFormat::Percent);
+    assert_eq!(style.precision, Some(1));
+    assert_eq!(step.len(), 55);
+    assert_eq!(step[0].value, Some(7.));
+    assert_eq!(step[0].color, Color32::TRANSPARENT);
+    assert_eq!(marker_indices(step, style, 0..3), vec![2, 1]);
+    assert!(curve_segments(step, style.mode, 0..55).contains(&(7, 9))); // bridge missing row source113
+    assert_eq!(
+        curve_path(Pos2::new(1., 2.), Pos2::new(3., 4.), style.mode),
+        vec![Pos2::new(1., 2.), Pos2::new(3., 2.), Pos2::new(3., 4.)]
+    );
+    assert_eq!(
+        tracked_value(step, style),
+        Some((6., Color32::from_rgb(8, 153, 129)))
+    );
+
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.pending_outputs, 1);
+    assert_eq!(view.count(), 4);
+    let circle_id = view.rich.curve_series("points", "Circles").unwrap();
+    assert_eq!(chart.custom_points::<CurvePoint>(circle_id), circles);
+    // User linewidth and color override changes marker size but never reveals
+    // an explicit script na. Negative/zero width produce no point geometry.
+    let mut docframe: serde_json::Value = serde_json::from_str(
+        include_str!("fixtures/pine_marker_golden.ndjson")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    docframe["revision"] = json!(2);
+    docframe["document"]["indicators"][0]["styles"] =
+        json!({"Circles":{"lineWidth":5,"color":"#123456"},"Cross":{"lineWidth":-1}});
+    frame(&mut f, docframe).unwrap();
+    let (updated, _) = plan(&f, &panes);
+    let band = |name: &str| {
+        let RichContent::Curve { points, style } =
+            &updated.iter().find(|p| p.key.1 == name).unwrap().content
+        else {
+            panic!()
+        };
+        (points, style)
+    };
+    let (p, style) = band("Circles");
+    assert_eq!(style.marker_radius, Some(6.));
+    assert_eq!(p[0].color, Color32::from_rgb(18, 52, 86));
+    assert_eq!(p[46].color, Color32::TRANSPARENT);
+    let (p, style) = band("Cross");
+    assert_eq!(style.marker_radius, None);
+    assert!(marker_indices(p, style, 0..p.len()).is_empty());
+}

@@ -15,6 +15,9 @@ pub enum CurveMode {
     LineBr,
     StepBr,
     AreaBr,
+    Circles,
+    Cross,
+    StepDiamond,
 }
 impl CurveMode {
     pub fn parse(s: &str) -> Option<Self> {
@@ -25,6 +28,9 @@ impl CurveMode {
             "linebr" => Self::LineBr,
             "steplinebr" => Self::StepBr,
             "areabr" => Self::AreaBr,
+            "circles" => Self::Circles,
+            "cross" => Self::Cross,
+            "stepline_diamond" => Self::StepDiamond,
             _ => return None,
         })
     }
@@ -32,7 +38,22 @@ impl CurveMode {
         matches!(self, Self::LineBr | Self::StepBr | Self::AreaBr)
     }
     fn stepped(self) -> bool {
-        matches!(self, Self::Step | Self::StepBr)
+        matches!(self, Self::Step | Self::StepBr | Self::StepDiamond)
+    }
+    fn point_only(self) -> bool {
+        matches!(self, Self::Circles | Self::Cross)
+    }
+    /// The original Talyx web code uses round LineSeries point markers for
+    /// BOTH circles and cross, rather than a literal cross symbol. Its pinned
+    /// Lightweight Charts 5.3.0 default marker radius is lineWidth/2 + 2.
+    pub fn marker_radius(self, raw_width: f64) -> Option<f32> {
+        let radius = match self {
+            Self::Circles | Self::Cross if raw_width > 0. => raw_width + 1.,
+            Self::StepDiamond => raw_width / 2. + 2.,
+            _ => return None,
+        };
+        // Keep pathological wire widths bounded for the native painter.
+        (radius.is_finite() && radius > 0.).then(|| radius.min(64.) as f32)
     }
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +77,7 @@ pub struct CurveStyle {
     pub mode: CurveMode,
     pub behind_chart: bool,
     pub width: f32,
+    pub marker_radius: Option<f32>,
     pub line_style: LineStyle,
     /// The historical base for areabr only; ordinary area reaches the pane bottom.
     pub histbase: f64,
@@ -77,6 +99,9 @@ pub fn curve_segments(
     mode: CurveMode,
     visible: std::ops::Range<usize>,
 ) -> Vec<(usize, usize)> {
+    if mode.point_only() {
+        return vec![];
+    }
     let end = visible.end.saturating_add(1).min(points.len());
     if visible.start >= end {
         return vec![];
@@ -132,6 +157,24 @@ pub fn isolated_points(
                 && x.color != Color32::TRANSPARENT
                 && (i == 0 || !adjacent(&points[i - 1], x))
                 && (i + 1 == points.len() || !adjacent(x, &points[i + 1]))
+        })
+        .collect()
+}
+/// Only existing finite, visible, non-clear source/target rows receive
+/// markers. Match the web renderer's reverse painting order at overlaps.
+pub fn marker_indices(
+    points: &[CurvePoint],
+    style: &CurveStyle,
+    visible: std::ops::Range<usize>,
+) -> Vec<usize> {
+    if style.marker_radius.is_none() {
+        return vec![];
+    }
+    (visible.start.min(points.len())..visible.end.min(points.len()))
+        .rev()
+        .filter(|&i| {
+            let p = &points[i];
+            p.value.is_some_and(f64::is_finite) && p.color != Color32::TRANSPARENT
         })
         .collect()
 }
@@ -357,12 +400,23 @@ impl Primitive for CurveRenderer {
                 self.0.line_style,
             );
         }
-        for i in isolated_points(points, self.0.mode, visible) {
+        for i in isolated_points(points, self.0.mode, visible.clone()) {
             let p = &points[i];
             if let (Some(x), Some(value)) = (view.time_to_x(p.time), p.value) {
                 let at = Pos2::new(x, view.mapping.price_to_y(value));
                 if at.is_finite() {
                     painter.circle_filled(at, (self.0.width * 0.6).max(1.5), p.color);
+                }
+            }
+        }
+        if let Some(radius) = self.0.marker_radius {
+            for i in marker_indices(points, &self.0, visible) {
+                let p = &points[i];
+                if let (Some(x), Some(value)) = (view.time_to_x(p.time), p.value) {
+                    let at = Pos2::new(x, view.mapping.price_to_y(value));
+                    if at.is_finite() {
+                        painter.circle_filled(at, radius, p.color);
+                    }
                 }
             }
         }

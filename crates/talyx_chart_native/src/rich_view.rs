@@ -353,12 +353,12 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
                         })
                     })
                     .collect();
-                let width = style
+                let raw_width = style
                     .get("lineWidth")
                     .or_else(|| meta.get("linewidth"))
                     .and_then(Value::as_f64)
-                    .unwrap_or(1.)
-                    .clamp(0.5, 8.) as f32;
+                    .unwrap_or(1.);
+                let width = raw_width.clamp(0.5, 8.) as f32;
                 let precision = meta
                     .get("precision")
                     .and_then(Value::as_u64)
@@ -378,6 +378,7 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
                         mode,
                         behind_chart: data.behind_chart && pane == "price",
                         width,
+                        marker_radius: mode.marker_radius(raw_width),
                         line_style,
                         precision,
                         value_format: match text(meta, "format") {
