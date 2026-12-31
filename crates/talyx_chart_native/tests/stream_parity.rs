@@ -361,13 +361,19 @@ fn native_backend_line_and_comparison_have_separate_panes_and_preserve_gaps() {
         .series()
         .map(|(id, opts)| (id, opts.name.clone()))
         .collect::<Vec<_>>();
-    let rsi = series.iter().find(|(_, n)| n == "RSI").unwrap().0;
+    let rsi = view.rich.curve_series("rsi", "p").unwrap();
     let cmp = series.iter().find(|(_, n)| n == "BBB").unwrap().0;
     assert_ne!(chart.series_pane(rsi), chart.series_pane(SeriesId::MAIN));
     assert_eq!(chart.series_pane(cmp), chart.series_pane(SeriesId::MAIN));
-    assert!(chart.bars(rsi)[0].is_whitespace());
+    assert_eq!(
+        chart.custom_points::<talyx_chart_native::curve_view::CurvePoint>(rsi)[0].value,
+        None
+    );
     assert!(chart.bars(cmp)[1].is_whitespace());
-    assert_eq!(chart.bars(rsi)[2].close, 63.);
+    assert_eq!(
+        chart.custom_points::<talyx_chart_native::curve_view::CurvePoint>(rsi)[2].value,
+        Some(63.)
+    );
     frame(&mut f,json!({"type":"indicator_error","instanceId":"rsi","code":"handler_error","message":"test"})).unwrap();
     view.sync(&mut chart, &f);
     assert_eq!(view.count(), 1);
@@ -648,11 +654,7 @@ fn drawing_review_is_revision_group_and_geometry_guarded() {
 #[test]
 fn native_plot_shapes_dynamic_colors_and_na_preserve_values_and_gaps() {
     use eframe::egui::Color32;
-    use egui_charts::{
-        ChartType,
-        model::{BarData, LineStyle},
-        widget::Chart,
-    };
+    use egui_charts::{ChartType, model::BarData, widget::Chart};
     use talyx_chart_native::series_view::ExternalView;
     let mut f = Feed::default();
     let mut document = doc(1, "AAA", "candles");
@@ -680,8 +682,8 @@ fn native_plot_shapes_dynamic_colors_and_na_preserve_values_and_gaps() {
     ));
     let mut view = ExternalView::default();
     view.sync(&mut chart, &f);
-    assert_eq!(view.count(), 3);
-    assert_eq!(view.pending_outputs, 1); // broken-line semantics remain pending
+    assert_eq!(view.count(), 4);
+    assert_eq!(view.pending_outputs, 0); // linebr now uses native custom geometry
     let (hist, hist_opt) = chart.series().find(|(_, o)| o.name == "Histogram").unwrap();
     assert_eq!(hist_opt.chart_type, ChartType::Columns);
     assert_eq!(hist_opt.columns_base, Some(1.0));
@@ -697,16 +699,13 @@ fn native_plot_shapes_dynamic_colors_and_na_preserve_values_and_gaps() {
         Some(Color32::TRANSPARENT)
     );
     assert!(hist_bars[2].is_whitespace());
-    let (_, area) = chart.series().find(|(_, o)| o.name == "Area").unwrap();
-    assert_eq!(area.chart_type, ChartType::Area);
-    assert!(area.area_style.is_some());
-    let (step, step_opt) = chart.series().find(|(_, o)| o.name == "Step").unwrap();
-    assert_eq!(step_opt.chart_type, ChartType::StepLine);
-    assert_eq!(
-        step_opt.line_style.as_ref().unwrap().style,
-        LineStyle::Dashed
-    );
-    assert!(chart.bars(step)[1].is_whitespace());
+    use talyx_chart_native::curve_view::CurvePoint;
+    let area = view.rich.curve_series("plots", "area").unwrap();
+    assert_eq!(chart.custom_points::<CurvePoint>(area).len(), 3);
+    let step = view.rich.curve_series("plots", "step").unwrap();
+    assert_eq!(chart.custom_points::<CurvePoint>(step)[1].value, None);
+    let broken = view.rich.curve_series("plots", "pending").unwrap();
+    assert_eq!(chart.custom_points::<CurvePoint>(broken)[2].value, Some(3.));
     frame(&mut f,json!({"type":"indicator","instanceId":"plots","op":"update","time":[60000],"values":{"hist":[-1.]},"colors":{"hist":[["#00FF00FF","na"]]}})).unwrap();
     view.sync(&mut chart, &f);
     assert_eq!(chart.bars(hist)[0].close, -1.);
@@ -880,7 +879,7 @@ fn pine_rich_hlines_fill_preserve_bounds_gaps_colors_and_panes() {
     })).unwrap();
     let (plans, pending) = plan(&f, &[("price".into(), 3.), ("osc".into(), 1.)]);
     assert_eq!(pending, 1);
-    assert_eq!(plans.len(), 5);
+    assert_eq!(plans.len(), 7);
     let upper = plans.iter().find(|p| p.key.1 == "upper").unwrap();
     let RichContent::Hline(line) = &upper.content else {
         panic!()
@@ -975,7 +974,7 @@ fn actual_patched_pyne_worker_rich_golden_matches_native_plan() {
         ],
     );
     assert_eq!(pending, 0);
-    assert_eq!(plans.len(), 6);
+    assert_eq!(plans.len(), 9);
     let upper = plans
         .iter()
         .find(|p| p.key == ("builtin-rsi".into(), "hline#0".into()))
@@ -1024,4 +1023,196 @@ fn actual_patched_pyne_worker_rich_golden_matches_native_plan() {
     let series = view.rich.fill_series("custom-band", "fill#0").unwrap();
     assert_eq!(chart.custom_points::<BandPoint>(series), points);
     assert_eq!(chart.series_pane(series), view.pane("bands"));
+}
+
+#[test]
+fn actual_pyne_curve_golden_preserves_all_six_modes_and_exact_na() {
+    use eframe::egui::{Color32, Pos2, Rect};
+    use egui_charts::{model::BarData, widget::Chart};
+    use talyx_chart_native::{
+        curve_view::{
+            CurveMode, CurvePoint, clip_segment, curve_path, curve_segments, isolated_points,
+        },
+        rich_view::{RichContent, plan},
+        series_view::ExternalView,
+    };
+    let mut f = Feed::default();
+    for line in include_str!("fixtures/pine_curve_golden.ndjson").lines() {
+        frame(&mut f, serde_json::from_str(line).unwrap()).unwrap();
+    }
+    let panes = [
+        ("price".into(), 2.),
+        ("lines".into(), 1.),
+        ("steps".into(), 1.),
+        ("areas".into(), 1.),
+        ("broken-area".into(), 1.),
+    ];
+    let (plans, pending) = plan(&f, &panes);
+    assert_eq!(plans.len(), 7);
+    assert_eq!(pending, 0);
+    let curve = |id: &str, name: &str| {
+        let p = plans
+            .iter()
+            .find(|p| p.key.0 == id && p.key.1 == name)
+            .unwrap();
+        let RichContent::Curve { points, style } = &p.content else {
+            panic!()
+        };
+        (points, style)
+    };
+    let (continuous, style) = curve("lines", "Continuous Line");
+    assert_eq!(style.mode, CurveMode::Line);
+    assert_eq!(continuous[5].value, Some(-5.));
+    assert_eq!(continuous[6].value, None);
+    assert_eq!(continuous[11].value, Some(1.));
+    assert!(curve_segments(continuous, style.mode, 0..15).contains(&(5, 11)));
+    assert!(curve_segments(continuous, style.mode, 6..10).contains(&(5, 11)));
+    let (broken, style) = curve("lines", "Broken Line");
+    assert_eq!(style.mode, CurveMode::LineBr);
+    assert!(!curve_segments(broken, style.mode, 0..15).contains(&(5, 11)));
+    assert_eq!(broken[11].color, Color32::from_rgb(76, 175, 80)); // actual destination row
+    let (step, style) = curve("steps", "Continuous Step");
+    assert_eq!(style.mode, CurveMode::Step);
+    assert!(curve_segments(step, style.mode, 0..12).contains(&(4, 9)));
+    let a = Pos2::new(1., 2.);
+    let b = Pos2::new(8., 9.);
+    assert_eq!(curve_path(a, b, style.mode), vec![a, Pos2::new(8., 2.), b]);
+    let (step_br, style) = curve("steps", "Broken Step");
+    assert_eq!(style.mode, CurveMode::StepBr);
+    assert!(!curve_segments(step_br, style.mode, 0..15).contains(&(4, 9)));
+    assert_eq!(step_br[13].value, Some(8.));
+    assert_eq!(step_br[13].color, Color32::TRANSPARENT);
+    assert!(!curve_segments(step_br, style.mode, 0..15).contains(&(12, 13)));
+    let (area, style) = curve("areas", "Dynamic Area");
+    assert_eq!(style.mode, CurveMode::Area);
+    assert!(curve_segments(area, style.mode, 0..15).contains(&(6, 10)));
+    assert_eq!(
+        area[13].fill_color,
+        Color32::from_rgba_unmultiplied(41, 98, 255, 0x8c)
+    );
+    let (area_br, style) = curve("broken-area", "Broken Area");
+    assert_eq!(style.mode, CurveMode::AreaBr);
+    assert_eq!(style.histbase, 2.);
+    assert!(!curve_segments(area_br, style.mode, 0..15).contains(&(6, 10)));
+    assert_eq!(
+        area_br[13].fill_color,
+        Color32::from_rgba_unmultiplied(76, 175, 80, 0x59)
+    );
+    let mut isolated = broken[..3].to_vec();
+    isolated[0].value = None;
+    isolated[2].value = None;
+    assert_eq!(isolated_points(&isolated, CurveMode::LineBr, 0..3), vec![1]);
+    assert!(isolated_points(&isolated, CurveMode::Line, 0..3).is_empty());
+    let clipped = clip_segment(
+        Pos2::new(-100000., 5.),
+        Pos2::new(100000., 5.),
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(10., 10.)),
+    )
+    .unwrap();
+    assert!((clipped.0 - 0.5).abs() < 0.0001 && (clipped.1 - 0.50005).abs() < 0.0001);
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.count(), 7);
+    assert_eq!(view.pending_outputs, 0);
+    for p in plans {
+        let id = view.rich.curve_series(&p.key.0, &p.key.1).unwrap();
+        let RichContent::Curve { points, .. } = p.content else {
+            panic!()
+        };
+        assert_eq!(chart.custom_points::<CurvePoint>(id), points);
+        assert_eq!(chart.series_pane(id), view.pane(&p.pane));
+    }
+    let step_id = view.rich.curve_series("steps", "Broken Step").unwrap();
+    let t = f.closed().last().unwrap().time;
+    frame(&mut f,json!({"type":"indicator","instanceId":"steps","op":"update","time":[t],"values":{"Broken Step":[99.]},"colors":{"Broken Step":["na"]}})).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(
+        view.rich.curve_series("steps", "Broken Step"),
+        Some(step_id)
+    );
+    let last = chart.custom_points::<CurvePoint>(step_id).last().unwrap();
+    assert_eq!(last.value, Some(99.));
+    assert_eq!(last.color, Color32::TRANSPARENT);
+    let mut updated_doc: Value = serde_json::from_str(
+        include_str!("fixtures/pine_curve_golden.ndjson")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    updated_doc["revision"] = json!(2);
+    updated_doc["document"]["indicators"][1]["styles"] =
+        json!({"Broken Step":{"color":"#ffffff","lineStyle":"dotted"}});
+    frame(&mut f, updated_doc).unwrap();
+    view.sync(&mut chart, &f);
+    let step_id = view.rich.curve_series("steps", "Broken Step").unwrap();
+    let points = chart.custom_points::<CurvePoint>(step_id);
+    assert_eq!(points[1].color, Color32::WHITE);
+    assert_eq!(points.last().unwrap().color, Color32::TRANSPARENT);
+    let ctx = eframe::egui::Context::default();
+    let mut painted = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                eframe::egui::vec2(1100., 800.),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            chart.show(ui);
+        },
+    );
+    assert!(!painted.shapes.is_empty());
+    painted.textures_delta.clear();
+}
+
+#[test]
+fn custom_curve_keeps_distinct_projected_display_times_within_one_minute() {
+    use egui_charts::{
+        model::{BarData, Timeframe},
+        widget::Chart,
+    };
+    use talyx_chart_native::{curve_view::CurvePoint, series_view::ExternalView};
+    let mut f = Feed::default();
+    let mut d = doc(1, "AAA", "renko");
+    d["document"]["indicators"] = json!([{"id":"curve","paneId":"price","visible":true}]);
+    frame(&mut f, d).unwrap();
+    let times = [60000, 60001, 60002, 60003];
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            times.iter().map(|&t| bar(t, 11.)).collect(),
+            json!({}),
+        ),
+    )
+    .unwrap();
+    frame(
+        &mut f,
+        json!({"type":"indicator","instanceId":"curve","op":"replace","time":times,
+       "meta":[{"id":"p","kind":"plot","style":"linebr"}],"values":{"p":[1.,null,3.,4.]}}),
+    )
+    .unwrap();
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    chart.set_timeframe(Timeframe::Min1);
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    let id = view.rich.curve_series("curve", "p").unwrap();
+    let points = chart.custom_points::<CurvePoint>(id);
+    assert_eq!(
+        points
+            .iter()
+            .map(|p| p.time.timestamp_millis())
+            .collect::<Vec<_>>(),
+        times
+    );
+    assert_eq!(
+        points.iter().map(|p| p.value).collect::<Vec<_>>(),
+        vec![Some(1.), None, Some(3.), Some(4.)]
+    );
 }

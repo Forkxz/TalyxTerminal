@@ -15,3 +15,5 @@ pub mod drawing_view;
 pub mod drawing_commit;
 
 pub mod rich_view;
+
+pub mod curve_view;

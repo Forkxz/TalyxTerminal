@@ -1,13 +1,13 @@
 //! Native presentation adapter for supported backend-computed line plots and comparisons.
 use crate::{
     feed::Feed,
-    rich_view::{RichView, plan as rich_plan},
+    rich_view::{RichView, is_curve, plan as rich_plan},
     series::{IndicatorData, RowData},
 };
 use eframe::egui::Color32;
 use egui_charts::{
     ChartType,
-    model::{AreaStyle, Bar, BarColors, LinePlotStyle, LineStyle, SeriesScale},
+    model::{Bar, BarColors, SeriesScale},
     scales::{DefaultPriceFormatter, PriceScaleMode},
     widget::{Chart, PaneId, SeriesId, SeriesOptions},
 };
@@ -113,7 +113,7 @@ impl ExternalView {
                     let Some(plot) = str_at(meta, "id") else {
                         continue;
                     };
-                    if matches!(str_at(meta, "kind"), Some("hline" | "fill")) {
+                    if matches!(str_at(meta, "kind"), Some("hline" | "fill")) || is_curve(meta) {
                         continue;
                     }
                     let style = item
@@ -137,37 +137,24 @@ impl ExternalView {
                     if pane != "price" && !pane_order.iter().any(|(id, _)| id == pane) {
                         continue;
                     }
-                    let kind = match str_at(meta, "style").unwrap_or("line") {
-                        "line" => Some(ChartType::Line),
-                        "stepline" => Some(ChartType::StepLine),
-                        "histogram" | "columns" => Some(ChartType::Columns),
-                        "area" => Some(ChartType::Area),
-                        _ => None,
-                    };
+                    let columns = matches!(str_at(meta, "style"), Some("histogram" | "columns"));
                     let dynamic = meta
                         .get("dynamic")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let line_style = match str_at(style, "lineStyle").unwrap_or("solid") {
-                        "solid" => Some(LineStyle::Solid),
-                        "dashed" => Some(LineStyle::Dashed),
-                        "dotted" => Some(LineStyle::Dotted),
-                        _ => None,
-                    };
-                    // Native support is deliberately limited to plot shapes that have direct
-                    // corresponding geometry. Dynamic area fill / broken line semantics,
-                    // offsets, stacked columns, special output formats and own-scale placement
-                    // remain pending rather than silently translated as an ordinary line.
+                    // Curves are handled by the native custom-data renderer, including
+                    // explicit gaps, steps and area. Only direct columns are left here.
+                    // Other geometry/stack/offset/format cases remain explicitly pending.
                     if str_at(meta, "kind") != Some("plot")
-                        || kind.is_none()
-                        || line_style.is_none()
-                        || (kind == Some(ChartType::Area) && dynamic)
+                        || !columns
                         || meta.get("offset").and_then(Value::as_i64).unwrap_or(0) != 0
                         || meta
                             .get("show_last")
                             .and_then(Value::as_i64)
                             .is_some_and(|n| n > 0)
                         || meta.get("stackWith").is_some_and(|v| !v.is_null())
+                        || meta.get("trackprice").and_then(Value::as_bool) == Some(true)
+                        || meta.get("invert").and_then(Value::as_bool) == Some(true)
                         || matches!(str_at(meta, "format"), Some("volume" | "percent"))
                         || data.no_scale && pane == "price"
                     {
@@ -177,7 +164,6 @@ impl ExternalView {
                     if !data.rows.plots.contains_key(plot) {
                         continue;
                     }
-                    let kind = kind.unwrap();
                     let user = str_at(style, "color");
                     let script = str_at(meta, "color");
                     let fallback = palette(index + missing_colors);
@@ -201,15 +187,11 @@ impl ExternalView {
                         .get("precision")
                         .and_then(Value::as_u64)
                         .and_then(|v| u32::try_from(v).ok());
-                    let mut line = LinePlotStyle::default();
-                    line.color = color;
-                    line.width = width;
-                    line.style = line_style.unwrap();
-                    let mut options = SeriesOptions {
+                    let options = SeriesOptions {
                         name: name.into(),
                         color,
                         width,
-                        chart_type: kind,
+                        chart_type: ChartType::Columns,
                         up_color: color,
                         down_color: color,
                         scale: if pane == "price" {
@@ -217,22 +199,11 @@ impl ExternalView {
                         } else {
                             SeriesScale::Right
                         },
+                        columns_base: Some(
+                            meta.get("histbase").and_then(Value::as_f64).unwrap_or(0.),
+                        ),
                         ..Default::default()
                     };
-                    match kind {
-                        ChartType::Columns => {
-                            options.columns_base =
-                                Some(meta.get("histbase").and_then(Value::as_f64).unwrap_or(0.))
-                        }
-                        ChartType::Area => {
-                            let mut area = AreaStyle::default();
-                            area.line = line;
-                            area.top_fill = color;
-                            area.bottom_fill = Color32::TRANSPARENT;
-                            options.area_style = Some(area);
-                        }
-                        _ => options.line_style = Some(line),
-                    }
                     let bars = indicator_bars(feed, data, plot, dynamic, user, script, fallback);
                     desired.push(PlannedSeries {
                         key: Key::Indicator(id.into(), plot.into()),
@@ -446,7 +417,7 @@ pub(crate) fn parse_color(s: &str) -> Option<Color32> {
         if h.len() == 8 { part(6)? } else { 255 },
     ))
 }
-fn palette(i: usize) -> Color32 {
+pub(crate) fn palette(i: usize) -> Color32 {
     const RGB: [[u8; 3]; 5] = [
         [74, 170, 250],
         [245, 178, 60],

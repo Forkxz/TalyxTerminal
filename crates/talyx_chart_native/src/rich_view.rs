@@ -1,6 +1,11 @@
 //! Original Pine hline and fill geometry. A reference line is a real chart price
 //! line, and a band uses timestamped two-bound custom data, never a fake close.
-use crate::{feed::Feed, series::IndicatorData, series_view::parse_color};
+use crate::{
+    curve_view::{CurveMode, CurvePoint, CurveRenderer, CurveStyle},
+    feed::Feed,
+    series::IndicatorData,
+    series_view::parse_color,
+};
 use chrono::{DateTime, Utc};
 use eframe::egui::{Color32, Painter, Pos2, Shape, Stroke};
 use egui_charts::{
@@ -133,6 +138,10 @@ impl Primitive for BandRenderer {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RichContent {
+    Curve {
+        points: Vec<CurvePoint>,
+        style: CurveStyle,
+    },
     Hline(PriceLine),
     Fill {
         points: Vec<BandPoint>,
@@ -148,6 +157,10 @@ pub struct PlannedRich {
 }
 fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k)?.as_str()
+}
+pub fn is_curve(meta: &Value) -> bool {
+    text(meta, "kind") == Some("plot")
+        && CurveMode::parse(text(meta, "style").unwrap_or("line")).is_some()
 }
 fn visible(meta: &Value, style: &Value) -> bool {
     style.get("visible").and_then(Value::as_bool) != Some(false)
@@ -213,7 +226,7 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
     let Some(doc) = &feed.document else {
         return (out, 0);
     };
-    for item in &doc.indicators {
+    for (indicator_index, item) in doc.indicators.iter().enumerate() {
         if item.get("visible").and_then(Value::as_bool) == Some(false) {
             continue;
         }
@@ -224,11 +237,12 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
             continue;
         };
         let local = text(item, "paneId").unwrap_or("price");
+        let mut color_index = 0usize;
         for meta in &data.meta {
             let Some(kind) = text(meta, "kind") else {
                 continue;
             };
-            if kind != "hline" && kind != "fill" {
+            if kind != "hline" && kind != "fill" && !is_curve(meta) {
                 continue;
             }
             let Some(plot) = text(meta, "id") else {
@@ -249,7 +263,108 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
             } else {
                 local
             };
-            let content = if kind == "hline" {
+            let content = if is_curve(meta) {
+                if meta.get("offset").and_then(Value::as_i64).unwrap_or(0) != 0
+                    || meta
+                        .get("show_last")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|n| n > 0)
+                    || meta.get("stackWith").is_some_and(|v| !v.is_null())
+                    || meta.get("trackprice").and_then(Value::as_bool) == Some(true)
+                    || matches!(text(meta, "format"), Some("volume" | "percent"))
+                {
+                    pending += 1;
+                    continue;
+                }
+                let mode = CurveMode::parse(text(meta, "style").unwrap_or("line")).unwrap();
+                let line_style = match text(style, "lineStyle").unwrap_or("solid") {
+                    "solid" => LineStyle::Solid,
+                    "dashed" => LineStyle::Dashed,
+                    "dotted" => LineStyle::Dotted,
+                    _ => {
+                        pending += 1;
+                        continue;
+                    }
+                };
+                if !data.rows.plots.contains_key(plot) {
+                    continue;
+                }
+                let fallback = crate::series_view::palette(indicator_index + color_index);
+                if user.and_then(parse_color).is_none()
+                    && own.and_then(parse_color).is_none()
+                    && own != Some("na")
+                {
+                    color_index += 1;
+                }
+                let legend_color = color(user, own, fallback).unwrap_or(Color32::TRANSPARENT);
+                let dynamic = meta.get("dynamic").and_then(Value::as_bool) == Some(true);
+                let invert = meta.get("invert").and_then(Value::as_bool) == Some(true);
+                let points = feed
+                    .bars()
+                    .enumerate()
+                    .filter_map(|(logical, bar)| {
+                        let time = DateTime::from_timestamp_millis(bar.time)?;
+                        let raw = if dynamic {
+                            data.color(plot, bar.time)
+                        } else {
+                            None
+                        };
+                        let script = raw
+                            .and_then(|v| {
+                                if v.is_array() {
+                                    v.get(0).and_then(Value::as_str)
+                                } else {
+                                    v.as_str()
+                                }
+                            })
+                            .or(own);
+                        let line = color(user, script, fallback).unwrap_or(Color32::TRANSPARENT);
+                        let rgba = line.to_srgba_unmultiplied();
+                        // Original theme.withAlpha rewrites hex to .25, but keeps rgba colors from
+                        // PyneCore's #RRGGBBAA intact (and preserves explicit na transparency).
+                        let fill = if mode == CurveMode::AreaBr
+                            && line != Color32::TRANSPARENT
+                            && (user.is_some() || script.is_none_or(|s| s.len() != 9))
+                        {
+                            Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], 64)
+                        } else {
+                            line
+                        };
+                        Some(CurvePoint {
+                            time,
+                            logical,
+                            value: data
+                                .rows
+                                .value(plot, bar.time)
+                                .map(|p| if invert { -p } else { p }),
+                            color: line,
+                            fill_color: fill,
+                        })
+                    })
+                    .collect();
+                let width = style
+                    .get("lineWidth")
+                    .or_else(|| meta.get("linewidth"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.)
+                    .clamp(0.5, 8.) as f32;
+                let precision = meta
+                    .get("precision")
+                    .and_then(Value::as_u64)
+                    .map(|x| x.min(16) as usize);
+                RichContent::Curve {
+                    points,
+                    style: CurveStyle {
+                        mode,
+                        behind_chart: data.behind_chart && pane == "price",
+                        width,
+                        line_style,
+                        precision,
+                        histbase: meta.get("histbase").and_then(Value::as_f64).unwrap_or(0.),
+                        legend_color,
+                    },
+                }
+            } else if kind == "hline" {
                 if own == Some("na") {
                     continue;
                 }
@@ -377,7 +492,10 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
             out.push(PlannedRich {
                 key: (id.into(), plot.into()),
                 pane: pane.into(),
-                name: text(meta, "title").unwrap_or(plot).into(),
+                name: text(meta, "title")
+                    .or_else(|| text(item, "name"))
+                    .unwrap_or(plot)
+                    .into(),
                 content,
             });
         }
@@ -391,6 +509,7 @@ enum Mounted {
         line: PriceLineId,
     },
     Fill(SeriesId),
+    Curve(SeriesId),
 }
 struct Entry {
     plan: PlannedRich,
@@ -404,6 +523,12 @@ pub struct RichView {
 impl RichView {
     pub fn count(&self) -> usize {
         self.entries.len()
+    }
+    pub fn curve_series(&self, id: &str, plot: &str) -> Option<SeriesId> {
+        match self.entries.get(&(id.into(), plot.into()))?.mounted {
+            Mounted::Curve(id) => Some(id),
+            _ => None,
+        }
     }
     pub fn fill_series(&self, id: &str, plot: &str) -> Option<SeriesId> {
         match self.entries.get(&(id.into(), plot.into()))?.mounted {
@@ -450,6 +575,25 @@ impl RichView {
                 {
                     match (&entry.mounted, &entry.plan.content, &plan.content) {
                         (
+                            Mounted::Curve(id),
+                            RichContent::Curve {
+                                style: old,
+                                points: old_points,
+                            },
+                            RichContent::Curve { points, style },
+                        ) if old == style => {
+                            if chart.indicators().any(|(n, _)| n == *id)
+                                && (entry.plan.content == plan.content
+                                    || chart.set_custom_data(*id, points.clone()))
+                            {
+                                if hide_curve_tag(old_points) != hide_curve_tag(points) {
+                                    update_curve_tag(chart, *id, points);
+                                }
+                                entry.plan = plan;
+                                continue;
+                            }
+                        }
+                        (
                             Mounted::Fill(id),
                             RichContent::Fill { bridge: old, .. },
                             RichContent::Fill { points, bridge },
@@ -479,6 +623,32 @@ impl RichView {
                 self.remove(chart, &plan.key);
             }
             let mounted = match &plan.content {
+                RichContent::Curve { points, style } => {
+                    let id = chart.add_custom_data_series::<CurvePoint>(
+                        plan.name.clone(),
+                        |study| {
+                            study
+                                .with_overlay(true)
+                                .with_color(style.legend_color)
+                                .with_scale(StudyScale::Shared(scale))
+                                .with_value_format(style.precision.map_or(
+                                    egui_charts::scales::StudyFormat::Price,
+                                    egui_charts::scales::StudyFormat::Fixed,
+                                ))
+                        },
+                        CurveRenderer(style.clone()),
+                    );
+                    if !chart.move_series_to_pane(id, pane)
+                        || !chart.set_custom_data(id, points.clone())
+                    {
+                        chart.remove_series(id);
+                        failed += 1;
+                        continue;
+                    }
+                    chart.set_indicator_user_edit_enabled(id, false);
+                    update_curve_tag(chart, id, points);
+                    Mounted::Curve(id)
+                }
                 RichContent::Hline(line) => {
                     let series = if pane == PaneId::MAIN {
                         None
@@ -562,7 +732,7 @@ impl RichView {
                         chart.remove_series(id);
                     }
                 }
-                Mounted::Fill(id) => {
+                Mounted::Fill(id) | Mounted::Curve(id) => {
                     chart.remove_series(id);
                 }
             }
@@ -576,4 +746,21 @@ fn constant_bars(feed: &Feed, price: f64) -> Vec<Bar> {
                 .map(|time| Bar::new(time, price, price, price, price, 0.0))
         })
         .collect()
+}
+
+fn hide_curve_tag(points: &[CurvePoint]) -> bool {
+    points
+        .last()
+        .is_none_or(|p| p.value.is_none() || p.color == Color32::TRANSPARENT)
+}
+fn update_curve_tag(chart: &mut Chart, id: SeriesId, points: &[CurvePoint]) {
+    let hide = hide_curve_tag(points);
+    if let Some(study) = chart.indicator_mut(id) {
+        let mut settings = study.settings();
+        let wanted = if hide { vec![0] } else { vec![] };
+        if settings.untagged_plots != wanted {
+            settings.untagged_plots = wanted;
+            let _ = study.apply_settings(&[], settings);
+        }
+    }
 }
