@@ -114,7 +114,8 @@ Talyx Market / Chart Python backend
 | Pine line/step/area families | Continuous variants bridge missing numeric values; linebr/steplinebr/areabr break at absent values or nonadjacent logical rows; isolated broken points, destination colors, explicit na, dynamic gradient areas and clipped areabr histbase; real worker golden for all six modes |
 | Pine circles, cross and stepline_diamond | Source-faithful circle point markers (both circles and cross), step plus round points, per-row colors and NA, zero-width marker suppression and real worker golden |
 | Pine logical offsets, show-last and trackprice | Native source-window curves/columns, clipped negative offset and in-window positive offset, explicit pending future slots, terminal price tracking, native raw percent and signed compact volume readouts |
-| Remaining rich Pine plots (future offset session projection, stacked/inverted columns, annotations, inverted-volume absolute formatting), profile/heatmap | Pending and counted; not silently recast as ordinary lines |
+| Stacked / mirrored indicators | Original native liquidation flow fixture; raw peer same source row, add then invert, hidden peer unstack, stacked tag suppression, draw order and inverted absolute compact volume |
+| Remaining rich Pine plots (future offset session projection, annotations), profile/heatmap | Pending and counted; not silently recast as ordinary lines |
 | Order flow/DOM/footprint/heatmap, alerts, workspace save, Agent action parity | Pending; existing web remains the production path |
 
 Null volume remains null in the Talyx domain data and in the render-bar
@@ -182,7 +183,7 @@ cargo run --locked --features headless-capture --manifest-path crates/talyx_char
 
 The next worker golden, `tests/fixtures/pine_offset_golden.ndjson`, covers
 negative and positive offsets, show-last, trackprice, percent and volume
-formats for curves and unstacked noninverted columns. The source cutoff follows
+formats for curves and initially unstacked noninverted columns. The source cutoff follows
 the original frontend's `barCount - show_last`, *before* displacement. Each
 source value and dynamic color travels to the exact received destination
 logical-bar timestamp; no candle or session timestamp is invented. Negative
@@ -194,8 +195,7 @@ shifted terminal, not the final main bar. Tests cover forming-bar window
 movement, reveal of known offset values, nonuniform/projected times, and
 raw percent units (5 means 5%, not 500%). Column and curve volume use native
 signed K/M/B units, not the web client's range-dependent precision; offset
-axis tag/legend pixel parity, session-aware future slots, inverted-volume
-absolute units remain pending.
+axis tag/legend pixel parity and session-aware future slots remain pending.
 ```sh
 PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_pine_offset_golden.py
 cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- \
@@ -236,6 +236,26 @@ zero width, dynamic colors, gaps, actual offsets, and percent tracking.
 PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_pine_marker_golden.py
 cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- \
   --capture-fixture crates/talyx_chart_native/tests/fixtures/pine_marker_golden.ndjson markers.png
+```
+
+The actual native derivatives backend fixture
+`tests/fixtures/liquidation_golden.ndjson` is emitted by the original
+`LiquidationFlowInstance` via `NativeDerivativesManager` with synthetic periodic
+Market events. It is not a Pyne worker fixture. The native stacked/mirrored
+columns and curves read the raw sibling at the same source timestamp if its
+style is not explicitly hidden, add once (missing sibling adds nothing), then
+invert, preserving numeric whitespace and dynamic source color. The sum's
+right-axis terminal tag is suppressed, and its legend is explicitly labeled
+(stacked total) because the original React legend reads raw data, not rendered
+prices. A remounted stacked sum stays
+behind the raw peer. Mirrored volume keeps negative geometry but uses the
+native compact absolute value formatter on the inverted series/study.
+The original dynamic range-dependent volume precision, shared-axis per-series
+format selection and legend presentation are not pixel-identical.
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_liquidation_golden.py
+cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- \
+  --capture-fixture crates/talyx_chart_native/tests/fixtures/liquidation_golden.ndjson liquidation.png
 ```
 
 A physical native GUI integration on macOS/Windows, a production Chart/Market Host session with live market data, and actual visual parity remain to be verified. The fixed HTTP routes are exercised against a disposable loopback test server; the six projection goldens are generated by the actual Python backend source. The headless test uses the widget's real paint path, not a claim

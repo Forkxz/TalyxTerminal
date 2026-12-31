@@ -169,6 +169,36 @@ impl ComparisonData {
     }
 }
 
+/// Original indicatorView.plot() reads the raw peer column at the same source
+/// row, only while the peer is not explicitly hidden by its style override.
+pub fn stack_source<'a>(data: &IndicatorData, meta: &'a Value, styles: &Value) -> Option<&'a str> {
+    let id = meta.get("stackWith")?.as_str()?;
+    (!id.is_empty()
+        && styles
+            .get(id)
+            .and_then(|v| v.get("visible"))
+            .and_then(Value::as_bool)
+            != Some(false)
+        && data.rows.plots.contains_key(id))
+    .then_some(id)
+}
+
+/// Stack once, then invert. An absent/NA peer adds nothing; an absent raw
+/// value is whitespace. Never recurse into the referenced plot's styling.
+pub fn plotted_value(
+    data: &IndicatorData,
+    plot: &str,
+    source: i64,
+    stack: Option<&str>,
+    invert: bool,
+) -> Option<f64> {
+    let raw = data.rows.value(plot, source)?;
+    let value = stack
+        .and_then(|id| data.rows.value(id, source))
+        .map_or(raw, |add| raw + add);
+    let value = if invert { -value } else { value };
+    value.is_finite().then_some(value)
+}
 /// Resolve Pine plot offsets in logical-bar space, never timestamp arithmetic.
 /// The web seriesOutput first filters source indices using barCount-show_last.
 /// Projected/nonuniform historical times are read directly from the target bar.

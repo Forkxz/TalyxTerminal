@@ -2,13 +2,13 @@
 use crate::{
     feed::Feed,
     rich_view::{RichView, is_curve, plan as rich_plan},
-    series::{IndicatorData, RowData, plot_rows},
+    series::{IndicatorData, RowData, plot_rows, plotted_value, stack_source},
 };
 use eframe::egui::Color32;
 use egui_charts::{
     ChartType,
     model::{Bar, BarColors, SeriesDisplayFormat, SeriesFormat, SeriesScale},
-    scales::{DefaultPriceFormatter, PriceScaleMode},
+    scales::{CustomPriceFormatter, DefaultPriceFormatter, PriceScaleMode, StudyFormat},
     widget::{Chart, PaneId, SeriesId, SeriesOptions},
 };
 use serde_json::Value;
@@ -23,17 +23,34 @@ enum Key {
     Comparison(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeriesFormatter {
+    Decimal(u32),
+    AbsVolume,
+}
+impl SeriesFormatter {
+    fn formatter(self) -> Arc<dyn egui_charts::scales::PriceFormatter> {
+        match self {
+            Self::Decimal(p) => Arc::new(DefaultPriceFormatter::with_precision(p.min(16) as usize)),
+            Self::AbsVolume => Arc::new(CustomPriceFormatter::new(|v| {
+                StudyFormat::Volume.format(v.abs(), None)
+            })),
+        }
+    }
+}
+
 struct PlannedSeries {
     key: Key,
     pane: String,
     options: SeriesOptions,
-    precision: Option<u32>,
+    formatter: Option<SeriesFormatter>,
+    stack_peer: Option<Key>,
     bars: Vec<Bar>,
 }
 
 #[derive(Default)]
 pub struct ExternalView {
-    series: BTreeMap<Key, (SeriesId, SeriesOptions, String, Option<u32>)>,
+    series: BTreeMap<Key, (SeriesId, SeriesOptions, String, Option<SeriesFormatter>)>,
     panes: BTreeMap<String, PaneId>,
     pub pending_outputs: usize,
     last_revision: Option<u64>,
@@ -144,11 +161,10 @@ impl ExternalView {
                         .unwrap_or(false);
                     // Curves are handled by the native custom-data renderer, including
                     // explicit gaps, steps and area. Only direct columns are left here.
-                    // Stacking, inverted columns and special no-scale remain pending.
+                    // The raw peer value is applied once at the source row.
+                    // Special no-scale remains pending.
                     if str_at(meta, "kind") != Some("plot")
                         || !columns
-                        || meta.get("stackWith").is_some_and(|v| !v.is_null())
-                        || meta.get("invert").and_then(Value::as_bool) == Some(true)
                         || data.no_scale && pane == "price"
                     {
                         pending += 1;
@@ -197,8 +213,12 @@ impl ExternalView {
                         ),
                         ..Default::default()
                     };
-                    let (bars, future_clipped) =
-                        indicator_bars(feed, data, meta, plot, dynamic, user, script, fallback);
+                    let stack =
+                        stack_source(data, meta, item.get("styles").unwrap_or(&Value::Null));
+                    let invert = meta.get("invert").and_then(Value::as_bool) == Some(true);
+                    let (bars, future_clipped) = indicator_bars(
+                        feed, data, meta, plot, stack, invert, dynamic, user, script, fallback,
+                    );
                     if future_clipped {
                         pending += 1;
                     }
@@ -208,10 +228,16 @@ impl ExternalView {
                                 && b.colors.as_ref().and_then(|c| c.color).unwrap_or(color)
                                     != Color32::TRANSPARENT
                         });
-                    options.style.last_value_visible = show_terminal;
+                    options.style.last_value_visible = show_terminal && stack.is_none();
+                    // The widget legend reads rendered prices, whereas the original
+                    // React legend reads raw values. Do not mislabel the sum as its
+                    // raw contribution until raw-value legend parity exists.
+                    if stack.is_some() {
+                        options.name.push_str(" (stacked total)");
+                    }
                     options.style.price_line_visible = show_terminal
                         && meta.get("trackprice").and_then(Value::as_bool) == Some(true);
-                    let mut precision = precision;
+                    let mut formatter = precision.map(SeriesFormatter::Decimal);
                     if let Some(kind) = match str_at(meta, "format") {
                         Some("volume") => Some(SeriesFormat::Volume),
                         Some("percent") => Some(SeriesFormat::Percentage),
@@ -235,12 +261,14 @@ impl ExternalView {
                         };
                         format.min_move = 10f64.powi(-i32::from(format.precision));
                         options.style.display_format = Some(format);
-                        precision = None; // do not override specialized format with decimal-only formatter
+                        formatter = (kind == SeriesFormat::Volume && invert)
+                            .then_some(SeriesFormatter::AbsVolume);
                     }
                     desired.push(PlannedSeries {
                         key: Key::Indicator(id.into(), plot.into()),
                         pane: pane.into(),
-                        precision,
+                        formatter,
+                        stack_peer: stack.map(|peer| Key::Indicator(id.into(), peer.into())),
                         options,
                         bars,
                     });
@@ -280,7 +308,11 @@ impl ExternalView {
                 desired.push(PlannedSeries {
                     key: Key::Comparison(id.into()),
                     pane: "price".into(),
-                    precision: data.price_format.as_ref().map(|f| f.precision),
+                    stack_peer: None,
+                    formatter: data
+                        .price_format
+                        .as_ref()
+                        .map(|f| SeriesFormatter::Decimal(f.precision)),
                     options: SeriesOptions {
                         name: symbol.into(),
                         color,
@@ -329,8 +361,18 @@ impl ExternalView {
                 self.panes.insert(pane.clone(), native);
             }
         }
+        // The original stacked histogram paints the sum first and its raw
+        // peer over it. Remounting a hidden sum must not reverse that order.
+        let stack_pairs = desired
+            .iter()
+            .filter_map(|s| {
+                s.stack_peer
+                    .as_ref()
+                    .map(|peer| (s.key.clone(), peer.clone()))
+            })
+            .collect::<Vec<_>>();
         for s in desired {
-            let (id, old_options, old_pane, old_precision) =
+            let (id, old_options, old_pane, old_formatter) =
                 self.series.entry(s.key).or_insert_with(|| {
                     let id = chart.add_series(s.options.clone());
                     (id, s.options.clone(), String::new(), None)
@@ -344,17 +386,25 @@ impl ExternalView {
                 chart.move_series_to_pane(*id, target);
                 *old_pane = s.pane;
             }
-            if *old_precision != s.precision {
-                chart.set_series_formatter(
-                    *id,
-                    s.precision.map(|p| {
-                        Arc::new(DefaultPriceFormatter::with_precision(p.min(16) as usize))
-                            as Arc<dyn egui_charts::scales::PriceFormatter>
-                    }),
-                );
-                *old_precision = s.precision;
+            if *old_formatter != s.formatter {
+                chart.set_series_formatter(*id, s.formatter.map(SeriesFormatter::formatter));
+                *old_formatter = s.formatter;
             }
             chart.set_data(*id, s.bars);
+        }
+        for (sum, peer) in stack_pairs {
+            if let (Some((sum, _, _, _)), Some((peer, _, _, _))) =
+                (self.series.get(&sum), self.series.get(&peer))
+            {
+                if sum != peer
+                    && chart.series_pane(*sum) == chart.series_pane(*peer)
+                    && let (Some(sum_order), Some(peer_order)) =
+                        (chart.series_order(*sum), chart.series_order(*peer))
+                    && sum_order > peer_order
+                {
+                    chart.set_series_order(*sum, peer_order);
+                }
+            }
         }
         self.pending_outputs += self.rich.sync(chart, feed, rich, &self.panes, rich_scale);
         if document_changed {
@@ -408,6 +458,8 @@ fn indicator_bars(
     data: &IndicatorData,
     meta: &Value,
     plot: &str,
+    stack: Option<&str>,
+    invert: bool,
     dynamic: bool,
     user: Option<&str>,
     script: Option<&str>,
@@ -418,7 +470,7 @@ fn indicator_bars(
         .into_iter()
         .filter_map(|row| {
             let time = chrono::DateTime::from_timestamp_millis(row.target_time)?;
-            let Some(value) = data.rows.value(plot, row.source_time) else {
+            let Some(value) = plotted_value(data, plot, row.source_time, stack, invert) else {
                 return Some(Bar::whitespace(time));
             };
             let mut bar = Bar::new(time, value, value, value, value, 0.0);

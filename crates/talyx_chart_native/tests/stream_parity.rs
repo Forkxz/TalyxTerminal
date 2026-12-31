@@ -1710,3 +1710,212 @@ fn actual_patched_pyne_worker_point_markers_preserve_web_modes() {
     assert_eq!(style.marker_radius, None);
     assert!(marker_indices(p, style, 0..p.len()).is_empty());
 }
+
+#[test]
+fn actual_liquidation_backend_stacked_and_mirrored_columns() {
+    use egui_charts::{model::BarData, widget::Chart};
+    use talyx_chart_native::{curve_view::CurvePoint, series_view::ExternalView};
+    let mut f = Feed::default();
+    for line in include_str!("fixtures/liquidation_golden.ndjson").lines() {
+        frame(&mut f, serde_json::from_str(line).unwrap()).unwrap();
+    }
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.pending_outputs, 0);
+    assert_eq!(view.count(), 8); // each has two columns, net curve and real zero hline
+    let ids = |chart: &Chart, view: &ExternalView, pane: &str| {
+        let pane = view.pane(pane).unwrap();
+        let find = |name| {
+            chart
+                .series()
+                .find(|(id, o)| {
+                    chart.series_pane(*id) == Some(pane)
+                        && (o.name == name || o.name == format!("{name} (stacked total)"))
+                })
+                .unwrap()
+                .0
+        };
+        (find("Short liquidations"), find("Long liquidations"))
+    };
+    let (short, long) = ids(&chart, &view, "stacked");
+    let (ms, ml) = ids(&chart, &view, "mirrored");
+    assert_eq!(
+        chart
+            .bars(short)
+            .iter()
+            .take(3)
+            .map(|b| b.close)
+            .collect::<Vec<_>>(),
+        vec![4500., 7000., 9500.]
+    );
+    assert_eq!(chart.bars(long)[0].close, 4500.);
+    assert!(chart.bars(short)[3].is_whitespace());
+    assert!(chart.bars(long)[3].is_whitespace());
+    assert_eq!(chart.bars(ms)[0].close, 0.);
+    assert_eq!(chart.bars(ml)[0].close, -4500.);
+    assert_eq!(chart.bars(ml)[4].close, -0.);
+    let ctx = eframe::egui::Context::default();
+    let mut paint = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(1200., 900.),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            chart.show(ui);
+        },
+    );
+    paint.textures_delta.clear();
+    assert_eq!(chart.format_series_price(ml, -4500.).unwrap(), "4.50K");
+    assert_eq!(chart.format_series_price(ml, -0.).unwrap(), "0");
+    assert!(chart.series_order(short).unwrap() < chart.series_order(long).unwrap());
+    let series_option =
+        |chart: &Chart, id| chart.series().find(|(i, _)| *i == id).unwrap().1.clone();
+    assert!(!series_option(&chart, short).style.last_value_visible);
+    assert_eq!(
+        series_option(&chart, short).name,
+        "Short liquidations (stacked total)"
+    );
+    assert!(series_option(&chart, long).style.last_value_visible);
+    assert!(series_option(&chart, ml).style.last_value_visible);
+    let net = view.rich.curve_series("mirrored", "net_liq").unwrap();
+    assert_eq!(
+        chart.custom_points::<CurvePoint>(net)[0].value,
+        Some(-4500.)
+    );
+
+    let mut docframe: serde_json::Value = serde_json::from_str(
+        include_str!("fixtures/liquidation_golden.ndjson")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    docframe["revision"] = json!(2);
+    docframe["document"]["indicators"][0]["styles"] = json!({"long_liq":{"visible":false}});
+    frame(&mut f, docframe.clone()).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(chart.bars(short)[1].close, 1000.);
+    assert!(series_option(&chart, short).style.last_value_visible);
+    assert_eq!(series_option(&chart, short).name, "Short liquidations");
+    // Reopen the peer and hide/reopen the sum: the sum must still be beneath
+    // its long peer, not cover it due to the new native series handle.
+    docframe["revision"] = json!(3);
+    docframe["document"]["indicators"][0]["styles"] = json!({"short_liq":{"visible":false}});
+    frame(&mut f, docframe.clone()).unwrap();
+    view.sync(&mut chart, &f);
+    docframe["revision"] = json!(4);
+    docframe["document"]["indicators"][0]["styles"] = json!({});
+    frame(&mut f, docframe).unwrap();
+    view.sync(&mut chart, &f);
+    let (new_short, new_long) = ids(&chart, &view, "stacked");
+    assert_ne!(new_short, short);
+    assert_eq!(chart.bars(new_short)[1].close, 7000.);
+    assert!(chart.series_order(new_short).unwrap() < chart.series_order(new_long).unwrap());
+    assert!(!series_option(&chart, new_short).style.last_value_visible);
+}
+
+#[test]
+fn stacked_inverted_source_values_preserve_raw_whitespace_offsets_and_format() {
+    use eframe::egui::Color32;
+    use egui_charts::{model::BarData, widget::Chart};
+    use talyx_chart_native::{
+        curve_view::{CurvePoint, tracked_value},
+        rich_view::{RichContent, plan},
+        series_view::ExternalView,
+    };
+    let mut f = Feed::default();
+    let mut d = doc(1, "AAA", "candles");
+    d["document"]["indicators"] = json!([{"id":"combo","paneId":"price","visible":true}]);
+    frame(&mut f, d.clone()).unwrap();
+    let times = [60000, 120000, 300000, 420000, 480000];
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            times.iter().map(|&t| bar(t, 100.)).collect(),
+            json!({}),
+        ),
+    )
+    .unwrap();
+    frame(&mut f,json!({"type":"indicator","instanceId":"combo","op":"replace","time":times,
+      "values":{"p":[1.,2.,null,4.,5.],"peer":[10.,null,20.,30.,40.],"extra":[100.,100.,100.,100.,100.],"col":[1.,null,3.,4.,5.]},
+      "meta":[{"id":"p","kind":"plot","style":"line","stackWith":"peer","invert":true,"format":"volume","offset":-1,"show_last":4,"trackprice":true,"dynamic":true,"color":"#ff0000"},
+              {"id":"peer","kind":"plot","style":"line","invert":true,"stackWith":"extra","offset":2},
+              {"id":"extra","kind":"plot","style":"line"},
+              {"id":"col","kind":"plot","style":"columns","stackWith":"peer","invert":true,"offset":1,"show_last":4,"dynamic":true,"color":"#abcdef","trackprice":true}],
+      "colors":{"p":[null,null,null,"na","#00ff00"],"col":[null,null,"#ff0000",null,null]}})).unwrap();
+    let (plans, pending) = plan(&f, &[("price".into(), 1.)]);
+    assert_eq!(pending, 1); // peer +2 future slots
+    let RichContent::Curve { points, style } =
+        &plans.iter().find(|p| p.key.1 == "p").unwrap().content
+    else {
+        panic!()
+    };
+    assert_eq!(
+        points.iter().map(|p| p.value).collect::<Vec<_>>(),
+        vec![Some(-2.), None, Some(-34.), Some(-45.)]
+    );
+    assert_eq!(points[0].time.timestamp_millis(), times[0]); // source1 shifted -1
+    assert_eq!(points[2].color, Color32::TRANSPARENT);
+    assert!(style.stacked && style.abs_volume);
+    assert_eq!(tracked_value(points, style), Some((-45., Color32::GREEN)));
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.pending_outputs, 2); // curve peer and +1 columns clipped
+    let p_id = view.rich.curve_series("combo", "p").unwrap();
+    assert_eq!(chart.custom_points::<CurvePoint>(p_id), points);
+    let study = chart.indicators().find(|(i, _)| *i == p_id).unwrap().1;
+    assert_eq!(study.settings().untagged_plots, vec![0]);
+    assert_eq!(study.format_value(-1234.), "1.23K");
+    let col = chart
+        .series()
+        .find(|(_, o)| o.name == "col (stacked total)")
+        .unwrap()
+        .0;
+    let colbars = chart.bars(col);
+    assert!(colbars[0].is_whitespace());
+    assert_eq!(colbars[1].close, -23.);
+    assert_eq!(colbars[1].time.timestamp_millis(), times[3]);
+    assert_eq!(
+        colbars[1].colors.as_ref().unwrap().color,
+        Some(Color32::RED)
+    );
+    assert_eq!(colbars[2].close, -34.);
+    // Peer-style hiding disables stacking, not inversion or source offsets.
+    d["revision"] = json!(2);
+    d["document"]["indicators"][0]["styles"] = json!({"peer":{"visible":false}});
+    frame(&mut f, d).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.pending_outputs, 1);
+    let pid = view.rich.curve_series("combo", "p").unwrap();
+    let points = chart.custom_points::<CurvePoint>(pid);
+    assert_eq!(points[2].value, Some(-4.));
+    assert_eq!(points[3].value, Some(-5.));
+    assert!(
+        chart
+            .indicators()
+            .find(|(i, _)| *i == pid)
+            .unwrap()
+            .1
+            .settings()
+            .untagged_plots
+            .is_empty()
+    );
+    assert_eq!(chart.bars(col)[1].close, -3.);
+    // Update the raw source, display remains projected to its actual target bar.
+    frame(&mut f,json!({"type":"indicator","instanceId":"combo","op":"update","time":[480000],"values":{"p":[8.]}})).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(
+        chart.custom_points::<CurvePoint>(pid).last().unwrap().value,
+        Some(-8.)
+    );
+}

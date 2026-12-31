@@ -85,6 +85,8 @@ pub struct CurveStyle {
     pub precision: Option<usize>,
     pub value_format: egui_charts::scales::StudyFormat,
     pub trackprice: bool,
+    pub stacked: bool,
+    pub abs_volume: bool,
     /// A positive logical offset extends past the received window: omit the
     /// terminal price line/tag rather than present a clipped value as latest.
     pub future_clipped: bool,

@@ -3,7 +3,7 @@
 use crate::{
     curve_view::{CurveMode, CurvePoint, CurveRenderer, CurveStyle},
     feed::Feed,
-    series::{IndicatorData, plot_rows},
+    series::{IndicatorData, plot_rows, plotted_value, stack_source},
     series_view::parse_color,
 };
 use chrono::{DateTime, Utc};
@@ -277,13 +277,6 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
                 local
             };
             let content = if is_curve(meta) {
-                if meta.get("stackWith").is_some_and(|v| !v.is_null())
-                    || (text(meta, "format") == Some("volume")
-                        && meta.get("invert").and_then(Value::as_bool) == Some(true))
-                {
-                    pending += 1;
-                    continue;
-                }
                 let mode = CurveMode::parse(text(meta, "style").unwrap_or("line")).unwrap();
                 let line_style = match text(style, "lineStyle").unwrap_or("solid") {
                     "solid" => LineStyle::Solid,
@@ -307,6 +300,7 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
                 let legend_color = color(user, own, fallback).unwrap_or(Color32::TRANSPARENT);
                 let dynamic = meta.get("dynamic").and_then(Value::as_bool) == Some(true);
                 let invert = meta.get("invert").and_then(Value::as_bool) == Some(true);
+                let stack = stack_source(data, meta, item.get("styles").unwrap_or(&Value::Null));
                 let (rows, future_clipped) = plot_rows(feed, meta);
                 if future_clipped {
                     pending += 1;
@@ -344,10 +338,7 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
                         Some(CurvePoint {
                             time,
                             logical: row.logical,
-                            value: data
-                                .rows
-                                .value(plot, row.source_time)
-                                .map(|p| if invert { -p } else { p }),
+                            value: plotted_value(data, plot, row.source_time, stack, invert),
                             color: line,
                             fill_color: fill,
                         })
@@ -388,6 +379,8 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
                         },
                         trackprice: meta.get("trackprice").and_then(Value::as_bool) == Some(true),
                         future_clipped,
+                        stacked: stack.is_some(),
+                        abs_volume: invert && text(meta, "format") == Some("volume"),
                         histbase: meta.get("histbase").and_then(Value::as_f64).unwrap_or(0.),
                         legend_color,
                     },
@@ -530,13 +523,17 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
                 pending += 1;
                 continue;
             }
+            let mut name = text(meta, "title")
+                .or_else(|| text(item, "name"))
+                .unwrap_or(plot)
+                .to_owned();
+            if matches!(&content, RichContent::Curve { style, .. } if style.stacked) {
+                name.push_str(" (stacked total)");
+            }
             out.push(PlannedRich {
                 key: (id.into(), plot.into()),
                 pane: pane.into(),
-                name: text(meta, "title")
-                    .or_else(|| text(item, "name"))
-                    .unwrap_or(plot)
-                    .into(),
+                name,
                 content,
             });
         }
@@ -687,6 +684,20 @@ impl RichView {
                     }
                     chart.set_indicator_user_edit_enabled(id, false);
                     update_curve_tag(chart, id, points, style);
+                    if style.abs_volume
+                        && !chart.set_indicator_formatter(
+                            id,
+                            Some(std::sync::Arc::new(
+                                egui_charts::scales::CustomPriceFormatter::new(|v| {
+                                    StudyFormat::Volume.format(v.abs(), None)
+                                }),
+                            )),
+                        )
+                    {
+                        chart.remove_series(id);
+                        failed += 1;
+                        continue;
+                    }
                     Mounted::Curve(id)
                 }
                 RichContent::Hline(line) => {
@@ -790,6 +801,7 @@ fn constant_bars(feed: &Feed, price: f64) -> Vec<Bar> {
 
 fn hide_curve_tag(points: &[CurvePoint], style: &CurveStyle) -> bool {
     style.future_clipped
+        || style.stacked
         || points
             .last()
             .is_none_or(|p| p.value.is_none() || p.color == Color32::TRANSPARENT)
