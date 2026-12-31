@@ -68,6 +68,8 @@ class ChartApp:
                              self.workspaces.publish, Notifier(ctx, sound_player=self.sound_player),
                              defaults_of=lambda ws: self.defaults.get(ws, AlertDefaults().model_dump()))
         self.flows: dict[tuple[str, str], list[ChartFlow]] = {}
+        # Native read-only observers never participate in latest live panel routing.
+        self.preview_flows: dict[tuple[str, str], list[ChartFlow]] = {}
         self.avwap_cache = avwap.AvwapPrefixCache()
         self._export_downloads: dict[str, tuple[str, Path, str, str, float]] = {}
         self._ui_acks: dict[str, dict] = {}
@@ -199,20 +201,32 @@ class ChartApp:
             raise ContractError("unavailable", t("Open chart {chart_id} with platform.panels.open_target first", chart_id=chart_id))
         return flows[-1]
 
-    async def chart_stream(self, workspace: str, chart_id: str):
+    async def chart_stream(self, workspace: str, chart_id: str, *, preview: bool = False):
+        if preview and not self.charts.is_saved(self.charts.entry(workspace, chart_id)):
+            raise ContractError("conflict", "Native preview requires a saved chart")
+        # The preview owns an independent observer flow. It must never become the
+        # target of self.flow(), _peer_flows, view commands, replay, or UI acks.
+        registry = self.preview_flows if preview else self.flows
         flow = ChartFlow(self.charts, self.hub, self.indicators, workspace, chart_id, signals=self.signals)
         flow.start()
-        self.flows.setdefault((workspace, chart_id), []).append(flow)
+        registry.setdefault((workspace, chart_id), []).append(flow)
 
         async def items():
             try:
                 async for item in flow.out:
+                    # An API/client may edit the chart without changing the saved workspace.
+                    # Do not expose that unsaved generation as a saved observer canvas.
+                    if preview and not self.charts.is_saved(self.charts.entry(workspace, chart_id)):
+                        raise ContractError("conflict", "Chart changed since it was saved")
                     yield item
             finally:
-                flows = self.flows.get((workspace, chart_id))
+                flows = registry.get((workspace, chart_id))
                 if flows and flow in flows:
                     flows.remove(flow)
-                self._fail_ui_acks(workspace, flow=flow)
+                    if preview and not flows:
+                        registry.pop((workspace, chart_id), None)
+                if not preview:
+                    self._fail_ui_acks(workspace, flow=flow)
                 await flow.close()
         return items()
 
@@ -418,6 +432,8 @@ class ChartApp:
         deleted = self.charts.delete(workspace, chart_id, prune=False)
         for flow in list(self.flows.pop((workspace, chart_id), ())):
             self._fail_ui_acks(workspace, flow=flow)
+            await flow.close()
+        for flow in list(self.preview_flows.pop((workspace, chart_id), ())):
             await flow.close()
         await self.charts.prune_unreferenced_layers_async()
         return deleted
@@ -709,9 +725,10 @@ class ChartApp:
         self._indicator_fingerprint = self._indicator_dir_fingerprint()
         self.indicators.evict_warm_user_indicators()
         self.workspaces.publish_all({"type": "catalog"})
-        for flows in list(self.flows.values()):
-            for flow in list(flows):
-                flow.reload_indicators()
+        for registry in (self.flows, self.preview_flows):
+            for flows in list(registry.values()):
+                for flow in list(flows):
+                    flow.reload_indicators()
         self.alerts.check_health()
 
     async def reload_indicators(self, workspace, body):
@@ -776,14 +793,15 @@ class ChartApp:
         opening = self.opening.pop(workspace, None)
         if opening is not None:
             opening.cancel()
-        for key in [k for k in self.flows if k[0] == workspace]:
-            for flow in list(self.flows.pop(key, [])):
-                flow.out.end()
+        for registry in (self.flows, self.preview_flows):
+            for key in [k for k in registry if k[0] == workspace]:
+                for flow in list(registry.pop(key, [])):
+                    flow.out.end()
         self.defaults.pop(workspace, None)
         self.alerts.workspace_closed(workspace)
         self.watchlists.workspace_closed(workspace)
         self.charts.workspace_closed(workspace)
-        if not self.flows:
+        if not self.flows and not self.preview_flows:
             self.indicators.flush_warm()
             self.hub.schedule_flush_warm()
 

@@ -135,6 +135,10 @@ def router(app) -> FastAPI:
         workspace = _workspace(socket.headers)
         await _serve(socket, lambda: app.chart_stream(workspace, chart_id))
 
+    async def native_preview_stream(socket: WebSocket, chart_id: str):
+        workspace = _workspace(socket.headers)
+        await _serve(socket, lambda: app.chart_stream(workspace, chart_id, preview=True))
+
     async def workspace_stream(socket: WebSocket):
         workspace = _workspace(socket.headers)
 
@@ -144,6 +148,8 @@ def router(app) -> FastAPI:
 
     chart_stream.__annotations__ = {"socket": WebSocket, "chart_id": str}
     workspace_stream.__annotations__ = {"socket": WebSocket}
+    native_preview_stream.__annotations__ = {"socket": WebSocket, "chart_id": str}
     routes.add_api_websocket_route("/streams/chart/{chart_id}", chart_stream)
+    routes.add_api_websocket_route("/streams/native-preview/{chart_id}", native_preview_stream)
     routes.add_api_websocket_route("/streams/workspace", workspace_stream)
     return routes

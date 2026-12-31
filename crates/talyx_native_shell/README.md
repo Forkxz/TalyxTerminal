@@ -67,7 +67,7 @@ PYTHONPATH="$PWD:$PWD/sdk" python crates/talyx_native_shell/tests/live_host_smok
 ## Next migration steps
 
 1. Integrate the independent Chart editor write controls and actual module-specific flush/persistence/session lifecycle before any existing layout save; the shared pinned read-only canvas is already integrated.
-2. Finish tab reorder/outer-edge drops, floating/popout support and a Host-atomic other-window lease; implement existing saved-layout edit/save only with exact state round-trip, compare-and-swap revision and rollback invariants.
+2. Finish tab reorder/outer-edge drops and floating/popout support; extend the new observer-only Host lease into an independently verified editor transaction before existing saved-layout edit/save with exact state round-trip, compare-and-swap revision and rollback invariants.
 3. Restore shared settings and remaining workspace lifecycle (close/stop), community actions, status notifications, session reconnect/events and close confirmation semantics with Host contracts.
 4. Replace Electron process bootstrap and add native installers only after parity testing.
 
@@ -166,7 +166,7 @@ network quote provider is invoked by the shell itself. The shell sends no
 chart mutations, view-range, replay, drawing, history or persistence controls,
 does not register a fake window and never places orders.
 
-**Safety boundary:** the unchanged original Chart stream creates a real
+**Stage 5 historical safety boundary (superseded by stage 6 below):** the original Chart stream creates a real
 backend ChartFlow and selects the most recently opened flow for runtime
 commands. To avoid disrupting another window's flow, the native shell requires
 a saved chart in the exact current saved/open workspace, an unchanged Host
@@ -201,3 +201,66 @@ runner-context Python sources from the repository's hash-verified 8talyx wheel;
 do not install Windows/macOS binary extensions into Linux. Use an isolated
 test environment as documented by the Chart project. The synthetic OHLC native
 stream test does not require external data.
+
+
+### Host-enforced observer lease and distinct Chart flow (stage 6)
+
+The native shell now requires the Host/backend **from this shell branch**.
+The pinned Chart decoder/reducer and renderer are unchanged. It authenticates
+with its own real loopback bridge session, then uses only the new dedicated
+`/m/chart/streams/native-preview/{chartId}` WebSocket. No fallback to the
+ordinary `/streams/chart/{chartId}` stream is permitted when a previous Host
+does not implement the preview route.
+
+The Host atomically admits one native observer per exact open saved workspace:
+the saved revision is read under the existing workspace snapshot lock; after
+that read and without another await before reservation it checks the session,
+Host boot identity, exact official ready Chart endpoint/PID/digest, snapshot ID
+and revision, no registered window, no unsaved pending presentation, and no
+ordinary Chart stream already admitted (including a window still mounting
+before `workspace.shown`). A revoked generation can never release a replacement
+lease. The lease is in-memory, identity-bound, not persisted or exposed as
+a fake window.
+
+Ordinary Electron and existing Chart-stream connections still use their
+original route and receive priority immediately, without waiting for or being
+blocked by an observer. The native observer's lease is revoked on ordinary
+Chart stream admission, genuine window registration, changed presentation,
+save/rename/rollback/close/delete, bridge disconnect or Chart process identity
+loss. The Host watches revocation while the upstream opens and while it streams,
+rejects native client application messages, and drops the observer connection.
+The backend has a separate preview-flow map: it never participates in
+`ChartApp.flow()`, the latest-panel navigation/ack selection, peer chart
+runtime controls, or window-scoped replay/backfill. This separation protects
+the ordinary flow even during asynchronous observer teardown. The backend
+additionally requires the selected chart to belong to that workspace and remain
+saved throughout the observer stream; unsaved chart versions stop it. The Rust preflight/poll remains defense-in-depth; it never claims a
+workspace window or retries mutations.
+
+**Scope:** this is an atomic *read-only observer admission/revocation lease*,
+not a full editor transaction, user-bridge security sandbox or exclusive
+workspace write lock. Existing Electron workspace saves/rollbacks remain
+unchanged; they revoke the read-only observer. Native chart edits, existing
+workspace overwrite, module `prepareSave`/flush, `onSaved` persistence and
+failure rollback are intentionally not enabled. A future editor must acquire
+a specifically designed write lease, implement module-specific live state and
+persistence, and verify actual CAS/rollback and opaque state end-to-end.
+
+Verification with a disposable original Host and official Chart process plus
+deterministic Market fixture:
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_chart_lease.py
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_chart_canvas_smoke.py
+PYTHONPATH="$PWD/sdk:$PWD" python -m pytest tests/unit/test_native_chart_preview_lease.py
+```
+
+The first test races two real bridge sessions (one accepted), denies stale
+snapshot/wrong workspace/boot/PID/digest/session and duplicate parameters,
+proves read-only preview cannot receive original navigation, confirms ordinary
+Chart stream gets successful navigation/ack before `workspace.shown`, blocks
+incoming observer application messages, and checks immediate revocation at
+window/rename/CAS save/rollback/bridge/module restart/workspace close, preserving
+the opaque fixture workspace state. The second exercises the actual Rust
+canvas with genuine stream reconnection and synthetic SMA/RSI/line/fill data.
+No production data, broker, or external feed is accessed.

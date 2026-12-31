@@ -14,6 +14,7 @@ import re
 import shutil
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -35,6 +36,23 @@ def panel_modules(state: dict) -> set[str]:
     return {panel["kind"].removeprefix("module:") for panel in state.get("panels", [])}
 
 
+@dataclass(eq=False)
+class NativeChartPreview:
+    """One revocable, read-only Chart observer. Never a window registration."""
+    workspace_id: str
+    session: str = field(repr=False)
+    snapshot_id: str
+    revision: str
+    module_valid: Callable[[], bool] = field(repr=False)
+    revoked: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    reason: str = ""
+
+    def revoke(self, reason: str) -> None:
+        if not self.revoked.is_set():
+            self.reason = reason
+            self.revoked.set()
+
+
 class Workspaces:
     def __init__(self, root: Path, folders_root: Path, private_roots: tuple[Path, ...]):
         self.folders_root, self.private_roots = folders_root, private_roots
@@ -44,6 +62,9 @@ class Workspaces:
         self.folders: dict[str, str] = {}
         self.copy_names: dict[str, str] = {}
         self.closing: set[str] = set()
+        # Observer admission is distinct from Electron's shown-window registry.
+        self.native_chart_previews: dict[str, NativeChartPreview] = {}
+        self.chart_window_streams: dict[str, set[object]] = {}
         self.sessions: dict[str, dict] = {}       # window session -> {workspaceId, moduleInstances, unsaved}
         self._shown_events: dict[str, set[asyncio.Event]] = {}
         self.listeners: set[asyncio.Queue] = set()
@@ -142,6 +163,8 @@ class Workspaces:
         opened = workspace_id not in self.opened
         record = self.opened.setdefault(workspace_id, {"workspaceId": workspace_id, "name": None,
                                                       "snapshotId": None, "presentation": None})
+        if any(key in args and args[key] != record.get(key) for key in ("name", "snapshotId", "presentation")):
+            self.revoke_native_chart_preview(workspace_id, "Workspace presentation changed")
         record.update({key: args[key] for key in ("name", "snapshotId", "presentation") if key in args})
         await self.persist()
         if opened:
@@ -186,6 +209,7 @@ class Workspaces:
         return self.list_open()
 
     async def closed(self, workspace_id: str) -> None:
+        self.revoke_native_chart_preview(workspace_id, "Workspace closed")
         self.opened.pop(workspace_id, None)
         self.closing.discard(workspace_id)
         for session, value in list(self.sessions.items()):
@@ -214,6 +238,7 @@ class Workspaces:
         unsaved: bool | None = None,
     ) -> None:
         self.require(workspace_id)
+        self.revoke_native_chart_preview(workspace_id, "Another TALYX window owns this workspace")
         self.sessions.pop(session, None)
         self.sessions[session] = {
             "workspaceId": workspace_id,
@@ -251,6 +276,9 @@ class Workspaces:
                     self._shown_events.pop(workspace_id, None)
 
     def window_closed(self, session: str) -> None:
+        for lease in list(self.native_chart_previews.values()):
+            if lease.session == session:
+                lease.revoke("Preview bridge disconnected")
         if self.sessions.pop(session, None) is not None:
             self.publish(None)
 
@@ -277,6 +305,57 @@ class Workspaces:
                            "sessionId": session,
                            "moduleInstances": self.sessions[session]["moduleInstances"] if session else {}})
         return result
+
+    # ── native Chart observer admission (Host event-loop transaction) ──
+
+    async def acquire_native_chart_preview(self, workspace_id: str, session: str, snapshot_id: str,
+                                           revision: str, module_valid: Callable[[], bool]) -> NativeChartPreview:
+        """Read snapshot under the same lock as save/rename; no await between final
+        window/module checks and reservation. Existing window admissions never wait
+        for or fail because of an observer. Revoked generations cannot be reused."""
+        async with self.lock:
+            saved = await self.load(snapshot_id)
+            record = self.open_record(workspace_id)
+            if (saved["workspaceId"] != workspace_id or saved["revision"] != revision
+                    or record["snapshotId"] != snapshot_id):
+                raise ContractError("conflict", t("The saved workspace changed since it was read"))
+            if not module_valid():
+                raise ContractError("unavailable", "Preview bridge or Chart module changed")
+            previous = self.native_chart_previews.get(workspace_id)
+            if (record["hasWindow"] or record["unsaved"] is True or self.chart_window_streams.get(workspace_id)
+                    or (previous is not None and not previous.revoked.is_set())):
+                raise ContractError("conflict", "Another window or native Chart preview is active")
+            lease = NativeChartPreview(workspace_id, session, snapshot_id, revision, module_valid)
+            self.native_chart_previews[workspace_id] = lease
+            return lease
+
+    def revoke_native_chart_preview(self, workspace_id: str, reason: str) -> None:
+        if (lease := self.native_chart_previews.get(workspace_id)) is not None:
+            lease.revoke(reason)
+
+    def invalidate_native_chart_modules(self) -> None:
+        for lease in list(self.native_chart_previews.values()):
+            if not lease.module_valid():
+                lease.revoke("Preview bridge or Chart module changed")
+
+    def release_native_chart_preview(self, lease: NativeChartPreview) -> None:
+        lease.revoke("Preview closed")
+        if self.native_chart_previews.get(lease.workspace_id) is lease:
+            del self.native_chart_previews[lease.workspace_id]
+
+    def begin_chart_window_stream(self, workspace_id: str) -> object:
+        """An ordinary Electron/Chart stream wins immediately, even before shown."""
+        token = object()
+        self.chart_window_streams.setdefault(workspace_id, set()).add(token)
+        self.revoke_native_chart_preview(workspace_id, "Another TALYX Chart stream is opening")
+        return token
+
+    def end_chart_window_stream(self, workspace_id: str, token: object) -> None:
+        streams = self.chart_window_streams.get(workspace_id)
+        if streams is not None:
+            streams.discard(token)
+            if not streams:
+                del self.chart_window_streams[workspace_id]
 
     # ── folders ──────────────────────────────────────────────────────────
 
@@ -560,6 +639,7 @@ class Workspaces:
                     "savedAt": previous["savedAt"],
                     "name": previous["name"],
                 }
+            self.revoke_native_chart_preview(workspace_id, "Saved workspace rolled back")
             await finish_before_cancel(asyncio.to_thread(path.unlink, True))
             if workspace_id in self.opened:
                 self.opened[workspace_id]["snapshotId"] = None
@@ -588,6 +668,7 @@ class Workspaces:
             }
 
     async def _write_snapshot(self, record: dict) -> None:
+        self.revoke_native_chart_preview(record["workspaceId"], "Saved workspace revision changed")
         await asyncio.to_thread(write_json, self._snapshot_path(record["snapshotId"]), record)
         if record["workspaceId"] in self.opened:
             opened_entry = self.opened[record["workspaceId"]]
@@ -642,6 +723,7 @@ class Workspaces:
             if workspace_id in self.closing:
                 raise ContractError("unavailable", t("The workspace is closing"))
             self.closing.add(workspace_id)
+            self.revoke_native_chart_preview(workspace_id, "Saved workspace is closing")
         try:
             await cleanup(workspace_id)
             await self.discard_folder(workspace_id)

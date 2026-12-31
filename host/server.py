@@ -385,60 +385,156 @@ def create_app(host: Host) -> FastAPI:
         import websockets
         from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
 
+        session = socket.query_params.get(WINDOW_SESSION)
+        claimed = socket.query_params.get(WINDOW_WORKSPACE)
+        native = module_id == "chart" and path.startswith("streams/native-preview/")
+        ordinary_chart = module_id == "chart" and path.startswith("streams/chart/")
+        lease = None
+        ordinary = None
+        workspace_id = None
+        native_fields = ("talyx-preview-snapshot", "talyx-preview-revision", "talyx-preview-boot",
+                         "talyx-preview-pid", "talyx-preview-digest")
         try:
-            address, extra = await private_target(module_id, {
-                "x-talyx-session": socket.query_params.get(WINDOW_SESSION),
-                "x-talyx-workspace": socket.query_params.get(WINDOW_WORKSPACE)})
-        except ContractError:
-            await socket.close(code=4403)
-            return
-        # The module's own query parameters go on untouched, whatever their names; only the window's two are the Host's.
-        query = urlencode([(k, v) for k, v in socket.query_params.multi_items() if k not in (WINDOW_SESSION, WINDOW_WORKSPACE)])
-        try:
-            # No per-message compression on loopback (``server_options``): the module would deflate each page of bars on its loop.
-            upstream = await websockets.connect(f"ws://{address}/{path}" + (f"?{query}" if query else ""),
-                                                additional_headers=extra, proxy=None, max_size=None, compression=None,
-                                                ping_interval=60, ping_timeout=None)
-        except InvalidStatus as exc:
-            # The module refused the handshake (no such socket, refused): the window hears it as a close code, 4000 + the
-            # HTTP status, not as a broken connection.
-            status = exc.response.status_code
-            await socket.accept()
-            await socket.close(code=4000 + status if 400 <= status < 1000 else 1011,
-                               reason=f"{module_id} refused the connection (HTTP {status})")
-            return
-        except (InvalidHandshake, OSError, TimeoutError):
-            await socket.accept()
-            await socket.close(code=1011, reason=f"{module_id} could not be reached")
-            return
-
-        async def down():
-            with contextlib.suppress(ConnectionClosed):
-                async for message in upstream:
-                    await (socket.send_bytes(message) if isinstance(message, bytes) else socket.send_text(message))
-
-        async def up():
-            with contextlib.suppress(ConnectionClosed):
-                while True:
-                    message = await socket.receive()
-                    if message["type"] == "websocket.disconnect":
-                        return
-                    await upstream.send(message.get("bytes") or message.get("text"))
-
-        async with upstream:
-            await socket.accept()
-            tasks = [asyncio.create_task(down()), asyncio.create_task(up())]
             try:
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-        if tasks[0] in done:
-            # The module ended it: the window gets the module's close code (one it can be sent) and reason.
-            code = upstream.close_code if upstream.close_code in SENDABLE_CLOSE or 3000 <= (upstream.close_code or 0) < 5000 else 1000
-            with contextlib.suppress(RuntimeError, WebSocketDisconnect):
-                await socket.close(code=code, reason=(upstream.close_reason or "").encode()[:120].decode(errors="ignore"))
+                address, extra = await private_target(module_id, {
+                    "x-talyx-session": session, "x-talyx-workspace": claimed})
+                workspace_id = extra["x-talyx-workspace"]
+                if native:
+                    if (not claimed or not re.fullmatch(r"streams/native-preview/[A-Za-z0-9_-]{1,160}", path)
+                            or any(len(socket.query_params.getlist(key)) != 1 for key in
+                                   (WINDOW_SESSION, WINDOW_WORKSPACE, *native_fields))):
+                        raise ContractError("invalid_input", "Native Chart preview requires exact session and snapshot identity")
+                    supplied = {key: socket.query_params[key] for key in native_fields}
+                    process = host.supervisor.processes.get("chart")
+                    endpoint = process.endpoint if process else None
+                    item = host.catalog.modules.get("chart")
+                    window = host.sessions.get(session)
+
+                    def module_valid() -> bool:
+                        current = host.supervisor.processes.get("chart")
+                        current_item = host.catalog.modules.get("chart")
+                        routes = (current.ready_info or {}).get("routes") if current is not None else None
+                        return bool(
+                            window is not None and host.sessions.get(session) is window
+                            and host.workspaces.session_workspace(session) is None
+                            and session not in host.shell_sessions
+                            and host.boot_id == supplied["talyx-preview-boot"]
+                            and current is process and current is not None and current.state == "ready"
+                            and current.endpoint is endpoint and endpoint is not None
+                            and str(endpoint.pid) == supplied["talyx-preview-pid"]
+                            and current_item is item and item is not None and item.source == "official"
+                            and item.enabled and item.digest == supplied["talyx-preview-digest"]
+                            and routes and f"127.0.0.1:{routes['port']}" == address
+                            and routes["secret"] == extra["x-talyx-route-secret"]
+                        )
+
+                    lease = await host.workspaces.acquire_native_chart_preview(
+                        workspace_id, session, supplied["talyx-preview-snapshot"],
+                        supplied["talyx-preview-revision"], module_valid)
+                elif ordinary_chart and workspace_id:
+                    # Ordinary Electron/Chart streams retain precedence even while their
+                    # window is mounting and has not yet called workspace.shown.
+                    ordinary = host.workspaces.begin_chart_window_stream(workspace_id)
+            except ContractError:
+                await socket.close(code=4403)
+                return
+
+            # Only the native observer reserves these additional query parameters.
+            reserved = (WINDOW_SESSION, WINDOW_WORKSPACE, *native_fields) if native else (WINDOW_SESSION, WINDOW_WORKSPACE)
+            query = urlencode([(k, v) for k, v in socket.query_params.multi_items() if k not in reserved])
+            try:
+                connect = websockets.connect(f"ws://{address}/{path}" + (f"?{query}" if query else ""),
+                                             additional_headers=extra, proxy=None, max_size=None, compression=None,
+                                             ping_interval=60, ping_timeout=None)
+                if lease is None:
+                    upstream = await connect
+                else:
+                    opening = asyncio.ensure_future(connect)
+                    revocation = asyncio.create_task(lease.revoked.wait())
+                    try:
+                        await asyncio.wait((opening, revocation), return_when=asyncio.FIRST_COMPLETED)
+                        if lease.revoked.is_set() or not lease.module_valid():
+                            opening.cancel()
+                            outcome = (await asyncio.gather(opening, return_exceptions=True))[0]
+                            if not isinstance(outcome, BaseException):
+                                await outcome.close()
+                            await socket.close(code=4403)
+                            return
+                        upstream = await opening
+                    except BaseException:
+                        # If cancellation happens between admission and taking
+                        # ownership of the upstream, close any successful handshake.
+                        opening.cancel()
+                        result = (await asyncio.gather(opening, return_exceptions=True))[0]
+                        if not isinstance(result, BaseException):
+                            await result.close()
+                        raise
+                    finally:
+                        for task in (opening, revocation):
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(opening, revocation, return_exceptions=True)
+            except InvalidStatus as exc:
+                status = exc.response.status_code
+                await socket.accept()
+                await socket.close(code=4000 + status if 400 <= status < 1000 else 1011,
+                                   reason=f"{module_id} refused the connection (HTTP {status})")
+                return
+            except (InvalidHandshake, OSError, TimeoutError):
+                await socket.accept()
+                await socket.close(code=1011, reason=f"{module_id} could not be reached")
+                return
+
+            async def down():
+                with contextlib.suppress(ConnectionClosed):
+                    async for message in upstream:
+                        if lease is not None and (lease.revoked.is_set() or not lease.module_valid()):
+                            lease.revoke("Native preview lost its Host lease")
+                            return
+                        await (socket.send_bytes(message) if isinstance(message, bytes) else socket.send_text(message))
+
+            async def up():
+                with contextlib.suppress(ConnectionClosed):
+                    while True:
+                        message = await socket.receive()
+                        if message["type"] == "websocket.disconnect":
+                            return
+                        if lease is not None:
+                            # This is a read-only stream; never forward client application messages.
+                            lease.revoke("Native preview accepts no application messages")
+                            return
+                        await upstream.send(message.get("bytes") or message.get("text"))
+
+            async with upstream:
+                if lease is not None and (lease.revoked.is_set() or not lease.module_valid()):
+                    await socket.close(code=4403)
+                    return
+                await socket.accept()
+                tasks = [asyncio.create_task(down()), asyncio.create_task(up())]
+                if lease is not None:
+                    tasks.append(asyncio.create_task(lease.revoked.wait()))
+                try:
+                    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            if lease is not None and tasks[0] in done:
+                lease.revoke("Native preview upstream ended")
+            if lease is not None and lease.revoked.is_set():
+                # The Rust client must reauthenticate and re-check its exact workspace and
+                # module generation before a fresh subscription. No fall back to live-panel route.
+                with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                    await socket.close(code=1012, reason=lease.reason[:120])
+            elif tasks[0] in done:
+                code = upstream.close_code if upstream.close_code in SENDABLE_CLOSE or 3000 <= (upstream.close_code or 0) < 5000 else 1000
+                with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                    await socket.close(code=code, reason=(upstream.close_reason or "").encode()[:120].decode(errors="ignore"))
+        finally:
+            if lease is not None:
+                host.workspaces.release_native_chart_preview(lease)
+            if ordinary is not None:
+                host.workspaces.end_chart_window_stream(workspace_id, ordinary)
 
     @app.post("/api/runs/call")
     async def run_call(request: Request):

@@ -54,9 +54,8 @@ impl CanvasRequest {
         if observation.module.pid != Some(self.pid) || observation.module.digest != self.digest {
             return Err("Chart process changed; refresh the catalog and inspect again".into());
         }
-        // The existing Chart stream creates a backend ChartFlow. Opening an additional
-        // stream when another window owns this workspace could redirect its runtime
-        // chart commands. Never claim an exclusive window or override that presentation.
+        // Client preflight is defense-in-depth: Host atomically admits/revokes the
+        // dedicated observer lease, and its backend flow cannot become an Electron target.
         if observation.other_window || observation.unsaved {
             return Err("Another window or unsaved workspace is active; native canvas refused. Close that preview/window yourself before opening this read-only canvas.".into());
         }
@@ -133,7 +132,7 @@ fn run(
         }
         // Use the authenticated session from this actual bridge, not a fake workspace.shown
         // binding or someone else's session. Keep the bridge alive as long as the stream.
-        let url = match transport::chart_url(
+        let mut url = match transport::chart_url(
             &endpoint.chart_origin(),
             &request.scope.workspace_id,
             &request.chart_id,
@@ -145,6 +144,22 @@ fn run(
                 return;
             }
         };
+        // Dedicated preview-only Host route isolates our backend observer flow from
+        // Electron's ordinary latest-panel routing. An older Host must refuse;
+        // never silently fall back to /streams/chart.
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.clear()
+                .extend(["m", "chart", "streams", "native-preview", &request.chart_id]);
+        } else {
+            let _ = tx.send(CanvasEvent::Failed("Invalid native preview route".into()));
+            return;
+        }
+        url.query_pairs_mut()
+            .append_pair("talyx-preview-snapshot", &request.scope.snapshot_id)
+            .append_pair("talyx-preview-revision", &request.scope.revision)
+            .append_pair("talyx-preview-boot", &request.boot_id)
+            .append_pair("talyx-preview-pid", &request.pid.to_string())
+            .append_pair("talyx-preview-digest", &request.digest);
         let worker = transport::spawn(Source::Live(url));
         let mut check = Instant::now() + Duration::from_secs(2);
         loop {

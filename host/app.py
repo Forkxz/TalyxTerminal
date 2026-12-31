@@ -1203,6 +1203,8 @@ class Host:
 
     def process_changed(self, process: ModuleProcess) -> None:
         """A module's state or its activities changed."""
+        if process.module_id == "chart":
+            self.workspaces.invalidate_native_chart_modules()
         for queue in self.activity_listeners:
             queue.put_nowait(None)
         if process.state in ("ready", "failed", "stopped"):
@@ -1340,6 +1342,7 @@ class Host:
         """Stop everything running for the workspace, then close it: nothing keeps running for a closed workspace."""
         record = self.workspaces.require(workspace_id)
         self.workspaces.closing.add(workspace_id)
+        self.workspaces.revoke_native_chart_preview(workspace_id, "Workspace is closing")
         try:
             if record["snapshotId"] is None:
                 await self.delete_workspace_contents(workspace_id)
