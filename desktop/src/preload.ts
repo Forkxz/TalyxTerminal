@@ -127,6 +127,8 @@ const api: TalyxDesktop = Object.freeze({
   },
   openFolder: (targetPath: string): Promise<void> => ipcRenderer.invoke("talyx:open-folder", targetPath),
   openExternal: (url: string): Promise<void> => ipcRenderer.invoke("talyx:open-external", url),
+  openNativeChart: (input: { workspaceId: string; chartId: string; sessionId: string }): Promise<void> =>
+    ipcRenderer.invoke("talyx:open-native-chart", input),
   pickPath: (options: PathPickOptions): Promise<string | null> =>
     ipcRenderer.invoke("talyx:pick-path", options ?? {}),
   requestExit: (): Promise<void> => ipcRenderer.invoke("talyx:request-exit"),

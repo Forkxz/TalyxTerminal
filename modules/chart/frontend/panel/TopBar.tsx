@@ -85,6 +85,13 @@ export function TopBar({ ctx, panelId, chartId, binding }: { ctx: ModuleContext;
   const locked = useStore(state => Boolean(state.layouts[panelId]?.lockedCharts?.[chartId]));
   if (!chart) return <div className="chart-bar-wrap chart-topbar-wrap"><div className="chart-topbar" /></div>;
   const { document } = chart;
+  const native = typeof window !== "undefined" ? window.top?.talyxDesktop?.openNativeChart : undefined;
+  const openNative = () => chartAction(chartId, async () => {
+    const workspaceId = ctx.workspace.identity.get()?.workspaceId;
+    const sessionId = ctx.panelRef?.sessionId;
+    if (!workspaceId || !sessionId || !native) throw new Error(t("Native Chart requires an open desktop workspace"));
+    await native({ workspaceId, chartId, sessionId });
+  });
   const step = (redo: boolean) => chartAction(chartId, () => undo(ctx, chartId, redo));
   return <ScrollableBar wrapClassName="chart-topbar-wrap" className="chart-topbar" role="toolbar" ariaLabel={t("Chart")}>
     <TxButton variant="tool" size="sm" className="chart-tb-symbol" onClick={() => openOverlay(panelId, { kind: "symbol", mode: "symbol", query: "" })}>
@@ -129,6 +136,7 @@ export function TopBar({ ctx, panelId, chartId, binding }: { ctx: ModuleContext;
     <span className="chart-tb-divider" />
     <TxTooltip label={t("Undo ({shortcut})", { shortcut: formatShortcut("Ctrl+Z") })}><TxIconButton variant="tool" size="sm" icon="undo" label={t("Undo")} disabled={!chart.canUndo} onClick={() => void step(false)} /></TxTooltip>
     <TxTooltip label={t("Redo ({shortcut})", { shortcut: formatShortcut(isMacPlatform() ? "Ctrl+Shift+Z" : "Ctrl+Y") })}><TxIconButton variant="tool" size="sm" icon="redo" label={t("Redo")} disabled={!chart.canRedo} onClick={() => void step(true)} /></TxTooltip>
+    {native && <TxButton variant="tool" size="sm" onClick={() => void openNative()}>{t("Native Chart preview")}</TxButton>}
     <span className="chart-tb-spacer" />
     <TxTooltip label={locked ? t("Unlock active chart (allow symbol jumps)") : t("Lock active chart (prevent symbol jumps)")}>
       <TxButton variant="tool" size="sm" aria-label={locked ? t("Unlock active chart") : t("Lock active chart")} aria-pressed={locked}

@@ -41,6 +41,7 @@ import {
   shouldHoldAppMutex,
 } from "./paths";
 import { pickPath } from "./picker";
+import { launchNativeChart } from "./nativeChart";
 import { startUpdateInstall } from "./updateInstall";
 import { WindowManager, type ManagedWindow } from "./windows";
 
@@ -493,6 +494,19 @@ async function runDesktopApp(): Promise<void> {
   await effects.start();
 
   // Register strict same-origin IPC handlers before creating windows.
+  ipcMain.handle("talyx:open-native-chart", async (event, input: unknown) => {
+    assertTrustedSender(event);
+    const child = await launchNativeChart(installRoot, backendPort, input);
+    // The preview belongs to the requesting window's existing Host session.
+    const close = () => { if (!child.killed) child.kill(); };
+    if (event.sender.isDestroyed()) close();
+    else {
+      event.sender.once("destroyed", close);
+      child.once("exit", () => event.sender.removeListener("destroyed", close));
+      child.once("error", () => event.sender.removeListener("destroyed", close));
+    }
+  });
+
   ipcMain.handle("talyx:set-zoom", (event, factor: unknown) => {
     const managed = assertTrustedSender(event);
     windowManager!.setWindowZoom(managed.webContentsId, factor);

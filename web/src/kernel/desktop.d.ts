@@ -44,6 +44,8 @@ export interface TalyxDesktop {
   openFolder(path: string): Promise<void>;
   /** Opens an http: or https: URL in the system default browser. */
   openExternal(url: string): Promise<void>;
+  /** Experimental, read-only native Chart window for an existing chart; packaged builds may not include it. */
+  openNativeChart?(input: { workspaceId: string; chartId: string; sessionId: string }): Promise<void>;
   /** Opens a native file, folder, or save-file picker without blocking other desktop windows. */
   pickPath(options: PathPickOptions): Promise<string | null>;
   /** The interface's Exit: the same path as the tray/menu, previewing before any exit. */

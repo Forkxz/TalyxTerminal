@@ -1,0 +1,371 @@
+//! Native, opt-in front end for the existing Talyx Chart module.
+use eframe::egui;
+use egui_charts::{
+    ChartType,
+    drawings::DrawingToolType,
+    model::{BarData, Timeframe},
+    studies::{BollingerBands, EMA, RSI, SMA},
+    theme::Theme,
+    widget::{Chart, SeriesId},
+};
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    path::PathBuf,
+    time::Duration,
+};
+use talyx_chart_native::{
+    adapter::{document_renderer as renderer, render_bar},
+    feed::{Feed, MAX_BARS},
+    transport::{Event, Source, Worker},
+    wire::Message,
+};
+
+const USAGE: &str = "talyx-chart-native --fixture <ndjson> | --headless-fixture <ndjson> | --live <loopback-host-origin> <workspace-id> <chart-id>\nLive mode requires TALYX_WINDOW_SESSION in the environment; never put a session in argv.";
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if let [flag, path] = args.as_slice() {
+        if flag == "--headless-fixture" {
+            let mut app = NativeChart::new(Source::Fixture(PathBuf::from(path)), true);
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while app.transport != "Fixture complete (offline)" {
+                app.drain();
+                if let Some(err) = app.error {
+                    return Err(err.into());
+                }
+                if std::time::Instant::now() > until {
+                    return Err("Fixture timed out".into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let context = egui::Context::default();
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280., 760.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.render_ui(ui),
+            );
+            let shapes = output.shapes.len();
+            output.textures_delta.clear();
+            let rows = app.chart.bars(SeriesId::MAIN).len();
+            if rows == 0 || shapes == 0 {
+                return Err("No chart bars or render shapes".into());
+            }
+            println!(
+                "Offline fixture: {rows} bars, {shapes} paint shapes; native GUI window not opened"
+            );
+            return Ok(());
+        }
+    }
+    let (source, fixture) = match args.as_slice() {
+        [flag, path] if flag == "--fixture" => (Source::Fixture(PathBuf::from(path)), true),
+        [flag, host, workspace, chart] if flag == "--live" => {
+            let session = std::env::var("TALYX_WINDOW_SESSION")
+                .map_err(|_| "TALYX_WINDOW_SESSION is required")?;
+            (
+                Source::Live(talyx_chart_native::transport::chart_url(
+                    host, workspace, chart, &session,
+                )?),
+                false,
+            )
+        }
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        _ => return Err(USAGE.into()),
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 760.0])
+            .with_min_inner_size([640.0, 420.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Talyx • Native Chart (preview)",
+        options,
+        Box::new(move |_| Ok(Box::new(NativeChart::new(source, fixture)))),
+    )?;
+    Ok(())
+}
+
+struct NativeChart {
+    chart: Chart,
+    worker: Worker,
+    feed: Feed,
+    fixture: bool,
+    transport: &'static str,
+    error: Option<String>,
+    selected: Option<ChartType>,
+    last_document: Option<talyx_chart_native::wire::Document>,
+    studies: [Option<SeriesId>; 4],
+    use_dark: bool,
+}
+impl NativeChart {
+    fn new(source: Source, fixture: bool) -> Self {
+        let mut chart = Chart::new(BarData::from_bars(Vec::new()));
+        chart.set_visible_bars(120);
+        chart.set_bar_limit(SeriesId::MAIN, NonZeroUsize::new(MAX_BARS + 1));
+        Self {
+            chart,
+            worker: talyx_chart_native::transport::spawn(source),
+            feed: Feed::default(),
+            fixture,
+            transport: "Connecting",
+            error: None,
+            selected: None,
+            last_document: None,
+            studies: [None; 4],
+            use_dark: true,
+        }
+    }
+    fn drain(&mut self) {
+        let mut dirty = false;
+        let mut updates_only = true;
+        let was_loaded = self.feed.loaded;
+        let old_forming = self.feed.forming().map(|bar| bar.time);
+        // Coalesce multiple binary/text frames in arrival order into one renderer update.
+        for _ in 0..128 {
+            let Ok(event) = self.worker.rx.try_recv() else {
+                break;
+            };
+            match event {
+                Event::Connecting => {
+                    self.transport = "Connecting";
+                    self.feed.await_replace();
+                    dirty = true;
+                    updates_only = false;
+                }
+                Event::Connected => {
+                    self.transport = "Receiving";
+                    self.error = None;
+                }
+                Event::Disconnected => {
+                    self.transport = "Disconnected; retrying";
+                    self.feed.await_replace();
+                    dirty = true;
+                    updates_only = false;
+                }
+                Event::Finished => {
+                    self.transport = if self.fixture {
+                        "Fixture complete (offline)"
+                    } else {
+                        "Stream ended"
+                    }
+                }
+                Event::Error(error) => {
+                    self.error = Some(error);
+                    self.transport = "Data error";
+                    self.feed.await_replace();
+                    dirty = true;
+                    updates_only = false;
+                }
+                Event::Data(message) => {
+                    if let Message::Frame(frame) = *message {
+                        let is_update =
+                            matches!(&frame, talyx_chart_native::wire::Frame::Update { .. });
+                        match self.feed.apply(frame) {
+                            Ok(changed) => {
+                                dirty |= changed;
+                                if changed && !is_update {
+                                    updates_only = false;
+                                }
+                            }
+                            Err(error) => {
+                                self.error = Some(error.to_string());
+                                self.feed.await_replace();
+                                dirty = true;
+                                updates_only = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !dirty {
+            return;
+        }
+        // A same-time forming tick may update one bar without copying 50,000 history rows.
+        // A new forming time that replaces an unclosed provisional bar must replace the window.
+        if updates_only
+            && was_loaded
+            && self.feed.loaded
+            && let Some(forming) = self.feed.forming()
+            && old_forming.is_none_or(|time| time == forming.time)
+            && let Some(bar) = render_bar(forming)
+        {
+            self.chart.update(SeriesId::MAIN, bar);
+            return;
+        }
+        if let Some(document) = &self.feed.document {
+            let changed = self
+                .last_document
+                .as_ref()
+                .is_none_or(|old| !old.same_series(document));
+            if changed {
+                self.chart.drawings_mut().clear_all();
+                self.chart.set_symbol(document.symbol());
+                if let Some(interval) = timeframe(document.timeframe()) {
+                    self.chart.set_timeframe(interval);
+                }
+                self.selected = None;
+                self.last_document = Some(document.clone());
+            }
+        }
+        let kind = self.selected.unwrap_or_else(|| {
+            renderer(
+                self.feed
+                    .document
+                    .as_ref()
+                    .map(|d| d.chart_type.as_str())
+                    .unwrap_or("candles"),
+            )
+        });
+        self.chart.set_chart_type(kind);
+        if let Some(format) = &self.feed.price_format {
+            self.chart.set_price_formatter(Some(std::sync::Arc::new(
+                egui_charts::scales::DefaultPriceFormatter::with_precision(
+                    format.precision.min(16) as usize,
+                ),
+            )));
+        } else {
+            self.chart.set_price_formatter(None);
+        }
+        let bars = if self.feed.loaded {
+            self.feed.bars().filter_map(render_bar).collect()
+        } else {
+            Vec::new()
+        };
+        self.chart.set_data(SeriesId::MAIN, bars);
+    }
+    fn toggle_study(&mut self, ui: &mut egui::Ui, i: usize, label: &str) {
+        let mut active = self.studies[i].is_some();
+        if ui.checkbox(&mut active, label).changed() {
+            if active {
+                use egui_charts::studies::Indicator;
+                let indicator: Box<dyn Indicator> = match i {
+                    0 => Box::new(SMA::new(20)),
+                    1 => Box::new(EMA::new(50)),
+                    2 => Box::new(RSI::new(14)),
+                    _ => Box::new(BollingerBands::new(20, 2.0)),
+                };
+                self.studies[i] = Some(self.chart.add_indicator(indicator));
+            } else if let Some(id) = self.studies[i].take() {
+                self.chart.remove_series(id);
+            }
+        }
+    }
+}
+impl NativeChart {
+    fn render_ui(&mut self, ui: &mut egui::Ui) {
+        self.drain();
+        let theme = if self.use_dark {
+            Theme::dark()
+        } else {
+            Theme::light()
+        };
+        egui_charts::theme::apply_to_egui(ui.ctx(), &theme);
+        ui.set_style(ui.ctx().global_style());
+        egui::Panel::top("chart-controls").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("TALYX / CHART");
+                ui.label(if self.fixture { "OFFLINE FIXTURE" } else { "READ-ONLY HOST STREAM" });
+                ui.separator();
+                ui.label(self.transport);
+                if let Some(status) = &self.feed.status { ui.label(format!("Market: {status}")); }
+                if let Some(minutes) = self.feed.delay_minutes { ui.label(format!("Delay: {minutes} min")); }
+                if self.feed.replay { ui.label("BACKEND REPLAY"); }
+                if self.feed.live_only { ui.label("LIVE ONLY"); }
+                if self.feed.partial || (self.feed.loaded && !self.feed.complete_window()) { ui.label("LOADING HISTORY"); }
+                if self.feed.has_more_before { ui.label("Older history available (fetch not migrated)"); }
+                ui.checkbox(&mut self.use_dark, "Dark");
+            });
+            ui.horizontal_wrapped(|ui| {
+                if let Some(doc) = &self.feed.document {
+                    ui.label(format!("{}  |  {}  |  {}", doc.symbol(), doc.timeframe(), doc.chart_type));
+                }
+                ui.label(format!("{} closed bars", if self.feed.loaded { self.feed.closed().len() } else { 0 }));
+                if self.feed.forming().is_some() { ui.label("forming bar"); }
+                if self.feed.bars().last().is_some_and(|bar| bar.volume.is_none()) { ui.label("Latest volume unavailable"); }
+                ui.separator();
+                let mut visual = self.selected;
+                egui::ComboBox::from_id_salt("visual").selected_text(visual.map_or("Document".into(), |v| format!("{v:?}"))).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut visual, None, "Document style");
+                    for (label, value) in [("Candles", ChartType::Candles), ("OHLC", ChartType::Bars),
+                        ("Hollow", ChartType::HollowCandles), ("Line", ChartType::Line), ("Area", ChartType::Area),
+                        ("HLC area", ChartType::HlcArea), ("Step", ChartType::StepLine)] {
+                        ui.selectable_value(&mut visual, Some(value), label);
+                    }
+                });
+                if visual != self.selected {
+                    self.selected = visual;
+                    self.chart.set_chart_type(visual.unwrap_or_else(|| renderer(self.feed.document.as_ref().map(|d|d.chart_type.as_str()).unwrap_or("candles"))));
+                }
+                if ui.button("Latest / 120").clicked() { self.chart.set_visible_bars(120); self.chart.scroll_to_real_time(false); }
+                ui.separator();
+                ui.label("Local studies:");
+                for (i, label) in ["SMA20", "EMA50", "RSI14", "BB20"].iter().enumerate() { self.toggle_study(ui, i, label); }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Local drawings:");
+                for (name, tool) in [("Cursor", None), ("Trend", Some(DrawingToolType::TrendLine)), ("Fib", Some(DrawingToolType::FibonacciRetracement))] {
+                    if ui.button(name).clicked() { self.chart.drawings_mut().set_active_tool(tool); }
+                }
+                if ui.button("Clear local drawings").clicked() { self.chart.drawings_mut().clear_all(); }
+                if self.feed.unsupported_frames > 0 { ui.label(format!("{} event frames not yet rendered", self.feed.unsupported_frames)); }
+            });
+            if let Some(doc) = &self.feed.document && matches!(doc.chart_type.as_str(), "renko" | "kagi" | "point_figure" | "line_break" | "range" | "heikin_ashi" | "footprint") {
+                ui.label("Backend-projected data are displayed without re-projecting; specialized rendering and full parity pending.");
+            }
+            if let Some(error) = &self.error { ui.colored_label(egui::Color32::LIGHT_RED, error); }
+            if let Some(problem) = &self.feed.problem {
+                if let Some(message) = problem.get("message").and_then(|v| v.as_str()) { ui.label(message); }
+            }
+        });
+        egui::CentralPanel::default().show(ui, |ui| {
+            if !self.feed.loaded {
+                ui.label("Waiting for a complete initial price stream; no stale data are shown.");
+            }
+            self.chart.show(ui);
+            // Consume widget events even when this read-only preview does not act on them.
+            for _ in self.chart.drain_events() {}
+        });
+        if !self.fixture || self.transport != "Fixture complete (offline)" {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+    }
+}
+impl eframe::App for NativeChart {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_ui(ui);
+    }
+}
+fn timeframe(s: &str) -> Option<Timeframe> {
+    match s {
+        "1m" => Some(Timeframe::Min1),
+        "5m" => Some(Timeframe::Min5),
+        "15m" => Some(Timeframe::Min15),
+        "30m" => Some(Timeframe::Min30),
+        "1h" => Some(Timeframe::Hour1),
+        "4h" => Some(Timeframe::Hour4),
+        "1d" => Some(Timeframe::Day1),
+        "1w" => Some(Timeframe::Week1),
+        "1M" => Some(Timeframe::Month1),
+        _ => {
+            let (index, _) = s.char_indices().last()?;
+            let (n, unit) = s.split_at(index);
+            let n: u64 = n.parse().ok()?;
+            let factor = match unit {
+                "s" => 1,
+                "m" => 60,
+                "h" => 3600,
+                "d" => 86400,
+                _ => return None,
+            };
+            NonZeroU64::new(n.checked_mul(factor)?).map(Timeframe::Custom)
+        }
+    }
+}

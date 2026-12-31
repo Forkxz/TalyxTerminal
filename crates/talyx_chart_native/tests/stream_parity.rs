@@ -1,0 +1,286 @@
+use serde_json::{Value, json};
+use std::{net::TcpListener, thread, time::Duration};
+use talyx_chart_native::{
+    adapter::{document_renderer, render_bar},
+    feed::{Feed, MAX_BARS},
+    transport::{Event, Source, chart_url, spawn},
+    wire::{self, Message},
+};
+
+fn frame(feed: &mut Feed, v: Value) -> Result<bool, wire::WireError> {
+    match wire::parse(v.to_string().as_bytes())? {
+        Message::Frame(frame) => feed.apply(frame),
+        _ => panic!("expected frame"),
+    }
+}
+fn bar(t: i64, price: f64) -> Value {
+    json!({"time":t,"closeTime":t+59999,"open":price,"high":price+1.0,"low":price-1.0,"close":price,"volume":null})
+}
+fn bars(op: &str, items: Vec<Value>, extra: Value) -> Value {
+    let mut out = json!({"type":"bars","op":op,"replay":false});
+    for k in [
+        "time",
+        "closeTime",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+    ] {
+        out[k] = Value::Array(items.iter().map(|b| b[k].clone()).collect());
+    }
+    out.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    out
+}
+fn doc(revision: u64, symbol: &str, ct: &str) -> Value {
+    json!({"type":"document","revision":revision,"document":{
+        "id":"chart-1","instrument":{"symbol":symbol,"instrumentId":symbol},"series":{"timeframe":"1m"},
+        "chartType":ct,"projection":{},"indicators":[],"drawings":{},"display":{}
+    }})
+}
+#[test]
+fn split_replace_and_append_complete_window() {
+    let mut f = Feed::default();
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            vec![bar(60000, 10.)],
+            json!({"windowRows":2,"partial":true,
+        "priceFormat":{"precision":3,"minMove":0.001}}),
+        ),
+    )
+    .unwrap();
+    assert!(!f.complete_window());
+    frame(&mut f, bars("append", vec![bar(120000, 11.)], json!({}))).unwrap();
+    assert!(f.complete_window());
+    assert_eq!(f.closed().len(), 2);
+    assert_eq!(f.price_format.unwrap().precision, 3);
+}
+#[test]
+fn delayed_close_keeps_newer_forming_and_ignores_late_update() {
+    let mut f = Feed::default();
+    frame(&mut f, bars("replace", vec![bar(60000, 10.)], json!({}))).unwrap();
+    frame(
+        &mut f,
+        json!({"type":"update","replay":false,"bar":bar(180000,14.)}),
+    )
+    .unwrap();
+    frame(&mut f, bars("append", vec![bar(120000, 11.)], json!({}))).unwrap();
+    assert_eq!(
+        f.closed().iter().map(|b| b.time).collect::<Vec<_>>(),
+        vec![60000, 120000]
+    );
+    assert_eq!(f.forming().unwrap().time, 180000);
+    assert!(
+        !frame(
+            &mut f,
+            json!({"type":"update","replay":false,"bar":bar(120000,99.)})
+        )
+        .unwrap()
+    );
+    frame(&mut f, bars("append", vec![bar(180000, 15.)], json!({}))).unwrap();
+    assert!(f.forming().is_none());
+    assert_eq!(f.closed().last().unwrap().close, 15.);
+}
+#[test]
+fn append_revises_last_and_splice_rolls_back_forming_branch() {
+    let mut f = Feed::default();
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            vec![bar(60000, 10.), bar(120000, 11.)],
+            json!({}),
+        ),
+    )
+    .unwrap();
+    frame(
+        &mut f,
+        bars("append", vec![bar(60000, 99.), bar(120000, 12.)], json!({})),
+    )
+    .unwrap();
+    assert_eq!(f.closed()[0].close, 10.);
+    assert_eq!(f.closed()[1].close, 12.);
+    frame(&mut f, json!({"type":"update","bar":bar(180000,14.)})).unwrap();
+    frame(
+        &mut f,
+        bars(
+            "splice",
+            vec![bar(120000, 13.), bar(150000, 17.)],
+            json!({"start":1}),
+        ),
+    )
+    .unwrap();
+    assert_eq!(f.closed().len(), 3);
+    assert_eq!(f.closed()[1].close, 13.);
+    assert!(f.forming().is_none());
+}
+#[test]
+fn malformed_frames_are_transactional() {
+    let mut f = Feed::default();
+    frame(&mut f, bars("replace", vec![bar(60000, 10.)], json!({}))).unwrap();
+    let mut bad = bars("replace", vec![bar(120000, 11.)], json!({}));
+    bad["close"] = json!([]);
+    assert!(frame(&mut f, bad).is_err());
+    assert!(
+        frame(
+            &mut f,
+            bars("splice", vec![bar(120000, 11.)], json!({"start":999}))
+        )
+        .is_err()
+    );
+    assert!(
+        frame(
+            &mut f,
+            bars(
+                "append",
+                vec![bar(180000, 11.), bar(120000, 12.)],
+                json!({})
+            )
+        )
+        .is_err()
+    );
+    assert_eq!(f.closed()[0].close, 10.);
+    assert_eq!(f.closed().len(), 1);
+}
+#[test]
+fn document_change_and_reconnect_do_not_merge_stale_data() {
+    let mut f = Feed::default();
+    frame(&mut f, doc(1, "AAA", "candles")).unwrap();
+    frame(&mut f, bars("replace", vec![bar(60000, 10.)], json!({}))).unwrap();
+    frame(&mut f, doc(2, "AAA", "candles")).unwrap();
+    assert!(f.loaded);
+    frame(&mut f, doc(3, "BBB", "candles")).unwrap();
+    assert!(!f.loaded);
+    assert!(f.closed().is_empty());
+    assert!(!frame(&mut f, bars("append", vec![bar(120000, 11.)], json!({}))).unwrap());
+    frame(&mut f, bars("replace", vec![bar(120000, 11.)], json!({}))).unwrap();
+    f.await_replace();
+    assert!(!frame(&mut f, bars("append", vec![bar(180000, 12.)], json!({}))).unwrap());
+    frame(&mut f, doc(1, "BBB", "candles")).unwrap();
+    assert_eq!(f.revision, Some(1));
+}
+#[test]
+fn window_remains_bounded() {
+    let mut f = Feed::default();
+    let history = (0..MAX_BARS).map(|i| bar(i as i64 * 60000, 10.)).collect();
+    frame(&mut f, bars("replace", history, json!({}))).unwrap();
+    frame(
+        &mut f,
+        bars("append", vec![bar(MAX_BARS as i64 * 60000, 12.)], json!({})),
+    )
+    .unwrap();
+    assert_eq!(f.closed().len(), MAX_BARS);
+    assert_eq!(f.closed()[0].time, 60000);
+    assert!(f.has_more_before);
+}
+#[test]
+fn nullable_volume_and_projected_timestamp_stay_intact_in_renderer() {
+    let mut f = Feed::default();
+    frame(&mut f, doc(1, "AAA", "renko")).unwrap();
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            vec![bar(60000, 10.), bar(60001, 11.)],
+            json!({"sourceTime":[60000,60000]}),
+        ),
+    )
+    .unwrap();
+    let rendered = f.bars().map(|b| render_bar(b).unwrap()).collect::<Vec<_>>();
+    let mut chart =
+        egui_charts::widget::Chart::new(egui_charts::model::BarData::from_bars(Vec::new()));
+    assert_eq!(document_renderer("renko"), egui_charts::ChartType::Candles);
+    chart.set_chart_type(document_renderer("renko"));
+    chart.set_timeframe(egui_charts::model::Timeframe::Min1);
+    chart.set_data(egui_charts::widget::SeriesId::MAIN, rendered);
+    let retained = chart.bars(egui_charts::widget::SeriesId::MAIN);
+    assert_eq!(retained.len(), 2); // no collapsing equal raw source timestamps
+    assert_eq!(retained[1].time.timestamp_millis(), 60001);
+    assert!(retained[1].payload.as_ref().unwrap()["volume"].is_null());
+    let context = eframe::egui::Context::default();
+    let mut output = context.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(1000., 600.),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            chart.show(ui);
+        },
+    );
+    assert!(!output.shapes.is_empty());
+    output.textures_delta.clear();
+}
+#[test]
+fn private_route_never_targets_remote_hosts_or_unescaped_ids() {
+    assert!(chart_url("http://example.com:80", "w", "c", "s").is_err());
+    assert!(chart_url("https://127.0.0.1:8000", "w", "c", "s").is_err());
+    assert!(chart_url("http://127.0.0.1:8000/leak", "w", "c", "s").is_err());
+    let u = chart_url("http://127.0.0.1:8000", "w&x", "chart/id", "s+secret").unwrap();
+    assert_eq!(u.path(), "/m/chart/streams/chart/chart%2Fid");
+    assert_eq!(
+        u.query_pairs().collect::<Vec<_>>(),
+        vec![
+            ("talyx-session".into(), "s+secret".into()),
+            ("talyx-workspace".into(), "w&x".into())
+        ]
+    );
+}
+#[test]
+fn live_transport_consumes_binary_and_text_frames_from_host_route() {
+    use tungstenite::{
+        Message as Ws, accept_hdr,
+        handshake::server::{Request, Response},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut ws = accept_hdr(tcp, |r: &Request, response: Response| {
+            assert_eq!(r.uri().path(), "/m/chart/streams/chart/chart-1");
+            assert_eq!(
+                r.uri().query(),
+                Some("talyx-session=test&talyx-workspace=ws-1")
+            );
+            Ok(response)
+        })
+        .unwrap();
+        ws.send(Ws::Binary(
+            doc(4, "AAA", "candles").to_string().into_bytes().into(),
+        ))
+        .unwrap();
+        ws.send(Ws::Text(
+            bars("replace", vec![bar(60000, 10.)], json!({}))
+                .to_string()
+                .into(),
+        ))
+        .unwrap();
+        ws.send(Ws::Text(json!({"end":null}).to_string().into()))
+            .unwrap();
+    });
+    let worker = spawn(Source::Live(
+        chart_url(&format!("http://{addr}"), "ws-1", "chart-1", "test").unwrap(),
+    ));
+    let mut f = Feed::default();
+    loop {
+        match worker.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Event::Data(m) => {
+                if let Message::Frame(m) = *m {
+                    f.apply(m).unwrap();
+                }
+            }
+            Event::Finished => break,
+            Event::Error(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+    server.join().unwrap();
+    assert_eq!(f.document.as_ref().unwrap().symbol(), "AAA");
+    assert_eq!(f.closed()[0].close, 10.);
+}

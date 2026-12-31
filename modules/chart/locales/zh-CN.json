@@ -1382,5 +1382,7 @@
   "{value} takes two operands": "{value} 需要两个操作数",
   "{value} tools": "{value}工具",
   "{value}% YoY": "同比 {value}%",
-  "{value}px": "{value} 像素"
+  "{value}px": "{value} 像素",
+  "Native Chart preview": "原生图表预览",
+  "Native Chart requires an open desktop workspace": "原生图表需要已打开的桌面工作区"
 }
