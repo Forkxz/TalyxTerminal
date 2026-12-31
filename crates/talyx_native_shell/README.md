@@ -67,3 +67,14 @@ PYTHONPATH="$PWD:$PWD/sdk" python crates/talyx_native_shell/tests/live_host_smok
 4. Replace Electron process bootstrap and add native installers only after parity testing.
 
 The Host and existing platform contracts remain the source of truth; do not build a second competing workspace database.
+
+### Actual offscreen screenshot capture (Linux Mesa)
+
+When a desktop display is unavailable, capture the **same native egui Home and Workspaces paint output** with the Linux EGL surfaceless renderer. This uses Mesa software OpenGL, not browser screenshots or simulated UI drawings. The renderer consumes the actual application's tessellated egui shapes and texture updates, and reads the final RGBA framebuffer into PNG.
+
+```sh
+LIBGL_ALWAYS_SOFTWARE=1 cargo run --locked \
+  --manifest-path crates/talyx_native_shell/Cargo.toml --example capture_shell -- output/native-shell-shots
+```
+
+Optional live read-only Host URL and origin can be supplied as the second and third example arguments. Output files are `talyx-native-home.png` and `talyx-native-workspaces.png`. The preview uses an actual simulated pointer click on the Workspaces navigation item between captures. The screenshots exclude any OS window frame and require a Linux Mesa EGL installation. Use a disposable Host when capturing test data; do not share private workspace names without permission.

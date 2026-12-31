@@ -15,3 +15,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tungstenite = "0.28"
 url = "2"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+egui_glow = "=0.37.0"
+libloading = "0.8"
+
+[[example]]
+name = "capture_shell"
+path = "examples/capture_shell.rs"
