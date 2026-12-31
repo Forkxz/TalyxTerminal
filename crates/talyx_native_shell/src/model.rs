@@ -1,4 +1,5 @@
 //! Platform saved-layout and module metadata. No module state is rewritten.
+use crate::dock::{Axis, DropZone, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -228,6 +229,8 @@ pub struct NativeWorkspace {
     pub preview: Option<Summary>,
     pub info: Option<SavedInfo>,
     pub mode: LayoutMode,
+    pub dock: Option<Node>,
+    pub dock_error: Option<String>,
 }
 
 impl NativeWorkspace {
@@ -247,6 +250,13 @@ impl NativeWorkspace {
             .active_panel_id
             .filter(|id| loaded.workspace.panels.iter().any(|p| &p.id == id))
             .or_else(|| loaded.workspace.panels.first().map(|p| p.id.clone()));
+        let (dock, dock_error) = match Node::parse(
+            &loaded.workspace.layout,
+            loaded.workspace.panels.iter().map(|p| p.id.clone()),
+        ) {
+            Ok(d) => (d, None),
+            Err(e) => (None, Some(e)),
+        };
         Ok(Self {
             id: loaded.info.workspace_id.clone(),
             title: loaded.info.name.clone(),
@@ -256,6 +266,8 @@ impl NativeWorkspace {
             preview: loaded.info.summary.clone(),
             info: Some(loaded.info),
             mode: LayoutMode::Tabbed,
+            dock,
+            dock_error,
         })
     }
 
@@ -269,6 +281,8 @@ impl NativeWorkspace {
             preview: None,
             info: None,
             mode: LayoutMode::Tabbed,
+            dock: None,
+            dock_error: None,
         }
     }
 
@@ -286,47 +300,130 @@ impl NativeWorkspace {
             title: Some(module.name.clone()),
             launcher_type: module.launcher_type(),
         });
+        if let Some(dock) = &mut self.dock {
+            let target = self
+                .selected
+                .as_deref()
+                .and_then(|id| dock.active_group(id))
+                .map(str::to_owned)
+                .or_else(|| dock.groups().first().map(|g| g.id.clone()));
+            if let Some(target) = target {
+                dock.insert_tab(&target, id.clone());
+            }
+        }
         self.selected = Some(id);
         true
     }
 
-    /// Predictable tabbed/equal-split native arrangement; the official layout v6 format is the source of truth.
-    /// Saved Host layouts remain immutable in this shell, as it has no module state flush capability.
-    pub fn summary(&self) -> Summary {
-        if self.saved {
-            return self.preview.clone().unwrap_or_default();
+    pub fn grid(&self) -> Option<Node> {
+        if self.saved || self.dock.is_some() {
+            return self.dock.clone();
         }
-        let n = self.panels.len().max(1) as f32;
-        let mut tiles: Vec<_> = self
-            .panels
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let (x, y, w, h) = match self.mode {
-                    LayoutMode::Tabbed => (0., 0., 1., 1.),
-                    LayoutMode::Columns => (i as f32 / n, 0., 1. / n, 1.),
-                    LayoutMode::Rows => (0., i as f32 / n, 1., 1. / n),
-                };
-                Tile {
-                    module: p.module().to_owned(),
-                    x,
-                    y,
-                    w,
-                    h,
-                }
-            })
-            .collect();
-        if self.mode == LayoutMode::Tabbed {
-            if let Some(i) = self
-                .panels
-                .iter()
-                .position(|p| Some(&p.id) == self.selected.as_ref())
-            {
-                let active = tiles.remove(i);
-                tiles.push(active);
+        let active = self
+            .selected
+            .clone()
+            .or_else(|| self.panels.first().map(|p| p.id.clone()))?;
+        let views: Vec<_> = self.panels.iter().map(|p| p.id.clone()).collect();
+        if views.is_empty() {
+            return None;
+        }
+        Some(match self.mode {
+            LayoutMode::Tabbed => Node::group("native-group-0".into(), views, active),
+            mode => Node::Split {
+                axis: if mode == LayoutMode::Rows {
+                    Axis::Vertical
+                } else {
+                    Axis::Horizontal
+                },
+                children: views
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, id)| {
+                        (
+                            1.,
+                            Node::group(format!("native-group-{i}"), vec![id.clone()], id),
+                        )
+                    })
+                    .collect(),
+            },
+        })
+    }
+    pub fn preset(&mut self, mode: LayoutMode) {
+        if !self.saved {
+            self.mode = mode;
+            self.dock = None;
+        }
+    }
+    pub fn select_panel(&mut self, id: &str) {
+        if self.panels.iter().any(|p| p.id == id) {
+            self.selected = Some(id.into());
+            if let Some(dock) = &mut self.dock {
+                dock.select(id);
             }
         }
-        Summary { tiles }
+    }
+    pub fn move_panel(
+        &mut self,
+        panel: &str,
+        target: &str,
+        zone: DropZone,
+        new_group: &str,
+    ) -> bool {
+        if self.saved {
+            return false;
+        }
+        let Some(mut grid) = self.grid() else {
+            return false;
+        };
+        if !grid.move_panel(panel, target, zone, new_group) {
+            return false;
+        }
+        self.dock = Some(grid);
+        self.select_panel(panel);
+        true
+    }
+    pub fn resize(&mut self, path: &[usize], index: usize, delta: f32) -> bool {
+        if self.saved {
+            return false;
+        }
+        let Some(mut grid) = self.grid() else {
+            return false;
+        };
+        if !grid.resize(path, index, delta) {
+            return false;
+        }
+        self.dock = Some(grid);
+        true
+    }
+    /// Preview actual group dimensions. Every group's active tab is painted last.
+    pub fn summary(&self) -> Summary {
+        if let Some(grid) = self.grid() {
+            let mut tiles = vec![];
+            for g in grid.groups() {
+                for id in g
+                    .tabs
+                    .iter()
+                    .filter(|id| *id != &g.active)
+                    .chain(std::iter::once(&g.active))
+                {
+                    if let Some(p) = self.panels.iter().find(|p| &p.id == id) {
+                        let [x, y, w, h] = g.rect;
+                        tiles.push(Tile {
+                            module: p.module().into(),
+                            x,
+                            y,
+                            w,
+                            h,
+                        });
+                    }
+                }
+            }
+            Summary { tiles }
+        } else if self.saved {
+            self.preview.clone().unwrap_or_default()
+        } else {
+            Summary::default()
+        }
     }
 
     pub fn save_request(&self, name: &str) -> Result<Value, String> {
@@ -357,33 +454,21 @@ impl NativeWorkspace {
             .filter(|id| self.panels.iter().any(|p| p.id == *id))
             .or_else(|| self.panels.first().map(|p| p.id.as_str()))
             .unwrap_or("");
-        let views: Vec<_> = self.panels.iter().map(|p| p.id.as_str()).collect();
-        let n = views.len();
-        let mut groups = Vec::new();
-        let active_group = if n == 0 {
-            None
-        } else if self.mode == LayoutMode::Tabbed {
-            groups.push(json!({"type":"leaf","size":1000,"data":{"id":"native-group-0","views":views,"activeView":active}}));
-            Some("native-group-0".to_owned())
-        } else {
-            let mut current = None;
-            for (i, id) in views.iter().enumerate() {
-                let gid = format!("native-group-{i}");
-                let size = (1000 * (i + 1) / n) - (1000 * i / n);
-                groups.push(json!({"type":"leaf","size":size,"data":{"id":gid,"views":[id],"activeView":id}}));
-                if *id == active {
-                    current = Some(gid);
-                }
-            }
-            current
-        };
+        let grid = self.grid();
+        let active_group = grid
+            .as_ref()
+            .and_then(|g| g.active_group(active))
+            .map(str::to_owned);
+        let encoded=grid.as_ref().map(Node::encode).unwrap_or_else(||json!({"root":{"type":"branch","size":1000,"data":[]},"width":1000,"height":1000,"orientation":"HORIZONTAL"}));
+        // Validate the exact emitted grid against the panel list before any Host call.
+        Node::parse(
+            &json!({"grid":encoded}),
+            self.panels.iter().map(|p| p.id.clone()),
+        )?;
         let mut value = json!({
-            "name":name,
-            "summary":self.summary(),
+            "name":name, "summary":self.summary(),
             "workspace":{"version":6,"panels":states,"activePanelId":active,
-                "layout":{"grid":{"root":{"type":"branch","size":1000,"data":groups},
-                    "width":1000,"height":1000,"orientation":if self.mode==LayoutMode::Rows{"VERTICAL"}else{"HORIZONTAL"}},
-                    "panels":entries,"activeGroup":active_group}}
+                "layout":{"grid":encoded,"panels":entries,"activeGroup":active_group}}
         });
         if active_group.is_none() {
             value["workspace"]["layout"]
@@ -399,6 +484,12 @@ impl NativeWorkspace {
             return;
         }
         self.panels.retain(|p| p.id != id);
+        if let Some(dock) = &mut self.dock {
+            dock.remove(id);
+            if dock.empty() {
+                self.dock = None;
+            }
+        }
         if self.selected.as_deref() == Some(id) {
             self.selected = self.panels.first().map(|p| p.id.clone());
         }

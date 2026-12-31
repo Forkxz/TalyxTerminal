@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?),
         None => Shell::offline(),
     };
+    let capture_workspace = args.next().as_deref() == Some("--workspace");
     let ctx = egui::Context::default();
     Theme::Dark.apply(&ctx);
     let (w, h) = (1180, 760);
@@ -95,6 +96,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         capture.paint(&ctx, output);
     }
     capture.png(&dir.join("talyx-native-workspaces.png"))?;
+    if capture_workspace {
+        // First saved record; use only with the disposable fixture Host.
+        let pos = Pos2::new(1087., 167.);
+        for events in [
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ] {
+            let output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(w as f32, h as f32),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| shell.render(ui),
+            );
+            capture.paint(&ctx, output);
+        }
+        for _ in 0..25 {
+            std::thread::sleep(Duration::from_millis(80));
+            let output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(w as f32, h as f32),
+                    )),
+                    ..Default::default()
+                },
+                |ui| shell.render(ui),
+            );
+            capture.paint(&ctx, output);
+        }
+        capture.png(&dir.join("talyx-native-nested-workspace.png"))?;
+    }
     Ok(())
 }
 #[cfg(not(target_os = "linux"))]

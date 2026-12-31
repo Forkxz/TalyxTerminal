@@ -83,3 +83,23 @@ LIBGL_ALWAYS_SOFTWARE=1 cargo run --locked \
 ```
 
 Optional live read-only Host URL and origin can be supplied as the second and third example arguments. Output files are `talyx-native-home.png` and `talyx-native-workspaces.png`. The preview uses an actual simulated pointer click on the Workspaces navigation item between captures. The screenshots exclude any OS window frame and require a Linux Mesa EGL installation. Use a disposable Host when capturing test data; do not share private workspace names without permission.
+
+### Native docking (stage 3)
+
+Scratch workspaces now maintain a weighted recursive grid of tab groups. Drag a
+tab onto the middle/header of another group to stack it, or to the left/right/
+top/bottom edge to create a split. Drag the dividers to adjust relative widths
+or heights; presets reset the arrangement. The v6 Dockview serializer validates
+that every panel occurs exactly once and all groups and sizes are valid before
+sending a first-save request. Reopening a compatible saved layout renders its
+actual nested groups, rather than flattening the layout summary.
+
+Existing snapshots remain read-only apart from revision-guarded rename. The
+native shell does not yet implement live module mount/flush/persist lifecycle;
+therefore it must not overwrite an existing saved workspace, even one with a
+compatible grid. A future safe overwrite must flush every mounted module,
+preserve opaque module state, reject other open/unsaved windows, compare
+expected revisions and verify round-trip state (with guarded rollback on
+module persistence failure). Unsupported floating/popout or malformed grids
+use a clearly marked immutable summary fallback rather than silently losing
+panels. This change never rewrites opaque panel state.

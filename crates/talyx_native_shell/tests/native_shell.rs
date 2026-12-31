@@ -253,9 +253,20 @@ fn actual_host_workspace_mutations() {
     assert!(scratch.add_panel("p1".into(), module));
     assert!(scratch.add_panel("p2".into(), module));
     scratch.mode = LayoutMode::Columns;
+    assert!(scratch.add_panel("p3".into(), module));
+    assert!(scratch.move_panel(
+        "p3",
+        "native-group-1",
+        talyx_native_shell::dock::DropZone::Bottom,
+        "nested-bottom"
+    ));
+    assert!(scratch.resize(&[], 0, 0.1));
     let saved = bridge.save_new(&scratch, "Native layout (test)").unwrap();
     assert_eq!(saved.info.workspace_id, scratch.id);
-    assert_eq!(saved.workspace.panels.len(), 2);
+    assert_eq!(saved.workspace.panels.len(), 3);
+    let reopened = NativeWorkspace::from_loaded(saved.clone()).unwrap();
+    assert_eq!(reopened.grid().unwrap().groups().len(), 3);
+    assert!(reopened.save_request("overwrite forbidden").is_err());
     assert_eq!(saved.workspace.layout["grid"]["orientation"], "HORIZONTAL");
     // Retrying an already-saved scratch returns the same verified revision; it does not create duplicates.
     let replay = bridge.save_new(&scratch, "Native layout (test)").unwrap();
@@ -299,4 +310,73 @@ fn actual_host_workspace_mutations() {
             .iter()
             .any(|w| w.workspace_id == conflicting.id)
     );
+}
+
+#[test]
+fn nested_dock_roundtrips_tabs_split_weights_and_rejects_malformed_grids() {
+    use talyx_native_shell::dock::{Axis, DropZone, Node};
+    let mut scratch = NativeWorkspace::scratch("nested-test".into());
+    for id in ["p1", "p2", "p3", "p4"] {
+        assert!(scratch.add_panel(id.into(), &module()));
+    }
+    assert!(scratch.move_panel("p2", "native-group-0", DropZone::Right, "right"));
+    assert!(scratch.move_panel("p3", "right", DropZone::Bottom, "bottom"));
+    assert!(scratch.move_panel("p4", "bottom", DropZone::Tabs, "unused"));
+    let grid = scratch.grid().unwrap();
+    let groups = grid.groups();
+    assert_eq!(groups.len(), 3);
+    assert_eq!(
+        groups.iter().find(|g| g.id == "bottom").unwrap().tabs,
+        ["p3", "p4"]
+    );
+    let divider = grid
+        .dividers()
+        .iter()
+        .find(|d| d.axis == Axis::Horizontal)
+        .unwrap()
+        .clone();
+    assert!(scratch.resize(&divider.path, divider.index, 0.2));
+    let grid = scratch.grid().unwrap();
+    let request = scratch.save_request("nested").unwrap();
+    let layout = &request["workspace"]["layout"];
+    let decoded = Node::parse(layout, ["p1", "p2", "p3", "p4"].map(str::to_owned))
+        .unwrap()
+        .unwrap();
+    for (a, b) in grid.groups().iter().zip(decoded.groups().iter()) {
+        assert_eq!((&a.id, &a.tabs, &a.active), (&b.id, &b.tabs, &b.active));
+        for (x, y) in a.rect.iter().zip(b.rect) {
+            assert!((x - y).abs() < 0.00001);
+        }
+    }
+    assert!((decoded.groups()[0].rect[2] - 0.7).abs() < 0.00001);
+    assert_eq!(layout["activeGroup"], "bottom");
+    let mut corrupt = layout.clone();
+    corrupt["floatingGroups"] = json!([{"id":"ignored"}]);
+    assert!(Node::parse(&corrupt, ["p1", "p2", "p3", "p4"].map(str::to_owned)).is_err());
+    assert!(Node::parse(layout, ["p1", "p2", "p3"].map(str::to_owned)).is_err());
+    assert!(!scratch.move_panel("p4", "does-not-exist", DropZone::Tabs, "never"));
+    scratch.close_panel("p3");
+    assert!(scratch.save_request("nested").is_ok());
+    scratch.close_panel("p4");
+    assert!(scratch.save_request("nested").is_ok());
+}
+
+#[test]
+fn parsed_saved_nested_grid_read_only_without_module_flush() {
+    use talyx_native_shell::dock::DropZone;
+    let mut scratch = NativeWorkspace::scratch("nested-test".into());
+    scratch.add_panel("p1".into(), &module());
+    scratch.add_panel("p2".into(), &module());
+    assert!(scratch.move_panel("p2", "native-group-0", DropZone::Bottom, "lower"));
+    let mut value = layout();
+    let request = scratch.save_request("nested").unwrap();
+    value["workspace"] = request["workspace"].clone();
+    let mut saved = NativeWorkspace::from_loaded(serde_json::from_value(value).unwrap()).unwrap();
+    let original = saved.grid().unwrap();
+    assert_eq!(original.groups().len(), 2);
+    assert!(!saved.resize(&[], 0, 0.3));
+    assert!(!saved.move_panel("p2", "native-group-0", DropZone::Tabs, "ignored"));
+    saved.close_panel("p1");
+    assert_eq!(saved.grid().unwrap(), original);
+    assert!(saved.save_request("must not overwrite").is_err());
 }

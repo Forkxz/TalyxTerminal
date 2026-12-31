@@ -2,6 +2,7 @@
 //! Module panel content remains explicit placeholders until the module UI ports land.
 use crate::{
     bridge::{self, Endpoint, Reply},
+    dock::{Axis, DropZone},
     model::{Catalog, LayoutMode, NativeWorkspace, SavedInfo, Summary, Tile, validate_name},
     theme::{Palette, Theme},
 };
@@ -49,6 +50,9 @@ pub struct Shell {
     workspaces: Vec<NativeWorkspace>,
     active: Option<String>,
     serial: u64,
+    dragged_tab: Option<(String, String)>,
+    #[cfg(test)]
+    dock_body: Option<Rect>,
     tx: mpsc::Sender<Reply>,
     rx: mpsc::Receiver<Reply>,
     logo: Option<egui::TextureHandle>,
@@ -86,6 +90,9 @@ impl Shell {
             workspaces: vec![],
             active: None,
             serial: 0,
+            dragged_tab: None,
+            #[cfg(test)]
+            dock_body: None,
             tx,
             rx,
             logo: None,
@@ -999,17 +1006,38 @@ impl Shell {
         });
         if w.saved {
             ui.label(RichText::new("Native layout preview only; existing module UIs and workspace state remain untouched.").small().color(p.muted));
-            let (r, _) = ui.allocate_exact_size(
-                Vec2::new(ui.available_width().min(680.0), 180.0),
-                Sense::hover(),
-            );
-            paint_summary(ui.painter(), r, w.preview.as_ref(), p);
+            if let Some(err) = &w.dock_error {
+                ui.label(
+                    RichText::new(format!("Grid preview unavailable: {err}"))
+                        .small()
+                        .color(p.muted),
+                );
+                let (r, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width().min(680.0), 180.),
+                    Sense::hover(),
+                );
+                paint_summary(ui.painter(), r, w.preview.as_ref(), p);
+            }
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Layout:");
-                ui.selectable_value(&mut w.mode, LayoutMode::Tabbed, "Tabs");
-                ui.selectable_value(&mut w.mode, LayoutMode::Columns, "Columns");
-                ui.selectable_value(&mut w.mode, LayoutMode::Rows, "Rows");
+                for (mode, label) in [
+                    (LayoutMode::Tabbed, "Tabs"),
+                    (LayoutMode::Columns, "Columns"),
+                    (LayoutMode::Rows, "Rows"),
+                ] {
+                    if ui
+                        .selectable_label(w.mode == mode && w.dock.is_none(), label)
+                        .clicked()
+                    {
+                        w.preset(mode);
+                    }
+                }
+                ui.label(
+                    RichText::new("Drag tabs to split / stack · Drag dividers to resize")
+                        .small()
+                        .color(p.muted),
+                );
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label("Add module:");
@@ -1024,96 +1052,249 @@ impl Shell {
                 }
             });
         }
-        ui.horizontal_wrapped(|ui| {
-            let mut remove = None;
-            for panel in &w.panels {
-                if ui
-                    .selectable_label(w.selected.as_ref() == Some(&panel.id), panel.label())
-                    .clicked()
-                {
-                    w.selected = Some(panel.id.clone());
-                }
-                if !w.saved && ui.small_button("×").clicked() {
-                    remove = Some(panel.id.clone());
-                }
-            }
-            if let Some(id) = remove {
-                w.close_panel(&id);
-            }
-        });
         let (body, _) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), ui.available_height().max(90.0)),
             Sense::hover(),
         );
+        #[cfg(test)]
+        {
+            self.dock_body = Some(body);
+        }
         let painter = ui.painter_at(body);
         painter.rect(
             body,
             8,
             p.panel,
-            Stroke::new(1.0, p.edge),
+            Stroke::new(1., p.edge),
             StrokeKind::Inside,
         );
-        if !w.saved && w.mode != LayoutMode::Tabbed && !w.panels.is_empty() {
-            let summary = w.summary();
-            for (panel, tile) in w.panels.iter().zip(summary.tiles.iter()) {
-                let rect = tile_rect(body, tile).shrink(3.0);
-                let selected = Some(&panel.id) == w.selected.as_ref();
-                painter.rect(
-                    rect,
-                    5,
-                    p.card,
-                    Stroke::new(1., if selected { p.ember } else { p.edge }),
-                    StrokeKind::Inside,
+        let Some(grid) = w.grid() else {
+            painter.text(
+                body.center(),
+                Align2::CENTER_CENTER,
+                if w.saved && w.dock_error.is_some() {
+                    "Unsupported saved grid · layout unchanged"
+                } else {
+                    "Empty workspace"
+                },
+                FontId::proportional(18.),
+                p.muted,
+            );
+            return;
+        };
+        let mut select = None;
+        let mut remove = None;
+        let mut drop_target = None;
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let released = ui.input(|i| i.pointer.any_released());
+        for g in grid.groups() {
+            let r = normalized_rect(body, g.rect).shrink(3.);
+            if r.width() < 10. || r.height() < 10. {
+                continue;
+            }
+            let selected = w.selected.as_ref().is_some_and(|id| g.tabs.contains(id));
+            painter.rect(
+                r,
+                5,
+                p.card,
+                Stroke::new(1., if selected { p.ember } else { p.edge }),
+                StrokeKind::Inside,
+            );
+            let bar =
+                Rect::from_min_max(r.min, Pos2::new(r.right(), (r.top() + 30.).min(r.bottom())));
+            let mut x = bar.left() + 5.;
+            for id in &g.tabs {
+                let Some(panel) = w.panels.iter().find(|p| &p.id == id) else {
+                    continue;
+                };
+                let width = (panel.label().chars().count() as f32 * 7. + 36.).clamp(48., 175.);
+                let tab = Rect::from_min_max(
+                    Pos2::new(x, bar.top() + 3.),
+                    Pos2::new((x + width).min(bar.right()), bar.bottom() - 2.),
                 );
-                let clip = painter.with_clip_rect(rect);
+                if tab.width() < 12. {
+                    break;
+                }
+                let clip = painter.with_clip_rect(tab);
+                let active = id == &g.active;
+                clip.rect_filled(tab, 4, if active { p.panel } else { p.card });
                 clip.text(
-                    rect.center(),
+                    tab.left_center() + Vec2::new(8., 0.),
+                    Align2::LEFT_CENTER,
+                    panel.label(),
+                    FontId::proportional(12.),
+                    if active { p.text } else { p.muted },
+                );
+                let tab_hit = if !w.saved {
+                    Rect::from_min_max(
+                        tab.min,
+                        Pos2::new((tab.right() - 20.).max(tab.left()), tab.bottom()),
+                    )
+                } else {
+                    tab
+                };
+                let response = ui.interact(
+                    tab_hit,
+                    ui.scope_id().with((&w.id, id, "dock-tab")),
+                    if w.saved {
+                        Sense::click()
+                    } else {
+                        Sense::click_and_drag()
+                    },
+                );
+                if response.clicked() {
+                    select = Some(id.clone());
+                }
+                if response.drag_started() && !w.saved {
+                    self.dragged_tab = Some((w.id.clone(), id.clone()));
+                }
+                if !w.saved {
+                    let close =
+                        Rect::from_min_max(Pos2::new(tab.right() - 18., tab.top()), tab.max);
+                    clip.text(
+                        close.center(),
+                        Align2::CENTER_CENTER,
+                        "×",
+                        FontId::proportional(13.),
+                        p.muted,
+                    );
+                    if ui
+                        .interact(
+                            close,
+                            ui.scope_id().with((&w.id, id, "dock-close")),
+                            Sense::click(),
+                        )
+                        .clicked()
+                    {
+                        remove = Some(id.clone());
+                    }
+                }
+                x = tab.right() + 3.;
+            }
+            painter.line_segment(
+                [bar.left_bottom(), bar.right_bottom()],
+                Stroke::new(1., p.edge),
+            );
+            let content = Rect::from_min_max(bar.left_bottom(), r.max);
+            if let Some(panel) = w.panels.iter().find(|p| p.id == g.active) {
+                let clip = painter.with_clip_rect(content);
+                clip.text(
+                    content.center() - Vec2::new(0., 10.),
                     Align2::CENTER_CENTER,
                     panel.label(),
-                    FontId::proportional(16.),
+                    FontId::proportional(18.),
                     p.text,
                 );
                 clip.text(
-                    rect.center() + Vec2::new(0., 20.),
+                    content.center() + Vec2::new(0., 15.),
                     Align2::CENTER_CENTER,
-                    "Module UI pending",
+                    "Module UI pending Rust port",
                     FontId::proportional(11.),
                     p.muted,
                 );
                 if ui
-                    .interact(rect, ui.scope_id().with(&panel.id), Sense::click())
+                    .interact(
+                        content,
+                        ui.scope_id().with((&w.id, &g.id, "dock-content")),
+                        Sense::click(),
+                    )
                     .clicked()
                 {
-                    w.selected = Some(panel.id.clone());
+                    select = Some(g.active.clone());
                 }
             }
-        } else if let Some(panel) = w
-            .selected
-            .as_ref()
-            .and_then(|id| w.panels.iter().find(|p| &p.id == id))
-        {
-            painter.text(
-                body.center() - Vec2::new(0.0, 12.0),
-                Align2::CENTER_CENTER,
-                panel.label(),
-                FontId::proportional(22.0),
-                p.text,
-            );
-            painter.text(
-                body.center() + Vec2::new(0.0, 15.0),
-                Align2::CENTER_CENTER,
-                "Module rendering pending Rust port",
-                FontId::proportional(13.0),
-                p.muted,
-            );
-        } else {
-            painter.text(
-                body.center(),
-                Align2::CENTER_CENTER,
-                "Empty workspace",
-                FontId::proportional(18.0),
-                p.muted,
-            );
+            if !w.saved
+                && self
+                    .dragged_tab
+                    .as_ref()
+                    .is_some_and(|(wid, _)| wid == &w.id)
+            {
+                if let Some(pos) = pointer.filter(|pos| r.contains(*pos)) {
+                    let fx = (pos.x - r.left()) / r.width();
+                    let fy = (pos.y - r.top()) / r.height();
+                    let zone = if bar.contains(pos) {
+                        DropZone::Tabs
+                    } else if fx < 0.22 {
+                        DropZone::Left
+                    } else if fx > 0.78 {
+                        DropZone::Right
+                    } else if fy < 0.25 {
+                        DropZone::Top
+                    } else if fy > 0.75 {
+                        DropZone::Bottom
+                    } else {
+                        DropZone::Tabs
+                    };
+                    let mut highlight = r;
+                    match zone {
+                        DropZone::Left => highlight.max.x = r.center().x,
+                        DropZone::Right => highlight.min.x = r.center().x,
+                        DropZone::Top => highlight.max.y = r.center().y,
+                        DropZone::Bottom => highlight.min.y = r.center().y,
+                        DropZone::Tabs => highlight = highlight.shrink(8.),
+                    }
+                    painter.rect(
+                        highlight,
+                        4,
+                        p.ember.gamma_multiply(0.16),
+                        Stroke::new(2., p.ember),
+                        StrokeKind::Inside,
+                    );
+                    drop_target = Some((g.id.clone(), zone));
+                }
+            }
+        }
+        if !w.saved {
+            for divider in grid.dividers() {
+                let r = normalized_rect(body, divider.rect).expand(4.);
+                let resp = ui.interact(
+                    r,
+                    ui.scope_id()
+                        .with((&w.id, &divider.path, divider.index, "divider")),
+                    Sense::drag(),
+                );
+                if resp.hovered() || resp.dragged() {
+                    painter.rect_filled(r, 2, p.ember);
+                    ui.ctx()
+                        .set_cursor_icon(if divider.axis == Axis::Horizontal {
+                            egui::CursorIcon::ResizeHorizontal
+                        } else {
+                            egui::CursorIcon::ResizeVertical
+                        });
+                }
+                if resp.dragged() {
+                    let delta = ui.input(|i| i.pointer.delta());
+                    let change = if divider.axis == Axis::Horizontal {
+                        delta.x / body.width()
+                    } else {
+                        delta.y / body.height()
+                    };
+                    if divider.extent > 0. {
+                        w.resize(&divider.path, divider.index, change / divider.extent);
+                    }
+                }
+            }
+            if released {
+                if let Some((wid, panel)) = self.dragged_tab.take() {
+                    if wid == w.id {
+                        if let Some((target, zone)) = drop_target {
+                            self.serial += 1;
+                            w.move_panel(
+                                &panel,
+                                &target,
+                                zone,
+                                &format!("native-drag-{}", self.serial),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(id) = select {
+            w.select_panel(&id);
+        }
+        if let Some(id) = remove {
+            w.close_panel(&id);
         }
     }
 }
@@ -1122,6 +1303,13 @@ impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render(ui);
     }
+}
+
+fn normalized_rect(body: Rect, [x, y, w, h]: [f32; 4]) -> Rect {
+    Rect::from_min_size(
+        body.min + Vec2::new(body.width() * x, body.height() * y),
+        Vec2::new(body.width() * w, body.height() * h),
+    )
 }
 
 fn card(painter: &egui::Painter, rect: Rect, p: Palette, hovered: bool) {
@@ -1265,5 +1453,70 @@ fn saved_when(iso: &str) -> String {
         format!("{} days ago", age.num_days())
     } else {
         date.with_timezone(&Local).format("%b %d, %Y").to_string()
+    }
+}
+
+#[cfg(test)]
+mod dock_ui_tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+
+    fn frame(ctx: &egui::Context, shell: &mut Shell, events: Vec<Event>) {
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1180., 760.))),
+                events,
+                ..Default::default()
+            },
+            |ui| shell.render(ui),
+        );
+        out.textures_delta.clear();
+    }
+    fn press(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+    #[test]
+    fn pointer_drags_native_tab_into_split_and_resizes_divider() {
+        let ctx = egui::Context::default();
+        Theme::Dark.apply(&ctx);
+        let mut shell = Shell::offline();
+        shell.new_workspace();
+        let m:crate::model::Module=serde_json::from_value(serde_json::json!({"id":"chart","name":"Chart","version":"1","description":"test","source":"official","enabled":true,"state":"ready","problem":null,"manifest":{"panels":{"main":{"launcher":true}}}})).unwrap();
+        shell.workspaces[0].add_panel("p1".into(), &m);
+        shell.workspaces[0].add_panel("p2".into(), &m);
+        frame(&ctx, &mut shell, vec![]);
+        let body = shell.dock_body.unwrap();
+        let start = body.min + Vec2::new(25., 15.);
+        let dest = Pos2::new(body.right() - 30., body.center().y);
+        frame(
+            &ctx,
+            &mut shell,
+            vec![Event::PointerMoved(start), press(start, true)],
+        );
+        frame(&ctx, &mut shell, vec![Event::PointerMoved(dest)]);
+        assert!(
+            shell.dragged_tab.is_some(),
+            "egui response recognized native tab drag"
+        );
+        frame(&ctx, &mut shell, vec![press(dest, false)]);
+        let grid = shell.workspaces[0].grid().unwrap();
+        assert_eq!(grid.groups().len(), 2);
+        assert_eq!(grid.groups()[1].active, "p1");
+        let divider = Pos2::new(body.center().x, body.center().y);
+        frame(&ctx, &mut shell, vec![Event::PointerMoved(divider)]);
+        frame(
+            &ctx,
+            &mut shell,
+            vec![Event::PointerMoved(divider), press(divider, true)],
+        );
+        let moved = divider + Vec2::new(100., 0.);
+        frame(&ctx, &mut shell, vec![Event::PointerMoved(moved)]);
+        frame(&ctx, &mut shell, vec![press(moved, false)]);
+        assert!(shell.workspaces[0].grid().unwrap().groups()[0].rect[2] > 0.55);
     }
 }

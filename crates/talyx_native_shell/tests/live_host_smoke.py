@@ -81,8 +81,8 @@ async def main():
                 assert len(rows["saved"]) == 3
                 new = next(r for r in rows["saved"] if r["name"] == "Renamed native layout (test)")
                 state = (await host.workspaces.load(new["snapshotId"]))["workspace"]["panels"]
-                assert len(state) == 2 and all(p["state"]["state"] is None for p in state)
-                print("Disposable Host verified split and empty new layouts, rename, stale revision and duplicate rejection, and original layout unchanged.")
+                assert len(state) == 3 and all(p["state"]["state"] is None for p in state)
+                print("Disposable Host verified nested split and empty new layouts, rename, stale revision and duplicate rejection, and original layout unchanged.")
         finally:
             server.should_exit = True
             await serving
