@@ -80,8 +80,12 @@ class Store:
         self.firing = asyncio.Event()
         self.failure: str | None = None
         self.failure_listeners: list[Callable[[], None]] = []
+        self.before_write: Callable[[], None] | None = None
 
     def write(self, sql: str, args: tuple) -> int:
+        # Conservative: any ordinary persisted Chart write supersedes native candidates.
+        if self.before_write is not None:
+            self.before_write()
         failure = self.failure
         try:
             cursor = self.db.execute(sql, args)

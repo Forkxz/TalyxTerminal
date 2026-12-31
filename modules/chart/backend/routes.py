@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from talyx_sdk import ContractError, wire
 from talyx_sdk.i18n import t
 
-from .wire import ROUTES
+from .wire import ROUTES, NativeSaveCheck
 
 LOG = logging.getLogger(__name__)
 
@@ -139,6 +139,36 @@ def router(app) -> FastAPI:
         workspace = _workspace(socket.headers)
         await _serve(socket, lambda: app.chart_stream(workspace, chart_id, preview=True))
 
+    async def native_writer_reservation(socket: WebSocket):
+        """Private Host-owned lifetime connection; never accepts mutation payloads."""
+        workspace = _workspace(socket.headers)
+        await socket.accept()
+        reservation = None
+        tasks = []
+        try:
+            async with asyncio.timeout(3):
+                capture = NativeSaveCheck.model_validate_json(await socket.receive_text())
+            if any(key[0] == workspace and flows for registry in (app.flows, app.preview_flows)
+                   for key, flows in registry.items()):
+                raise ContractError("conflict", "Chart stream is active")
+            reservation = app.charts.reserve_native_writer(
+                workspace, [item.model_dump() for item in capture.charts])
+            await socket.send_json({"reserved": True, "writeAuthorized": False})
+            tasks = [asyncio.create_task(reservation.wait()), asyncio.create_task(socket.receive())]
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        except (ContractError, ValueError, TimeoutError, WebSocketDisconnect):
+            pass
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if reservation is not None:
+                app.charts.release_native_writer(workspace, reservation)
+            try:
+                await socket.close(code=1012)
+            except (RuntimeError, WebSocketDisconnect):
+                pass
+
     async def workspace_stream(socket: WebSocket):
         workspace = _workspace(socket.headers)
 
@@ -151,5 +181,7 @@ def router(app) -> FastAPI:
     native_preview_stream.__annotations__ = {"socket": WebSocket, "chart_id": str}
     routes.add_api_websocket_route("/streams/chart/{chart_id}", chart_stream)
     routes.add_api_websocket_route("/streams/native-preview/{chart_id}", native_preview_stream)
+    native_writer_reservation.__annotations__ = {"socket": WebSocket}
+    routes.add_api_websocket_route("/streams/native-writer-reservation", native_writer_reservation)
     routes.add_api_websocket_route("/streams/workspace", workspace_stream)
     return routes

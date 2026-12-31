@@ -259,6 +259,8 @@ class Charts:
         self.layer_store = layer_store or research.LayerStore(store.path.parent / "research_layers")
         self.module_data = module_data
         self.entries: dict[str, Entry] = {}
+        self.writer_reservations: dict[str, asyncio.Event] = {}
+        self.store.before_write = self.revoke_writer_reservations
         self.listeners: dict[str, list[Callable[[Entry, ChartDocument], None]]] = {}
         self.changed: list[Callable[[str, str, ChartDocument | None], None]] = []  # alerts follow drawings
         self._layer_prune_lock = threading.Lock()
@@ -732,6 +734,28 @@ class Charts:
     def published(self, entry: Entry) -> None:
         self.publish(entry.workspace, {"type": "chart", "chartId": entry.id, "revision": entry.revision,
                                        "saved": self.is_saved(entry)})
+
+    def revoke_writer_reservations(self) -> None:
+        for reservation in self.writer_reservations.values():
+            reservation.set()
+
+    def reserve_native_writer(self, workspace: str, charts: list[dict]) -> asyncio.Event:
+        """One generation per workspace, checked and installed without await.
+        Ordinary store writes invalidate it before touching the DB; no native
+        edit/commit path consumes this reservation yet.
+        """
+        self.check_native_save(workspace, charts)
+        existing = self.writer_reservations.get(workspace)
+        if existing is not None and not existing.is_set():
+            raise ContractError("conflict", "Native writer already reserved")
+        reservation = asyncio.Event()
+        self.writer_reservations[workspace] = reservation
+        return reservation
+
+    def release_native_writer(self, workspace: str, reservation: asyncio.Event) -> None:
+        reservation.set()
+        if self.writer_reservations.get(workspace) is reservation:
+            del self.writer_reservations[workspace]
 
     def check_native_save(self, workspace: str, charts: list[dict]) -> None:
         """Read-only strict precondition for native editing preparation, not the

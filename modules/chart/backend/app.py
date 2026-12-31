@@ -202,6 +202,11 @@ class ChartApp:
         return flows[-1]
 
     async def chart_stream(self, workspace: str, chart_id: str, *, preview: bool = False):
+        candidate = self.charts.writer_reservations.get(workspace)
+        if candidate is not None and not candidate.is_set():
+            if preview:
+                raise ContractError("conflict", "Native writer candidate is active")
+            candidate.set()  # Ordinary panel admission wins, independently of Host.
         if preview and not self.charts.is_saved(self.charts.entry(workspace, chart_id)):
             raise ContractError("conflict", "Native preview requires a saved chart")
         # The preview owns an independent observer flow. It must never become the

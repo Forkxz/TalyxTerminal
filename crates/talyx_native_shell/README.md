@@ -324,3 +324,53 @@ window/stream precedence, a concurrent original rename, exact original
 save/rollback and preservation of opaque state, actual stale Chart revision
 and extra unsaved chart refusal without deletion. All fixtures are
 disposable and no production workspace, broker or live data is used.
+
+### Independent native writer candidate reservation (stage 8)
+
+The new /ws/native-writer-reservation lifetime channel is a separate
+candidate reservation, not the read-only Chart observer lease. The Rust
+client borrows its real bridge for the lifetime of the connection and only
+exposes disposal. It performs the existing exact save diagnostic first,
+then supplies the expected snapshot and module generation. Under the Host
+snapshot lock, the Host independently derives the complete revision
+manifest, installs one native candidate per idle workspace, connects to
+the actual official Chart worker's dedicated private reservation socket,
+and waits for that worker's independent admission. The worker verifies
+the exact persisted/live chart inventory, then installs its own in-memory,
+identity-bound reservation without an intervening await. Both must agree
+before confirmation. The worker-only route is blocked in the generic
+user module WebSocket proxy. Both connections refuse application mutation
+messages, and the receipt says writeAuthorized: false; no commit token,
+edit, owner window registration, or native save command is introduced.
+
+Ordinary Electron and backend work retains priority: Host snapshot or
+presentation/window changes revoke a candidate, and any ordinary Chart
+Store.write conservatively revokes worker candidates before writing.
+This deliberately over-invalidates across workspaces rather than risk
+a missed mutation. The two reservations are exclusive among **native
+candidates**, not an exclusive write lock against existing Electron
+operations. Native observers and candidate admissions conflict. Dropping
+either connection, bridge disconnect, worker restart or workspace/module
+invalidation releases the candidate, with stale generation cleanup
+unable to remove a replacement. Candidate state is never persisted.
+Recovery here means fresh admission after socket/process loss, **not**
+crash recovery of a partially completed transaction: no writer operation
+has occurred. Future actual mutation paths must check an independently
+verified current fence, use true window ownership and module flush, and
+implement journal/compensation across the workspace file and Chart
+database before existing saved layout overwrite or editing is enabled.
+
+Verification (isolated original Host, official Chart worker and deterministic
+Market fixture):
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_writer_reservation.py --rust
+```
+
+The test races actual bridge sessions, independently races the actual
+worker connection, rejects direct generic user proxying and stale identity,
+verifies bridge death, explicit disposal, mutation refusal, worker process
+kill/restart with changed PID, and ordinary original rename and chart edit
+revocation, retaining exact opaque snapshot state. The Rust integration
+checks candidate lifetime and competing reservation refusal without exposing
+any save path. No production workspace, broker or live data is used.

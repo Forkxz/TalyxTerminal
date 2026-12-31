@@ -53,6 +53,14 @@ class NativeChartPreview:
             self.revoked.set()
 
 
+@dataclass(eq=False)
+class NativeWriterReservation:
+    """Native candidate reservation, not an editor/window or mutation grant."""
+    workspace_id: str
+    session: str = field(repr=False)
+    revoked: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+
+
 class Workspaces:
     def __init__(self, root: Path, folders_root: Path, private_roots: tuple[Path, ...]):
         self.folders_root, self.private_roots = folders_root, private_roots
@@ -64,6 +72,7 @@ class Workspaces:
         self.closing: set[str] = set()
         # Observer admission is distinct from Electron's shown-window registry.
         self.native_chart_previews: dict[str, NativeChartPreview] = {}
+        self.native_writer_reservations: dict[str, NativeWriterReservation] = {}
         self.chart_window_streams: dict[str, set[object]] = {}
         self.sessions: dict[str, dict] = {}       # window session -> {workspaceId, moduleInstances, unsaved}
         self._shown_events: dict[str, set[asyncio.Event]] = {}
@@ -276,6 +285,9 @@ class Workspaces:
                     self._shown_events.pop(workspace_id, None)
 
     def window_closed(self, session: str) -> None:
+        for reservation in list(self.native_writer_reservations.values()):
+            if reservation.session == session:
+                reservation.revoked.set()
         for lease in list(self.native_chart_previews.values()):
             if lease.session == session:
                 lease.revoke("Preview bridge disconnected")
@@ -322,6 +334,9 @@ class Workspaces:
             if not module_valid():
                 raise ContractError("unavailable", "Preview bridge or Chart module changed")
             previous = self.native_chart_previews.get(workspace_id)
+            writer = self.native_writer_reservations.get(workspace_id)
+            if writer is not None and not writer.revoked.is_set():
+                raise ContractError("conflict", "A native writer candidate is reserved")
             if (record["hasWindow"] or record["unsaved"] is True or self.chart_window_streams.get(workspace_id)
                     or (previous is not None and not previous.revoked.is_set())):
                 raise ContractError("conflict", "Another window or native Chart preview is active")
@@ -330,10 +345,16 @@ class Workspaces:
             return lease
 
     def revoke_native_chart_preview(self, workspace_id: str, reason: str) -> None:
+        # Ordinary workspace changes invalidate both independent reservations.
+        if (reservation := self.native_writer_reservations.get(workspace_id)) is not None:
+            reservation.revoked.set()
         if (lease := self.native_chart_previews.get(workspace_id)) is not None:
             lease.revoke(reason)
 
     def invalidate_native_chart_modules(self) -> None:
+        # A module generation change invalidates native writer candidates.
+        for reservation in self.native_writer_reservations.values():
+            reservation.revoked.set()
         for lease in list(self.native_chart_previews.values()):
             if not lease.module_valid():
                 lease.revoke("Preview bridge or Chart module changed")

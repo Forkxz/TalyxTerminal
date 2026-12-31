@@ -830,3 +830,34 @@ fn actual_native_save_diagnostic() {
             .is_err()
     );
 }
+
+#[test]
+#[ignore = "Only run through live_native_writer_reservation.py on a disposable Host"]
+fn actual_native_writer_candidate() {
+    assert_eq!(
+        std::env::var("TALYX_NATIVE_DISPOSABLE_HOST").unwrap(),
+        "yes"
+    );
+    let endpoint = Endpoint::new(
+        &std::env::var("TALYX_NATIVE_TEST_HOST").unwrap(),
+        &std::env::var("TALYX_NATIVE_TEST_ORIGIN").unwrap(),
+    )
+    .unwrap();
+    let mut bridge = endpoint.connect().unwrap();
+    let info = bridge
+        .catalog()
+        .unwrap()
+        .workspaces
+        .saved
+        .into_iter()
+        .find(|r| r.name == "Native writer fixture")
+        .unwrap();
+    let candidate = endpoint.reserve_native_writer(&mut bridge, &info).unwrap();
+    let mut rival = endpoint.connect().unwrap();
+    assert!(endpoint.reserve_native_writer(&mut rival, &info).is_err());
+    drop(candidate);
+    let after = bridge.load(&info.snapshot_id).unwrap();
+    assert_eq!(after.info, info);
+    let workspace = NativeWorkspace::from_loaded(after).unwrap();
+    assert!(workspace.save_request("Native writer fixture").is_err());
+}

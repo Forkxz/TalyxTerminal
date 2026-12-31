@@ -118,6 +118,58 @@ impl Endpoint {
         Ok(result)
     }
 
+    /// Acquire a real Host+Chart candidate reservation. This is deliberately
+    /// not an editing session: no write token/commit method is returned.
+    pub fn reserve_native_writer<'a>(
+        &self,
+        bridge: &'a mut Bridge,
+        info: &SavedInfo,
+    ) -> Result<NativeWriterCandidate<'a>, String> {
+        self.check_native_save(bridge, info)?;
+        let module = bridge.module_record("chart")?.module;
+        let tcp = TcpStream::connect_timeout(&self.socket, Duration::from_secs(4))
+            .map_err(|e| e.to_string())?;
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        tcp.set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        let mut url = self.url.clone();
+        url.set_path("/ws/native-writer-reservation");
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| e.to_string())?;
+        request.headers_mut().insert(
+            "x-talyx-session",
+            bridge
+                .stamp
+                .session_id
+                .parse()
+                .map_err(|_| "Invalid session header")?,
+        );
+        let (mut ws, _) = tungstenite::client(request, tcp).map_err(|e| e.to_string())?;
+        ws.send(Message::Text(
+            json!({
+                "workspaceId":info.workspace_id,"snapshotId":info.snapshot_id,
+                "revision":info.revision,"bootId":bridge.stamp.boot_id,
+                "pid":module.pid,"digest":module.digest,
+            })
+            .to_string()
+            .into(),
+        ))
+        .map_err(|e| e.to_string())?;
+        let receipt = ws.read().map_err(|e| e.to_string())?;
+        let value: Value = serde_json::from_str(receipt.to_text().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        if value != json!({"reserved":true,"writeAuthorized":false}) {
+            return Err("Host refused native candidate reservation".into());
+        }
+        Ok(NativeWriterCandidate {
+            ws,
+            _bridge: bridge,
+        })
+    }
+
     pub fn connect(&self) -> Result<Bridge, String> {
         let tcp = TcpStream::connect_timeout(&self.socket, Duration::from_secs(4))
             .map_err(|e| format!("Host unavailable: {e}"))?;
@@ -154,6 +206,19 @@ impl Endpoint {
                 .to_owned(),
         };
         Ok(bridge)
+    }
+}
+
+/// The only operation is lifetime release. The bridge is borrowed so this
+/// candidate cannot outlive it or masquerade as an independently shown window.
+pub struct NativeWriterCandidate<'a> {
+    ws: WebSocket<TcpStream>,
+    _bridge: &'a mut Bridge,
+}
+
+impl Drop for NativeWriterCandidate<'_> {
+    fn drop(&mut self) {
+        let _ = self.ws.close(None);
     }
 }
 

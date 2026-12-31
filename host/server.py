@@ -35,6 +35,7 @@ from .app import Host
 from .catalog import PREVIEW_FIELDS, validate_preview_file
 from .files import PLATFORM_DIRECTORY, PLATFORM_LOCALES
 from .native_save import chart_manifest
+from .workspaces import NativeWriterReservation
 
 # Ensure standard ES module / stylesheet / bitmap MIME types on Windows regardless of registry overrides.
 mimetypes.add_type("text/javascript", ".js")
@@ -342,6 +343,99 @@ def create_app(host: Host) -> FastAPI:
                       "not_found": 404, "conflict": 409, "unsupported": 422}.get(exc.code, 400)
             return failed(exc, status)
 
+    @app.websocket("/ws/native-writer-reservation")
+    async def native_writer_reservation(socket: WebSocket):
+        """Two live connections own separate Host and Chart candidate reservations.
+        No transaction or mutation is authorized. Ordinary work wins by revoking.
+        """
+        import websockets
+        from websockets.exceptions import ConnectionClosed, InvalidHandshake
+        sessions = socket.headers.getlist("x-talyx-session")
+        session = sessions[0] if len(sessions) == 1 else None
+        window = host.sessions.get(session)
+        if window is None:
+            await socket.close(code=4403)
+            return
+        await socket.accept()
+        reservation = None
+        tasks = []
+        upstream = None
+        try:
+            async with asyncio.timeout(3):
+                input = NativeSaveCheck.model_validate(await socket.receive_json())
+            process = host.supervisor.processes.get("chart")
+            item = host.catalog.modules.get("chart")
+            endpoint = process.endpoint if process else None
+            routes = dict((process.ready_info or {}).get("routes") or {}) if process else {}
+
+            def verify():
+                if (host.sessions.get(session) is not window or session in host.shell_sessions
+                        or host.workspaces.session_workspace(session) is not None):
+                    raise ContractError("permission_denied", "Independent bridge required")
+                if (host.boot_id != input.bootId or host.supervisor.processes.get("chart") is not process
+                        or not process or process.state != "ready" or process.endpoint is not endpoint
+                        or not endpoint or endpoint.pid != input.pid or not item
+                        or host.catalog.modules.get("chart") is not item or item.source != "official"
+                        or not item.enabled or item.digest != input.digest or not routes
+                        or (process.ready_info or {}).get("routes") != routes):
+                    raise ContractError("unavailable", "Official Chart generation changed")
+                record = host.workspaces.open_record(input.workspaceId)
+                observer = host.workspaces.native_chart_previews.get(input.workspaceId)
+                if (record["snapshotId"] != input.snapshotId or record["hasWindow"] or record["unsaved"] is True
+                        or host.workspaces.chart_window_streams.get(input.workspaceId)
+                        or (observer is not None and not observer.revoked.is_set())):
+                    raise ContractError("conflict", "Workspace is not idle")
+                if reservation is not None and reservation.revoked.is_set():
+                    raise ContractError("conflict", "Reservation revoked")
+
+            async with host.workspaces.lock:
+                saved = await host.workspaces.load(input.snapshotId)
+                verify()
+                if saved["workspaceId"] != input.workspaceId or saved["revision"] != input.revision:
+                    raise ContractError("conflict", "Snapshot changed")
+                charts = chart_manifest(saved["workspace"])
+                candidates = host.workspaces.native_writer_reservations
+                previous = candidates.get(input.workspaceId)
+                if previous is not None and not previous.revoked.is_set():
+                    raise ContractError("conflict", "Native writer already reserved")
+                reservation = NativeWriterReservation(input.workspaceId, session)
+                candidates[input.workspaceId] = reservation
+                async with asyncio.timeout(3):
+                    upstream = await websockets.connect(
+                        f"ws://127.0.0.1:{routes['port']}/streams/native-writer-reservation",
+                        additional_headers={"x-talyx-route-secret": routes["secret"], "x-talyx-module": "chart",
+                                            "x-talyx-workspace": input.workspaceId},
+                        proxy=None, close_timeout=1)
+                    await upstream.send(orjson.dumps({"charts": charts}).decode())
+                    if orjson.loads(await upstream.recv()) != {"reserved": True, "writeAuthorized": False}:
+                        raise ContractError("conflict", "Chart worker refused reservation")
+                verify()
+                await socket.send_json({"reserved": True, "writeAuthorized": False})
+            async def still_valid():
+                while not reservation.revoked.is_set():
+                    await asyncio.sleep(.5)
+                    try:
+                        verify()
+                    except ContractError:
+                        return
+            tasks = [asyncio.create_task(reservation.revoked.wait()), asyncio.create_task(still_valid()),
+                     asyncio.create_task(socket.receive()), asyncio.create_task(upstream.recv())]
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        except (ContractError, ValueError, TimeoutError, WebSocketDisconnect, ConnectionClosed, InvalidHandshake, OSError):
+            pass
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if reservation is not None:
+                reservation.revoked.set()
+                if host.workspaces.native_writer_reservations.get(reservation.workspace_id) is reservation:
+                    del host.workspaces.native_writer_reservations[reservation.workspace_id]
+            if upstream is not None:
+                await upstream.close()
+            with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                await socket.close(code=1012)
+
     @app.websocket("/ws/bridge")
     async def bridge(socket: WebSocket):
         origins = socket.headers.getlist("origin")
@@ -466,6 +560,10 @@ def create_app(host: Host) -> FastAPI:
 
         session = socket.query_params.get(WINDOW_SESSION)
         claimed = socket.query_params.get(WINDOW_WORKSPACE)
+        # The writer candidate link is strictly Host-to-worker, never proxied to a user bridge.
+        if module_id == "chart" and path.rstrip("/") == "streams/native-writer-reservation":
+            await socket.close(code=4403)
+            return
         native = module_id == "chart" and path.startswith("streams/native-preview/")
         ordinary_chart = module_id == "chart" and path.startswith("streams/chart/")
         lease = None
