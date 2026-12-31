@@ -1197,37 +1197,54 @@ impl Shell {
                 if let Some(key) = self.registry.bind(panel, w.info.as_ref(), module) {
                     visible_instances.insert(key.clone());
                     let mut request = false;
-                    // Actual native Chart inventory adapter, not a JavaScript mount or a chart editor.
+                    let mut open_canvas = None;
+                    let mut close_canvas = false;
                     let rect = content.shrink(12.);
                     if rect.width() > 100. && rect.height() > 48. {
-                        ui.scope_builder(egui::UiBuilder::new().id_salt((&w.id,&panel.id,"native-module")).max_rect(rect), |child|{
+                        ui.scope_builder(egui::UiBuilder::new().id_salt((&w.id,&panel.id,"native-module")).max_rect(rect),|child|{
                             child.set_clip_rect(rect);
-                            child.label(RichText::new("Chart backend · read-only adapter").strong().color(p.text));
-                            if let Some(instance)=self.registry.get(&key){
-                                let loading=matches!(instance.status,ModuleStatus::Loading);
-                                if child.add_enabled(self.worker.is_some()&&!loading&&self.registry.can_inspect(&key),egui::Button::new("Inspect Chart workspace")).clicked(){request=true;}
-                                match &instance.status{
-                                    ModuleStatus::Ready=>{child.label(RichText::new("Read current chart inventory from the official Host process.").small().color(p.muted));}
-                                    ModuleStatus::Loading=>{child.spinner(); child.label("Verifying Host workspace and module…");}
-                                    ModuleStatus::Failed(err)=>{child.colored_label(p.ember_text,err);}
-                                    ModuleStatus::Read(result)=>{
-                                        child.label(RichText::new(format!("{} charts · process {} · read {}",result.total,result.observation.module.pid.unwrap_or_default(),result.observed_at.format("%H:%M:%S"))).small().color(p.muted));
-                                        if result.observation.other_window {child.label(RichText::new("Another window is open; showing current backend inventory, not snapshot state.").small().color(p.ember_text));}
-                                        if result.observation.unsaved {child.label(RichText::new("Host reports unsaved changes; no write performed.").small().color(p.ember_text));}
-                                        if result.observation.reconnected {child.label(RichText::new("Host bridge reconnected; read verified again.").small().color(p.muted));}
-                                        egui::ScrollArea::vertical().id_salt("native-chart-inventory").max_height((rect.height()-145.).max(10.)).show(child,|child|{
-                                            if result.total==0{child.label("No charts in this workspace.");}
-                                            for row in &result.charts{
-                                                child.separator();
-                                                child.label(RichText::new(format!("{} · {} · {}",row.symbol,row.timeframe,row.chart_type)).strong());
-                                                child.label(RichText::new(format!("{} · rev {} · {}",row.chart_id,row.revision,if row.saved{"saved"}else{"unsaved"})).small().color(p.muted));
-                                            }
-                                            if result.total>result.charts.len(){child.label(format!("Showing first {} charts",result.charts.len()));}
-                                        });
+                            if let Some(canvas)=self.registry.canvas(&key){
+                                if child.button("Back to Chart inventory").clicked(){close_canvas=true;}
+                                canvas.ui(child);
+                            }else{
+                                child.label(RichText::new("Chart backend · read-only adapter").strong().color(p.text));
+                                if let Some(instance)=self.registry.get(&key){
+                                    if child.add_enabled(self.worker.is_some()&&self.registry.can_inspect(&key),egui::Button::new("Inspect Chart workspace")).clicked(){request=true;}
+                                    match &instance.status{
+                                        ModuleStatus::Ready=>{child.label(RichText::new("Read current chart inventory from the official Host process.").small().color(p.muted));}
+                                        ModuleStatus::Loading=>{child.spinner();child.label("Verifying Host workspace and module…");}
+                                        ModuleStatus::Failed(err)=>{child.colored_label(p.ember_text,err);}
+                                        ModuleStatus::Read(result)=>{
+                                            child.label(RichText::new(format!("{} charts · process {} · read {}",result.total,result.observation.module.pid.unwrap_or_default(),result.observed_at.format("%H:%M:%S"))).small().color(p.muted));
+                                            let blocked=result.observation.other_window||result.observation.unsaved;
+                                            if result.observation.other_window {child.label(RichText::new("Another window is open; current backend inventory only. Native canvas disabled to avoid disrupting its active flow.").small().color(p.ember_text));}
+                                            if result.observation.unsaved {child.label(RichText::new("Host reports unsaved changes; no write performed.").small().color(p.ember_text));}
+                                            if result.observation.reconnected {child.label(RichText::new("Host bridge reconnected; read verified again.").small().color(p.muted));}
+                                            egui::ScrollArea::vertical().id_salt("native-chart-inventory").max_height((rect.height()-145.).max(10.)).show(child,|child|{
+                                                if result.total==0{child.label("No charts in this workspace.");}
+                                                for row in &result.charts{
+                                                    child.separator();
+                                                    child.horizontal_wrapped(|child|{
+                                                        child.label(RichText::new(format!("{} · {} · {}",row.symbol,row.timeframe,row.chart_type)).strong());
+                                                        if child.add_enabled(!blocked&&row.saved&&self.endpoint.is_some(),egui::Button::new("Open native canvas")).clicked(){open_canvas=Some(row.chart_id.clone());}
+                                                    });
+                                                    child.label(RichText::new(format!("{} · rev {} · {}",row.chart_id,row.revision,if row.saved{"saved"}else{"unsaved"})).small().color(p.muted));
+                                                }
+                                                if result.total>result.charts.len(){child.label(format!("Showing first {} charts",result.charts.len()));}
+                                            });
+                                        }
                                     }
                                 }
                             }
                         });
+                    }
+                    if close_canvas {
+                        self.registry.close_canvas(&key);
+                    }
+                    if let (Some(id), Some(endpoint)) = (open_canvas, self.endpoint.clone()) {
+                        if let Err(e) = self.registry.start_canvas(&key, &id, endpoint) {
+                            self.status = Some(e);
+                        }
                     }
                     if request {
                         if let (Some(worker), Some(ticket)) =

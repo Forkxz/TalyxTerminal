@@ -43,7 +43,7 @@ The headless client prints only catalog counts and validates the first saved lay
 
 ## Boundaries
 
-This is a working shell migration milestone, **not a full terminal replacement**. The native layout supports recursive weighted Dockview-compatible groups, tab drag/stack/split and divider resize for scratch layouts, and supported saved grid previews. The first native Chart adapter provides explicit read-only backend inventory; all other module bodies remain labeled placeholders, and the Chart editor is still separate. Community discovery/download/install, remaining Dockview parity (tab reorder, floating/popouts), mounted module state flush and saved-layout resave, Host workspace close/stop, native window action registration, settings sync, tray/installer and update workflow are not ported. Existing saved layouts are preview-only except explicit revision-guarded renames. Scratch previews are session-only until explicitly saved as a new layout. The app never writes existing module data or closes a Host workspace automatically. The original Electron execution path remains the supported full terminal in the meantime.
+This is a working shell migration milestone, **not a full terminal replacement**. The native layout supports recursive weighted Dockview-compatible groups, tab drag/stack/split and divider resize for scratch layouts, and supported saved grid previews. The first native Chart adapter provides explicit read-only backend inventory and an embedded, interactive native canvas for saved charts. All other module bodies remain labeled placeholders, and the writable Chart editor is still separate. Community discovery/download/install, remaining Dockview parity (tab reorder, floating/popouts), mounted module state flush and saved-layout resave, Host workspace close/stop, native window action registration, settings sync, tray/installer and update workflow are not ported. Existing saved layouts are preview-only except explicit revision-guarded renames. Scratch previews are session-only until explicitly saved as a new layout. The app never writes existing module data or closes a Host workspace automatically. The original Electron execution path remains the supported full terminal in the meantime.
 
 HomeStone's original animated WebGL shader and exact Inter/JetBrains Mono fonts are not yet ported; the native mesh and default egui fonts preserve the dark/light palette and proportions without browser rendering. Additional native OS/window packaging and visual parity should be validated on macOS/Windows/Linux.
 
@@ -66,7 +66,7 @@ PYTHONPATH="$PWD:$PWD/sdk" python crates/talyx_native_shell/tests/live_host_smok
 
 ## Next migration steps
 
-1. Integrate the independent native Chart editor as a statically registered module adapter; implement its actual module-specific flush/persistence and session lifecycle before any existing layout save.
+1. Integrate the independent Chart editor write controls and actual module-specific flush/persistence/session lifecycle before any existing layout save; the shared pinned read-only canvas is already integrated.
 2. Finish tab reorder/outer-edge drops, floating/popout support and a Host-atomic other-window lease; implement existing saved-layout edit/save only with exact state round-trip, compare-and-swap revision and rollback invariants.
 3. Restore shared settings and remaining workspace lifecycle (close/stop), community actions, status notifications, session reconnect/events and close confirmation semantics with Host contracts.
 4. Replace Electron process bootstrap and add native installers only after parity testing.
@@ -143,3 +143,61 @@ window, seeds a local synthetic chart, verifies read-only native lifecycle,
 WebSocket reconnect, Echo process restart and exact unchanged saved snapshot.
 
 For a genuine offscreen screenshot of the read-only adapter (Linux Mesa EGL, isolated fixture only): build the example with `cargo build --locked --manifest-path crates/talyx_native_shell/Cargo.toml --example capture_shell`, then append `--capture output/native-module-screenshots` to the integration test command above. The image displays synthetic fixture data, never a user workspace.
+
+
+### Embedded native Chart canvas (stage 5)
+
+The shell crate now directly depends on the separately maintained public
+`talyx-chart-native` Rust library pinned at
+`Forkxz/TalyxTerminal@5d215e208be869f77c9eb8cf55b8774978434e76` and the
+same immutable `egui-charts@125bae96e92a5720a72c5bd3d6ee35f0c781bd62`.
+Cargo.lock includes both exact git sources. No Chart branch merge, copied
+renderer implementation, Electron tab or webview is needed.
+
+Open a saved workspace with a declared `chart.main` panel, choose **Inspect
+Chart workspace** and **Open native canvas** for a saved chart. The actual
+private Chart WebSocket stream is authenticated by the shell's fresh, real
+loopback Host bridge session, kept alive for the stream lifetime. The pinned
+library decodes wire frames, reduces canonical closed/forming bars and renders
+the same native candlesticks, supported backend indicator/line/fill/comparison
+series and stored drawings. Pan/zoom, latest and chart-style selections are
+local-only. The original Chart backend supplies all price/indicator values; no
+network quote provider is invoked by the shell itself. The shell sends no
+chart mutations, view-range, replay, drawing, history or persistence controls,
+does not register a fake window and never places orders.
+
+**Safety boundary:** the unchanged original Chart stream creates a real
+backend ChartFlow and selects the most recently opened flow for runtime
+commands. To avoid disrupting another window's flow, the native shell requires
+a saved chart in the exact current saved/open workspace, an unchanged Host
+boot identity and official Chart PID/digest, no registered other window or
+unsaved presentation. It refuses the canvas when a conflicting window is
+already visible, re-verifies every two seconds and closes/clears the canvas
+if a competing window appears. This is a best-effort observational guard, **not
+an atomic exclusive Host lease**; do not use it as a concurrency guarantee.
+Closing/unmounting the native panel disposes its stream and session; transport
+loss triggers at most two reconnect attempts, each with fresh Host session,
+full scope/generation verification and replacement bars. Errors clear the
+visible feed. No previous workspace/Chart state is rewritten. Existing layout
+overwrite stays blocked until an actual editor adapter, atomic Host lease,
+flush/save/persist and revision-CAS rollback are proven.
+
+The Python test starts the existing real Host and official Chart process, but
+copies a deterministic synthetic Market fixture into a temporary data directory; it seeds SMA20, RSI14 reference/fill outputs and one saved price-level drawing;
+no live quote, broker, real workspace or external credential is used. It verifies
+fresh session/replacement after forced bridge loss, active provider subscription
+and teardown, another genuine window's appearance stopping the native canvas,
+zero stale bars and exact unchanged chart/snapshot revision/state.
+
+```sh
+cargo test --locked --manifest-path crates/talyx_native_shell/Cargo.toml
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_chart_canvas_smoke.py
+```
+
+For the actual Linux Mesa EGL fixture screenshot, build the existing capture
+example then append `--capture output/native-chart-shell` to the live test.
+On stock Linux, the original PyneCore worker requires the patched TALYX
+runner-context Python sources from the repository's hash-verified 8talyx wheel;
+do not install Windows/macOS binary extensions into Linux. Use an isolated
+test environment as documented by the Chart project. The synthetic OHLC native
+stream test does not require external data.

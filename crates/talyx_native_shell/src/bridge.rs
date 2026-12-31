@@ -63,6 +63,10 @@ impl Endpoint {
         })
     }
 
+    pub(crate) fn chart_origin(&self) -> String {
+        self.url.origin().ascii_serialization() + "/"
+    }
+
     pub fn connect(&self) -> Result<Bridge, String> {
         let tcp = TcpStream::connect_timeout(&self.socket, Duration::from_secs(4))
             .map_err(|e| format!("Host unavailable: {e}"))?;
@@ -282,7 +286,10 @@ impl Bridge {
                     .into(),
             )
     }
-    fn read_module(&mut self, request: &ModuleRead) -> Result<ModuleObservation, String> {
+    pub(crate) fn read_module(
+        &mut self,
+        request: &ModuleRead,
+    ) -> Result<ModuleObservation, String> {
         if self.stamp.boot_id.is_empty() {
             return Err("Host boot identity unavailable".into());
         }

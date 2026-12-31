@@ -17,6 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let capture_workspace = args.next().as_deref() == Some("--workspace");
     let inspect_chart = args.next().as_deref() == Some("--inspect-chart");
+    let capture_canvas = args.next().as_deref() == Some("--canvas");
     let ctx = egui::Context::default();
     Theme::Dark.apply(&ctx);
     let (w, h) = (1180, 760);
@@ -191,6 +192,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 capture.paint(&ctx, output);
             }
             capture.png(&dir.join("talyx-native-chart-inventory.png"))?;
+            if capture_canvas {
+                let pos = Pos2::new(265., 304.);
+                for events in [
+                    vec![Event::PointerMoved(pos)],
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                ] {
+                    let output = ctx.run_ui(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                Pos2::ZERO,
+                                Vec2::new(w as f32, h as f32),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| shell.render(ui),
+                    );
+                    capture.paint(&ctx, output);
+                }
+                for _ in 0..80 {
+                    std::thread::sleep(Duration::from_millis(80));
+                    let output = ctx.run_ui(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                Pos2::ZERO,
+                                Vec2::new(w as f32, h as f32),
+                            )),
+                            ..Default::default()
+                        },
+                        |ui| shell.render(ui),
+                    );
+                    capture.paint(&ctx, output);
+                }
+                capture.png(&dir.join("talyx-native-embedded-chart.png"))?;
+            }
         }
     }
     Ok(())

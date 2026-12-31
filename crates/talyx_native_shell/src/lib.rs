@@ -6,3 +6,5 @@ pub mod theme;
 pub mod dock;
 
 pub mod registry;
+
+pub mod chart_canvas;

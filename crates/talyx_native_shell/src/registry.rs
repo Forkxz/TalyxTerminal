@@ -3,6 +3,7 @@
 //! They are read-only until the module-specific flush/persist/rollback lifecycle is ported.
 use crate::{
     bridge::{Endpoint, ModuleObservation, ModuleRead, ModuleSession},
+    chart_canvas::{Canvas, CanvasRequest},
     model::{Module, PanelInfo, SavedInfo},
 };
 use serde::Deserialize;
@@ -117,6 +118,7 @@ pub struct ReadReply {
 #[derive(Default)]
 pub struct Registry {
     mounts: HashMap<PanelKey, Instance>,
+    canvases: HashMap<PanelKey, Canvas>,
     serial: u64,
 }
 impl Registry {
@@ -148,6 +150,7 @@ impl Registry {
                 || i.available != available
         });
         if replace {
+            self.canvases.remove(&key);
             self.serial += 1;
             let status = if module.enabled
                 && module.state == "ready"
@@ -176,9 +179,11 @@ impl Registry {
     }
     pub fn retain_visible(&mut self, visible: &HashSet<PanelKey>) {
         self.mounts.retain(|key, _| visible.contains(key));
+        self.canvases.retain(|key, _| visible.contains(key));
     }
     pub fn dispose_all(&mut self) {
         self.mounts.clear();
+        self.canvases.clear();
     }
     pub fn can_inspect(&self, key: &PanelKey) -> bool {
         self.mounts
@@ -189,6 +194,7 @@ impl Registry {
         self.mounts.get(key)
     }
     pub fn inspect(&mut self, key: &PanelKey) -> Option<ReadTicket> {
+        self.canvases.remove(key);
         let i = self.mounts.get_mut(key)?;
         if matches!(i.status, Status::Loading) || !i.available {
             return None;
@@ -227,6 +233,54 @@ impl Registry {
             Err(e) => Status::Failed(e),
         };
         true
+    }
+    pub fn start_canvas(
+        &mut self,
+        key: &PanelKey,
+        chart_id: &str,
+        endpoint: Endpoint,
+    ) -> Result<(), String> {
+        if self
+            .canvases
+            .keys()
+            .any(|other| other.workspace == key.workspace && other != key)
+        {
+            return Err("Close the other native canvas in this workspace first".into());
+        }
+        let i = self.mounts.get(key).ok_or("Adapter is no longer mounted")?;
+        let Status::Read(result) = &i.status else {
+            return Err("Inspect the Chart workspace first".into());
+        };
+        if result.observation.other_window || result.observation.unsaved {
+            return Err("Another window is active; chart stream refused".into());
+        }
+        if !result
+            .charts
+            .iter()
+            .any(|r| r.chart_id == chart_id && r.saved)
+        {
+            return Err("Choose a saved chart from this workspace".into());
+        }
+        let request = CanvasRequest {
+            scope: i.scope.clone(),
+            chart_id: chart_id.into(),
+            boot_id: result.observation.stamp.boot_id.clone(),
+            pid: result
+                .observation
+                .module
+                .pid
+                .ok_or("Chart process identity unavailable")?,
+            digest: result.observation.module.digest.clone(),
+        };
+        self.canvases
+            .insert(key.clone(), Canvas::new(endpoint, request));
+        Ok(())
+    }
+    pub fn canvas(&mut self, key: &PanelKey) -> Option<&mut Canvas> {
+        self.canvases.get_mut(key)
+    }
+    pub fn close_canvas(&mut self, key: &PanelKey) {
+        self.canvases.remove(key);
     }
     /// No native business module is yet able to prepareSave/flush, return exact live state, persist and rollback.
     /// Saved layout replacement stays blocked; no previous state is overwritten.

@@ -498,17 +498,25 @@ fn actual_host_module_lifecycle() {
         .bind(&workspace.panels[0], Some(&info), Some(m))
         .unwrap();
     let ticket = registry.inspect(&key).unwrap();
-    let mut session = ModuleSession::new(endpoint);
+    let mut session = ModuleSession::new(endpoint.clone());
     let observed = session.observe(&ticket.read).unwrap();
     assert!(observed.other_window && observed.unsaved);
     assert!(observed.module.pid.is_some());
     assert_eq!(observed.data["view"], "list");
     assert_eq!(observed.data["charts"].as_array().unwrap().len(), 1);
+    let chart_id = observed.data["charts"][0]["chartId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(registry.accept(ReadReply {
         ticket,
         result: Ok(observed.clone())
     }));
     assert!(matches!(&registry.get(&key).unwrap().status,Status::Read(r) if r.total==1));
+    assert!(
+        registry.start_canvas(&key, &chart_id, endpoint).is_err(),
+        "competing window must refuse canvas"
+    );
     // Host stamps user caller and correct workspace through an independently spawned fixture module.
     let echo = ModuleRead {
         scope: info.clone(),
@@ -568,4 +576,175 @@ fn actual_host_module_lifecycle() {
         assert!(restarted.reconnected);
         assert_ne!(restarted.stamp.session_id, reconnected.stamp.session_id);
     }
+}
+
+#[test]
+#[ignore = "Run only through live_chart_canvas_smoke.py against disposable real Host"]
+fn actual_native_chart_canvas_stream() {
+    use talyx_native_shell::{
+        bridge::ModuleSession,
+        chart_canvas::{Canvas, CanvasRequest},
+        registry::{ReadReply, Registry},
+    };
+    assert_eq!(
+        std::env::var("TALYX_NATIVE_DISPOSABLE_HOST").unwrap(),
+        "yes"
+    );
+    let endpoint = Endpoint::new(
+        &std::env::var("TALYX_NATIVE_TEST_HOST").unwrap(),
+        &std::env::var("TALYX_NATIVE_TEST_ORIGIN").unwrap(),
+    )
+    .unwrap();
+    let mut bridge = endpoint.connect().unwrap();
+    let catalog = bridge.catalog().unwrap();
+    let info = catalog
+        .workspaces
+        .saved
+        .iter()
+        .find(|r| r.name == "Native Chart canvas (fixture)")
+        .unwrap()
+        .clone();
+    let original = bridge.load(&info.snapshot_id).unwrap();
+    let workspace = NativeWorkspace::from_loaded(original.clone()).unwrap();
+    let module = catalog.modules.iter().find(|m| m.id == "chart").unwrap();
+    let mut registry = Registry::default();
+    let key = registry
+        .bind(&workspace.panels[0], Some(&info), Some(module))
+        .unwrap();
+    let ticket = registry.inspect(&key).unwrap();
+    let mut session = ModuleSession::new(endpoint.clone());
+    let observation = session.observe(&ticket.read).unwrap();
+    assert!(!observation.other_window && !observation.unsaved);
+    let chart_id = observation.data["charts"][0]["chartId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let request = CanvasRequest {
+        scope: info.clone(),
+        chart_id: chart_id.clone(),
+        boot_id: observation.stamp.boot_id.clone(),
+        pid: module.pid.unwrap(),
+        digest: module.digest.clone(),
+    };
+    assert!(registry.accept(ReadReply {
+        ticket,
+        result: Ok(observation.clone())
+    }));
+    assert!(
+        registry
+            .start_canvas(&key, "nonexistent-chart", endpoint.clone())
+            .is_err()
+    );
+    // Scope guard rejects a stale revision before ever subscribing.
+    let mut stale = request.clone();
+    stale.scope.revision = "stale".into();
+    let mut bad = Canvas::new(endpoint.clone(), stale);
+    for _ in 0..100 {
+        bad.drain();
+        if bad.error.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(bad.error.as_deref().is_some_and(|e| e.contains("changed")));
+    assert_eq!(bad.closed_bars(), 0);
+    drop(bad);
+    // Only the canvas owns a real session during the transport interruption phase.
+    drop(session);
+    drop(bridge);
+    registry
+        .start_canvas(&key, &chart_id, endpoint.clone())
+        .unwrap();
+    let canvas = registry.canvas(&key).unwrap();
+    for _ in 0..400 {
+        canvas.drain();
+        if canvas.error.is_some()
+            || (canvas.closed_bars() >= 100
+                && canvas.backend_plots() >= 6
+                && canvas.stored_drawings() == 1)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(canvas.error.is_none(), "{:?}", canvas.error);
+    assert!(
+        canvas.closed_bars() >= 100,
+        "{} {}",
+        canvas.closed_bars(),
+        canvas.status
+    );
+    assert_eq!(canvas.document_id(), Some(chart_id.as_str()));
+    assert!(
+        canvas.backend_plots() >= 6,
+        "official SMA/RSI and reference/fill outputs were not rendered: {}",
+        canvas.backend_plots()
+    );
+    assert_eq!(canvas.stored_drawings(), 1);
+    // Exercise native paint path with real stream data.
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100., 650.))),
+            ..Default::default()
+        },
+        |ui| canvas.ui(ui),
+    );
+    assert!(output.shapes.len() > 30);
+    output.textures_delta.clear();
+    let marker =
+        std::path::PathBuf::from(std::env::var("TALYX_NATIVE_TEST_CANVAS_MARKERS").unwrap());
+    std::fs::write(marker.join("loaded"), b"ready").unwrap();
+    for _ in 0..500 {
+        canvas.drain();
+        if canvas.error.is_some()
+            || (canvas.generation > 1
+                && canvas.closed_bars() >= 100
+                && canvas.last_close() == Some(143.25))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(canvas.error.is_none(), "{:?}", canvas.error);
+    assert!(
+        canvas.generation > 1,
+        "fresh session and replacement required"
+    );
+    assert!(
+        canvas.closed_bars() >= 100 && canvas.last_close() == Some(143.25),
+        "backend append/replacement not seen: {:?}",
+        canvas.last_close()
+    );
+    std::fs::write(marker.join("reconnected"), b"ready").unwrap();
+    for _ in 0..400 {
+        canvas.drain();
+        if canvas.error.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        canvas
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Another window")),
+        "{:?}",
+        canvas.error
+    );
+    assert!(!canvas.loaded());
+    assert_eq!(
+        canvas.closed_bars(),
+        0,
+        "stale data cleared when another window claims workspace"
+    );
+    registry.dispose_all();
+    assert!(registry.canvas(&key).is_none());
+    let mut bridge = endpoint.connect().unwrap();
+    let after = bridge.load(&info.snapshot_id).unwrap();
+    assert_eq!(after.info.revision, info.revision);
+    assert_eq!(
+        after.workspace.panels[0].opaque_state,
+        original.workspace.panels[0].opaque_state
+    );
 }
