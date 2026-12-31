@@ -43,7 +43,7 @@ The headless client prints only catalog counts and validates the first saved lay
 
 ## Boundaries
 
-This is a working shell migration milestone, **not a full terminal replacement**. The native workspace layout preview uses the Host's normalized summary geometry and native tabs, not yet the complete Dockview splitter/layout engine. Module bodies (Chart, Market, Quant, Agent, Developer) are intentionally labeled placeholders until their own Rust UI ports arrive. The Community discovery/download/install, complete Dockview parity (arbitrary nested splits, drag/resize and popouts), mounted module state flush and saved-layout resave, Host workspace close/stop actions, native action registration, settings sync, tray/installer and update workflow are not ported. Existing saved layouts are preview-only except explicit revision-guarded renames. Scratch previews are session-only until explicitly saved as a new layout. The app never writes existing module data or closes a Host workspace automatically. The original Electron execution path remains the supported full terminal in the meantime.
+This is a working shell migration milestone, **not a full terminal replacement**. The native layout supports recursive weighted Dockview-compatible groups, tab drag/stack/split and divider resize for scratch layouts, and supported saved grid previews. The first native Chart adapter provides explicit read-only backend inventory; all other module bodies remain labeled placeholders, and the Chart editor is still separate. Community discovery/download/install, remaining Dockview parity (tab reorder, floating/popouts), mounted module state flush and saved-layout resave, Host workspace close/stop, native window action registration, settings sync, tray/installer and update workflow are not ported. Existing saved layouts are preview-only except explicit revision-guarded renames. Scratch previews are session-only until explicitly saved as a new layout. The app never writes existing module data or closes a Host workspace automatically. The original Electron execution path remains the supported full terminal in the meantime.
 
 HomeStone's original animated WebGL shader and exact Inter/JetBrains Mono fonts are not yet ported; the native mesh and default egui fonts preserve the dark/light palette and proportions without browser rendering. Additional native OS/window packaging and visual parity should be validated on macOS/Windows/Linux.
 
@@ -55,7 +55,7 @@ cargo test --locked --manifest-path crates/talyx_native_shell/Cargo.toml
 cargo build --locked --manifest-path crates/talyx_native_shell/Cargo.toml
 ```
 
-The six routine Rust integration tests cover binary Host framing, a loopback WebSocket server with a real-shaped saved record and origin, endpoint allowlisting, native workspace model validation/readonly behavior, normalized tile mapping, layout-v6 serialization and equal split semantics, and headless egui Home rendering at 1180×760 and 540×530. The optional real Host smoke script uses a temporary data directory and in-memory secrets with all module processes disabled. It seeds one disposable saved workspace and invokes the built native executable:
+The routine Rust tests cover binary Host framing, a loopback WebSocket server with a real-shaped saved record and origin, endpoint allowlisting, native workspace model validation/readonly behavior, normalized tile mapping, layout-v6 nested serialization, registry generation fencing, actual egui pointer drag/resize, and headless egui Home rendering at 1180×760 and 540×530. The optional real Host smoke script uses a temporary data directory and in-memory secrets with all module processes disabled. It seeds one disposable saved workspace and invokes the built native executable:
 
 ```sh
 # Use the project's Python environment and set PYTHONPATH to the repository root and sdk/.
@@ -66,8 +66,8 @@ PYTHONPATH="$PWD:$PWD/sdk" python crates/talyx_native_shell/tests/live_host_smok
 
 ## Next migration steps
 
-1. Integrate native module-view registrations (including the independent Chart branch) and process-aware lifecycle.
-2. Extend native docking from Tabs/Columns/Rows to arbitrary nested splits, resizing and drag/reorder; implement existing saved-layout edit/save with module flush and rollback invariants.
+1. Integrate the independent native Chart editor as a statically registered module adapter; implement its actual module-specific flush/persistence and session lifecycle before any existing layout save.
+2. Finish tab reorder/outer-edge drops, floating/popout support and a Host-atomic other-window lease; implement existing saved-layout edit/save only with exact state round-trip, compare-and-swap revision and rollback invariants.
 3. Restore shared settings and remaining workspace lifecycle (close/stop), community actions, status notifications, session reconnect/events and close confirmation semantics with Host contracts.
 4. Replace Electron process bootstrap and add native installers only after parity testing.
 
@@ -103,3 +103,43 @@ expected revisions and verify round-trip state (with guarded rollback on
 module persistence failure). Unsupported floating/popout or malformed grids
 use a clearly marked immutable summary fallback rather than silently losing
 panels. This change never rewrites opaque panel state.
+
+### Native module registry and live inspection (stage 4)
+
+The new registry resolves saved panel types from their opaque snapshot state and
+the exact official module manifest. It binds only statically compiled adapters
+and fences their asynchronous results by workspace, panel, mount generation and
+request generation. Closing a preview, switching tabs or refreshing the catalog
+disposes those local mounts. It does **not** evaluate JavaScript frontends, claim
+a Host window session, start/stop any module, or change workspace/module state.
+
+The first adapter, `chart.main`, displays the actual current chart inventory
+over the existing public `chart.read_chart` action. Select **Inspect Chart
+workspace** in a saved/open Chart panel. The shell verifies the saved revision,
+open workspace identity, official module declaration, non-task read-only effect,
+process ID and digest before and after the call. The bridge is real user-origin,
+workspace-scoped, loopback-only. It reconnects and retries at most once only for
+read transport errors; a Host restart or module generation change requires
+revalidation. A separate window or unsaved changes are labeled explicitly.
+This is not the Chart editor or the full Chart UI port; no private route is
+called and no module instance is falsely registered as a live window.
+
+Panel state is retained as uninterpreted JSON in memory, excluded from the
+shell's serialization, and compared against the requested state on first-save
+verification. Existing layouts remain intentionally immutable except for
+revision-guarded rename. The Chart module's own web `onSaved` adopts/restores
+chart IDs and can delete unreferenced backend charts, so blindly replaying saved
+panel JSON is unsafe. Before enabling overwrite, implement a real native editor
+adapter with `prepareSave`, coherent state capture, module persistence,
+compare-and-swap revision and guarded rollback, plus an atomic other-window
+lease, and verify all against a disposable real Host.
+
+Optional live integration test: activate a Python environment with the project
+dependencies, and from the repository root run
+`PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_module_smoke.py`.
+The test starts actual official Chart with deterministic Market fixture and
+actual Echo fixture subprocesses, uses a temporary profile and a real second
+window, seeds a local synthetic chart, verifies read-only native lifecycle,
+WebSocket reconnect, Echo process restart and exact unchanged saved snapshot.
+
+For a genuine offscreen screenshot of the read-only adapter (Linux Mesa EGL, isolated fixture only): build the example with `cargo build --locked --manifest-path crates/talyx_native_shell/Cargo.toml --example capture_shell`, then append `--capture output/native-module-screenshots` to the integration test command above. The image displays synthetic fixture data, never a user workspace.

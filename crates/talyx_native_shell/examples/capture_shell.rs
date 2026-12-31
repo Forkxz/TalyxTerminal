@@ -16,6 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => Shell::offline(),
     };
     let capture_workspace = args.next().as_deref() == Some("--workspace");
+    let inspect_chart = args.next().as_deref() == Some("--inspect-chart");
     let ctx = egui::Context::default();
     Theme::Dark.apply(&ctx);
     let (w, h) = (1180, 760);
@@ -144,6 +145,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             capture.paint(&ctx, output);
         }
         capture.png(&dir.join("talyx-native-nested-workspace.png"))?;
+        if inspect_chart {
+            // Disposable single Chart-panel fixture; invoke real rendered inspection button.
+            let pos = Pos2::new(120., 245.);
+            for events in [
+                vec![Event::PointerMoved(pos)],
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }],
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            ] {
+                let output = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(w as f32, h as f32),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| shell.render(ui),
+                );
+                capture.paint(&ctx, output);
+            }
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_millis(80));
+                let output = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(w as f32, h as f32),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| shell.render(ui),
+                );
+                capture.paint(&ctx, output);
+            }
+            capture.png(&dir.join("talyx-native-chart-inventory.png"))?;
+        }
     }
     Ok(())
 }

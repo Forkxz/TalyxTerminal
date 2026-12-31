@@ -3,7 +3,8 @@
 //! record, create a scratch workspace, save only a new native layout, and revision-guard rename.
 //! It never registers itself as the platform window, starts modules, or overwrites a saved layout.
 use crate::model::{
-    Catalog, LoadedWorkspace, NativeWorkspace, OpenRecord, SavedInfo, SavedList, validate_name,
+    Catalog, LoadedWorkspace, Module, NativeWorkspace, OpenRecord, SavedInfo, SavedList,
+    validate_name,
 };
 use serde_json::{Value, json};
 use std::{
@@ -80,16 +81,35 @@ impl Endpoint {
         );
         let (ws, _) = tungstenite::client(request, tcp)
             .map_err(|e| format!("Bridge handshake failed (check Host Origin): {e}"))?;
-        let mut bridge = Bridge { ws, serial: 0 };
+        let mut bridge = Bridge {
+            ws,
+            serial: 0,
+            stamp: HostStamp::default(),
+        };
         let (welcome, _) = bridge.receive()?;
         if welcome["t"] != "welcome" || !welcome["session"].is_string() {
             return Err("Host did not send a window welcome".into());
         }
+        bridge.stamp = HostStamp {
+            session_id: welcome["session"].as_str().unwrap().to_owned(),
+            boot_id: welcome["bootId"]
+                .as_str()
+                .or_else(|| welcome["host"].as_str())
+                .unwrap_or("")
+                .to_owned(),
+        };
         Ok(bridge)
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostStamp {
+    pub session_id: String,
+    pub boot_id: String,
+}
+
 pub struct Bridge {
+    stamp: HostStamp,
     ws: WebSocket<TcpStream>,
     serial: u64,
 }
@@ -97,6 +117,7 @@ pub struct Bridge {
 enum Query {
     Workspaces,
     Modules,
+    Definition(String),
     Open,
     Load(String),
     OpenSaved(String),
@@ -119,6 +140,7 @@ impl Query {
         match self {
             Self::Workspaces => ("platform.workspace.list", json!({})),
             Self::Modules => ("platform.modules.definitions", json!({})),
+            Self::Definition(module) => ("platform.modules.definitions", json!({"module":module})),
             Self::Open => ("platform.workspace.list_open", json!({})),
             Self::Load(id) => ("platform.workspace.load", json!({"snapshotId":id})),
             Self::OpenSaved(id) => (
@@ -166,25 +188,34 @@ impl Bridge {
     }
 
     fn query<T: serde::de::DeserializeOwned>(&mut self, query: Query) -> Result<T, String> {
+        let (cap, body) = query.capability();
+        self.wire_call(cap, body, query.workspace())
+    }
+
+    fn wire_call<T: serde::de::DeserializeOwned>(
+        &mut self,
+        cap: &str,
+        body: Value,
+        workspace: Option<&str>,
+    ) -> Result<T, String> {
         self.serial += 1;
         let id = format!("native-{}", self.serial);
-        let (cap, body) = query.capability();
         let mut head = json!({"t":"call","cap":cap,"id":id});
-        if let Some(ws) = query.workspace() {
+        if let Some(ws) = workspace {
             head["ws"] = json!(ws);
         }
         let frame = format!("{}\n{}", head, body);
         self.ws
             .send(Message::Binary(frame.into_bytes().into()))
-            .map_err(|e| e.to_string())?;
-        // No session registration: any unexpected inbound window request is explicitly refused.
+            .map_err(|e| format!("Bridge send failed: {e}"))?;
+        // This shell is never registered as a live Host window. Refuse unexpected inbound calls.
         for _ in 0..64 {
             let (header, body) = self.receive()?;
             if header["t"] == "call" {
                 let err = json!({"t":"error","id":header["id"],"err":{"code":"unsupported","message":"Native preview does not implement window actions","execution":"not_started","effects":"none"}});
                 self.ws
                     .send(Message::Binary(format!("{err}\n").into_bytes().into()))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("Bridge send failed: {e}"))?;
             } else if header["id"] == id && header["t"] == "result" {
                 return serde_json::from_value(body)
                     .map_err(|e| format!("Host response did not match the shell contract: {e}"));
@@ -196,6 +227,108 @@ impl Bridge {
             }
         }
         Err("Host response limit exceeded".into())
+    }
+
+    pub fn stamp(&self) -> &HostStamp {
+        &self.stamp
+    }
+
+    fn module_record(&mut self, id: &str) -> Result<Definition, String> {
+        if id == "platform"
+            || id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err("Invalid native module owner".into());
+        }
+        let mut rows: Vec<Definition> = self.query(Query::Definition(id.into()))?;
+        if rows.len() != 1 || rows[0].module.id != id {
+            return Err("Host did not return the exact module".into());
+        }
+        let record = rows.pop().unwrap();
+        if record.module.source != "official"
+            || !record.module.enabled
+            || record.module.state != "ready"
+            || record.module.pid.is_none()
+            || record.module.digest.is_empty()
+        {
+            return Err(
+                "Native adapter requires an enabled, ready official module process with identity"
+                    .into(),
+            );
+        }
+        Ok(record)
+    }
+    fn verify_scope(&mut self, info: &SavedInfo) -> Result<OpenRecord, String> {
+        let list: SavedList = self.query(Query::Workspaces)?;
+        if !list.saved.iter().any(|r| {
+            r.workspace_id == info.workspace_id
+                && r.snapshot_id == info.snapshot_id
+                && r.revision == info.revision
+        }) {
+            return Err(
+                "Saved workspace changed; reopen its current revision before inspecting".into(),
+            );
+        }
+        let open: Vec<OpenRecord> = self.query(Query::Open)?;
+        open.into_iter()
+            .find(|r| {
+                r.workspace_id == info.workspace_id
+                    && r.snapshot_id.as_deref() == Some(&info.snapshot_id)
+            })
+            .ok_or(
+                "Workspace is no longer open on Host; explicitly reopen it before inspecting"
+                    .into(),
+            )
+    }
+    fn read_module(&mut self, request: &ModuleRead) -> Result<ModuleObservation, String> {
+        if self.stamp.boot_id.is_empty() {
+            return Err("Host boot identity unavailable".into());
+        }
+        let before = self.verify_scope(&request.scope)?;
+        let record = self.module_record(&request.module)?;
+        let action = record
+            .contract
+            .get("actions")
+            .and_then(|v| v.get(&request.action))
+            .ok_or("Action is not declared by the official module")?;
+        if action["effects"] != json!(["read"])
+            || action["task"] != false
+            || action
+                .get("callers")
+                .is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().any(|s| s == "user")))
+        {
+            return Err(
+                "Native inspection only accepts explicitly declared public non-task read actions"
+                    .into(),
+            );
+        }
+        let cap = format!("{}.{}", request.module, request.action);
+        let data: Value = self.wire_call(
+            &cap,
+            request.body.clone(),
+            Some(&request.scope.workspace_id),
+        )?;
+        let confirmed = self.module_record(&request.module)?;
+        let after = self.verify_scope(&request.scope)?;
+        if confirmed.module.pid != record.module.pid
+            || confirmed.module.digest != record.module.digest
+        {
+            return Err(
+                "Module restarted or changed during inspection; discard and refresh manually"
+                    .into(),
+            );
+        }
+        Ok(ModuleObservation {
+            stamp: self.stamp.clone(),
+            module: confirmed.module,
+            data,
+            other_window: before.has_window || after.has_window,
+            unsaved: before.unsaved == Some(true) || after.unsaved == Some(true),
+            reconnected: false,
+            host_restarted: false,
+        })
     }
 
     pub fn catalog(&mut self) -> Result<Catalog, String> {
@@ -338,6 +471,12 @@ impl Bridge {
                 .iter()
                 .map(|p| (&p.id, &p.kind))
                 .ne(workspace.panels.iter().map(|p| (&p.id, &p.kind)))
+            || loaded
+                .workspace
+                .panels
+                .iter()
+                .zip(body["workspace"]["panels"].as_array().into_iter().flatten())
+                .any(|(p, v)| p.opaque_state != v["state"])
         {
             return Err(
                 "Saved scratch no longer matches the requested layout; no overwrite attempted"
@@ -414,4 +553,82 @@ pub fn rename_workspace(
                 .and_then(|mut b| b.rename_saved(&info, &name)),
         ));
     });
+}
+
+#[derive(serde::Deserialize)]
+struct Definition {
+    #[serde(flatten)]
+    module: Module,
+    contract: Value,
+}
+
+/// Read-only adapter query, never a module-origin or private route call. The Host stamps the real user origin.
+#[derive(Clone, Debug)]
+pub struct ModuleRead {
+    pub scope: SavedInfo,
+    pub module: String,
+    pub action: String,
+    pub body: Value,
+}
+#[derive(Clone, Debug)]
+pub struct ModuleObservation {
+    pub stamp: HostStamp,
+    pub module: Module,
+    pub data: Value,
+    pub other_window: bool,
+    pub unsaved: bool,
+    pub reconnected: bool,
+    pub host_restarted: bool,
+}
+
+/// Holds a real user WebSocket for consecutive native adapter reads. Disconnects clear the socket;
+/// only verified read actions are eligible for one reconnect/re-read, never writes.
+pub struct ModuleSession {
+    endpoint: Endpoint,
+    bridge: Option<Bridge>,
+    previous: Option<HostStamp>,
+}
+impl ModuleSession {
+    pub fn new(endpoint: Endpoint) -> Self {
+        Self {
+            endpoint,
+            bridge: None,
+            previous: None,
+        }
+    }
+    pub fn disconnect(&mut self) {
+        self.bridge = None;
+    }
+    pub fn observe(&mut self, request: &ModuleRead) -> Result<ModuleObservation, String> {
+        for attempt in 0..2 {
+            if self.bridge.is_none() {
+                self.bridge = Some(self.endpoint.connect()?);
+            }
+            let bridge = self.bridge.as_mut().unwrap();
+            let stamp = bridge.stamp().clone();
+            let prior = self.previous.replace(stamp.clone());
+            match bridge.read_module(request) {
+                Ok(mut response) => {
+                    response.reconnected = prior
+                        .as_ref()
+                        .is_some_and(|s| s.session_id != stamp.session_id);
+                    response.host_restarted =
+                        prior.as_ref().is_some_and(|s| s.boot_id != stamp.boot_id);
+                    return Ok(response);
+                }
+                Err(err) => {
+                    let lost = err.starts_with("Bridge read failed")
+                        || err.starts_with("Bridge send failed")
+                        || err == "Host closed the bridge";
+                    if lost {
+                        self.disconnect();
+                    }
+                    if !lost || attempt == 1 {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Err("Read-only reconnect exhausted".into())
+    }
 }

@@ -4,3 +4,5 @@ pub mod shell;
 pub mod theme;
 
 pub mod dock;
+
+pub mod registry;

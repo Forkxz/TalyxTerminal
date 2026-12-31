@@ -58,6 +58,9 @@ pub struct PanelInfo {
     pub title: Option<String>,
     #[serde(skip)]
     pub launcher_type: Option<String>,
+    // Uninterpreted, read-only snapshot value. Never substitute this for a live module flush.
+    #[serde(rename = "state", default, skip_serializing)]
+    pub opaque_state: Value,
 }
 
 impl PanelInfo {
@@ -65,6 +68,14 @@ impl PanelInfo {
         self.kind
             .strip_prefix("module:")
             .unwrap_or(self.kind.as_str())
+    }
+    pub fn panel_type(&self) -> Option<&str> {
+        let panel_type = self
+            .launcher_type
+            .as_deref()
+            .or_else(|| self.opaque_state.get("panelType").and_then(Value::as_str))?;
+        let (owner, local) = panel_type.split_once('.')?;
+        (owner == self.module() && !local.is_empty()).then_some(panel_type)
     }
     pub fn label(&self) -> &str {
         self.title.as_deref().unwrap_or(self.module())
@@ -77,7 +88,7 @@ pub struct SavedLayout {
     pub version: u32,
     pub panels: Vec<PanelInfo>,
     pub active_panel_id: Option<String>,
-    // Retain the dock description but intentionally do not read/emit opaque panel state.
+    // Retain the dock description; opaque panel state is read-only and never emitted.
     pub layout: Value,
 }
 
@@ -153,6 +164,10 @@ pub struct Module {
     pub enabled: bool,
     pub state: String,
     pub problem: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub digest: String,
     #[serde(default)]
     pub manifest: Manifest,
 }
@@ -299,6 +314,7 @@ impl NativeWorkspace {
             kind: format!("module:{}", module.id),
             title: Some(module.name.clone()),
             launcher_type: module.launcher_type(),
+            opaque_state: Value::Null,
         });
         if let Some(dock) = &mut self.dock {
             let target = self

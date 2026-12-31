@@ -380,3 +380,192 @@ fn parsed_saved_nested_grid_read_only_without_module_flush() {
     assert_eq!(saved.grid().unwrap(), original);
     assert!(saved.save_request("must not overwrite").is_err());
 }
+
+#[test]
+fn registry_fences_disposed_mounts_and_preserves_opaque_state() {
+    use talyx_native_shell::{
+        bridge::{HostStamp, ModuleObservation},
+        registry::{ReadReply, Registry, Status},
+    };
+    let mut v = layout();
+    let opaque = json!({"panelType":"chart.main","state":{"unrecognized":{"privateData":[1,2,3]},"revision":77}});
+    v["workspace"]["panels"][0]["state"] = opaque.clone();
+    let loaded: LoadedWorkspace = serde_json::from_value(v).unwrap();
+    let mut workspace = NativeWorkspace::from_loaded(loaded).unwrap();
+    assert_eq!(workspace.panels[0].opaque_state, opaque);
+    assert_eq!(workspace.panels[0].panel_type(), Some("chart.main"));
+    assert!(workspace.save_request("overwrite not allowed").is_err());
+    let mut m = module();
+    m.pid = Some(111);
+    m.digest = "digest1".into();
+    let mut registry = Registry::default();
+    let key = registry
+        .bind(&workspace.panels[0], workspace.info.as_ref(), Some(&m))
+        .unwrap();
+    let ticket = registry.inspect(&key).unwrap();
+    let result = ModuleObservation {
+        stamp: HostStamp {
+            session_id: "session1".into(),
+            boot_id: "boot1".into(),
+        },
+        module: m.clone(),
+        data: json!({"view":"list","charts":[{"chartId":"c1","symbol":"TEST","timeframe":"1d","chartType":"line","revision":1,"saved":true}]}),
+        other_window: true,
+        unsaved: true,
+        reconnected: false,
+        host_restarted: false,
+    };
+    registry.dispose_all();
+    let remount = registry
+        .bind(&workspace.panels[0], workspace.info.as_ref(), Some(&m))
+        .unwrap();
+    assert_eq!(key, remount);
+    assert!(!registry.accept(ReadReply {
+        ticket,
+        result: Ok(result.clone())
+    }));
+    let ticket = registry.inspect(&key).unwrap();
+    assert!(registry.accept(ReadReply {
+        ticket,
+        result: Ok(result.clone())
+    }));
+    assert!(
+        matches!(&registry.get(&key).unwrap().status,Status::Read(r) if r.total==1 && r.observation.other_window && r.observation.unsaved)
+    );
+    let ticket = registry.inspect(&key).unwrap();
+    let mut changed = result.clone();
+    changed.module.pid = Some(112);
+    assert!(registry.accept(ReadReply {
+        ticket,
+        result: Ok(changed)
+    }));
+    assert!(matches!(
+        &registry.get(&key).unwrap().status,
+        Status::Failed(_)
+    ));
+    let mut installed = m.clone();
+    installed.source = "installed".into();
+    assert!(
+        registry
+            .bind(
+                &workspace.panels[0],
+                workspace.info.as_ref(),
+                Some(&installed)
+            )
+            .is_none()
+    );
+    workspace.panels[0].opaque_state["panelType"] = json!("market.main");
+    assert!(
+        registry
+            .bind(&workspace.panels[0], workspace.info.as_ref(), Some(&m))
+            .is_none()
+    );
+    assert!(!registry.can_overwrite_saved());
+}
+
+#[test]
+#[ignore = "Only run through live_module_smoke.py on a disposable real Host"]
+fn actual_host_module_lifecycle() {
+    use talyx_native_shell::{
+        bridge::{ModuleRead, ModuleSession},
+        registry::{ReadReply, Registry, Status},
+    };
+    assert_eq!(
+        std::env::var("TALYX_NATIVE_DISPOSABLE_HOST").unwrap(),
+        "yes"
+    );
+    let endpoint = Endpoint::new(
+        &std::env::var("TALYX_NATIVE_TEST_HOST").unwrap(),
+        &std::env::var("TALYX_NATIVE_TEST_ORIGIN").unwrap(),
+    )
+    .unwrap();
+    let mut bridge = endpoint.connect().unwrap();
+    let catalog = bridge.catalog().unwrap();
+    let info = catalog
+        .workspaces
+        .saved
+        .iter()
+        .find(|r| r.name == "Native module fixture")
+        .unwrap()
+        .clone();
+    let loaded = bridge.load(&info.snapshot_id).unwrap();
+    let workspace = NativeWorkspace::from_loaded(loaded).unwrap();
+    let original = workspace.panels[0].opaque_state.clone();
+    assert_eq!(original["state"]["sentinel"], "opaque-test-state");
+    let m = catalog.modules.iter().find(|m| m.id == "chart").unwrap();
+    let mut registry = Registry::default();
+    let key = registry
+        .bind(&workspace.panels[0], Some(&info), Some(m))
+        .unwrap();
+    let ticket = registry.inspect(&key).unwrap();
+    let mut session = ModuleSession::new(endpoint);
+    let observed = session.observe(&ticket.read).unwrap();
+    assert!(observed.other_window && observed.unsaved);
+    assert!(observed.module.pid.is_some());
+    assert_eq!(observed.data["view"], "list");
+    assert_eq!(observed.data["charts"].as_array().unwrap().len(), 1);
+    assert!(registry.accept(ReadReply {
+        ticket,
+        result: Ok(observed.clone())
+    }));
+    assert!(matches!(&registry.get(&key).unwrap().status,Status::Read(r) if r.total==1));
+    // Host stamps user caller and correct workspace through an independently spawned fixture module.
+    let echo = ModuleRead {
+        scope: info.clone(),
+        module: "echo".into(),
+        action: "whoami".into(),
+        body: json!({}),
+    };
+    let who = session.observe(&echo).unwrap();
+    assert_eq!(who.data["origin"], "user");
+    assert!(who.data["module"].is_null());
+    assert_eq!(who.data["workspaceId"], info.workspace_id);
+    assert_eq!(who.data["pid"], who.module.pid.unwrap());
+    assert_eq!(who.stamp, observed.stamp);
+    session.disconnect();
+    let reconnected = session.observe(&echo).unwrap();
+    assert!(reconnected.reconnected);
+    assert!(!reconnected.host_restarted);
+    assert_ne!(reconnected.stamp.session_id, who.stamp.session_id);
+    assert_eq!(reconnected.stamp.boot_id, who.stamp.boot_id);
+    let bad = ModuleRead {
+        scope: info.clone(),
+        module: "chart".into(),
+        action: "write_chart".into(),
+        body: json!({}),
+    };
+    assert!(session.observe(&bad).unwrap_err().contains("read actions"));
+    let mut stale = echo.clone();
+    stale.scope.revision = "stale".into();
+    assert!(session.observe(&stale).unwrap_err().contains("changed"));
+    assert_eq!(
+        bridge.load(&info.snapshot_id).unwrap().workspace.panels[0].opaque_state,
+        original
+    );
+    assert!(workspace.save_request("overwrite not allowed").is_err());
+    assert_eq!(
+        bridge.load(&info.snapshot_id).unwrap().info.revision,
+        info.revision
+    );
+    // Python harness restarts ONLY the disposable Echo process. Re-open read without changing workspace.
+    if let Ok(marker) = std::env::var("TALYX_NATIVE_TEST_RESTART_MARKER") {
+        std::fs::write(&marker, reconnected.stamp.session_id.as_bytes()).unwrap();
+        let done = format!("{marker}.done");
+        for _ in 0..200 {
+            if std::path::Path::new(&done).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            std::path::Path::new(&done).exists(),
+            "isolated fixture restart completed"
+        );
+        let restarted = session.observe(&echo).unwrap();
+        assert_ne!(restarted.module.pid, who.module.pid);
+        assert_eq!(restarted.data["pid"], restarted.module.pid.unwrap());
+        assert_eq!(restarted.stamp.boot_id, who.stamp.boot_id);
+        assert!(restarted.reconnected);
+        assert_ne!(restarted.stamp.session_id, reconnected.stamp.session_id);
+    }
+}

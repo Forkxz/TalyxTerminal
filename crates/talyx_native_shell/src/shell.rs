@@ -1,16 +1,17 @@
 //! Home, Workspaces, installed Community catalog and native workspace previews.
-//! Module panel content remains explicit placeholders until the module UI ports land.
+//! Chart inventory uses a read-only native adapter; other module content remains explicit placeholders.
 use crate::{
     bridge::{self, Endpoint, Reply},
     dock::{Axis, DropZone},
     model::{Catalog, LayoutMode, NativeWorkspace, SavedInfo, Summary, Tile, validate_name},
+    registry::{ReadWorker, Registry, Status as ModuleStatus},
     theme::{Palette, Theme},
 };
 use chrono::{Local, Offset, Utc};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
-use std::{sync::mpsc, time::Duration};
+use std::{collections::HashSet, sync::mpsc, time::Duration};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -51,6 +52,8 @@ pub struct Shell {
     active: Option<String>,
     serial: u64,
     dragged_tab: Option<(String, String)>,
+    registry: Registry,
+    worker: Option<ReadWorker>,
     #[cfg(test)]
     dock_body: Option<Rect>,
     tx: mpsc::Sender<Reply>,
@@ -73,6 +76,7 @@ impl Shell {
 
     fn base(endpoint: Option<Endpoint>, source: &'static str) -> Self {
         let (tx, rx) = mpsc::channel();
+        let worker = endpoint.as_ref().map(|e| ReadWorker::start(e.clone()));
         Self {
             endpoint,
             source,
@@ -91,6 +95,8 @@ impl Shell {
             active: None,
             serial: 0,
             dragged_tab: None,
+            registry: Registry::default(),
+            worker,
             #[cfg(test)]
             dock_body: None,
             tx,
@@ -141,6 +147,8 @@ impl Shell {
                     self.fetching = false;
                     match result {
                         Ok(catalog) => {
+                            // Fresh catalog may reveal a changed Host process or snapshot. Do not retain old adapter data.
+                            self.registry.dispose_all();
                             self.catalog = catalog;
                             self.ready = true;
                             self.status = None;
@@ -194,6 +202,9 @@ impl Shell {
 
     pub fn render(&mut self, ui: &mut egui::Ui) {
         self.drain();
+        if let Some(worker) = &self.worker {
+            worker.drain(&mut self.registry);
+        }
         let ctx = ui.ctx().clone();
         // Clock and asynchronous response polling. No high-frequency shader repaint.
         ctx.request_repaint_after(if self.fetching || self.loading_workspace {
@@ -231,6 +242,9 @@ impl Shell {
                 }
             },
         );
+        if self.screen != Screen::Workspace {
+            self.registry.dispose_all();
+        }
         self.show_name_dialog(&ctx);
         if self.settings {
             let mut open = self.settings;
@@ -1069,6 +1083,7 @@ impl Shell {
             StrokeKind::Inside,
         );
         let Some(grid) = w.grid() else {
+            self.registry.dispose_all();
             painter.text(
                 body.center(),
                 Align2::CENTER_CENTER,
@@ -1082,6 +1097,7 @@ impl Shell {
             );
             return;
         };
+        let mut visible_instances = HashSet::new();
         let mut select = None;
         let mut remove = None;
         let mut drop_target = None;
@@ -1177,30 +1193,77 @@ impl Shell {
             );
             let content = Rect::from_min_max(bar.left_bottom(), r.max);
             if let Some(panel) = w.panels.iter().find(|p| p.id == g.active) {
-                let clip = painter.with_clip_rect(content);
-                clip.text(
-                    content.center() - Vec2::new(0., 10.),
-                    Align2::CENTER_CENTER,
-                    panel.label(),
-                    FontId::proportional(18.),
-                    p.text,
-                );
-                clip.text(
-                    content.center() + Vec2::new(0., 15.),
-                    Align2::CENTER_CENTER,
-                    "Module UI pending Rust port",
-                    FontId::proportional(11.),
-                    p.muted,
-                );
-                if ui
-                    .interact(
-                        content,
-                        ui.scope_id().with((&w.id, &g.id, "dock-content")),
-                        Sense::click(),
-                    )
-                    .clicked()
-                {
-                    select = Some(g.active.clone());
+                let module = self.catalog.modules.iter().find(|m| m.id == panel.module());
+                if let Some(key) = self.registry.bind(panel, w.info.as_ref(), module) {
+                    visible_instances.insert(key.clone());
+                    let mut request = false;
+                    // Actual native Chart inventory adapter, not a JavaScript mount or a chart editor.
+                    let rect = content.shrink(12.);
+                    if rect.width() > 100. && rect.height() > 48. {
+                        ui.scope_builder(egui::UiBuilder::new().id_salt((&w.id,&panel.id,"native-module")).max_rect(rect), |child|{
+                            child.set_clip_rect(rect);
+                            child.label(RichText::new("Chart backend · read-only adapter").strong().color(p.text));
+                            if let Some(instance)=self.registry.get(&key){
+                                let loading=matches!(instance.status,ModuleStatus::Loading);
+                                if child.add_enabled(self.worker.is_some()&&!loading&&self.registry.can_inspect(&key),egui::Button::new("Inspect Chart workspace")).clicked(){request=true;}
+                                match &instance.status{
+                                    ModuleStatus::Ready=>{child.label(RichText::new("Read current chart inventory from the official Host process.").small().color(p.muted));}
+                                    ModuleStatus::Loading=>{child.spinner(); child.label("Verifying Host workspace and module…");}
+                                    ModuleStatus::Failed(err)=>{child.colored_label(p.ember_text,err);}
+                                    ModuleStatus::Read(result)=>{
+                                        child.label(RichText::new(format!("{} charts · process {} · read {}",result.total,result.observation.module.pid.unwrap_or_default(),result.observed_at.format("%H:%M:%S"))).small().color(p.muted));
+                                        if result.observation.other_window {child.label(RichText::new("Another window is open; showing current backend inventory, not snapshot state.").small().color(p.ember_text));}
+                                        if result.observation.unsaved {child.label(RichText::new("Host reports unsaved changes; no write performed.").small().color(p.ember_text));}
+                                        if result.observation.reconnected {child.label(RichText::new("Host bridge reconnected; read verified again.").small().color(p.muted));}
+                                        egui::ScrollArea::vertical().id_salt("native-chart-inventory").max_height((rect.height()-145.).max(10.)).show(child,|child|{
+                                            if result.total==0{child.label("No charts in this workspace.");}
+                                            for row in &result.charts{
+                                                child.separator();
+                                                child.label(RichText::new(format!("{} · {} · {}",row.symbol,row.timeframe,row.chart_type)).strong());
+                                                child.label(RichText::new(format!("{} · rev {} · {}",row.chart_id,row.revision,if row.saved{"saved"}else{"unsaved"})).small().color(p.muted));
+                                            }
+                                            if result.total>result.charts.len(){child.label(format!("Showing first {} charts",result.charts.len()));}
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    if request {
+                        if let (Some(worker), Some(ticket)) =
+                            (&self.worker, self.registry.inspect(&key))
+                        {
+                            if let Err(reply) = worker.send(ticket) {
+                                self.registry.accept(reply);
+                            }
+                        }
+                    }
+                } else {
+                    let clip = painter.with_clip_rect(content);
+                    clip.text(
+                        content.center() - Vec2::new(0., 10.),
+                        Align2::CENTER_CENTER,
+                        panel.label(),
+                        FontId::proportional(18.),
+                        p.text,
+                    );
+                    clip.text(
+                        content.center() + Vec2::new(0., 15.),
+                        Align2::CENTER_CENTER,
+                        "Module UI pending Rust port",
+                        FontId::proportional(11.),
+                        p.muted,
+                    );
+                    if ui
+                        .interact(
+                            content,
+                            ui.scope_id().with((&w.id, &g.id, "dock-content")),
+                            Sense::click(),
+                        )
+                        .clicked()
+                    {
+                        select = Some(g.active.clone());
+                    }
                 }
             }
             if !w.saved
@@ -1290,6 +1353,7 @@ impl Shell {
                 }
             }
         }
+        self.registry.retain_visible(&visible_instances);
         if let Some(id) = select {
             w.select_panel(&id);
         }
