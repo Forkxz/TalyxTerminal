@@ -1,0 +1,579 @@
+//! Original Pine hline and fill geometry. A reference line is a real chart price
+//! line, and a band uses timestamped two-bound custom data, never a fake close.
+use crate::{feed::Feed, series::IndicatorData, series_view::parse_color};
+use chrono::{DateTime, Utc};
+use eframe::egui::{Color32, Painter, Pos2, Shape, Stroke};
+use egui_charts::{
+    model::{Bar, LineStyle, PriceLine, SeriesScale},
+    studies::StudyScale,
+    widget::{
+        Chart, CustomPoint, PaneId, PriceLineId, Primitive, PrimitivePass, PrimitiveView, SeriesId,
+        SeriesOptions,
+    },
+};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type RichKey = (String, String);
+#[derive(Debug, Clone, PartialEq)]
+pub struct BandPoint {
+    pub time: DateTime<Utc>,
+    pub bounds: Option<[f64; 2]>,
+    pub color: Color32,
+}
+impl CustomPoint for BandPoint {
+    fn time(&self) -> DateTime<Utc> {
+        self.time
+    }
+    fn prices(&self) -> Vec<f64> {
+        self.bounds
+            .map_or_else(Vec::new, |[a, b]| vec![a, b, a / 2.0 + b / 2.0])
+    }
+}
+/// Source rows are in logical order, including explicit whitespace. Pine
+/// colors a segment with its destination row, and fillgaps permits bridging.
+pub fn band_segments(
+    points: &[BandPoint],
+    bridge: bool,
+    visible: std::ops::Range<usize>,
+) -> Vec<(usize, usize)> {
+    let end = visible.end.saturating_add(1).min(points.len());
+    if visible.start >= end {
+        return vec![];
+    }
+    let start = visible.start.saturating_sub(1);
+    let mut previous = if bridge {
+        (0..start).rev().find(|&i| points[i].bounds.is_some())
+    } else {
+        None
+    };
+    let mut pairs = vec![];
+    for index in start..end {
+        if points[index].bounds.is_none() {
+            if !bridge {
+                previous = None;
+            }
+            continue;
+        }
+        if let Some(p) = previous {
+            if points[index].color != Color32::TRANSPARENT {
+                pairs.push((p, index));
+            }
+        }
+        previous = Some(index);
+    }
+    if bridge {
+        // Include the right edge of a gap spanning a viewport boundary.
+        if let (Some(p), Some(n)) = (
+            previous,
+            (end..points.len()).find(|&i| points[i].bounds.is_some()),
+        ) {
+            if points[n].color != Color32::TRANSPARENT {
+                pairs.push((p, n));
+            }
+        }
+    }
+    pairs.retain(|&(a, b)| b >= visible.start && a < visible.end);
+    pairs
+}
+#[derive(Clone, Copy)]
+pub struct BandRenderer {
+    pub bridge: bool,
+}
+/// A crossing is split into two triangles at the screen-space intersection
+/// rather than sorting the two bound values or drawing a self-crossing quad.
+pub fn band_polygons(ax: f32, bx: f32, ay: [f32; 2], by: [f32; 2]) -> Vec<Vec<Pos2>> {
+    if ![ax, bx, ay[0], ay[1], by[0], by[1]]
+        .iter()
+        .all(|v| v.is_finite())
+        || bx <= ax
+    {
+        return vec![];
+    }
+    let (d1, d2) = (ay[0] - ay[1], by[0] - by[1]);
+    let a = Pos2::new(ax, ay[0]);
+    let b = Pos2::new(ax, ay[1]);
+    let c = Pos2::new(bx, by[0]);
+    let d = Pos2::new(bx, by[1]);
+    if d1 * d2 < 0.0 {
+        let t = d1 / (d1 - d2);
+        let at = a.lerp(c, t);
+        vec![vec![a, at, b], vec![at, c, d]]
+    } else {
+        vec![vec![a, c, d, b]]
+    }
+}
+impl Primitive for BandRenderer {
+    fn draw(&self, painter: &Painter, view: &PrimitiveView<'_>, pass: PrimitivePass) {
+        if pass != PrimitivePass::Below {
+            return;
+        }
+        let points = view.custom_points::<BandPoint>();
+        for (i, j) in band_segments(points, self.bridge, view.visible_custom_points()) {
+            let (a, b) = (&points[i], &points[j]);
+            let (Some(ax), Some(bx), Some(aa), Some(bb)) = (
+                view.time_to_x(a.time),
+                view.time_to_x(b.time),
+                a.bounds,
+                b.bounds,
+            ) else {
+                continue;
+            };
+            for polygon in band_polygons(
+                ax,
+                bx,
+                aa.map(|p| view.mapping.price_to_y(p)),
+                bb.map(|p| view.mapping.price_to_y(p)),
+            ) {
+                painter.add(Shape::convex_polygon(polygon, b.color, Stroke::NONE));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RichContent {
+    Hline(PriceLine),
+    Fill {
+        points: Vec<BandPoint>,
+        bridge: bool,
+    },
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedRich {
+    pub key: RichKey,
+    pub pane: String,
+    pub name: String,
+    pub content: RichContent,
+}
+fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k)?.as_str()
+}
+fn visible(meta: &Value, style: &Value) -> bool {
+    style.get("visible").and_then(Value::as_bool) != Some(false)
+        && text(meta, "display") != Some("none")
+}
+fn color(user: Option<&str>, own: Option<&str>, fallback: Color32) -> Option<Color32> {
+    if own == Some("na") {
+        return None;
+    }
+    Some(
+        user.and_then(parse_color)
+            .or_else(|| own.and_then(parse_color))
+            .unwrap_or(fallback),
+    )
+}
+fn level<'a>(meta: &Value, data: &'a IndicatorData, plot: &str, hline: &str) -> Option<Level<'a>> {
+    if let Some(id) = text(meta, plot) {
+        let source = data
+            .meta
+            .iter()
+            .find(|v| text(v, "kind") == Some("plot") && text(v, "id") == Some(id))?;
+        if source.get("offset").and_then(Value::as_i64).unwrap_or(0) != 0 {
+            return None;
+        }
+        return Some(Level::Plot(
+            id.to_owned(),
+            data,
+            source.get("force_overlay").and_then(Value::as_bool) == Some(true),
+        ));
+    }
+    let id = text(meta, hline)?;
+    let p = data
+        .meta
+        .iter()
+        .find(|v| text(v, "kind") == Some("hline") && text(v, "id") == Some(id))?
+        .get("price")?
+        .as_f64()
+        .filter(|n| n.is_finite())?;
+    Some(Level::Constant(p))
+}
+enum Level<'a> {
+    Plot(String, &'a IndicatorData, bool),
+    Constant(f64),
+}
+impl Level<'_> {
+    fn value(&self, time: i64) -> Option<f64> {
+        match self {
+            Self::Plot(id, data, _) => data.rows.value(id, time),
+            Self::Constant(p) => Some(*p),
+        }
+    }
+    fn overlay(&self) -> bool {
+        matches!(self, Self::Plot(_, _, true))
+    }
+}
+/// Plan only verified zero-offset Pine fills and constant reference lines.
+pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
+    let mut out = vec![];
+    let mut pending = 0;
+    if !feed.loaded {
+        return (out, 0);
+    }
+    let Some(doc) = &feed.document else {
+        return (out, 0);
+    };
+    for item in &doc.indicators {
+        if item.get("visible").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let Some(id) = text(item, "id") else {
+            continue;
+        };
+        let Some(data) = feed.indicators.get(id) else {
+            continue;
+        };
+        let local = text(item, "paneId").unwrap_or("price");
+        for meta in &data.meta {
+            let Some(kind) = text(meta, "kind") else {
+                continue;
+            };
+            if kind != "hline" && kind != "fill" {
+                continue;
+            }
+            let Some(plot) = text(meta, "id") else {
+                pending += 1;
+                continue;
+            };
+            let style = item
+                .get("styles")
+                .and_then(|v| v.get(plot))
+                .unwrap_or(&Value::Null);
+            if !visible(meta, style) {
+                continue;
+            }
+            let user = text(style, "color");
+            let own = text(meta, "color");
+            let mut pane = if meta.get("force_overlay").and_then(Value::as_bool) == Some(true) {
+                "price"
+            } else {
+                local
+            };
+            let content = if kind == "hline" {
+                if own == Some("na") {
+                    continue;
+                }
+                let Some(price) = meta
+                    .get("price")
+                    .and_then(Value::as_f64)
+                    .filter(|p| p.is_finite())
+                else {
+                    pending += 1;
+                    continue;
+                };
+                let line_style = match text(style, "lineStyle")
+                    .or_else(|| text(meta, "linestyle"))
+                    .unwrap_or("solid")
+                {
+                    "solid" => LineStyle::Solid,
+                    "dashed" => LineStyle::Dashed,
+                    "dotted" => LineStyle::Dotted,
+                    _ => {
+                        pending += 1;
+                        continue;
+                    }
+                };
+                let width = style
+                    .get("lineWidth")
+                    .or_else(|| meta.get("linewidth"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.)
+                    .clamp(0.5, 8.) as f32;
+                let Some(color) = color(user, own, Color32::GRAY) else {
+                    continue;
+                };
+                RichContent::Hline(
+                    PriceLine::new(price, color)
+                        .with_style(line_style)
+                        .with_width(width)
+                        .with_axis_label(false),
+                )
+            } else {
+                if meta.get("offset").and_then(Value::as_i64).unwrap_or(0) != 0
+                    || meta
+                        .get("show_last")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|n| n > 0)
+                {
+                    pending += 1;
+                    continue;
+                }
+                let (Some(a), Some(b)) = (
+                    level(meta, data, "plot1", "hline1"),
+                    level(meta, data, "plot2", "hline2"),
+                ) else {
+                    pending += 1;
+                    continue;
+                };
+                if a.overlay() || b.overlay() {
+                    pane = "price";
+                }
+                let hlines = matches!(a, Level::Constant(_)) && matches!(b, Level::Constant(_));
+                let has_plots = data
+                    .meta
+                    .iter()
+                    .any(|m| matches!(text(m, "kind"), Some("plot" | "candle" | "bar")));
+                let computed = data.meta.iter().any(|m| {
+                    let Some(id) = text(m, "id") else {
+                        return false;
+                    };
+                    let value_key = match text(m, "kind") {
+                        Some("plot") => id.to_owned(),
+                        Some("candle" | "bar") => format!("{id} (close)"),
+                        _ => return false,
+                    };
+                    data.rows
+                        .plots
+                        .get(&value_key)
+                        .is_some_and(|p| p.values().any(Option::is_some))
+                });
+                let ready = !hlines || !has_plots || computed;
+                let dynamic = meta.get("dynamic").and_then(Value::as_bool) == Some(true);
+                let points = feed
+                    .bars()
+                    .filter_map(|bar| {
+                        let time = DateTime::from_timestamp_millis(bar.time)?;
+                        let raw = if dynamic {
+                            data.color(plot, bar.time)
+                        } else {
+                            None
+                        };
+                        let own = raw
+                            .and_then(|v| {
+                                if v.is_array() {
+                                    v.get(2).and_then(Value::as_str)
+                                } else {
+                                    v.as_str()
+                                }
+                            })
+                            .or(own);
+                        let fill = color(user, own, Color32::TRANSPARENT);
+                        let bounds = if ready && fill.is_some() {
+                            a.value(bar.time)
+                                .zip(b.value(bar.time))
+                                .map(|(a, b)| [a, b])
+                        } else {
+                            None
+                        };
+                        Some(BandPoint {
+                            time,
+                            bounds,
+                            color: fill.unwrap_or(Color32::TRANSPARENT),
+                        })
+                    })
+                    .collect();
+                RichContent::Fill {
+                    points,
+                    bridge: meta.get("fillgaps").and_then(Value::as_bool) == Some(true),
+                }
+            };
+            if pane != "price" && !panes.iter().any(|(p, _)| p == pane) {
+                continue;
+            }
+            if pane == "price" && data.no_scale {
+                pending += 1;
+                continue;
+            }
+            out.push(PlannedRich {
+                key: (id.into(), plot.into()),
+                pane: pane.into(),
+                name: text(meta, "title").unwrap_or(plot).into(),
+                content,
+            });
+        }
+    }
+    (out, pending)
+}
+
+enum Mounted {
+    Hline {
+        series: Option<SeriesId>,
+        line: PriceLineId,
+    },
+    Fill(SeriesId),
+}
+struct Entry {
+    plan: PlannedRich,
+    mounted: Mounted,
+    scale: SeriesScale,
+}
+#[derive(Default)]
+pub struct RichView {
+    entries: BTreeMap<RichKey, Entry>,
+}
+impl RichView {
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn fill_series(&self, id: &str, plot: &str) -> Option<SeriesId> {
+        match self.entries.get(&(id.into(), plot.into()))?.mounted {
+            Mounted::Fill(id) => Some(id),
+            _ => None,
+        }
+    }
+    pub fn line(&self, id: &str, plot: &str) -> Option<PriceLineId> {
+        match self.entries.get(&(id.into(), plot.into()))?.mounted {
+            Mounted::Hline { line, .. } => Some(line),
+            _ => None,
+        }
+    }
+    pub fn sync(
+        &mut self,
+        chart: &mut Chart,
+        feed: &Feed,
+        plans: Vec<PlannedRich>,
+        panes: &BTreeMap<String, PaneId>,
+        main_scale: SeriesScale,
+    ) -> usize {
+        let mut failed = 0;
+        let active = plans.iter().map(|p| p.key.clone()).collect::<BTreeSet<_>>();
+        let remove = self
+            .entries
+            .keys()
+            .filter(|k| !active.contains(*k))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in remove {
+            self.remove(chart, &key);
+        }
+        for plan in plans {
+            let pane = panes.get(&plan.pane).copied().unwrap_or(PaneId::MAIN);
+            let scale = if pane == PaneId::MAIN {
+                main_scale
+            } else {
+                SeriesScale::Right
+            };
+            if let Some(entry) = self.entries.get_mut(&plan.key) {
+                if entry.plan.pane == plan.pane
+                    && entry.scale == scale
+                    && entry.plan.name == plan.name
+                {
+                    match (&entry.mounted, &entry.plan.content, &plan.content) {
+                        (
+                            Mounted::Fill(id),
+                            RichContent::Fill { bridge: old, .. },
+                            RichContent::Fill { points, bridge },
+                        ) if old == bridge => {
+                            if chart.indicators().any(|(n, _)| n == *id)
+                                && (entry.plan.content == plan.content
+                                    || chart.set_custom_data(*id, points.clone()))
+                            {
+                                entry.plan = plan;
+                                continue;
+                            }
+                        }
+                        (Mounted::Hline { series, line }, _, RichContent::Hline(value))
+                            if entry.plan.content == plan.content =>
+                        {
+                            if let Some(id) = series {
+                                chart.set_data(*id, constant_bars(feed, value.price));
+                            }
+                            if chart.price_line(*line).is_some() {
+                                entry.plan = plan;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.remove(chart, &plan.key);
+            }
+            let mounted = match &plan.content {
+                RichContent::Hline(line) => {
+                    let series = if pane == PaneId::MAIN {
+                        None
+                    } else {
+                        let mut options = SeriesOptions {
+                            name: plan.name.clone(),
+                            color: Color32::TRANSPARENT,
+                            scale,
+                            ..Default::default()
+                        };
+                        options.style.last_value_visible = false;
+                        options.style.price_line_visible = false;
+                        let id = chart.add_series(options);
+                        if !chart.move_series_to_pane(id, pane) {
+                            chart.remove_series(id);
+                            failed += 1;
+                            continue;
+                        }
+                        chart.set_data(id, constant_bars(feed, line.price));
+                        Some(id)
+                    };
+                    let Some(line) =
+                        chart.add_price_line(series.unwrap_or(SeriesId::MAIN), line.clone())
+                    else {
+                        if let Some(id) = series {
+                            chart.remove_series(id);
+                        }
+                        failed += 1;
+                        continue;
+                    };
+                    Mounted::Hline { series, line }
+                }
+                RichContent::Fill { points, bridge } => {
+                    let id = chart.add_custom_data_series::<BandPoint>(
+                        plan.name.clone(),
+                        |study| {
+                            study
+                                .with_overlay(true)
+                                .with_color(Color32::TRANSPARENT)
+                                .with_scale(StudyScale::Shared(scale))
+                        },
+                        BandRenderer { bridge: *bridge },
+                    );
+                    if !chart.move_series_to_pane(id, pane) {
+                        chart.remove_series(id);
+                        failed += 1;
+                        continue;
+                    }
+                    chart.set_indicator_user_edit_enabled(id, false);
+                    if let Some(study) = chart.indicator_mut(id) {
+                        let mut settings = study.settings();
+                        settings.show_legend_values = false;
+                        settings.untagged_plots = vec![0];
+                        let _ = study.apply_settings(&[], settings);
+                    }
+                    if !chart.set_custom_data(id, points.clone()) {
+                        chart.remove_series(id);
+                        failed += 1;
+                        continue;
+                    }
+                    Mounted::Fill(id)
+                }
+            };
+            self.entries.insert(
+                plan.key.clone(),
+                Entry {
+                    plan,
+                    mounted,
+                    scale,
+                },
+            );
+        }
+        failed
+    }
+    fn remove(&mut self, chart: &mut Chart, key: &RichKey) {
+        if let Some(entry) = self.entries.remove(key) {
+            match entry.mounted {
+                Mounted::Hline { series, line } => {
+                    chart.remove_price_line(line);
+                    if let Some(id) = series {
+                        chart.remove_series(id);
+                    }
+                }
+                Mounted::Fill(id) => {
+                    chart.remove_series(id);
+                }
+            }
+        }
+    }
+}
+fn constant_bars(feed: &Feed, price: f64) -> Vec<Bar> {
+    feed.bars()
+        .filter_map(|b| {
+            DateTime::from_timestamp_millis(b.time)
+                .map(|time| Bar::new(time, price, price, price, price, 0.0))
+        })
+        .collect()
+}

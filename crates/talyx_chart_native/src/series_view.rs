@@ -1,6 +1,7 @@
 //! Native presentation adapter for supported backend-computed line plots and comparisons.
 use crate::{
     feed::Feed,
+    rich_view::{RichView, plan as rich_plan},
     series::{IndicatorData, RowData},
 };
 use eframe::egui::Color32;
@@ -36,6 +37,7 @@ pub struct ExternalView {
     panes: BTreeMap<String, PaneId>,
     pub pending_outputs: usize,
     last_revision: Option<u64>,
+    pub rich: RichView,
 }
 impl ExternalView {
     pub fn pane(&self, name: &str) -> Option<PaneId> {
@@ -46,7 +48,7 @@ impl ExternalView {
         }
     }
     pub fn count(&self) -> usize {
-        self.series.len()
+        self.series.len() + self.rich.count()
     }
     pub fn sync(&mut self, chart: &mut Chart, feed: &Feed) {
         let mut desired = Vec::new();
@@ -54,6 +56,7 @@ impl ExternalView {
         self.last_revision = if feed.loaded { feed.revision } else { None };
         let mut pane_order = Vec::new();
         let mut pending = 0;
+        let mut rich_scale = SeriesScale::Right;
         if feed.loaded
             && let Some(doc) = &feed.document
         {
@@ -64,6 +67,7 @@ impl ExternalView {
                 } else {
                     SeriesScale::Right
                 };
+            rich_scale = main_scale;
             if document_changed {
                 chart.set_series_scale(SeriesId::MAIN, main_scale);
                 chart.price_scale_mut().options_mut().mode = match scale_mode {
@@ -104,10 +108,14 @@ impl ExternalView {
                 if data.rich_outputs_pending {
                     pending += 1;
                 }
+                let mut missing_colors = 0;
                 for meta in &data.meta {
                     let Some(plot) = str_at(meta, "id") else {
                         continue;
                     };
+                    if matches!(str_at(meta, "kind"), Some("hline" | "fill")) {
+                        continue;
+                    }
                     let style = item
                         .get("styles")
                         .and_then(|v| v.get(plot))
@@ -172,7 +180,14 @@ impl ExternalView {
                     let kind = kind.unwrap();
                     let user = str_at(style, "color");
                     let script = str_at(meta, "color");
-                    let color = plot_color(user, script, palette(index));
+                    let fallback = palette(index + missing_colors);
+                    if user.and_then(parse_color).is_none()
+                        && script.and_then(parse_color).is_none()
+                        && script != Some("na")
+                    {
+                        missing_colors += 1;
+                    }
+                    let color = plot_color(user, script, fallback);
                     let name = str_at(meta, "title")
                         .or_else(|| str_at(item, "name"))
                         .unwrap_or(plot);
@@ -218,8 +233,7 @@ impl ExternalView {
                         }
                         _ => options.line_style = Some(line),
                     }
-                    let bars =
-                        indicator_bars(feed, data, plot, dynamic, user, script, palette(index));
+                    let bars = indicator_bars(feed, data, plot, dynamic, user, script, fallback);
                     desired.push(PlannedSeries {
                         key: Key::Indicator(id.into(), plot.into()),
                         pane: pane.into(),
@@ -275,7 +289,8 @@ impl ExternalView {
                 });
             }
         }
-        self.pending_outputs = pending;
+        let (rich, rich_pending) = rich_plan(feed, &pane_order);
+        self.pending_outputs = pending + rich_pending;
         let active = desired
             .iter()
             .map(|s| s.key.clone())
@@ -292,6 +307,11 @@ impl ExternalView {
             .iter()
             .filter(|s| s.pane != "price")
             .map(|s| s.pane.clone())
+            .chain(
+                rich.iter()
+                    .filter(|p| p.pane != "price")
+                    .map(|p| p.pane.clone()),
+            )
             .collect::<BTreeSet<_>>();
         // Create stable native panes in document order, preserve them across indicator value updates.
         for (pane, factor) in &pane_order {
@@ -333,6 +353,7 @@ impl ExternalView {
             }
             chart.set_data(*id, s.bars);
         }
+        self.pending_outputs += self.rich.sync(chart, feed, rich, &self.panes, rich_scale);
         if document_changed {
             let mut at = 1;
             for (name, factor) in &pane_order {

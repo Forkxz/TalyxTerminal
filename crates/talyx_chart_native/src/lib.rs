@@ -13,3 +13,5 @@ pub mod controls;
 pub mod drawing_view;
 
 pub mod drawing_commit;
+
+pub mod rich_view;

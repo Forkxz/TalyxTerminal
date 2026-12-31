@@ -838,3 +838,190 @@ fn stored_drawing_edits_preserve_fields_and_require_exact_live_revision() {
     assert!(!removal.confirmed(&f));
     assert!(stored_candidates(&f).is_empty());
 }
+
+#[test]
+fn pine_rich_hlines_fill_preserve_bounds_gaps_colors_and_panes() {
+    use eframe::egui::Color32;
+    use egui_charts::{
+        model::{BarData, LineStyle},
+        widget::{Chart, PaneId, SeriesId},
+    };
+    use talyx_chart_native::{
+        rich_view::{BandPoint, RichContent, band_polygons, band_segments, plan},
+        series_view::ExternalView,
+    };
+    let mut f = Feed::default();
+    let mut d = doc(1, "AAA", "candles");
+    d["document"]["panes"] = json!([{"id":"price","height":3.},{"id":"osc","height":1.}]);
+    d["document"]["indicators"] = json!([{"id":"rich","paneId":"osc","visible":true,"styles":{"upper":{"lineWidth":3,"lineStyle":"dotted"},"na-level":{"color":"#ffffff"},"fill#0":{"color":"#ff00ff40"}}}]);
+    frame(&mut f, d.clone()).unwrap();
+    let times = [60000, 120000, 180000, 240000, 300000, 360000];
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            times.iter().map(|&t| bar(t, 100.)).collect(),
+            json!({}),
+        ),
+    )
+    .unwrap();
+    frame(&mut f,json!({"type":"indicator","instanceId":"rich","op":"replace","time":times,"meta":[
+        {"id":"a","kind":"plot","title":"A","color":"#009900"},
+        {"id":"b","kind":"plot","title":"B","color":"#ffff00"},
+        {"id":"upper","kind":"hline","price":70.,"color":"#123456","linestyle":"dashed","linewidth":1},
+        {"id":"lower","kind":"hline","price":30.,"color":"#654321","linestyle":"dashed"},
+        {"id":"na-level","kind":"hline","price":99.,"color":"na"},
+        {"id":"main-level","kind":"hline","price":105.,"color":"#cccccc","force_overlay":true},
+        {"id":"fill#0","kind":"fill","plot1":"a","plot2":"b","dynamic":true,"color":"#00ff0040","fillgaps":false},
+        {"id":"fill#1","kind":"fill","hline1":"upper","hline2":"lower","color":"#aaaaaa22","fillgaps":true},
+        {"id":"bad-fill","kind":"fill","plot1":"missing","plot2":"a"}],
+        "values":{"a":[30.,60.,null,45.,35.,50.],"b":[50.,40.,30.,60.,55.,40.]},
+        "colors":{"fill#0":[null,"#00ff0040",null,"na",["92","12","#ff000080","#00220040"],null]}
+    })).unwrap();
+    let (plans, pending) = plan(&f, &[("price".into(), 3.), ("osc".into(), 1.)]);
+    assert_eq!(pending, 1);
+    assert_eq!(plans.len(), 5);
+    let upper = plans.iter().find(|p| p.key.1 == "upper").unwrap();
+    let RichContent::Hline(line) = &upper.content else {
+        panic!()
+    };
+    assert_eq!(line.price, 70.);
+    assert_eq!(line.style, LineStyle::Dotted);
+    assert_eq!(line.width, 3.);
+    assert!(!line.axis_label);
+    let fill = plans.iter().find(|p| p.key.1 == "fill#0").unwrap();
+    let RichContent::Fill { points, bridge } = &fill.content else {
+        panic!()
+    };
+    assert!(!bridge);
+    assert_eq!(points[0].bounds, Some([30., 50.]));
+    assert_eq!(points[1].bounds, Some([60., 40.]));
+    assert_eq!(points[2].bounds, None);
+    assert_eq!(points[3].bounds, None); // na overrides user's color
+    assert_eq!(
+        points[4].color,
+        Color32::from_rgba_unmultiplied(255, 0, 255, 64)
+    );
+    assert_eq!(band_segments(points, false, 0..6), vec![(0, 1), (4, 5)]);
+    assert_eq!(
+        band_segments(points, true, 0..6),
+        vec![(0, 1), (1, 4), (4, 5)]
+    );
+    assert_eq!(band_segments(points, true, 2..4), vec![(1, 4)]);
+    assert_eq!(band_polygons(0., 10., [10., 20.], [30., 10.]).len(), 2);
+    assert_eq!(band_polygons(0., 10., [10., 20.], [15., 30.]).len(), 1);
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.pending_outputs, 1);
+    assert_eq!(view.count(), 7);
+    let main = view.rich.line("rich", "main-level").unwrap();
+    assert!(
+        chart
+            .price_lines(SeriesId::MAIN)
+            .any(|(id, l)| id == main && l.price == 105.)
+    );
+    let band = view.rich.fill_series("rich", "fill#0").unwrap();
+    assert_eq!(chart.custom_points::<BandPoint>(band), points);
+    assert_eq!(chart.series_pane(band), view.pane("osc"));
+    assert_ne!(view.pane("osc"), Some(PaneId::MAIN));
+    let ctx = eframe::egui::Context::default();
+    let mut painted = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(900., 600.),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            chart.show(ui);
+        },
+    );
+    assert!(!painted.shapes.is_empty());
+    painted.textures_delta.clear();
+    d["revision"] = json!(2);
+    d["document"]["indicators"][0]["visible"] = json!(false);
+    frame(&mut f, d).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.count(), 0);
+    assert_eq!(view.pane("osc"), None);
+    assert!(chart.price_line(main).is_none());
+}
+
+#[test]
+fn actual_patched_pyne_worker_rich_golden_matches_native_plan() {
+    use egui_charts::{
+        model::{BarData, LineStyle},
+        widget::Chart,
+    };
+    use talyx_chart_native::{
+        rich_view::{BandPoint, RichContent, plan},
+        series_view::ExternalView,
+    };
+    let mut f = Feed::default();
+    for line in include_str!("fixtures/pine_rich_golden.ndjson").lines() {
+        frame(&mut f, serde_json::from_str(line).unwrap()).unwrap();
+    }
+    assert_eq!(f.closed().len(), 160);
+    let (plans, pending) = plan(
+        &f,
+        &[
+            ("price".into(), 3.),
+            ("rsi".into(), 1.),
+            ("bands".into(), 1.),
+        ],
+    );
+    assert_eq!(pending, 0);
+    assert_eq!(plans.len(), 6);
+    let upper = plans
+        .iter()
+        .find(|p| p.key == ("builtin-rsi".into(), "hline#0".into()))
+        .unwrap();
+    let RichContent::Hline(line) = &upper.content else {
+        panic!()
+    };
+    assert_eq!(line.price, 70.0);
+    assert_eq!(line.style, LineStyle::Dashed);
+    let rsi = plans
+        .iter()
+        .find(|p| p.key == ("builtin-rsi".into(), "fill#0".into()))
+        .unwrap();
+    let RichContent::Fill { points, .. } = &rsi.content else {
+        panic!()
+    };
+    assert!(points.iter().all(|p| p.bounds == Some([70., 30.])));
+    let band = plans
+        .iter()
+        .find(|p| p.key == ("custom-band".into(), "fill#0".into()))
+        .unwrap();
+    let RichContent::Fill { points, .. } = &band.content else {
+        panic!()
+    };
+    let original = &f.indicators["custom-band"];
+    for point in points {
+        let t = point.time.timestamp_millis();
+        let raw = original
+            .color("fill#0", t)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("na");
+        let source = original
+            .rows
+            .value("left", t)
+            .zip(original.rows.value("right", t))
+            .map(|(a, b)| [a, b]);
+        assert_eq!(point.bounds, if raw == "na" { None } else { source });
+    }
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.pending_outputs, 0);
+    assert_eq!(view.count(), 9);
+    let series = view.rich.fill_series("custom-band", "fill#0").unwrap();
+    assert_eq!(chart.custom_points::<BandPoint>(series), points);
+    assert_eq!(chart.series_pane(series), view.pane("bands"));
+}
