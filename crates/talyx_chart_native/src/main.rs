@@ -1,5 +1,7 @@
 //! Native, opt-in front end for the existing Talyx Chart module.
 use eframe::egui;
+#[cfg(all(target_os = "linux", feature = "headless-capture"))]
+mod capture;
 use egui_charts::{
     ChartType,
     drawings::DrawingToolType,
@@ -16,6 +18,7 @@ use std::{
 use talyx_chart_native::{
     adapter::{document_renderer as renderer, render_bar},
     feed::{Feed, MAX_BARS},
+    series_view::ExternalView,
     transport::{Event, Source, Worker},
     wire::Message,
 };
@@ -57,6 +60,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "Offline fixture: {rows} bars, {shapes} paint shapes; native GUI window not opened"
             );
+            return Ok(());
+        }
+    }
+    #[cfg(all(target_os = "linux", feature = "headless-capture"))]
+    if let [flag, fixture, out, theme @ ..] = args.as_slice() {
+        if flag == "--capture-fixture" && (theme.is_empty() || theme == ["light"]) {
+            let mut app = NativeChart::new(Source::Fixture(PathBuf::from(fixture)), true);
+            app.use_dark = theme.is_empty();
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while app.transport != "Fixture complete (offline)" {
+                app.drain();
+                if let Some(err) = app.error {
+                    return Err(err.into());
+                }
+                if std::time::Instant::now() > until {
+                    return Err("Fixture timed out".into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (width, height) = (1440, 900);
+            let ctx = egui::Context::default();
+            let mut capture = capture::Capture::new(width, height)?;
+            for _ in 0..4 {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width as f32, height as f32),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| app.render_ui(ui),
+                );
+                capture.paint(&ctx, output);
+            }
+            capture.png(std::path::Path::new(out))?;
+            println!("Captured actual native Chart paint output: {out}");
             return Ok(());
         }
     }
@@ -102,6 +142,7 @@ struct NativeChart {
     selected: Option<ChartType>,
     last_document: Option<talyx_chart_native::wire::Document>,
     studies: [Option<SeriesId>; 4],
+    external: ExternalView,
     use_dark: bool,
 }
 impl NativeChart {
@@ -119,6 +160,7 @@ impl NativeChart {
             selected: None,
             last_document: None,
             studies: [None; 4],
+            external: ExternalView::default(),
             use_dark: true,
         }
     }
@@ -240,6 +282,7 @@ impl NativeChart {
             Vec::new()
         };
         self.chart.set_data(SeriesId::MAIN, bars);
+        self.external.sync(&mut self.chart, &self.feed);
     }
     fn toggle_study(&mut self, ui: &mut egui::Ui, i: usize, label: &str) {
         let mut active = self.studies[i].is_some();
@@ -306,6 +349,7 @@ impl NativeChart {
                 }
                 if ui.button("Latest / 120").clicked() { self.chart.set_visible_bars(120); self.chart.scroll_to_real_time(false); }
                 ui.separator();
+                ui.label(format!("Backend plots: {}", self.external.count()));
                 ui.label("Local studies:");
                 for (i, label) in ["SMA20", "EMA50", "RSI14", "BB20"].iter().enumerate() { self.toggle_study(ui, i, label); }
             });
@@ -316,10 +360,12 @@ impl NativeChart {
                 }
                 if ui.button("Clear local drawings").clicked() { self.chart.drawings_mut().clear_all(); }
                 if self.feed.unsupported_frames > 0 { ui.label(format!("{} event frames not yet rendered", self.feed.unsupported_frames)); }
+                if self.external.pending_outputs > 0 { ui.label(format!("{} rich/unsupported plots pending", self.external.pending_outputs)); }
             });
             if let Some(doc) = &self.feed.document && matches!(doc.chart_type.as_str(), "renko" | "kagi" | "point_figure" | "line_break" | "range" | "heikin_ashi" | "footprint") {
                 ui.label("Backend-projected data are displayed without re-projecting; specialized rendering and full parity pending.");
             }
+            for (id, error) in &self.feed.indicator_errors { ui.label(format!("Indicator {id}: {error}")); }
             if let Some(error) = &self.error { ui.colored_label(egui::Color32::LIGHT_RED, error); }
             if let Some(problem) = &self.feed.problem {
                 if let Some(message) = problem.get("message").and_then(|v| v.as_str()) { ui.label(message); }

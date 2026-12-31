@@ -3,3 +3,7 @@ pub mod transport;
 pub mod wire;
 
 pub mod adapter;
+
+pub mod series;
+
+pub mod series_view;

@@ -284,3 +284,92 @@ fn live_transport_consumes_binary_and_text_frames_from_host_route() {
     assert_eq!(f.document.as_ref().unwrap().symbol(), "AAA");
     assert_eq!(f.closed()[0].close, 10.);
 }
+
+#[test]
+fn backend_indicator_rows_align_by_time_and_splice_drops_old_suffix() {
+    let mut f = Feed::default();
+    let mut document = doc(1, "AAA", "candles");
+    document["document"]["indicators"] = json!([{"id":"study","name":"MA","paneId":"price","visible":true,"definition":{"id":"sma","source":"builtin"},"params":{"length":3},"styles":{}}]);
+    frame(&mut f, document.clone()).unwrap();
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            vec![bar(60000, 10.), bar(120000, 11.), bar(180000, 12.)],
+            json!({}),
+        ),
+    )
+    .unwrap();
+    frame(&mut f,json!({"type":"indicator","instanceId":"study","op":"replace","time":[120000,180000],
+        "values":{"p":[null,11.]}, "meta":[{"id":"p","kind":"plot","title":"MA"}],"colors":{},"behindChart":true,"noScale":false})).unwrap();
+    let rows = &f.indicators["study"].rows;
+    assert_eq!(rows.value("p", 60000), None);
+    assert_eq!(rows.value("p", 120000), None);
+    assert_eq!(rows.value("p", 180000), Some(11.));
+    frame(&mut f,json!({"type":"indicator","instanceId":"study","op":"splice","start":2,"time":[180000],"values":{"p":[12.]}, "colors":{}})).unwrap();
+    assert_eq!(f.indicators["study"].rows.value("p", 180000), Some(12.));
+    assert!(frame(&mut f,json!({"type":"indicator","instanceId":"study","op":"update","time":[180000],"values":{"p":[]},"colors":{}})).is_err());
+    assert_eq!(f.indicators["study"].rows.value("p", 180000), Some(12.));
+    document["revision"] = json!(2);
+    document["document"]["indicators"][0]["params"]["length"] = json!(4);
+    frame(&mut f, document).unwrap();
+    assert!(!f.indicators.contains_key("study"));
+}
+
+#[test]
+fn native_backend_line_and_comparison_have_separate_panes_and_preserve_gaps() {
+    use egui_charts::{
+        model::BarData,
+        scales::PriceScaleMode,
+        widget::{Chart, SeriesId},
+    };
+    use talyx_chart_native::series_view::ExternalView;
+    let mut f = Feed::default();
+    let mut document = doc(1, "AAA", "candles");
+    document["document"]["display"] = json!({"scale":{"mode":"percent","side":"right"}});
+    document["document"]["panes"] = json!([{"id":"price","height":3.,"collapsed":false},{"id":"rsi","height":1.,"collapsed":false}]);
+    document["document"]["indicators"] =
+        json!([{"id":"rsi","paneId":"rsi","visible":true,"name":"RSI","styles":{}}]);
+    document["document"]["comparisons"] = json!([{"id":"other","symbol":"BBB","instrument":{"symbol":"BBB"},"scale":"same_percent","visible":true}]);
+    frame(&mut f, document.clone()).unwrap();
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            vec![bar(60000, 10.), bar(120000, 11.), bar(180000, 12.)],
+            json!({}),
+        ),
+    )
+    .unwrap();
+    frame(&mut f,json!({"type":"indicator","instanceId":"rsi","op":"replace","time":[60000,120000,180000],
+        "values":{"p":[null,55.,63.],"hist":[null,60.,70.]},
+        "meta":[{"id":"p","kind":"plot","title":"RSI","color":"#ffbb33"},{"id":"hist","kind":"plot","style":"histogram"}],
+        "colors":{}, "noScale":false})).unwrap();
+    frame(&mut f,json!({"type":"comparison","comparisonId":"other","op":"replace","time":[60000,120000,180000],"value":[20.,null,22.],"priceFormat":{"precision":2,"minMove":0.01}})).unwrap();
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.count(), 2);
+    assert_eq!(view.pending_outputs, 1); // histogram not silently shown as line
+    assert_eq!(
+        chart.price_scale_mut().options_mut().mode,
+        PriceScaleMode::Percentage
+    );
+    let series = chart
+        .series()
+        .map(|(id, opts)| (id, opts.name.clone()))
+        .collect::<Vec<_>>();
+    let rsi = series.iter().find(|(_, n)| n == "RSI").unwrap().0;
+    let cmp = series.iter().find(|(_, n)| n == "BBB").unwrap().0;
+    assert_ne!(chart.series_pane(rsi), chart.series_pane(SeriesId::MAIN));
+    assert_eq!(chart.series_pane(cmp), chart.series_pane(SeriesId::MAIN));
+    assert!(chart.bars(rsi)[0].is_whitespace());
+    assert!(chart.bars(cmp)[1].is_whitespace());
+    assert_eq!(chart.bars(rsi)[2].close, 63.);
+    frame(&mut f,json!({"type":"indicator_error","instanceId":"rsi","code":"handler_error","message":"test"})).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.count(), 1);
+    assert_eq!(f.indicator_errors["rsi"], "test");
+}

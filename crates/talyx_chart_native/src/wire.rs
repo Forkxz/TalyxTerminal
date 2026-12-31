@@ -2,6 +2,7 @@
 //! UTC milliseconds are preserved, including closeTime and nullable volume.
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -159,6 +160,10 @@ pub struct Document {
     pub indicators: Vec<Value>,
     #[serde(default)]
     pub drawings: Value,
+    #[serde(default)]
+    pub panes: Vec<Value>,
+    #[serde(default)]
+    pub comparisons: Vec<Value>,
 }
 impl Document {
     pub fn symbol(&self) -> &str {
@@ -182,6 +187,43 @@ impl Document {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowOp {
+    Replace,
+    Append,
+    Update,
+    Splice,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndicatorFrame {
+    pub instance_id: String,
+    pub op: RowOp,
+    pub time: Vec<i64>,
+    pub values: BTreeMap<String, Vec<Option<f64>>>,
+    #[serde(default)]
+    pub colors: BTreeMap<String, Vec<Value>>,
+    pub start: Option<usize>,
+    pub meta: Option<Vec<Value>>,
+    pub behind_chart: Option<bool>,
+    pub no_scale: Option<bool>,
+    pub status_text: Option<String>,
+    pub drawings: Option<Value>,
+    pub drawing_changes: Option<Value>,
+    pub profile_rows: Option<Value>,
+    pub heatmap_grid: Option<Value>,
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComparisonFrame {
+    pub comparison_id: String,
+    pub op: RowOp,
+    pub time: Vec<i64>,
+    pub value: Vec<Option<f64>>,
+    pub price_format: Option<PriceFormat>,
+}
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Frame {
@@ -210,6 +252,13 @@ pub enum Frame {
         active: bool,
         at: Option<i64>,
         end: bool,
+    },
+    Indicator(Box<IndicatorFrame>),
+    Comparison(Box<ComparisonFrame>),
+    IndicatorError {
+        #[serde(rename = "instanceId")]
+        instance_id: String,
+        message: String,
     },
     // Remaining event families are explicitly tracked but not rendered in this first migration.
     #[serde(other)]

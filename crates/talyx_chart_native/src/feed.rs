@@ -1,5 +1,7 @@
 //! Independent Chart state reducer. Rendering must not silently re-project data.
-use crate::wire::{Bar, BarsFrame, Document, Frame, Operation, PriceFormat, WireError};
+use crate::series::{ComparisonData, IndicatorData};
+use crate::wire::{Bar, BarsFrame, Document, Frame, Operation, PriceFormat, RowOp, WireError};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_BARS: usize = 50_000;
 
@@ -26,6 +28,9 @@ pub struct Feed {
     pub replay_at: Option<i64>,
     pub replay_end: bool,
     pub unsupported_frames: usize,
+    pub indicators: BTreeMap<String, IndicatorData>,
+    pub comparisons: BTreeMap<String, ComparisonData>,
+    pub indicator_errors: BTreeMap<String, String>,
 }
 
 impl Feed {
@@ -47,6 +52,9 @@ impl Feed {
         self.loaded = false;
         self.forming = None;
         self.revision = None;
+        self.indicators.clear();
+        self.comparisons.clear();
+        self.indicator_errors.clear();
         self.status = None;
         self.problem = None;
         self.delay_minutes = None;
@@ -54,6 +62,9 @@ impl Feed {
     }
     fn reset_series(&mut self) {
         self.closed.clear();
+        self.indicators.clear();
+        self.comparisons.clear();
+        self.indicator_errors.clear();
         self.forming = None;
         self.loaded = false;
         self.expected_rows = 0;
@@ -86,6 +97,33 @@ impl Feed {
                 {
                     self.reset_series();
                 }
+                // A removed or reconfigured ID must not resurrect rows of its old computation.
+                if let Some(old) = self.document.as_ref() {
+                    self.indicators.retain(|id, _| {
+                        unchanged_item(
+                            &old.indicators,
+                            &document.indicators,
+                            id,
+                            &["definition", "params"],
+                        )
+                    });
+                    self.comparisons.retain(|id, _| {
+                        unchanged_item(
+                            &old.comparisons,
+                            &document.comparisons,
+                            id,
+                            &["instrument", "series"],
+                        )
+                    });
+                    self.indicator_errors.retain(|id, _| {
+                        unchanged_item(
+                            &old.indicators,
+                            &document.indicators,
+                            id,
+                            &["definition", "params"],
+                        )
+                    });
+                }
                 self.document = Some(document);
                 self.revision = Some(revision);
                 Ok(true)
@@ -99,7 +137,14 @@ impl Feed {
                 if self.closed.last().is_some_and(|last| bar.time <= last.time) {
                     return Ok(false);
                 }
+                let changed_time = self
+                    .forming
+                    .as_ref()
+                    .is_some_and(|old| old.time != bar.time);
                 self.forming = Some(bar);
+                if changed_time {
+                    self.prune_series();
+                }
                 self.replay = replay;
                 if self.closed.is_empty() && self.partial {
                     self.partial = false;
@@ -127,6 +172,62 @@ impl Feed {
                 self.replay_at = at;
                 self.replay_end = end;
                 Ok(false)
+            }
+            Frame::Indicator(frame) => {
+                if !self.loaded {
+                    return Ok(false);
+                }
+                let id = frame.instance_id.clone();
+                if frame.op != RowOp::Replace && !self.indicators.contains_key(&id) {
+                    return Ok(false);
+                }
+                let allowed: BTreeSet<_> = self.bars().map(|bar| bar.time).collect();
+                let from = if frame.op == RowOp::Splice {
+                    let start = frame.start.ok_or(WireError::InvalidSplice)?;
+                    if start > allowed.len() {
+                        return Err(WireError::InvalidSplice);
+                    }
+                    allowed.iter().nth(start).copied()
+                } else {
+                    None
+                };
+                // Clone only when first validating a newly delivered series, preserving the last valid
+                // rows if the frame fails column validation.
+                if let Some(existing) = self.indicators.get_mut(&id) {
+                    existing.apply(*frame, from, &allowed)?;
+                } else {
+                    let mut data = IndicatorData::default();
+                    data.apply(*frame, from, &allowed)?;
+                    self.indicators.insert(id.clone(), data);
+                }
+                self.indicator_errors.remove(&id);
+                Ok(true)
+            }
+            Frame::Comparison(frame) => {
+                if !self.loaded {
+                    return Ok(false);
+                }
+                let id = frame.comparison_id.clone();
+                if frame.op != RowOp::Replace && !self.comparisons.contains_key(&id) {
+                    return Ok(false);
+                }
+                let allowed: BTreeSet<_> = self.bars().map(|bar| bar.time).collect();
+                if let Some(existing) = self.comparisons.get_mut(&id) {
+                    existing.apply(*frame, &allowed)?;
+                } else {
+                    let mut data = ComparisonData::default();
+                    data.apply(*frame, &allowed)?;
+                    self.comparisons.insert(id, data);
+                }
+                Ok(true)
+            }
+            Frame::IndicatorError {
+                instance_id,
+                message,
+            } => {
+                self.indicators.remove(&instance_id);
+                self.indicator_errors.insert(instance_id, message);
+                Ok(true)
             }
             Frame::Unsupported => {
                 self.unsupported_frames += 1;
@@ -194,7 +295,20 @@ impl Feed {
             self.closed.drain(..drop);
             self.has_more_before = true;
         }
+        self.prune_series();
         Ok(true)
+    }
+    fn prune_series(&mut self) {
+        if self.indicators.is_empty() && self.comparisons.is_empty() {
+            return;
+        }
+        let times = self.bars().map(|bar| bar.time).collect::<BTreeSet<_>>();
+        for item in self.indicators.values_mut() {
+            item.rows.retain(&times);
+        }
+        for item in self.comparisons.values_mut() {
+            item.rows.retain(&times);
+        }
     }
     fn append(&mut self, rows: Vec<Bar>) {
         let last_closed = self.closed.last().map(|bar| bar.time);
@@ -209,4 +323,20 @@ impl Feed {
             }
         }
     }
+}
+
+fn unchanged_item(
+    old: &[serde_json::Value],
+    new: &[serde_json::Value],
+    id: &str,
+    fields: &[&str],
+) -> bool {
+    let old = old
+        .iter()
+        .find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id));
+    let new = new
+        .iter()
+        .find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id));
+    old.zip(new)
+        .is_some_and(|(a, b)| fields.iter().all(|field| a.get(field) == b.get(field)))
 }

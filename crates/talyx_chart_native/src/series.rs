@@ -1,0 +1,143 @@
+//! Backend-computed indicator and comparison rows are keyed by the Talyx display time,
+//! independently of the widget's current viewport, never recomputed or forward-filled.
+use crate::feed::MAX_BARS;
+use crate::wire::{ComparisonFrame, IndicatorFrame, PriceFormat, RowOp, WireError};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Default)]
+pub struct RowData {
+    pub plots: BTreeMap<String, BTreeMap<i64, Option<f64>>>,
+}
+
+impl RowData {
+    pub fn apply(
+        &mut self,
+        op: RowOp,
+        time: &[i64],
+        columns: &BTreeMap<String, Vec<Option<f64>>>,
+        splice_from: Option<i64>,
+        allowed: &BTreeSet<i64>,
+    ) -> Result<(), WireError> {
+        if columns.values().any(|col| col.len() != time.len()) {
+            return Err(WireError::ColumnLength);
+        }
+        if time.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(WireError::Unordered);
+        }
+        if op == RowOp::Replace {
+            self.plots.clear();
+        }
+        if op == RowOp::Splice
+            && let Some(from) = splice_from
+        {
+            for rows in self.plots.values_mut() {
+                rows.split_off(&from);
+            }
+        }
+        for (id, column) in columns {
+            let rows = self.plots.entry(id.clone()).or_default();
+            for (&t, &v) in time.iter().zip(column) {
+                if allowed.contains(&t) {
+                    rows.insert(t, v.filter(|n| n.is_finite()));
+                }
+            }
+            while rows.len() > MAX_BARS + 1 {
+                rows.pop_first();
+            }
+        }
+        self.retain(allowed);
+        Ok(())
+    }
+    pub fn retain(&mut self, allowed: &BTreeSet<i64>) {
+        for rows in self.plots.values_mut() {
+            rows.retain(|time, _| allowed.contains(time));
+        }
+    }
+    pub fn value(&self, plot: &str, time: i64) -> Option<f64> {
+        self.plots.get(plot)?.get(&time).copied().flatten()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IndicatorData {
+    pub rows: RowData,
+    pub meta: Vec<Value>,
+    pub dynamic_colors: BTreeSet<String>,
+    pub behind_chart: bool,
+    pub no_scale: bool,
+    pub rich_outputs_pending: bool,
+    pub status_text: Option<String>,
+}
+impl IndicatorData {
+    pub fn apply(
+        &mut self,
+        frame: IndicatorFrame,
+        from: Option<i64>,
+        allowed: &BTreeSet<i64>,
+    ) -> Result<(), WireError> {
+        if frame
+            .colors
+            .values()
+            .any(|col| col.len() != frame.time.len())
+        {
+            return Err(WireError::ColumnLength);
+        }
+        self.rows
+            .apply(frame.op, &frame.time, &frame.values, from, allowed)?;
+        if frame.op == RowOp::Replace {
+            self.dynamic_colors.clear();
+            self.rich_outputs_pending = false;
+        }
+        if let Some(meta) = frame.meta {
+            self.meta = meta;
+        }
+        self.dynamic_colors.extend(frame.colors.keys().cloned());
+        if let Some(behind) = frame.behind_chart {
+            self.behind_chart = behind;
+        }
+        if let Some(no_scale) = frame.no_scale {
+            self.no_scale = no_scale;
+        }
+        if frame.status_text.is_some() {
+            self.status_text = frame.status_text;
+        }
+        self.rich_outputs_pending |= [
+            frame.drawings,
+            frame.drawing_changes,
+            frame.profile_rows,
+            frame.heatmap_grid,
+        ]
+        .into_iter()
+        .any(|value| value.is_some_and(|v| !v.is_null()));
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ComparisonData {
+    pub rows: RowData,
+    pub price_format: Option<PriceFormat>,
+}
+impl ComparisonData {
+    pub fn apply(
+        &mut self,
+        frame: ComparisonFrame,
+        allowed: &BTreeSet<i64>,
+    ) -> Result<(), WireError> {
+        if frame.op == RowOp::Splice {
+            return Err(WireError::InvalidSplice);
+        }
+        self.rows.apply(
+            frame.op,
+            &frame.time,
+            &BTreeMap::from([("value".into(), frame.value)]),
+            None,
+            allowed,
+        )?;
+        if let Some(format) = frame.price_format {
+            self.price_format = Some(format);
+        }
+        Ok(())
+    }
+}

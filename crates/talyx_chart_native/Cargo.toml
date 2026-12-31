@@ -15,3 +15,12 @@ serde_json = "1"
 thiserror = "2"
 tungstenite = "0.28"
 url = "2"
+
+[features]
+# Reproducible offline UI capture, Linux Mesa/EGL only; excluded from production defaults.
+headless-capture = ["dep:egui_glow", "dep:libloading", "dep:image"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+egui_glow = { version = "0.37.0", optional = true }
+libloading = { version = "0.8", optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
