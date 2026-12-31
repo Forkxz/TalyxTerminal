@@ -264,3 +264,63 @@ window/rename/CAS save/rollback/bridge/module restart/workspace close, preservin
 the opaque fixture workspace state. The second exercises the actual Rust
 canvas with genuine stream reconnection and synthetic SMA/RSI/line/fill data.
 No production data, broker, or external feed is accessed.
+
+### Native editor save preparation (stage 7, diagnostics only)
+
+The existing Electron prepareSave settles pending panel commits; its
+onSaved hook then adopts any copied chart IDs and calls /charts/save,
+which can delete saved charts absent from the captured panel revisions. A
+native shell must not replay an opaque snapshot into that hook.
+
+There is now a distinct, read-only POST /api/platform/native-save-check
+Host diagnostic and a Rust Endpoint::check_native_save client, **not** a
+writer lease or a native save action. It derives the entire Chart revision
+manifest from the actual Host's v6 snapshot and original Electron
+RegisteredPanelHost.captureState envelope (Chart main panel, inner state
+version 1). Missing/extra/ambiguous revisions, unsupported or unmounted
+panels, duplicate ownership, other modules, wrong dock inventory and
+unsafe revision numbers are refused. Existing unknown JSON fields are not
+normalized, reserialized or replaced. Copied charts requiring adoption are
+refused by the complete-inventory check. The request only supplies expected
+workspace/snapshot/revision/boot/PID/digest; the Host never trusts client
+chart IDs or a replacement layout.
+
+The check uses a real independent local bridge session and the existing
+Host snapshot lock while reading the saved revision and querying the
+exact enabled official Chart worker (bounded to three seconds). It rejects
+an active ordinary window, unsaved presentation, ordinary Chart stream, or
+native observer; it checks session/window/module identity again after the
+worker replies. Chart's own /charts/native-save-check is a synchronous
+read of the full persisted chart ID inventory and exact current **and
+saved** revisions/documents, also checking any already-loaded entries.
+It never adopts, deletes, writes, changes revisions or runs Electron's
+onSaved. An unsaved hidden chart, missing chart, stale revision, or newer
+undo revision even with equal contents is a conflict. The ordinary
+Electron save and observer paths are unchanged.
+
+The result is explicitly writeAuthorized: false, without a commit token.
+The Rust client rejects unexpected identity, write authorization, duplicate
+or unsorted chart entries, and any unrecognized receipt fields; it sends
+its session only to the already-validated loopback Host, never through
+redirects or network proxies. This check is not mounted as a save command
+in the UI. It can become stale immediately; Chart mutations are served by
+a separate process and may interleave with or follow the diagnostic.
+No owner window is registered, no native editor mutations or existing
+workspace overwrites are enabled. A genuine editor transaction will
+require a separate Host and Chart writer reservation, true owner lifecycle,
+live flush, verified exact CAS and compensating rollback/recovery across
+both stores. The observer lease must never be repurposed for this.
+
+```sh
+cargo test --locked --manifest-path crates/talyx_native_shell/Cargo.toml
+PYTHONPATH="$PWD/sdk:$PWD" python -m pytest tests/unit/test_native_save_manifest.py
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_save_check.py
+```
+
+The last test launches the original isolated Host with the actual official
+Chart worker and deterministic Market fixtures, exercises the real Rust
+bridge/client, verifies wrong identity/snapshot rejection, ordinary
+window/stream precedence, a concurrent original rename, exact original
+save/rollback and preservation of opaque state, actual stale Chart revision
+and extra unsaved chart refusal without deletion. All fixtures are
+disposable and no production workspace, broker or live data is used.

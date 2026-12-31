@@ -51,6 +51,7 @@
   "POST /charts/refresh": {"userOnly":"Manually refreshes the active chart data stream from the status bar with throttling, reloading latest bars without resetting the canvas."},
   "POST /charts/retry-indicator": {"userOnly":"Recomputes a failed or stale indicator instance on demand from the chart legend."},
   "POST /charts/save": {"actions":["platform.workspace.save"]},
+  "POST /charts/native-save-check": {"userOnly":"Read-only diagnostic for native editor preparation; no save, adoption, or deletion."},
   "POST /charts/undo": {"userOnly":"Panel undo and redo follow the user's interaction history. The platform records AI chart changes and undoes them by call."},
   "POST /charts/view": {"userOnly":"The window reports the time range actually visible for indicator calculations."},
   "POST /indicators/catalog": {"actions":["chart.read_indicator"]},

@@ -733,6 +733,28 @@ class Charts:
         self.publish(entry.workspace, {"type": "chart", "chartId": entry.id, "revision": entry.revision,
                                        "saved": self.is_saved(entry)})
 
+    def check_native_save(self, workspace: str, charts: list[dict]) -> None:
+        """Read-only strict precondition for native editing preparation, not the
+        Electron onSaved hook. Never adopts, deletes, saves, or changes a revision.
+        Verify the *persisted* inventory and both revision numbers, not is_saved()
+        (whose semantic equality intentionally permits a newer undo revision).
+        This synchronous read is atomic within the Chart event loop only.
+        """
+        expected = {item["chartId"]: item["revision"] for item in charts}
+        if (not expected or len(expected) != len(charts) or len(expected) > MAX_CHARTS_PER_WORKSPACE
+                or set(self.store.charts(workspace)) != set(expected)):
+            raise ContractError("conflict", "Saved Chart inventory is incomplete or contains unsaved charts")
+        for chart_id, revision in expected.items():
+            stored = self.store.chart(chart_id)
+            if (stored is None or stored["workspace"] != workspace or stored["revision"] != revision
+                    or stored["savedRevision"] != revision or stored["document"] != stored["savedDocument"]):
+                raise ContractError("conflict", "Chart does not match the captured saved revision")
+            # A loaded entry must agree too; don't materialize new entries or mutate caches.
+            entry = self.entries.get(chart_id)
+            if entry is not None and (entry.workspace != workspace or entry.revision != revision
+                                      or entry.saved_revision != revision or entry.document != entry.saved_document):
+                raise ContractError("conflict", "Live Chart state does not match the captured saved revision")
+
     def save(self, workspace: str, charts: list[dict]) -> None:
         if len(charts) > MAX_CHARTS_PER_WORKSPACE:
             raise ContractError("invalid_input", t("A workspace can hold at most {limit} charts", limit=MAX_CHARTS_PER_WORKSPACE))

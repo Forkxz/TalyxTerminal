@@ -146,6 +146,16 @@ class ChartSave(Model):
     charts: Annotated[list[SavedChart], Field(max_length=8)]
 
 
+class NativeSavedChart(Model):
+    chartId: Id
+    revision: Annotated[int, Field(strict=True, ge=0, lt=2**53)]
+
+
+class NativeSaveCheck(Model):
+    """A diagnostic only: unlike onSaved, requires the entire exact saved inventory."""
+    charts: Annotated[list[NativeSavedChart], Field(min_length=1, max_length=8)]
+
+
 class Backfill(Model):
     """Extend or slide the window back to ``to`` (a time) or by ``bars`` more bars; ``direction="forward"``
     slides toward newer history when viewing a historical window. The result arrives on the chart stream
@@ -580,6 +590,7 @@ ROUTES = {
     "/charts/undo": (ChartStep, ChartMutationState),
     "/charts/redo": (ChartStep, ChartMutationState),
     "/charts/save": (ChartSave, Empty),
+    "/charts/native-save-check": (NativeSaveCheck, Empty),
     "/charts/backfill": (Backfill, BackfillResult),
     "/charts/jump-latest": (ChartTarget, JumpLatestResult),
     "/charts/avwap-prefix": (AvwapPrefixRequest, AvwapPrefixResult),

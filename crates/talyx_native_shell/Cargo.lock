@@ -2574,6 +2574,7 @@ dependencies = [
  "serde_json",
  "talyx-chart-native",
  "tungstenite",
+ "ureq",
  "url",
  "uuid",
 ]

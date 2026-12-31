@@ -6,6 +6,7 @@ use crate::model::{
     Catalog, LoadedWorkspace, Module, NativeWorkspace, OpenRecord, SavedInfo, SavedList,
     validate_name,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     net::{IpAddr, SocketAddr, TcpStream},
@@ -67,6 +68,56 @@ impl Endpoint {
         self.url.origin().ascii_serialization() + "/"
     }
 
+    /// Diagnostic only. Never creates a window, edits a chart or returns a write
+    /// token. A successful result may become stale immediately after receipt.
+    pub fn check_native_save(
+        &self,
+        bridge: &mut Bridge,
+        info: &SavedInfo,
+    ) -> Result<NativeSaveCheck, String> {
+        let before = bridge.verify_scope(info)?;
+        if before.has_window || before.unsaved == Some(true) {
+            return Err("Workspace is not idle at its saved snapshot".into());
+        }
+        let module = bridge.module_record("chart")?.module;
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .into();
+        let url = format!("http://{}/api/platform/native-save-check", self.socket);
+        // The bridge remains connected throughout the local request. Do not
+        // forward its session header to redirects or configured network proxies.
+        let mut response = agent
+            .post(url)
+            .header("x-talyx-session", &bridge.stamp.session_id)
+            .send_json(json!({
+                "workspaceId":info.workspace_id,
+                "snapshotId":info.snapshot_id,
+                "revision":info.revision,
+                "bootId":bridge.stamp.boot_id,
+                "pid":module.pid,
+                "digest":module.digest,
+            }))
+            .map_err(|e| format!("Native save diagnostic unavailable: {e}"))?;
+        if response.status().as_u16() != 200 {
+            return Err("Native save diagnostic returned an unexpected status".into());
+        }
+        let result: NativeSaveCheck = response.body_mut().read_json().map_err(|e| e.to_string())?;
+        result.validate(info)?;
+        let after = bridge.verify_scope(info)?;
+        let confirmed = bridge.module_record("chart")?.module;
+        if after.has_window
+            || after.unsaved == Some(true)
+            || confirmed.pid != module.pid
+            || confirmed.digest != module.digest
+        {
+            return Err("Workspace or module changed during preparation".into());
+        }
+        Ok(result)
+    }
+
     pub fn connect(&self) -> Result<Bridge, String> {
         let tcp = TcpStream::connect_timeout(&self.socket, Duration::from_secs(4))
             .map_err(|e| format!("Host unavailable: {e}"))?;
@@ -103,6 +154,45 @@ impl Endpoint {
                 .to_owned(),
         };
         Ok(bridge)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeSaveCheck {
+    pub workspace_id: String,
+    pub snapshot_id: String,
+    pub revision: String,
+    pub charts: Vec<ChartRevision>,
+    pub write_authorized: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChartRevision {
+    pub chart_id: String,
+    pub revision: u64,
+}
+
+impl NativeSaveCheck {
+    pub fn validate(&self, info: &SavedInfo) -> Result<(), String> {
+        if self.workspace_id != info.workspace_id
+            || self.snapshot_id != info.snapshot_id
+            || self.revision != info.revision
+            || self.write_authorized
+            || !(1..=8).contains(&self.charts.len())
+            || self
+                .charts
+                .iter()
+                .any(|c| c.chart_id.is_empty() || c.revision >= (1 << 53))
+            || self
+                .charts
+                .windows(2)
+                .any(|p| p[0].chart_id >= p[1].chart_id)
+        {
+            return Err("Host returned an invalid read-only preparation diagnostic".into());
+        }
+        Ok(())
     }
 }
 

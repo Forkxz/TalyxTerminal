@@ -19,6 +19,7 @@ import orjson
 import uvicorn
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 from starlette.routing import Route as StarletteRoute
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -33,6 +34,7 @@ from .ai import _is_local_host_header
 from .app import Host
 from .catalog import PREVIEW_FIELDS, validate_preview_file
 from .files import PLATFORM_DIRECTORY, PLATFORM_LOCALES
+from .native_save import chart_manifest
 
 # Ensure standard ES module / stylesheet / bitmap MIME types on Windows regardless of registry overrides.
 mimetypes.add_type("text/javascript", ".js")
@@ -221,6 +223,17 @@ def window_workspace(host: Host, session: str, claimed: str | None) -> str | Non
     return host.workspaces.session_workspace(session)
 
 
+class NativeSaveCheck(BaseModel):
+    """Expected identity only. The Host derives all chart revisions from its own saved state."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    workspaceId: str = Field(min_length=1, max_length=160)
+    snapshotId: str = Field(min_length=1, max_length=160)
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    bootId: str = Field(min_length=1, max_length=160)
+    pid: int = Field(gt=0)
+    digest: str = Field(min_length=1, max_length=160)
+
+
 def create_app(host: Host) -> FastAPI:
     ui = httpx.URL(host.config.ui_url)
     ui_origin = str(ui.copy_with(path="/", query=None, fragment=None, username=None, password=None)).rstrip("/")
@@ -262,6 +275,72 @@ def create_app(host: Host) -> FastAPI:
         if not workspace_id:
             return failed(ContractError("target_gone", t("No workspace is shown in this window")), 404)
         return {"url": f"http://127.0.0.1:{host.config.port}/mcp/workspaces/{quote(workspace_id, safe='')}"}
+
+    @app.post("/api/platform/native-save-check")
+    async def native_save_check(input: NativeSaveCheck, request: Request):
+        """Point-in-time preparation diagnostics only; deliberately no commit token.
+
+        The existing lock fences snapshot writes/rename/rollback during this bounded
+        read of the module. Ordinary windows and streams retain priority; recheck
+        their state after awaiting Chart. No authorization to mutate is returned.
+        """
+        sessions = request.headers.getlist("x-talyx-session")
+        session = sessions[0] if len(sessions) == 1 else None
+        window = host.sessions.get(session)
+        process = host.supervisor.processes.get("chart")
+        item = host.catalog.modules.get("chart")
+        endpoint = process.endpoint if process is not None else None
+        routes = (process.ready_info or {}).get("routes") if process is not None else None
+
+        def scope_valid() -> None:
+            current = host.supervisor.processes.get("chart")
+            current_item = host.catalog.modules.get("chart")
+            if (window is None or host.sessions.get(session) is not window
+                    or session in host.shell_sessions or host.workspaces.session_workspace(session) is not None):
+                raise ContractError("permission_denied", "Native preparation requires an independent live bridge")
+            if (host.boot_id != input.bootId or current is not process or current is None or current.state != "ready"
+                    or endpoint is None or current.endpoint is not endpoint or endpoint.pid != input.pid
+                    or current_item is not item or item is None or item.source != "official" or not item.enabled
+                    or item.digest != input.digest or not routes or (current.ready_info or {}).get("routes") != routes):
+                raise ContractError("unavailable", "Chart module identity changed")
+            record = host.workspaces.open_record(input.workspaceId)
+            observer = host.workspaces.native_chart_previews.get(input.workspaceId)
+            if (record["snapshotId"] != input.snapshotId or record["hasWindow"] or record["unsaved"] is True
+                    or host.workspaces.chart_window_streams.get(input.workspaceId)
+                    or (observer is not None and not observer.revoked.is_set())):
+                raise ContractError("conflict", "Workspace is not idle at the requested saved snapshot")
+
+        try:
+            scope_valid()
+            async with host.workspaces.lock:
+                saved = await host.workspaces.load(input.snapshotId)
+                scope_valid()
+                if saved["workspaceId"] != input.workspaceId or saved["revision"] != input.revision:
+                    raise ContractError("conflict", "Saved workspace revision changed")
+                charts = chart_manifest(saved["workspace"])
+                try:
+                    async with asyncio.timeout(3):
+                        response = await proxy.post(
+                            f"http://127.0.0.1:{routes['port']}/charts/native-save-check",
+                            headers={"x-talyx-route-secret": routes["secret"], "x-talyx-module": "chart",
+                                     "x-talyx-workspace": input.workspaceId}, json={"charts": charts})
+                except (httpx.HTTPError, TimeoutError):
+                    raise ContractError("unavailable", "Chart preparation check did not finish") from None
+                try:
+                    valid = response.status_code == 200 and response.json() == {}
+                except ValueError:
+                    valid = False
+                if not valid:
+                    raise ContractError("conflict", "Chart inventory or captured revisions failed preparation")
+                scope_valid()
+                # Explicitly diagnostic: a positive check can become stale immediately
+                # after return (Chart commits are independently serviced).
+                return {"workspaceId": input.workspaceId, "snapshotId": input.snapshotId,
+                        "revision": input.revision, "charts": charts, "writeAuthorized": False}
+        except ContractError as exc:
+            status = {"permission_denied": 403, "unavailable": 503, "target_gone": 404,
+                      "not_found": 404, "conflict": 409, "unsupported": 422}.get(exc.code, 400)
+            return failed(exc, status)
 
     @app.websocket("/ws/bridge")
     async def bridge(socket: WebSocket):

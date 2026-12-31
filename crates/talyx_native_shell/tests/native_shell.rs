@@ -748,3 +748,85 @@ fn actual_native_chart_canvas_stream() {
         original.workspace.panels[0].opaque_state
     );
 }
+
+#[test]
+fn save_diagnostic_rejects_writer_token_or_wrong_manifest() {
+    use talyx_native_shell::bridge::NativeSaveCheck;
+    let info = serde_json::from_value(layout()).unwrap();
+    let good = json!({
+        "workspaceId":"w1", "snapshotId":"s1", "revision":"r1",
+        "charts":[{"chartId":"chart-a","revision":3},{"chartId":"chart-b","revision":4}],
+        "writeAuthorized":false,
+    });
+    let check: NativeSaveCheck = serde_json::from_value(good.clone()).unwrap();
+    assert!(check.validate(&info).is_ok());
+    for (field, bad) in [
+        ("writeAuthorized", json!(true)),
+        ("revision", json!("other")),
+        (
+            "charts",
+            json!([{"chartId":"chart-a","revision":3},{"chartId":"chart-a","revision":4}]),
+        ),
+        (
+            "charts",
+            json!([{"chartId":"chart-b","revision":3},{"chartId":"chart-a","revision":4}]),
+        ),
+        ("charts", json!([])),
+    ] {
+        let mut value = good.clone();
+        value[field] = bad;
+        let check: NativeSaveCheck = serde_json::from_value(value).unwrap();
+        assert!(check.validate(&info).is_err(), "{field}");
+    }
+    let mut extra = good;
+    extra["token"] = json!("not accepted");
+    assert!(serde_json::from_value::<NativeSaveCheck>(extra).is_err());
+}
+
+#[test]
+#[ignore = "Only run through live_native_save_check.py against a disposable real Host"]
+fn actual_native_save_diagnostic() {
+    assert_eq!(
+        std::env::var("TALYX_NATIVE_DISPOSABLE_HOST").unwrap(),
+        "yes"
+    );
+    let endpoint = Endpoint::new(
+        &std::env::var("TALYX_NATIVE_TEST_HOST").unwrap(),
+        &std::env::var("TALYX_NATIVE_TEST_ORIGIN").unwrap(),
+    )
+    .unwrap();
+    let mut bridge = endpoint.connect().unwrap();
+    let info = bridge
+        .catalog()
+        .unwrap()
+        .workspaces
+        .saved
+        .into_iter()
+        .find(|r| r.name == "Native save diagnostic fixture")
+        .unwrap();
+    let original = bridge.load(&info.snapshot_id).unwrap();
+    let check = endpoint.check_native_save(&mut bridge, &info).unwrap();
+    assert!(!check.write_authorized);
+    assert_eq!(check.charts.len(), 1);
+    let captured = &original.workspace.panels[0].opaque_state["state"]["revisions"];
+    assert_eq!(
+        captured[&check.charts[0].chart_id],
+        check.charts[0].revision
+    );
+    let after = bridge.load(&info.snapshot_id).unwrap();
+    assert_eq!(after.info, original.info);
+    assert_eq!(
+        after.workspace.panels[0].opaque_state,
+        original.workspace.panels[0].opaque_state
+    );
+    let mut stale = info.clone();
+    stale.revision = "0".repeat(64);
+    assert!(endpoint.check_native_save(&mut bridge, &stale).is_err());
+    // No writer capability is enabled because preparation is not a lease.
+    let workspace = NativeWorkspace::from_loaded(after).unwrap();
+    assert!(
+        workspace
+            .save_request("Native save diagnostic fixture")
+            .is_err()
+    );
+}

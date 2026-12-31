@@ -312,6 +312,10 @@ class ChartApp:
     async def redo(self, workspace, body):
         return self.charts.step(workspace, body.chartId, back=False, sync_chart_ids=getattr(body, "syncChartIds", ()))
 
+    async def check_native_save(self, workspace, body):
+        self.charts.check_native_save(workspace, [item.model_dump() for item in body.charts])
+        return {}
+
     async def save(self, workspace, body):
         self.charts.save(workspace, [item.model_dump() for item in body.charts])
         return {}
@@ -744,6 +748,7 @@ class ChartApp:
                 "/layers/file": self.file_layer, "/layers/markers": self.slice_layer_markers,
                 "/charts/open": self.open_chart, "/charts/adopt": self.adopt, "/charts/create": self.create_chart, "/charts/commit": self.commit,
                 "/charts/undo": self.undo, "/charts/redo": self.redo, "/charts/save": self.save,
+                "/charts/native-save-check": self.check_native_save,
                 "/charts/backfill": self.backfill, "/charts/jump-latest": self.jump_latest,
                 "/charts/avwap-prefix": self.avwap_prefix, "/charts/view": self.set_view,
                 "/charts/refresh": self.refresh_chart,
