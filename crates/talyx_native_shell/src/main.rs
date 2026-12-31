@@ -17,7 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--help" | "-h" => {
                 println!(
-                    "TALYX native shell preview\n\n--host ws://127.0.0.1:8000/ws/bridge [--origin http://127.0.0.1:5173/]\nAdd --check-host for a headless verification of catalog and first saved layout.\nWithout --host, starts offline with no fabricated data. All Host operations are read-only."
+                    "TALYX native shell preview\n\n--host ws://127.0.0.1:8000/ws/bridge [--origin http://127.0.0.1:5173/]\nAdd --check-host for a headless verification of catalog and first saved layout.\nWithout --host, starts offline with no fabricated data. Host writes only follow explicit Open, Save new layout, or Rename actions; --check-host is read-only."
                 );
                 return Ok(());
             }

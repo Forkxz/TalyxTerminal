@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import tempfile
+import sys
 
 import uvicorn
 from host.app import Host, HostConfig
@@ -62,6 +63,26 @@ async def main():
             assert "1 saved workspaces" in text, text
             assert "v6, 1 panels" in text, text
             print(text, end="")
+            if "--mutations" in sys.argv:
+                env = dict(os.environ, TALYX_NATIVE_DISPOSABLE_HOST="yes",
+                           TALYX_NATIVE_TEST_HOST=f"ws://127.0.0.1:{port}/ws/bridge",
+                           TALYX_NATIVE_TEST_ORIGIN=origin)
+                process = await asyncio.create_subprocess_exec("cargo", "test", "--locked", "--manifest-path",
+                    str(root / "crates/talyx_native_shell/Cargo.toml"), "--test", "native_shell",
+                    "actual_host_workspace_mutations", "--", "--ignored", "--nocapture", env=env)
+                try:
+                    await asyncio.wait_for(process.wait(), 120)
+                finally:
+                    if process.returncode is None:
+                        process.kill()
+                        await process.wait()
+                assert process.returncode == 0, "Disposable Host mutation test failed"
+                rows = await host.workspaces.list_saved()
+                assert len(rows["saved"]) == 3
+                new = next(r for r in rows["saved"] if r["name"] == "Renamed native layout (test)")
+                state = (await host.workspaces.load(new["snapshotId"]))["workspace"]["panels"]
+                assert len(state) == 2 and all(p["state"]["state"] is None for p in state)
+                print("Disposable Host verified split and empty new layouts, rename, stale revision and duplicate rejection, and original layout unchanged.")
         finally:
             server.should_exit = True
             await serving

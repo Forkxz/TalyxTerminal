@@ -10,7 +10,7 @@ Requires Rust 1.95+, and a native desktop with supported OpenGL and windowing li
 cargo run --locked --manifest-path crates/talyx_native_shell/Cargo.toml
 ```
 
-This opens the native shell offline, without made-up workspace or module data. To read the real Host's saved workspace catalog, start TALYX Host through the existing development workflow (see [development.md](../../docs/development.md)). A disposable test Host can instead run with its own data directory:
+This opens the native shell offline, without made-up workspace or module data. To use the real Host workspace catalog and explicit workspace actions, start TALYX Host through the existing development workflow (see [development.md](../../docs/development.md)). A disposable test Host can instead run with its own data directory:
 
 ```sh
 python -m scripts.dev_host --data-dir output/native-shell-test --port 8011 --ui-url http://127.0.0.1:5174/
@@ -35,12 +35,15 @@ The headless client prints only catalog counts and validates the first saved lay
 * Home layout based on `web/src/shell/HomeWindow.tsx` and `HomeScreen.css`: local clock/date/UTC offset, six city clocks using IANA timezone/DST rules, responsive workspace and Community cards, an amber mineral-style static native mesh background.
 * Dark obsidian and light alabaster palettes mapped from original TALYX UI tokens. No DOM, Chromium, React or WebGL.
 * Real saved workspace records, revision metadata, summary tiles and module manifests/runtime state from the original Host. Saved layout v6 panel IDs are validated before the native preview opens; opaque module state is not rewritten.
-* Workspaces search, recent card, installed-module catalog search, native preview tabs, new session-only scratch workspace, add/remove module placeholders, theme switch.
-* A Rust WebSocket adapter uses the same window handshake protocol as `web/src/kernel/bridge.ts` and the existing `platform.workspace.list`, `platform.modules.definitions`, `platform.workspace.list_open`, and `platform.workspace.load` capabilities. Network reads run off the UI thread and use bounded TCP I/O timeouts. Only direct loopback endpoints and local origins are accepted, and no credentials or desktop tokens are copied.
+* Workspaces search, recent card, relative save times, installed-module catalog search, native workspace tabs, add/remove module placeholders, theme switch, manifest-based native line icons.
+* Explicit **Open workspace** opens the existing saved record on Host with `show=false` (an already-open workspace and its unsaved state are left alone), then opens a native read-only layout preview. Native tab closing does not close the Host workspace or stop its activities.
+* Native scratch workspaces have unique UUIDs, tabbed, equal-column and equal-row arrangements, active-panel selection and local renaming. **Save new layout** creates a new Host workspace and stores its v6 layout with valid module launcher placeholders; duplicate names are rejected, prior saved records are never overwritten and repeated saves reconcile against the same UUID. A failed save may leave an open scratch record; it is never automatically deleted.
+* **Rename** changes only the saved metadata through Host's revision-guarded rename capability, then re-reads the saved record. Concurrent changes are rejected rather than silently overwriting. All writes require an explicit UI action, and both save and rename show a named dialog before submission. Existing saved module state is not edited.
+* A Rust WebSocket adapter uses the same window handshake protocol as `web/src/kernel/bridge.ts` and the existing `platform.workspace.list`, `platform.modules.definitions`, `platform.workspace.list_open`, and `platform.workspace.load` capabilities, plus `platform.workspace.open`, `platform.workspace.save` (only first save of native scratch) and `platform.workspace.rename` (with revision guard). The optional CLI check remains read-only. Network reads run off the UI thread and use bounded TCP I/O timeouts. Only direct loopback endpoints and local origins are accepted, and no credentials or desktop tokens are copied.
 
 ## Boundaries
 
-This is a working shell migration milestone, **not a full terminal replacement**. The native workspace layout preview uses the Host's normalized summary geometry and native tabs, not yet the complete Dockview splitter/layout engine. Module bodies (Chart, Market, Quant, Agent, Developer) are intentionally labeled placeholders until their own Rust UI ports arrive. The Community discovery/download/install, workspace persistence and lifecycle writes, native action registration, settings sync, tray/installer and update workflow are not ported. Scratch previews are session-only; saved workspaces are read-only. No existing user data is changed. The original Electron execution path remains the supported full terminal in the meantime.
+This is a working shell migration milestone, **not a full terminal replacement**. The native workspace layout preview uses the Host's normalized summary geometry and native tabs, not yet the complete Dockview splitter/layout engine. Module bodies (Chart, Market, Quant, Agent, Developer) are intentionally labeled placeholders until their own Rust UI ports arrive. The Community discovery/download/install, complete Dockview parity (arbitrary nested splits, drag/resize and popouts), mounted module state flush and saved-layout resave, Host workspace close/stop actions, native action registration, settings sync, tray/installer and update workflow are not ported. Existing saved layouts are preview-only except explicit revision-guarded renames. Scratch previews are session-only until explicitly saved as a new layout. The app never writes existing module data or closes a Host workspace automatically. The original Electron execution path remains the supported full terminal in the meantime.
 
 HomeStone's original animated WebGL shader and exact Inter/JetBrains Mono fonts are not yet ported; the native mesh and default egui fonts preserve the dark/light palette and proportions without browser rendering. Additional native OS/window packaging and visual parity should be validated on macOS/Windows/Linux.
 
@@ -52,18 +55,20 @@ cargo test --locked --manifest-path crates/talyx_native_shell/Cargo.toml
 cargo build --locked --manifest-path crates/talyx_native_shell/Cargo.toml
 ```
 
-The five Rust integration tests cover binary Host framing, a loopback WebSocket server with a real-shaped saved record and origin, endpoint allowlisting, native workspace model validation/readonly behavior, normalized tile mapping, and headless egui Home rendering at 1180×760 and 540×530. The optional real Host smoke script uses a temporary data directory and in-memory secrets with all module processes disabled. It seeds one disposable saved workspace and invokes the built native executable:
+The six routine Rust integration tests cover binary Host framing, a loopback WebSocket server with a real-shaped saved record and origin, endpoint allowlisting, native workspace model validation/readonly behavior, normalized tile mapping, layout-v6 serialization and equal split semantics, and headless egui Home rendering at 1180×760 and 540×530. The optional real Host smoke script uses a temporary data directory and in-memory secrets with all module processes disabled. It seeds one disposable saved workspace and invokes the built native executable:
 
 ```sh
 # Use the project's Python environment and set PYTHONPATH to the repository root and sdk/.
 PYTHONPATH="$PWD:$PWD/sdk" python crates/talyx_native_shell/tests/live_host_smoke.py
+# Also test real open/save/rename, stale revision and duplicate-name rejection, inside the disposable Host only:
+PYTHONPATH="$PWD:$PWD/sdk" python crates/talyx_native_shell/tests/live_host_smoke.py --mutations
 ```
 
 ## Next migration steps
 
 1. Integrate native module-view registrations (including the independent Chart branch) and process-aware lifecycle.
-2. Migrate native docking, split/resizing, layout-v6 restoration and save with revision/module flush/rollback invariants.
-3. Restore settings, workspace lifecycle, community actions, status notifications, session reconnect/events and close confirmation semantics with Host contracts.
+2. Extend native docking from Tabs/Columns/Rows to arbitrary nested splits, resizing and drag/reorder; implement existing saved-layout edit/save with module flush and rollback invariants.
+3. Restore shared settings and remaining workspace lifecycle (close/stop), community actions, status notifications, session reconnect/events and close confirmation semantics with Host contracts.
 4. Replace Electron process bootstrap and add native installers only after parity testing.
 
 The Host and existing platform contracts remain the source of truth; do not build a second competing workspace database.

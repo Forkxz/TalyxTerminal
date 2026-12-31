@@ -178,3 +178,125 @@ fn home_frame_paints_natively_at_desktop_and_small_sizes() {
     assert!(!output.shapes.is_empty());
     output.textures_delta.clear();
 }
+
+#[test]
+fn new_layout_has_compatible_v6_panel_states_and_geometry() {
+    use talyx_native_shell::model::LayoutMode;
+    let mut scratch = NativeWorkspace::scratch("native-fixture".into());
+    scratch.add_panel("p1".into(), &module());
+    scratch.add_panel("p2".into(), &module());
+    assert!(scratch.save_request(" ").is_err());
+    let tabbed = scratch.save_request("Research test").unwrap();
+    assert_eq!(tabbed["workspace"]["version"], 6);
+    assert_eq!(
+        tabbed["workspace"]["panels"][0]["state"],
+        json!({"panelType":"chart.main","state":null})
+    );
+    assert_eq!(tabbed["workspace"]["activePanelId"], "p2");
+    assert_eq!(
+        tabbed["workspace"]["layout"]["grid"]["root"]["data"][0]["data"]["views"],
+        json!(["p1", "p2"])
+    );
+    scratch.mode = LayoutMode::Columns;
+    let col = scratch.save_request("Research test").unwrap();
+    assert_eq!(
+        col["workspace"]["layout"]["grid"]["orientation"],
+        "HORIZONTAL"
+    );
+    assert_eq!(
+        col["workspace"]["layout"]["grid"]["root"]["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(scratch.summary().tiles[1].x, 0.5);
+    scratch.mode = LayoutMode::Rows;
+    assert_eq!(
+        scratch.save_request("Research test").unwrap()["workspace"]["layout"]["grid"]["orientation"],
+        "VERTICAL"
+    );
+    assert_eq!(scratch.summary().tiles[1].y, 0.5);
+}
+
+#[test]
+#[ignore = "Only run through live_host_smoke.py --mutations, which creates a disposable Host"]
+fn actual_host_workspace_mutations() {
+    use talyx_native_shell::model::LayoutMode;
+    assert_eq!(
+        std::env::var("TALYX_NATIVE_DISPOSABLE_HOST").unwrap(),
+        "yes"
+    );
+    let endpoint = Endpoint::new(
+        &std::env::var("TALYX_NATIVE_TEST_HOST").unwrap(),
+        &std::env::var("TALYX_NATIVE_TEST_ORIGIN").unwrap(),
+    )
+    .unwrap();
+    let mut bridge = endpoint.connect().unwrap();
+    let initial = bridge.catalog().unwrap();
+    assert_eq!(initial.workspaces.saved.len(), 1);
+    let original = &initial.workspaces.saved[0];
+    assert_eq!(original.name, "Native shell smoke");
+    assert!(initial.open.is_empty());
+    let opened = bridge.open_saved(&original.snapshot_id).unwrap();
+    assert_eq!(opened.info.revision, original.revision);
+    assert!(
+        bridge
+            .catalog()
+            .unwrap()
+            .open
+            .iter()
+            .any(|o| o.workspace_id == original.workspace_id)
+    );
+    let module = initial.modules.iter().find(|m| m.launcher()).unwrap();
+    let mut scratch = NativeWorkspace::scratch(format!("native-{}", uuid::Uuid::new_v4().simple()));
+    assert!(scratch.add_panel("p1".into(), module));
+    assert!(scratch.add_panel("p2".into(), module));
+    scratch.mode = LayoutMode::Columns;
+    let saved = bridge.save_new(&scratch, "Native layout (test)").unwrap();
+    assert_eq!(saved.info.workspace_id, scratch.id);
+    assert_eq!(saved.workspace.panels.len(), 2);
+    assert_eq!(saved.workspace.layout["grid"]["orientation"], "HORIZONTAL");
+    // Retrying an already-saved scratch returns the same verified revision; it does not create duplicates.
+    let replay = bridge.save_new(&scratch, "Native layout (test)").unwrap();
+    assert_eq!(replay.info.revision, saved.info.revision);
+    assert_eq!(bridge.catalog().unwrap().workspaces.saved.len(), 2);
+    let renamed = bridge
+        .rename_saved(&saved.info, "Renamed native layout (test)")
+        .unwrap();
+    assert_ne!(renamed.info.revision, saved.info.revision);
+    assert_eq!(renamed.workspace.layout, saved.workspace.layout);
+    assert!(
+        bridge
+            .rename_saved(&saved.info, "Reject stale edit")
+            .is_err()
+    );
+    assert_eq!(
+        bridge.load(&original.snapshot_id).unwrap().info.revision,
+        original.revision
+    );
+    assert_eq!(
+        bridge.load(&saved.info.snapshot_id).unwrap().info.name,
+        "Renamed native layout (test)"
+    );
+    let empty = NativeWorkspace::scratch(format!("native-{}", uuid::Uuid::new_v4().simple()));
+    let empty_saved = bridge
+        .save_new(&empty, "Empty native layout (test)")
+        .unwrap();
+    assert!(empty_saved.workspace.panels.is_empty());
+    assert!(empty_saved.workspace.layout.get("activeGroup").is_none());
+    let conflicting = NativeWorkspace::scratch(format!("native-{}", uuid::Uuid::new_v4().simple()));
+    assert!(
+        bridge
+            .save_new(&conflicting, "Empty native layout (test)")
+            .is_err()
+    );
+    assert!(
+        !bridge
+            .catalog()
+            .unwrap()
+            .open
+            .iter()
+            .any(|w| w.workspace_id == conflicting.id)
+    );
+}

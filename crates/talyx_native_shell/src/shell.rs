@@ -2,12 +2,12 @@
 //! Module panel content remains explicit placeholders until the module UI ports land.
 use crate::{
     bridge::{self, Endpoint, Reply},
-    model::{Catalog, NativeWorkspace, SavedInfo, Summary, Tile},
+    model::{Catalog, LayoutMode, NativeWorkspace, SavedInfo, Summary, Tile, validate_name},
     theme::{Palette, Theme},
 };
 use chrono::{Local, Offset, Utc};
 use eframe::egui::{
-    self, Align, Align2, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
+    self, Align, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 use std::{sync::mpsc, time::Duration};
 
@@ -19,6 +19,19 @@ enum Screen {
     Workspace,
 }
 
+#[derive(Clone)]
+enum NameAction {
+    Save(NativeWorkspace),
+    Rename(SavedInfo),
+    LocalRename(String),
+}
+
+struct NameDialog {
+    action: NameAction,
+    name: String,
+    error: Option<String>,
+}
+
 pub struct Shell {
     endpoint: Option<Endpoint>,
     source: &'static str,
@@ -27,6 +40,8 @@ pub struct Shell {
     fetching: bool,
     loading_workspace: bool,
     status: Option<String>,
+    notice: Option<String>,
+    name_dialog: Option<NameDialog>,
     screen: Screen,
     theme: Theme,
     settings: bool,
@@ -41,7 +56,7 @@ pub struct Shell {
 
 impl Shell {
     pub fn live(endpoint: Endpoint) -> Self {
-        let mut shell = Self::base(Some(endpoint), "Host · read-only");
+        let mut shell = Self::base(Some(endpoint), "Local Host");
         shell.refresh();
         shell
     }
@@ -62,6 +77,8 @@ impl Shell {
             fetching: false,
             loading_workspace: false,
             status: None,
+            notice: None,
+            name_dialog: None,
             screen: Screen::Home,
             theme: Theme::Dark,
             settings: false,
@@ -92,7 +109,7 @@ impl Shell {
             self.screen = Screen::Workspace;
             return;
         }
-        if self.loading_workspace {
+        if self.loading_workspace || self.fetching {
             return;
         }
         if let Some(endpoint) = &self.endpoint {
@@ -104,7 +121,7 @@ impl Shell {
 
     fn new_workspace(&mut self) {
         self.serial += 1;
-        let id = format!("scratch-{}", self.serial);
+        let id = format!("native-{}", uuid::Uuid::new_v4().simple());
         self.active = Some(id.clone());
         self.workspaces.push(NativeWorkspace::scratch(id));
         self.screen = Screen::Workspace;
@@ -126,13 +143,40 @@ impl Shell {
                         }
                     }
                 }
-                Reply::Loaded(result) => {
+                Reply::Loaded(result) | Reply::Saved(result) => {
                     self.loading_workspace = false;
                     match result.and_then(NativeWorkspace::from_loaded) {
                         Ok(workspace) => {
                             self.active = Some(workspace.id.clone());
-                            self.workspaces.push(workspace);
+                            if let Some(w) =
+                                self.workspaces.iter_mut().find(|w| w.id == workspace.id)
+                            {
+                                *w = workspace;
+                            } else {
+                                self.workspaces.push(workspace);
+                            }
                             self.screen = Screen::Workspace;
+                            self.notice = Some("Host workspace and saved layout verified.".into());
+                            self.refresh();
+                        }
+                        Err(error) => {
+                            self.status = Some(error);
+                        }
+                    }
+                }
+                Reply::Renamed(result) => {
+                    self.loading_workspace = false;
+                    match result.and_then(NativeWorkspace::from_loaded) {
+                        Ok(workspace) => {
+                            if let Some(w) =
+                                self.workspaces.iter_mut().find(|w| w.id == workspace.id)
+                            {
+                                w.title = workspace.title.clone();
+                                w.info = workspace.info.clone();
+                            }
+                            self.notice =
+                                Some(format!("Renamed and verified: {}", workspace.title));
+                            self.refresh();
                         }
                         Err(error) => self.status = Some(error),
                     }
@@ -155,14 +199,32 @@ impl Shell {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
         let bounds = ui.available_rect_before_wrap();
         ui.painter().rect_filled(bounds, 0, p.bg);
-        self.header(ui, p);
-        ui.separator();
-        match self.screen {
-            Screen::Home => self.home(ui, p),
-            Screen::Workspaces => self.manager(ui, p),
-            Screen::Community => self.community(ui, p),
-            Screen::Workspace => self.workspace(ui, p),
-        }
+        ui.add_enabled_ui(
+            self.name_dialog.is_none() && !self.loading_workspace,
+            |ui| {
+                self.header(ui, p);
+                ui.separator();
+                match self.screen {
+                    Screen::Home => self.home(ui, p),
+                    Screen::Workspaces => {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(26, 8))
+                            .show(ui, |ui| self.manager(ui, p));
+                    }
+                    Screen::Community => {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(26, 8))
+                            .show(ui, |ui| self.community(ui, p));
+                    }
+                    Screen::Workspace => {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .show(ui, |ui| self.workspace(ui, p));
+                    }
+                }
+            },
+        );
+        self.show_name_dialog(&ctx);
         if self.settings {
             let mut open = self.settings;
             egui::Window::new("Settings")
@@ -184,10 +246,76 @@ impl Shell {
                     });
                     ui.separator();
                     ui.label("Native shell preview");
-                    ui.label("No host settings or saved layouts are changed by this app.");
+                    ui.label("Theme is local to this native window. No Host settings are changed.");
                 });
             self.settings = open;
         }
+    }
+
+    fn show_name_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.name_dialog.take() else {
+            return;
+        };
+        let (title, save_label) = match &dialog.action {
+            NameAction::Save(_) => ("Save new workspace", "Save to Host"),
+            NameAction::Rename(_) => ("Rename saved workspace", "Rename on Host"),
+            NameAction::LocalRename(_) => ("Rename scratch workspace", "Rename"),
+        };
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Window::new(title).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER,Vec2::ZERO).default_width(380.).show(ctx,|ui|{
+            let note=match &dialog.action{
+                NameAction::Save(_)=>"Creates a new Host saved layout, with unmounted module placeholders. Existing saved workspaces are not overwritten.",
+                NameAction::Rename(_)=>"Only the name changes. The Host checks the saved revision and leaves module state intact.",
+                NameAction::LocalRename(_)=>"This name is local until you explicitly save a new layout.",
+            };
+            ui.label(note);
+            ui.add(egui::TextEdit::singleline(&mut dialog.name).hint_text("Workspace name"));
+            if let Some(err)=&dialog.error{ui.colored_label(self.theme.palette().danger,err);}
+            ui.horizontal(|ui|{
+                if ui.button(save_label).clicked(){submit=true;}
+                if ui.button("Cancel").clicked(){cancel=true;}
+            });
+        });
+        if cancel {
+            return;
+        }
+        if submit {
+            match validate_name(&dialog.name) {
+                Err(error) => dialog.error = Some(error),
+                Ok(name) => {
+                    let name = name.to_owned();
+                    self.status = None;
+                    self.notice = None;
+                    match dialog.action.clone() {
+                        NameAction::LocalRename(id) => {
+                            if let Some(w) =
+                                self.workspaces.iter_mut().find(|w| w.id == id && !w.saved)
+                            {
+                                w.title = name;
+                            }
+                            return;
+                        }
+                        NameAction::Save(w) => {
+                            if let Some(endpoint) = self.endpoint.clone() {
+                                self.loading_workspace = true;
+                                bridge::save_workspace(endpoint, w, name, self.tx.clone());
+                                return;
+                            }
+                        }
+                        NameAction::Rename(info) => {
+                            if let Some(endpoint) = self.endpoint.clone() {
+                                self.loading_workspace = true;
+                                bridge::rename_workspace(endpoint, info, name, self.tx.clone());
+                                return;
+                            }
+                        }
+                    }
+                    dialog.error = Some("Connect to the existing local Host first".into());
+                }
+            }
+        }
+        self.name_dialog = Some(dialog);
     }
 
     fn ensure_logo(&mut self, ctx: &egui::Context) {
@@ -259,6 +387,9 @@ impl Shell {
                 ui.spinner();
                 ui.label("Reading TALYX Host…");
             });
+        }
+        if let Some(notice) = &self.notice {
+            ui.colored_label(p.success, notice);
         }
         if let Some(error) = &self.status {
             ui.colored_label(p.danger, error);
@@ -341,13 +472,55 @@ impl Shell {
                     );
                     paint_summary(&painter, preview, info.summary.as_ref(), p);
                 }
-                painter.text(
-                    left.left_bottom() + Vec2::new(16.0, -25.0),
-                    Align2::LEFT_CENTER,
+                let footer = Rect::from_min_max(
+                    left.left_bottom() + Vec2::new(16., -48.),
+                    left.right_bottom() - Vec2::new(16., 5.),
+                );
+                let recent_name = Rect::from_min_max(
+                    footer.min,
+                    Pos2::new(footer.right() - 108., footer.top() + 24.),
+                );
+                painter.with_clip_rect(recent_name).text(
+                    recent_name.left_top(),
+                    Align2::LEFT_TOP,
                     &info.name,
-                    FontId::proportional(20.0),
+                    FontId::proportional(19.),
                     p.text,
                 );
+                painter.text(
+                    footer.right_top() + Vec2::new(0., 5.),
+                    Align2::RIGHT_TOP,
+                    saved_when(&info.saved_at),
+                    FontId::proportional(11.),
+                    p.muted,
+                );
+                if left.height() > 140.0 {
+                    let mut names = Vec::new();
+                    for tile in info
+                        .summary
+                        .as_ref()
+                        .map(|s| s.tiles.as_slice())
+                        .unwrap_or_default()
+                    {
+                        let name = self
+                            .catalog
+                            .modules
+                            .iter()
+                            .find(|m| m.id == tile.module)
+                            .map(|m| m.name.as_str())
+                            .unwrap_or(&tile.module);
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
+                    painter.with_clip_rect(footer).text(
+                        footer.left_bottom(),
+                        Align2::LEFT_BOTTOM,
+                        names.join(" · "),
+                        FontId::proportional(12.),
+                        p.muted,
+                    );
+                }
             } else {
                 painter.text(
                     left.center() + Vec2::new(0.0, 5.0),
@@ -408,11 +581,11 @@ impl Shell {
                         Stroke::new(1.0, p.edge),
                         StrokeKind::Inside,
                     );
-                    painter.text(
+                    module_glyph(
+                        &painter,
                         tile.center(),
-                        Align2::CENTER_CENTER,
-                        module.name.chars().next().unwrap_or('?').to_string(),
-                        FontId::proportional(24.0),
+                        (box_size * 0.40).clamp(14., 28.),
+                        module.icon(),
                         p.ember_text,
                     );
                 }
@@ -540,7 +713,7 @@ impl Shell {
         });
         ui.label(
             RichText::new(
-                "Saved Host layouts (read-only) · Native scratch workspaces are session-only",
+                "Saved Host layouts (preview + rename) · Scratch layouts can be explicitly saved",
             )
             .small()
             .color(p.muted),
@@ -586,7 +759,12 @@ impl Shell {
                             paint_summary(ui.painter(), r, info.summary.as_ref(), p);
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(&info.name).strong().size(16.0));
-                                ui.label(RichText::new(&info.saved_at).small().color(p.muted));
+                                ui.label(
+                                    RichText::new(saved_when(&info.saved_at))
+                                        .small()
+                                        .color(p.muted),
+                                )
+                                .on_hover_text(&info.saved_at);
                                 let open = self
                                     .catalog
                                     .open
@@ -607,11 +785,24 @@ impl Shell {
                                 if ui
                                     .add_enabled(
                                         !self.loading_workspace,
-                                        egui::Button::new("Open native preview"),
+                                        egui::Button::new("Open workspace"),
                                     )
                                     .clicked()
                                 {
                                     self.open_saved(&info);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.endpoint.is_some() && !self.fetching,
+                                        egui::Button::new("Rename"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.name_dialog = Some(NameDialog {
+                                        action: NameAction::Rename(info.clone()),
+                                        name: info.name.clone(),
+                                        error: None,
+                                    });
                                 }
                             });
                         });
@@ -664,11 +855,11 @@ impl Shell {
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(Vec2::splat(45.0), Sense::hover());
                             ui.painter().rect_filled(r, 9, p.raised);
-                            ui.painter().text(
+                            module_glyph(
+                                ui.painter(),
                                 r.center(),
-                                Align2::CENTER_CENTER,
-                                module.name.chars().next().unwrap_or('?'),
-                                FontId::proportional(22.0),
+                                24.,
+                                module.icon(),
                                 p.ember_text,
                             );
                             ui.vertical(|ui| {
@@ -769,6 +960,42 @@ impl Shell {
                 })
                 .color(p.ember_text),
             );
+            if !w.saved && ui.button("Rename scratch").clicked() {
+                self.name_dialog = Some(NameDialog {
+                    action: NameAction::LocalRename(w.id.clone()),
+                    name: w.title.clone(),
+                    error: None,
+                });
+            }
+            if !w.saved
+                && ui
+                    .add_enabled(
+                        self.endpoint.is_some() && !self.fetching,
+                        egui::Button::new("Save new layout"),
+                    )
+                    .clicked()
+            {
+                self.name_dialog = Some(NameDialog {
+                    action: NameAction::Save(w.clone()),
+                    name: w.title.clone(),
+                    error: None,
+                });
+            }
+            if let Some(info) = &w.info {
+                if ui
+                    .add_enabled(
+                        self.endpoint.is_some() && !self.fetching,
+                        egui::Button::new("Rename on Host"),
+                    )
+                    .clicked()
+                {
+                    self.name_dialog = Some(NameDialog {
+                        action: NameAction::Rename(info.clone()),
+                        name: info.name.clone(),
+                        error: None,
+                    });
+                }
+            }
         });
         if w.saved {
             ui.label(RichText::new("Native layout preview only; existing module UIs and workspace state remain untouched.").small().color(p.muted));
@@ -778,6 +1005,12 @@ impl Shell {
             );
             paint_summary(ui.painter(), r, w.preview.as_ref(), p);
         } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Layout:");
+                ui.selectable_value(&mut w.mode, LayoutMode::Tabbed, "Tabs");
+                ui.selectable_value(&mut w.mode, LayoutMode::Columns, "Columns");
+                ui.selectable_value(&mut w.mode, LayoutMode::Rows, "Rows");
+            });
             ui.horizontal_wrapped(|ui| {
                 ui.label("Add module:");
                 for module in self.catalog.modules.iter().filter(|m| m.launcher()) {
@@ -820,7 +1053,41 @@ impl Shell {
             Stroke::new(1.0, p.edge),
             StrokeKind::Inside,
         );
-        if let Some(panel) = w
+        if !w.saved && w.mode != LayoutMode::Tabbed && !w.panels.is_empty() {
+            let summary = w.summary();
+            for (panel, tile) in w.panels.iter().zip(summary.tiles.iter()) {
+                let rect = tile_rect(body, tile).shrink(3.0);
+                let selected = Some(&panel.id) == w.selected.as_ref();
+                painter.rect(
+                    rect,
+                    5,
+                    p.card,
+                    Stroke::new(1., if selected { p.ember } else { p.edge }),
+                    StrokeKind::Inside,
+                );
+                let clip = painter.with_clip_rect(rect);
+                clip.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    panel.label(),
+                    FontId::proportional(16.),
+                    p.text,
+                );
+                clip.text(
+                    rect.center() + Vec2::new(0., 20.),
+                    Align2::CENTER_CENTER,
+                    "Module UI pending",
+                    FontId::proportional(11.),
+                    p.muted,
+                );
+                if ui
+                    .interact(rect, ui.scope_id().with(&panel.id), Sense::click())
+                    .clicked()
+                {
+                    w.selected = Some(panel.id.clone());
+                }
+            }
+        } else if let Some(panel) = w
             .selected
             .as_ref()
             .and_then(|id| w.panels.iter().find(|p| &p.id == id))
@@ -891,4 +1158,112 @@ pub fn tile_rect(rect: Rect, tile: &Tile) -> Rect {
         rect.min + Vec2::new(rect.width() * tile.x, rect.height() * tile.y),
         Vec2::new(rect.width() * tile.w, rect.height() * tile.h),
     )
+}
+
+/// Native line glyphs for the manifest icons (original TALYX TxIcon concepts on a 24-point grid).
+fn module_glyph(painter: &egui::Painter, center: Pos2, size: f32, name: &str, color: Color32) {
+    let pt = |x: f32, y: f32| center + Vec2::new((x - 12.) * size / 24., (y - 12.) * size / 24.);
+    let stroke = Stroke::new((size / 12.).max(1.), color);
+    let line = |coords: &[(f32, f32)]| {
+        painter.add(egui::Shape::line(
+            coords.iter().map(|&(x, y)| pt(x, y)).collect(),
+            stroke,
+        ));
+    };
+    let rect = |x: f32, y: f32, w: f32, h: f32| {
+        painter.rect_stroke(
+            Rect::from_min_max(pt(x, y), pt(x + w, y + h)),
+            1,
+            stroke,
+            StrokeKind::Middle,
+        );
+    };
+    match name {
+        "chart" => {
+            line(&[(3., 3.), (3., 21.), (21., 21.)]);
+            line(&[(9., 5.), (9., 9.)]);
+            line(&[(9., 15.), (9., 17.)]);
+            line(&[(17., 3.), (17., 5.)]);
+            line(&[(17., 13.), (17., 16.)]);
+            rect(7., 9., 4., 6.);
+            rect(15., 5., 4., 8.);
+        }
+        "flask" => {
+            line(&[
+                (10., 2.),
+                (10., 8.),
+                (4., 19.),
+                (4., 21.),
+                (6., 22.),
+                (18., 22.),
+                (20., 21.),
+                (20., 19.),
+                (14., 8.),
+                (14., 2.),
+            ]);
+            line(&[(8.5, 2.), (15.5, 2.)]);
+            line(&[(6.5, 15.), (17.5, 15.)]);
+        }
+        "layers" => {
+            line(&[(12., 2.), (22., 7.), (12., 12.), (2., 7.), (12., 2.)]);
+            line(&[(2., 12.), (12., 17.), (22., 12.)]);
+            line(&[(2., 17.), (12., 22.), (22., 17.)]);
+        }
+        "message" => {
+            line(&[
+                (2., 21.),
+                (2., 4.),
+                (4., 2.),
+                (20., 2.),
+                (22., 4.),
+                (22., 17.),
+                (20., 19.),
+                (7., 19.),
+                (2., 22.),
+                (2., 21.),
+            ]);
+        }
+        "code-slash" => {
+            line(&[(6., 8.), (2., 12.), (6., 16.)]);
+            line(&[(18., 8.), (22., 12.), (18., 16.)]);
+            line(&[(14.5, 4.), (9.5, 20.)]);
+        }
+        _ => {
+            line(&[
+                (2., 22.),
+                (2., 6.),
+                (10., 6.),
+                (10., 22.),
+                (18., 22.),
+                (18., 14.),
+                (2., 14.),
+            ]);
+            rect(14., 2., 8., 8.);
+        }
+    }
+}
+fn saved_when(iso: &str) -> String {
+    let Ok(date) = chrono::DateTime::parse_from_rfc3339(iso) else {
+        return iso.to_owned();
+    };
+    let age = Utc::now().signed_duration_since(date.with_timezone(&Utc));
+    if age.num_seconds() < 0 {
+        return date
+            .with_timezone(&Local)
+            .format("%b %d, %H:%M")
+            .to_string();
+    }
+    if age.num_minutes() < 1 {
+        "just now".into()
+    } else if age.num_hours() < 1 {
+        format!("{} min ago", age.num_minutes())
+    } else if age.num_days() < 1 {
+        format!("{} hr ago", age.num_hours())
+    } else if age.num_days() == 1 {
+        "Yesterday".into()
+    } else if age.num_days() < 7 {
+        format!("{} days ago", age.num_days())
+    } else {
+        date.with_timezone(&Local).format("%b %d, %Y").to_string()
+    }
 }

@@ -1,7 +1,10 @@
 //! Native client for Host's /ws/bridge binary envelope + JSON framing.
-//! This shell only uses read operations. It never registers itself as the platform's
-//! Electron workspace window, saves a layout, or starts a module.
-use crate::model::{Catalog, LoadedWorkspace};
+//! Reads use the existing real Host. Explicit user-initiated operations may open a saved
+//! record, create a scratch workspace, save only a new native layout, and revision-guard rename.
+//! It never registers itself as the platform window, starts modules, or overwrites a saved layout.
+use crate::model::{
+    Catalog, LoadedWorkspace, NativeWorkspace, OpenRecord, SavedInfo, SavedList, validate_name,
+};
 use serde_json::{Value, json};
 use std::{
     net::{IpAddr, SocketAddr, TcpStream},
@@ -96,6 +99,20 @@ enum Query {
     Modules,
     Open,
     Load(String),
+    OpenSaved(String),
+    OpenNew {
+        workspace: String,
+        name: String,
+    },
+    SaveNew {
+        workspace: String,
+        body: Value,
+    },
+    Rename {
+        snapshot: String,
+        revision: String,
+        name: String,
+    },
 }
 impl Query {
     fn capability(&self) -> (&'static str, Value) {
@@ -104,6 +121,29 @@ impl Query {
             Self::Modules => ("platform.modules.definitions", json!({})),
             Self::Open => ("platform.workspace.list_open", json!({})),
             Self::Load(id) => ("platform.workspace.load", json!({"snapshotId":id})),
+            Self::OpenSaved(id) => (
+                "platform.workspace.open",
+                json!({"snapshotId":id,"show":false}),
+            ),
+            Self::OpenNew { workspace, name } => (
+                "platform.workspace.open",
+                json!({"workspaceId":workspace,"name":name,"show":false}),
+            ),
+            Self::SaveNew { body, .. } => ("platform.workspace.save", body.clone()),
+            Self::Rename {
+                snapshot,
+                revision,
+                name,
+            } => (
+                "platform.workspace.rename",
+                json!({"snapshotId":snapshot,"expectedRevision":revision,"name":name}),
+            ),
+        }
+    }
+    fn workspace(&self) -> Option<&str> {
+        match self {
+            Self::SaveNew { workspace, .. } => Some(workspace),
+            _ => None,
         }
     }
 }
@@ -129,7 +169,11 @@ impl Bridge {
         self.serial += 1;
         let id = format!("native-{}", self.serial);
         let (cap, body) = query.capability();
-        let frame = format!("{}\n{}", json!({"t":"call","cap":cap,"id":id}), body);
+        let mut head = json!({"t":"call","cap":cap,"id":id});
+        if let Some(ws) = query.workspace() {
+            head["ws"] = json!(ws);
+        }
+        let frame = format!("{}\n{}", head, body);
         self.ws
             .send(Message::Binary(frame.into_bytes().into()))
             .map_err(|e| e.to_string())?;
@@ -172,6 +216,136 @@ impl Bridge {
         }
         Ok(loaded)
     }
+    /// Explicit open in Host without mounting/focusing an Electron window. An already-open
+    /// record is left entirely alone (including any unsaved presentation from that other window).
+    pub fn open_saved(&mut self, snapshot: &str) -> Result<LoadedWorkspace, String> {
+        let loaded = self.load(snapshot)?;
+        let existing: Vec<OpenRecord> = self.query(Query::Open)?;
+        if !existing
+            .iter()
+            .any(|r| r.workspace_id == loaded.info.workspace_id)
+        {
+            let opened: OpenRecord = self.query(Query::OpenSaved(snapshot.to_owned()))?;
+            if opened.workspace_id != loaded.info.workspace_id
+                || opened.snapshot_id.as_deref() != Some(snapshot)
+            {
+                return Err("Host opened an unexpected workspace".into());
+            }
+        }
+        Ok(loaded)
+    }
+
+    pub fn rename_saved(
+        &mut self,
+        info: &SavedInfo,
+        name: &str,
+    ) -> Result<LoadedWorkspace, String> {
+        let name = validate_name(name)?.to_owned();
+        // Never rename by workspace name or unguarded snapshot: concurrent edits are a conflict.
+        let result: Value = self.query(Query::Rename {
+            snapshot: info.snapshot_id.clone(),
+            revision: info.revision.clone(),
+            name: name.clone(),
+        })?;
+        if result["workspaceId"] != info.workspace_id || result["snapshotId"] != info.snapshot_id {
+            return Err("Host returned an unexpected rename receipt; refresh the catalog".into());
+        }
+        let verified = self.load(&info.snapshot_id)?;
+        if verified.info.name != name || result["revision"] != verified.info.revision {
+            return Err("Rename could not be verified; refresh before retrying".into());
+        }
+        Ok(verified)
+    }
+
+    /// Save only an explicitly named, new scratch arrangement. If a previous request committed
+    /// and its response was lost, reconcile by this application's UUID; never overwrite it.
+    pub fn save_new(
+        &mut self,
+        workspace: &NativeWorkspace,
+        name: &str,
+    ) -> Result<LoadedWorkspace, String> {
+        let body = workspace.save_request(name)?;
+        let clean_name = validate_name(name)?;
+        let saved: SavedList = self.query(Query::Workspaces)?;
+        if let Some(info) = saved.saved.iter().find(|r| r.workspace_id == workspace.id) {
+            return self.verify_new(&info.snapshot_id, workspace, clean_name, &body);
+        }
+        if saved
+            .saved
+            .iter()
+            .any(|r| r.name.to_lowercase() == clean_name.to_lowercase())
+        {
+            return Err("A saved workspace already has this name; choose a different name".into());
+        }
+        let open: Vec<OpenRecord> = self.query(Query::Open)?;
+        if let Some(existing) = open.iter().find(|r| r.workspace_id == workspace.id) {
+            if let Some(snapshot) = &existing.snapshot_id {
+                return self.verify_new(snapshot, workspace, clean_name, &body);
+            }
+            if existing.has_window || existing.unsaved == Some(true) {
+                return Err(
+                    "Scratch workspace now has another active window; refusing to save over it"
+                        .into(),
+                );
+            }
+        } else {
+            let opened: OpenRecord = self.query(Query::OpenNew {
+                workspace: workspace.id.clone(),
+                name: clean_name.to_owned(),
+            })?;
+            if opened.workspace_id != workspace.id
+                || opened.snapshot_id.is_some()
+                || opened.has_window
+            {
+                return Err(
+                    "Host did not open the new isolated scratch workspace; refusing to save".into(),
+                );
+            }
+        }
+        let receipt: Value = self.query(Query::SaveNew {
+            workspace: workspace.id.clone(),
+            body: body.clone(),
+        })?;
+        let id = receipt["snapshotId"]
+            .as_str()
+            .ok_or("Save receipt missing snapshotId; refresh before retrying")?;
+        if receipt["workspaceId"] != workspace.id || receipt["name"] != clean_name {
+            return Err("Unexpected save receipt; refresh before retrying".into());
+        }
+        let verified = self.verify_new(id, workspace, clean_name, &body)?;
+        if receipt["revision"] != verified.info.revision {
+            return Err("Saved revision changed during verification".into());
+        }
+        Ok(verified)
+    }
+
+    fn verify_new(
+        &mut self,
+        id: &str,
+        workspace: &NativeWorkspace,
+        name: &str,
+        body: &Value,
+    ) -> Result<LoadedWorkspace, String> {
+        let loaded = self.load(id)?;
+        if loaded.info.workspace_id != workspace.id
+            || loaded.info.name != name
+            || loaded.workspace.layout != body["workspace"]["layout"]
+            || loaded.workspace.active_panel_id.as_deref()
+                != body["workspace"]["activePanelId"].as_str()
+            || loaded
+                .workspace
+                .panels
+                .iter()
+                .map(|p| (&p.id, &p.kind))
+                .ne(workspace.panels.iter().map(|p| (&p.id, &p.kind)))
+        {
+            return Err(
+                "Saved scratch no longer matches the requested layout; no overwrite attempted"
+                    .into(),
+            );
+        }
+        Ok(loaded)
+    }
 }
 
 pub fn decode(bytes: &[u8]) -> Result<(Value, Value), String> {
@@ -192,6 +366,8 @@ pub fn decode(bytes: &[u8]) -> Result<(Value, Value), String> {
 pub enum Reply {
     Catalog(Result<Catalog, String>),
     Loaded(Result<LoadedWorkspace, String>),
+    Saved(Result<LoadedWorkspace, String>),
+    Renamed(Result<LoadedWorkspace, String>),
 }
 
 /// Network calls execute on worker threads; no socket operation on the GUI thread.
@@ -206,7 +382,36 @@ pub fn fetch_catalog(endpoint: Endpoint, sender: mpsc::Sender<Reply>) {
 pub fn fetch_workspace(endpoint: Endpoint, snapshot: String, sender: mpsc::Sender<Reply>) {
     thread::spawn(move || {
         let _ = sender.send(Reply::Loaded(
-            endpoint.connect().and_then(|mut b| b.load(&snapshot)),
+            endpoint.connect().and_then(|mut b| b.open_saved(&snapshot)),
+        ));
+    });
+}
+
+pub fn save_workspace(
+    endpoint: Endpoint,
+    workspace: NativeWorkspace,
+    name: String,
+    sender: mpsc::Sender<Reply>,
+) {
+    thread::spawn(move || {
+        let _ = sender.send(Reply::Saved(
+            endpoint
+                .connect()
+                .and_then(|mut b| b.save_new(&workspace, &name)),
+        ));
+    });
+}
+pub fn rename_workspace(
+    endpoint: Endpoint,
+    info: SavedInfo,
+    name: String,
+    sender: mpsc::Sender<Reply>,
+) {
+    thread::spawn(move || {
+        let _ = sender.send(Reply::Renamed(
+            endpoint
+                .connect()
+                .and_then(|mut b| b.rename_saved(&info, &name)),
         ));
     });
 }
