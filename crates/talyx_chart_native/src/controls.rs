@@ -1,5 +1,5 @@
 //! Explicit opt-in controls for the existing Chart document/window. Only fixed loopback
-//! Chart navigation/replay routes are permitted; plus a strictly scoped revision-guarded drawing add. Never orders or workspace save.
+//! Chart navigation/replay routes are permitted; plus a strictly scoped revision-guarded single-drawing mutations. Never orders or workspace save.
 use crate::transport::chart_url;
 use serde_json::{Value, json};
 use std::{
@@ -11,15 +11,40 @@ use url::Url;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    Older { bars: usize },
-    Newer { bars: usize },
+    Older {
+        bars: usize,
+    },
+    Newer {
+        bars: usize,
+    },
     JumpLatest,
-    View { left: i64, right: i64 },
-    ViewLatest { bars: usize },
-    ReplayStart { at: i64 },
-    ReplayStep { bars: usize },
+    View {
+        left: i64,
+        right: i64,
+    },
+    ViewLatest {
+        bars: usize,
+    },
+    ReplayStart {
+        at: i64,
+    },
+    ReplayStep {
+        bars: usize,
+    },
     ReplayStop,
-    AddDrawing { base_revision: u64, record: Value },
+    AddDrawing {
+        base_revision: u64,
+        record: Value,
+    },
+    UpdateDrawingAnchors {
+        base_revision: u64,
+        id: String,
+        points: Value,
+    },
+    DeleteDrawing {
+        base_revision: u64,
+        id: String,
+    },
 }
 impl Action {
     fn request(&self, chart: &str) -> (&'static str, Value) {
@@ -50,6 +75,23 @@ impl Action {
                 json!({"chartId":chart,"bars":bars.clamp(1,1000),"syncChartIds":[]}),
             ),
             Self::ReplayStop => ("replay/stop", json!({"chartId":chart,"syncChartIds":[]})),
+            Self::UpdateDrawingAnchors {
+                base_revision,
+                ref id,
+                ref points,
+            } => (
+                "charts/commit",
+                json!({"chartId":chart,"baseRevision":base_revision,
+                    "commands":[{"type":"drawing.update","id":id,"patch":{"points":points}}],"syncChartIds":[]}),
+            ),
+            Self::DeleteDrawing {
+                base_revision,
+                ref id,
+            } => (
+                "charts/commit",
+                json!({"chartId":chart,"baseRevision":base_revision,
+                    "commands":[{"type":"drawing.delete","id":id}],"syncChartIds":[]}),
+            ),
             Self::AddDrawing {
                 base_revision,
                 ref record,

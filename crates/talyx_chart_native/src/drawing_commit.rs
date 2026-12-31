@@ -1,5 +1,5 @@
-//! Explicit reviewable drawing add commands. Existing server drawings stay read-only;
-//! a new local preview can be added to the active open Chart at its exact revision.
+//! Explicit reviewable drawing mutations at the exact active Chart revision.
+//! Stored geometry stays a read-only canvas preview; its anchors can be edited explicitly.
 //! No workspace save, bulk replace, sync peers, or automatic retry.
 use crate::feed::Feed;
 use egui_charts::{
@@ -161,5 +161,185 @@ impl Draft {
                         })
             })
             && feed.revision.is_some_and(|r| r > self.base_revision)
+    }
+}
+
+/// A deliberately narrow stored-drawing edit: only anchors or removal of one
+/// visible, unlocked, unsynced supported price-pane drawing. The original whole
+/// record is retained for review; other fields are never reconstructed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredDraft {
+    pub chart_id: String,
+    pub group: String,
+    pub base_revision: u64,
+    pub record_id: String,
+    pub before: Value,
+    /// None means delete; Some is the exact replacement anchors.
+    pub points: Option<Value>,
+}
+
+fn group_records(feed: &Feed) -> Option<&Vec<Value>> {
+    let doc = feed.document.as_ref()?;
+    doc.drawings.get(feed.drawing_group.as_ref()?)?.as_array()
+}
+fn live_document(feed: &Feed) -> bool {
+    feed.loaded && !feed.partial && feed.complete_window() && !feed.replay
+}
+fn valid_points(points: &Value, length: usize) -> bool {
+    points.as_array().is_some_and(|rows| {
+        rows.len() == length
+            && rows.iter().all(|p| {
+                p.as_object().is_some_and(|p| p.len() == 2)
+                    && p.get("time")
+                        .and_then(Value::as_i64)
+                        .and_then(chrono::DateTime::from_timestamp_millis)
+                        .is_some()
+                    && p.get("price")
+                        .and_then(Value::as_f64)
+                        .is_some_and(f64::is_finite)
+            })
+    })
+}
+fn point_count(record: &Value) -> Option<usize> {
+    Some(match record.get("tool")?.as_str()? {
+        "trendline" | "ray" | "extended_line" | "rect" => 2,
+        "hline" | "horizontal_ray" | "vline" | "cross_line" => 1,
+        _ => return None,
+    })
+}
+fn stored_eligible(record: &Value, timeframe: &str) -> bool {
+    record
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
+        && record
+            .get("paneId")
+            .and_then(Value::as_str)
+            .unwrap_or("price")
+            == "price"
+        && record.get("locked").and_then(Value::as_bool) == Some(false)
+        && record.get("visible").and_then(Value::as_bool) == Some(true)
+        && record.get("sync").is_none_or(Value::is_null)
+        && crate::drawing_view::visible_at(record, timeframe)
+        && point_count(record).is_some_and(|n| valid_points(&record["points"], n))
+}
+pub fn stored_candidates(feed: &Feed) -> Vec<Value> {
+    if !live_document(feed) {
+        return vec![];
+    }
+    let Some(doc) = &feed.document else {
+        return vec![];
+    };
+    group_records(feed)
+        .into_iter()
+        .flatten()
+        .filter(|record| stored_eligible(record, doc.timeframe()))
+        .cloned()
+        .collect()
+}
+fn same_points(a: &Value, b: &Value) -> bool {
+    let (Some(a), Some(b)) = (a.as_array(), b.as_array()) else {
+        return false;
+    };
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a["time"].as_i64() == b["time"].as_i64() && a["price"].as_f64() == b["price"].as_f64()
+        })
+}
+impl StoredDraft {
+    pub fn review(
+        feed: &Feed,
+        before: &Value,
+        points: Option<Value>,
+    ) -> Result<Self, &'static str> {
+        if !live_document(feed) {
+            return Err("A complete live Chart document is required");
+        }
+        let doc = feed.document.as_ref().ok_or("No current Chart document")?;
+        if !stored_eligible(before, doc.timeframe()) {
+            return Err(
+                "Only visible unlocked unsynced supported price-pane drawings are editable",
+            );
+        }
+        let id = before["id"].as_str().ok_or("Missing record ID")?;
+        let group = feed.drawing_group.clone().ok_or("No drawing group")?;
+        let base_revision = feed.revision.ok_or("No document revision")?;
+        // Reject duplicate/ambiguous identity as well as a stale editor.
+        let matches = group_records(feed)
+            .ok_or("Missing active drawing group")?
+            .iter()
+            .filter(|record| record["id"].as_str() == Some(id))
+            .collect::<Vec<_>>();
+        if matches.len() != 1 || matches[0] != before {
+            return Err("Stored drawing changed; refresh and review again");
+        }
+        if let Some(ref new) = points {
+            if !valid_points(new, point_count(before).unwrap()) {
+                return Err("Invalid UTC anchors or non-finite price");
+            }
+            if same_points(new, &before["points"]) {
+                return Err("No anchor change");
+            }
+        }
+        Ok(Self {
+            chart_id: doc.id.clone(),
+            group,
+            base_revision,
+            record_id: id.to_owned(),
+            before: before.clone(),
+            points,
+        })
+    }
+    pub fn matches_current(&self, feed: &Feed) -> bool {
+        Self::review(feed, &self.before, self.points.clone()).is_ok_and(|d| d == *self)
+    }
+    pub fn action(&self) -> crate::controls::Action {
+        match &self.points {
+            Some(points) => crate::controls::Action::UpdateDrawingAnchors {
+                base_revision: self.base_revision,
+                id: self.record_id.clone(),
+                points: points.clone(),
+            },
+            None => crate::controls::Action::DeleteDrawing {
+                base_revision: self.base_revision,
+                id: self.record_id.clone(),
+            },
+        }
+    }
+    pub fn confirmed(&self, feed: &Feed) -> bool {
+        if !live_document(feed)
+            || !feed.revision.is_some_and(|r| r > self.base_revision)
+            || !feed
+                .document
+                .as_ref()
+                .is_some_and(|doc| doc.id == self.chart_id)
+            || feed.drawing_group.as_ref() != Some(&self.group)
+        {
+            return false;
+        }
+        let Some(records) = group_records(feed) else {
+            return false;
+        };
+        let matching = records
+            .iter()
+            .filter(|r| r["id"].as_str() == Some(&self.record_id))
+            .collect::<Vec<_>>();
+        match &self.points {
+            None => matching.is_empty(),
+            Some(points) => {
+                if matching.len() != 1
+                    || !point_count(&self.before)
+                        .is_some_and(|n| valid_points(&matching[0]["points"], n))
+                    || !same_points(points, &matching[0]["points"])
+                {
+                    return false;
+                }
+                let mut expected = self.before.clone();
+                // Preserve every other original field byte-for-byte as a JSON value;
+                // the server may normalize numeric anchor representations.
+                expected["points"] = matching[0]["points"].clone();
+                expected == *matching[0]
+            }
+        }
     }
 }

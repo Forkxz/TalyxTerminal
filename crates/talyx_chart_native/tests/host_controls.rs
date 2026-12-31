@@ -154,3 +154,89 @@ fn add_drawing_posts_one_revision_guarded_append_and_conflict_never_retries() {
     }
     server.join().unwrap();
 }
+
+#[test]
+fn stored_edits_are_single_anchor_patch_and_delete_with_no_retry() {
+    use serde_json::json;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let points = json!([{"time":60002,"price":10.25},{"time":120030,"price":13.0}]);
+    let expect_points = points.clone();
+    let server = thread::spawn(move || {
+        for (revision, command, status) in [
+            (
+                42,
+                json!({"type":"drawing.update","id":"edit","patch":{"points":expect_points}}),
+                "200 OK",
+            ),
+            (
+                43,
+                json!({"type":"drawing.delete","id":"edit"}),
+                "409 Conflict",
+            ),
+        ] {
+            let (mut tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&mut tcp);
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            assert!(headers.starts_with("POST /m/chart/charts/commit HTTP/1.1\r\n"));
+            let len = headers
+                .to_lowercase()
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("content-length: ")
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                })
+                .unwrap();
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                json!({"chartId":"chart-1","baseRevision":revision,"commands":[command],"syncChartIds":[]})
+            );
+            write!(tcp,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+        }
+        listener.set_nonblocking(true).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(listener.accept().is_err());
+    });
+    let mut client = Controls::new(&format!("http://{addr}"), "w", "chart-1", "s").unwrap();
+    for (action, ok) in [
+        (
+            Action::UpdateDrawingAnchors {
+                base_revision: 42,
+                id: "edit".into(),
+                points,
+            },
+            true,
+        ),
+        (
+            Action::DeleteDrawing {
+                base_revision: 43,
+                id: "edit".into(),
+            },
+            false,
+        ),
+    ] {
+        assert!(client.send(action.clone()));
+        assert!(!client.send(action));
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(r) = client.poll() {
+                assert_eq!(r.result.is_ok(), ok);
+                break;
+            }
+            assert!(std::time::Instant::now() < until);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    server.join().unwrap();
+}

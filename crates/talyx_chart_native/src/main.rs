@@ -18,7 +18,7 @@ use std::{
 use talyx_chart_native::{
     adapter::{document_renderer as renderer, render_bar},
     controls::{Action, Controls},
-    drawing_commit::{Draft, eligible, record},
+    drawing_commit::{Draft, StoredDraft, eligible, record, stored_candidates},
     drawing_view::StoredDrawings,
     feed::{Feed, MAX_BARS},
     series_view::ExternalView,
@@ -68,9 +68,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(all(target_os = "linux", feature = "headless-capture"))]
     if let [flag, fixture, out, theme @ ..] = args.as_slice() {
-        if flag == "--capture-fixture" && (theme.is_empty() || theme == ["light"]) {
+        if flag == "--capture-fixture"
+            && (theme.is_empty() || theme == ["light"] || theme == ["stored-editor"])
+        {
             let mut app = NativeChart::new(Source::Fixture(PathBuf::from(fixture)), true);
-            app.use_dark = theme.is_empty();
+            app.use_dark = theme != ["light"];
             let until = std::time::Instant::now() + Duration::from_secs(10);
             while app.transport != "Fixture complete (offline)" {
                 app.drain();
@@ -81,6 +83,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("Fixture timed out".into());
                 }
                 std::thread::sleep(Duration::from_millis(5));
+            }
+            if theme == ["stored-editor"] {
+                let candidate = stored_candidates(&app.feed)
+                    .into_iter()
+                    .next()
+                    .ok_or("Fixture has no eligible drawing")?;
+                app.stored_editor = StoredEditor::new(&app.feed, candidate);
+                app.enable_stored_edit = true;
+                app.fixture_stored_preview = true; // no HTTP client exists; actions disabled
             }
             let (width, height) = (1440, 900);
             let ctx = egui::Context::default();
@@ -141,6 +152,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+struct StoredEditor {
+    chart_id: String,
+    group: String,
+    revision: u64,
+    before: serde_json::Value,
+    fields: Vec<(String, String)>,
+}
+impl StoredEditor {
+    fn new(feed: &Feed, before: serde_json::Value) -> Option<Self> {
+        let fields = before["points"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| (p["time"].to_string(), p["price"].to_string()))
+            .collect();
+        Some(Self {
+            chart_id: feed.document.as_ref()?.id.clone(),
+            group: feed.drawing_group.clone()?,
+            revision: feed.revision?,
+            before,
+            fields,
+        })
+    }
+    fn matches_current(&self, feed: &Feed) -> bool {
+        feed.document
+            .as_ref()
+            .is_some_and(|d| d.id == self.chart_id)
+            && feed.drawing_group.as_ref() == Some(&self.group)
+            && feed.revision == Some(self.revision)
+            && stored_candidates(feed).iter().any(|r| r == &self.before)
+    }
+    fn points(&self) -> Option<serde_json::Value> {
+        Some(serde_json::Value::Array(
+            self.fields
+                .iter()
+                .map(|(time, price)| {
+                    let time = time.trim().parse::<i64>().ok()?;
+                    let price = price.trim().parse::<f64>().ok().filter(|p| p.is_finite())?;
+                    Some(serde_json::json!({"time":time,"price":price}))
+                })
+                .collect::<Option<Vec<_>>>()?,
+        ))
+    }
+}
 struct NativeChart {
     chart: Chart,
     worker: Worker,
@@ -156,6 +211,11 @@ struct NativeChart {
     controls: Option<Controls>,
     control_shared: bool,
     enable_drawing_add: bool,
+    enable_stored_edit: bool,
+    fixture_stored_preview: bool,
+    stored_editor: Option<StoredEditor>,
+    reviewed_stored: Option<(StoredDraft, bool)>,
+    sent_stored: std::collections::BTreeSet<(String, String, String, u64)>,
     draft_selection: Option<usize>,
     reviewed_drawing: Option<(Draft, bool)>,
     sent_drawings: std::collections::BTreeSet<usize>,
@@ -184,6 +244,11 @@ impl NativeChart {
             controls: None,
             control_shared: false,
             enable_drawing_add: false,
+            enable_stored_edit: false,
+            fixture_stored_preview: false,
+            stored_editor: None,
+            reviewed_stored: None,
+            sent_stored: std::collections::BTreeSet::new(),
             draft_selection: None,
             reviewed_drawing: None,
             sent_drawings: std::collections::BTreeSet::new(),
@@ -206,6 +271,7 @@ impl NativeChart {
             match event {
                 Event::Connecting => {
                     self.transport = "Connecting";
+                    self.invalidate_drawing_reviews();
                     self.feed.await_replace();
                     dirty = true;
                     updates_only = false;
@@ -216,11 +282,13 @@ impl NativeChart {
                 }
                 Event::Disconnected => {
                     self.transport = "Disconnected; retrying";
+                    self.invalidate_drawing_reviews();
                     self.feed.await_replace();
                     dirty = true;
                     updates_only = false;
                 }
                 Event::Finished => {
+                    self.invalidate_drawing_reviews();
                     self.transport = if self.fixture {
                         "Fixture complete (offline)"
                     } else {
@@ -230,6 +298,7 @@ impl NativeChart {
                 Event::Error(error) => {
                     self.error = Some(error);
                     self.transport = "Data error";
+                    self.invalidate_drawing_reviews();
                     self.feed.await_replace();
                     dirty = true;
                     updates_only = false;
@@ -247,6 +316,7 @@ impl NativeChart {
                             }
                             Err(error) => {
                                 self.error = Some(error.to_string());
+                                self.invalidate_drawing_reviews();
                                 self.feed.await_replace();
                                 dirty = true;
                                 updates_only = false;
@@ -370,6 +440,23 @@ impl NativeChart {
             }
         }
     }
+    // A new connection generation cannot reuse an unsent review, even if
+    // the server reports the same numeric revision after reconnect.
+    fn invalidate_drawing_reviews(&mut self) {
+        self.enable_drawing_add = false;
+        self.enable_stored_edit = false;
+        self.stored_editor = None;
+        if self
+            .reviewed_drawing
+            .as_ref()
+            .is_some_and(|(_, sent)| !sent)
+        {
+            self.reviewed_drawing = None;
+        }
+        if self.reviewed_stored.as_ref().is_some_and(|(_, sent)| !sent) {
+            self.reviewed_stored = None;
+        }
+    }
     fn controls_busy(&self) -> bool {
         self.controls
             .as_ref()
@@ -417,6 +504,11 @@ impl NativeChart {
                         self.control_status=Some("Drawing commit accepted; waiting for the new document revision. Workspace save is separate.".into());
                     }
                 }
+                Action::UpdateDrawingAnchors { .. } | Action::DeleteDrawing { .. } => {
+                    if self.reviewed_stored.is_some() {
+                        self.control_status = Some("Stored drawing command accepted; awaiting exact document change. Workspace save is separate.".into());
+                    }
+                }
                 Action::ReplayStart { .. } | Action::ReplayStep { .. } | Action::ReplayStop => {
                     self.control_status =
                         Some("Host replay request accepted; state follows stream.".into());
@@ -432,7 +524,7 @@ impl NativeChart {
                 self.control_status = Some(error);
                 // Do not repeat a failed command or continue sending viewport mutations automatically.
                 self.control_shared = false;
-                self.enable_drawing_add = false;
+                self.invalidate_drawing_reviews();
                 self.pending_view = None;
                 self.last_reported_view = None;
             }
@@ -468,7 +560,9 @@ impl NativeChart {
             if !self.enable_drawing_add {
                 return;
             }
-            ui.label("Appends local price-pane drawings only; stored drawings remain read-only.");
+            ui.label(
+                "Appends local price-pane drawings only; existing edits use a separate review.",
+            );
             let candidates = self
                 .chart
                 .drawings()
@@ -498,7 +592,8 @@ impl NativeChart {
                 });
             let ready = self.transport == "Receiving"
                 && !self.controls_busy()
-                && self.reviewed_drawing.is_none();
+                && self.reviewed_drawing.is_none()
+                && self.reviewed_stored.is_none();
             if ui
                 .add_enabled(
                     ready && self.draft_selection.is_some(),
@@ -566,6 +661,189 @@ impl NativeChart {
                     }
                 } else if cancel {
                     self.reviewed_drawing = None;
+                }
+            }
+        }
+    }
+    fn reconcile_stored_edit(&mut self) {
+        if !self
+            .reviewed_stored
+            .as_ref()
+            .is_some_and(|(draft, sent)| *sent && draft.confirmed(&self.feed))
+        {
+            return;
+        }
+        let (draft, _) = self
+            .reviewed_stored
+            .take()
+            .expect("confirmed stored review");
+        self.stored_editor = None;
+        self.control_status = Some(
+            if draft.points.is_some() {
+                "Stored drawing anchors confirmed in the Chart document. Other fields preserved."
+            } else {
+                "Stored drawing removal confirmed in the Chart document."
+            }
+            .into(),
+        );
+    }
+    fn show_stored_edit(&mut self, ui: &mut egui::Ui) {
+        if self.controls.is_none() && !self.fixture_stored_preview {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.enable_stored_edit, "Allow explicit stored drawing edits");
+            if !self.enable_stored_edit || self.reviewed_stored.is_some() {return;}
+            let candidates = stored_candidates(&self.feed);
+            let selected=self.stored_editor.as_ref().and_then(|e|e.before["id"].as_str()).unwrap_or("Select drawing").to_owned();
+            egui::ComboBox::from_id_salt("stored-drawing-selected").selected_text(selected).show_ui(ui, |ui| {
+                for record in candidates {
+                    let id=record["id"].as_str().unwrap_or("");
+                    let label=format!("{} · {}",record["tool"].as_str().unwrap_or("drawing"),id);
+                    if ui.selectable_label(self.stored_editor.as_ref().is_some_and(|e|e.before==record),label).clicked() {
+                        self.stored_editor=StoredEditor::new(&self.feed,record);
+                    }
+                }
+            });
+            if ui.button("Clear selection").clicked() {self.stored_editor=None;}
+            ui.label("Only unlocked, unsynced, visible price-pane drawings; one record, no workspace save.");
+            if self.fixture_stored_preview {ui.small("Offline editor example: Host actions disabled");}
+        });
+        let ready = self.enable_stored_edit
+            && self.controls.is_some()
+            && self.transport == "Receiving"
+            && !self.controls_busy()
+            && self.reviewed_drawing.is_none();
+        if self.enable_stored_edit && self.reviewed_stored.is_none() {
+            if let Some(editor) = self.stored_editor.as_mut() {
+                let current = editor.matches_current(&self.feed);
+                if !current {
+                    ui.label("Stored record/revision/group changed; clear selection and reselect.");
+                }
+                for (index, (time, price)) in editor.fields.iter_mut().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("Anchor {} UTC epoch ms", index + 1));
+                        ui.add(egui::TextEdit::singleline(time).desired_width(130.));
+                        if let Some(instant) = time
+                            .trim()
+                            .parse::<i64>()
+                            .ok()
+                            .and_then(chrono::DateTime::from_timestamp_millis)
+                        {
+                            ui.small(instant.format("%Y-%m-%d %H:%M:%S%.3f UTC").to_string());
+                        }
+                        ui.label("Price");
+                        ui.add(egui::TextEdit::singleline(price).desired_width(100.));
+                    });
+                }
+                let mut request = None;
+                ui.horizontal_wrapped(|ui| {
+                    let points = editor.points();
+                    if ui
+                        .add_enabled(
+                            ready && current && points.is_some(),
+                            egui::Button::new("Review anchor update"),
+                        )
+                        .clicked()
+                    {
+                        request = points.map(Some);
+                    }
+                    if ui
+                        .add_enabled(ready && current, egui::Button::new("Review removal"))
+                        .clicked()
+                    {
+                        request = Some(None);
+                    }
+                });
+                if let Some(points) = request {
+                    match StoredDraft::review(&self.feed, &editor.before, points) {
+                        Ok(d) => {
+                            let key = (
+                                d.chart_id.clone(),
+                                d.group.clone(),
+                                d.record_id.clone(),
+                                d.base_revision,
+                            );
+                            if self.sent_stored.contains(&key) {
+                                self.control_status=Some("A command for this record and revision was already sent; no retry.".into());
+                            } else {
+                                self.reviewed_stored = Some((d, false));
+                                self.control_status = None;
+                            }
+                        }
+                        Err(e) => self.control_status = Some(e.into()),
+                    }
+                }
+            }
+        }
+        if let Some((draft, sent)) = self.reviewed_stored.as_ref() {
+            if *sent {
+                ui.label(format!(
+                    "Awaiting exact stored record change for {}. Never automatically resend.",
+                    draft.record_id
+                ));
+                if ui
+                    .add_enabled(
+                        !self.controls_busy(),
+                        egui::Button::new("Stop tracking stored edit (do not resend)"),
+                    )
+                    .clicked()
+                {
+                    self.reviewed_stored = None;
+                    self.stored_editor = None;
+                }
+            } else {
+                let verb = if draft.points.is_some() {
+                    "Update anchors"
+                } else {
+                    "Remove"
+                };
+                ui.label(format!(
+                    "Review: {verb} {} in {} revision {}. Other stored records unchanged.",
+                    draft.record_id, draft.group, draft.base_revision
+                ));
+                ui.label(format!("Before: {}", draft.before["points"]));
+                if let Some(points) = &draft.points {
+                    ui.label(format!("After: {points}"));
+                } else {
+                    ui.colored_label(
+                        egui::Color32::LIGHT_RED,
+                        "This removes the selected record from the open Chart and may pause related drawing alerts.",
+                    );
+                }
+                let valid = ready && draft.matches_current(&self.feed);
+                if !valid {
+                    ui.label(
+                        "Revision, record, group or connection changed. Cancel and select again.",
+                    );
+                }
+                let (mut confirm, mut cancel) = (false, false);
+                ui.horizontal_wrapped(|ui| {
+                    confirm = ui
+                        .add_enabled(valid, egui::Button::new(format!("Confirm {verb}")))
+                        .clicked();
+                    cancel = ui.button("Cancel stored edit").clicked();
+                });
+                if confirm {
+                    let key = (
+                        draft.chart_id.clone(),
+                        draft.group.clone(),
+                        draft.record_id.clone(),
+                        draft.base_revision,
+                    );
+                    if self
+                        .controls
+                        .as_mut()
+                        .is_some_and(|c| c.send(draft.action()))
+                    {
+                        self.sent_stored.insert(key);
+                        if let Some((_, sent)) = self.reviewed_stored.as_mut() {
+                            *sent = true;
+                        }
+                    }
+                } else if cancel {
+                    self.reviewed_stored = None;
+                    self.stored_editor = None;
                 }
             }
         }
@@ -728,6 +1006,7 @@ impl NativeChart {
         self.drain();
         self.poll_control();
         self.reconcile_drawing_add();
+        self.reconcile_stored_edit();
         let theme = if self.use_dark {
             Theme::dark()
         } else {
@@ -778,7 +1057,7 @@ impl NativeChart {
             });
             self.show_host_controls(ui);
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Stored drawings: {} (read-only)",self.drawings.count()));
+                ui.label(format!("Stored drawings: {} (canvas preview)",self.drawings.count()));
                 if self.drawings.pending>0 {ui.label(format!("{} drawing tools pending",self.drawings.pending));}
                 ui.label("Local drawings:");
                 for (name, tool) in [("Cursor", None), ("Trend", Some(DrawingToolType::TrendLine)), ("H-line",Some(DrawingToolType::HorizontalLine)), ("V-line",Some(DrawingToolType::VerticalLine)), ("Fib", Some(DrawingToolType::FibonacciRetracement))] {
@@ -789,6 +1068,7 @@ impl NativeChart {
                 if self.external.pending_outputs > 0 { ui.label(format!("{} rich/unsupported plots pending", self.external.pending_outputs)); }
             });
             self.show_drawing_add(ui);
+            self.show_stored_edit(ui);
             if let Some(doc) = &self.feed.document && matches!(doc.chart_type.as_str(), "renko" | "kagi" | "point_figure" | "line_break" | "range" | "heikin_ashi" | "footprint") {
                 ui.label("Backend-projected data are displayed without re-projecting; specialized rendering and full parity pending.");
             }
@@ -841,5 +1121,51 @@ fn timeframe(s: &str) -> Option<Timeframe> {
             };
             NonZeroU64::new(n.checked_mul(factor)?).map(Timeframe::Custom)
         }
+    }
+}
+
+#[cfg(test)]
+mod stored_editor_tests {
+    use super::*;
+    #[test]
+    fn selection_is_bound_to_revision_group_and_connection_review_is_invalidated() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/demo.ndjson");
+        let mut app = NativeChart::new(Source::Fixture(fixture), true);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while app.transport != "Fixture complete (offline)" {
+            app.drain();
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let record = stored_candidates(&app.feed)
+            .into_iter()
+            .next()
+            .expect("eligible fixture");
+        let editor = StoredEditor::new(&app.feed, record.clone()).unwrap();
+        assert!(editor.matches_current(&app.feed));
+        let original = app.feed.drawing_group.clone().unwrap();
+        let mut other = app.feed.document.as_ref().unwrap().drawings[&original].clone();
+        assert!(other.as_array_mut().is_some());
+        app.feed.document.as_mut().unwrap().drawings["other-group"] = other;
+        app.feed.drawing_group = Some("other-group".into());
+        assert!(!editor.matches_current(&app.feed)); // identical record, wrong group
+        app.feed.drawing_group = Some(original);
+        app.feed.revision = Some(editor.revision + 1);
+        assert!(!editor.matches_current(&app.feed));
+        app.feed.revision = Some(editor.revision);
+        assert!(editor.matches_current(&app.feed));
+        app.stored_editor = Some(editor);
+        app.reviewed_stored = Some((
+            StoredDraft::review(&app.feed, &record, None).unwrap(),
+            false,
+        ));
+        app.enable_stored_edit = true;
+        app.invalidate_drawing_reviews();
+        assert!(app.reviewed_stored.is_none());
+        assert!(app.stored_editor.is_none());
+        assert!(!app.enable_stored_edit);
+        app.reviewed_stored = Some((StoredDraft::review(&app.feed, &record, None).unwrap(), true));
+        app.invalidate_drawing_reviews();
+        assert!(app.reviewed_stored.is_some()); // sent review may still reconcile, never resend
     }
 }

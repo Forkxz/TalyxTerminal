@@ -728,3 +728,113 @@ fn native_plot_shapes_dynamic_colors_and_na_preserve_values_and_gaps() {
         Some(Color32::TRANSPARENT)
     );
 }
+
+#[test]
+fn stored_drawing_edits_preserve_fields_and_require_exact_live_revision() {
+    use talyx_chart_native::controls::Action;
+    use talyx_chart_native::drawing_commit::{StoredDraft, stored_candidates};
+    let mut f = Feed::default();
+    let mut d = doc(10, "AAA", "candles");
+    let before = json!({"id":"edit","tool":"trendline","paneId":"price","points":[{"time":60001,"price":10.0},{"time":120001,"price":12.0}],"locked":false,"visible":true,"sync":null,"style":{"color":"#aa0000","fontWeight":600},"name":"my entry","settings":{"extension":true},"visibility":{}});
+    let mut locked = before.clone();
+    locked["id"] = json!("locked");
+    locked["locked"] = json!(true);
+    let mut synced = before.clone();
+    synced["id"] = json!("synced");
+    synced["sync"] = json!("layout");
+    let mut hidden = before.clone();
+    hidden["id"] = json!("hidden");
+    hidden["visible"] = json!(false);
+    let mut other = before.clone();
+    other["id"] = json!("other");
+    other["paneId"] = json!("momentum");
+    let mut unsupported = before.clone();
+    unsupported["id"] = json!("unsupported");
+    unsupported["tool"] = json!("unknown");
+    d["drawingGroup"] = json!("live-group");
+    d["document"]["drawings"]["live-group"] =
+        json!([before.clone(), locked, synced, hidden, other, unsupported]);
+    frame(&mut f, d.clone()).unwrap();
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            vec![bar(60000, 10.), bar(120000, 11.), bar(180000, 12.)],
+            json!({}),
+        ),
+    )
+    .unwrap();
+    assert_eq!(stored_candidates(&f), vec![before.clone()]);
+    let new = json!([{"time":60002,"price":10.25},{"time":120030,"price":13.0}]);
+    let edit = StoredDraft::review(&f, &before, Some(new.clone())).unwrap();
+    let delete = StoredDraft::review(&f, &before, None).unwrap();
+    assert_eq!(
+        edit.action(),
+        Action::UpdateDrawingAnchors {
+            base_revision: 10,
+            id: "edit".into(),
+            points: new.clone()
+        }
+    );
+    assert_eq!(
+        delete.action(),
+        Action::DeleteDrawing {
+            base_revision: 10,
+            id: "edit".into()
+        }
+    );
+    assert!(edit.matches_current(&f));
+    assert!(delete.matches_current(&f));
+    assert!(!edit.confirmed(&f));
+    assert!(!delete.confirmed(&f));
+    assert!(StoredDraft::review(&f, &before, Some(before["points"].clone())).is_err());
+    assert!(StoredDraft::review(&f, &before, Some(json!([{"time":1,"price":null}]))).is_err());
+    for record in d["document"]["drawings"]["live-group"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .skip(1)
+    {
+        assert!(StoredDraft::review(&f, record, None).is_err());
+    }
+    let mut duplicate = d.clone();
+    duplicate["document"]["drawings"]["live-group"]
+        .as_array_mut()
+        .unwrap()
+        .push(before.clone());
+    frame(&mut f, duplicate).unwrap();
+    assert!(!edit.matches_current(&f));
+    frame(&mut f, d.clone()).unwrap();
+    f.replay = true;
+    assert!(!edit.matches_current(&f));
+    f.replay = false;
+    f.partial = true;
+    assert!(!edit.matches_current(&f));
+    f.partial = false;
+    d["revision"] = json!(11);
+    d["document"]["drawings"]["live-group"][0]["points"] = new.clone();
+    let mut changed_style = d.clone();
+    changed_style["document"]["drawings"]["live-group"][0]["style"]["color"] = json!("#000000");
+    frame(&mut f, changed_style).unwrap();
+    assert!(!edit.confirmed(&f)); // exact untouched fields matter
+    frame(&mut f, d.clone()).unwrap();
+    assert!(edit.confirmed(&f));
+    assert!(!edit.matches_current(&f));
+    assert!(!delete.confirmed(&f));
+    let removal =
+        StoredDraft::review(&f, &d["document"]["drawings"]["live-group"][0], None).unwrap();
+    d["revision"] = json!(12);
+    d["document"]["drawings"]["live-group"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let mut wrong_group = d.clone();
+    wrong_group["drawingGroup"] = json!("other-group");
+    frame(&mut f, wrong_group).unwrap();
+    assert!(!removal.confirmed(&f));
+    frame(&mut f, d).unwrap();
+    assert!(removal.confirmed(&f));
+    f.await_replace();
+    assert!(!removal.confirmed(&f));
+    assert!(stored_candidates(&f).is_empty());
+}

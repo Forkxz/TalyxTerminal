@@ -35,3 +35,21 @@ except CommandError:
 else:
     raise AssertionError("duplicate native drawing ID accepted")
 print("Actual ChartCommit validates the native fixture; appends precisely one drawing; original record unchanged; duplicate ID rejected.")
+
+# Native UI only sends anchor patches, never a reconstructed Drawing.
+points = [{"time": 60002, "price": 10.25}, {"time": 120030, "price": 13.0}]
+edit_payload = ChartCommit.model_validate({
+    "chartId": "chart-1", "baseRevision": 43, "syncChartIds": [],
+    "commands": [{"type": "drawing.update", "id": record["id"], "patch": {"points": points}}],
+})
+edited = apply(new, [c.model_dump(mode="json", by_alias=True, exclude_unset=True) for c in edit_payload.commands])
+assert edited.drawings[group][0].model_dump(mode="json", by_alias=True) == existing
+assert edited.drawings[group][1].model_dump(mode="json", by_alias=True) == {**added, "points": points}
+remove_payload = ChartCommit.model_validate({
+    "chartId": "chart-1", "baseRevision": 44, "syncChartIds": [],
+    "commands": [{"type": "drawing.delete", "id": record["id"]}],
+})
+removed = apply(edited, [c.model_dump(mode="json", by_alias=True, exclude_unset=True) for c in remove_payload.commands])
+assert [r.model_dump(mode="json", by_alias=True) for r in removed.drawings[group]] == [existing]
+assert new.drawings[group][1].model_dump(mode="json", by_alias=True) == added
+print("Actual ChartCommit validates exact anchor patch and single removal; unrelated record and all non-anchor fields unchanged.")

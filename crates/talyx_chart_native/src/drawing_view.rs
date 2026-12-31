@@ -88,7 +88,7 @@ impl StoredDrawings {
         });
     }
 }
-fn visible_at(record: &Value, timeframe: &str) -> bool {
+pub(crate) fn visible_at(record: &Value, timeframe: &str) -> bool {
     let Some(visibility) = record.get("visibility").and_then(Value::as_object) else {
         return true;
     };
