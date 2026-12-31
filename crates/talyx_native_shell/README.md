@@ -434,3 +434,44 @@ ordinary original Chart stream/navigation acknowledgement and
 workspace.shown precedence, official worker process restart/PID change,
 original snapshot rename and unchanged opaque data. No user workspace,
 broker, live data or external credentials are involved.
+
+### Independent read-only Chart integration checkpoint (stage 10)
+
+The embedded Chart dependency is now pinned to exact independent Chart
+commit 9a36520baf45b763d77f024918cc78c1d960b41a (tree
+0f4cb3b920d08c5646d379767f8c2bb462f1d703), with Shell parent
+ccc8654cc0a8d7083135c764f626fdc6b6c0d70c. Cargo.lock changes only the
+Chart git revision; the egui-charts revision and other dependency
+versions are unchanged. No Chart or Host writer/observer/owner behavior,
+native edit or overwrite permission is changed by this checkpoint.
+
+```sh
+cargo test --locked --manifest-path crates/talyx_native_shell/Cargo.toml
+cargo build --locked --manifest-path crates/talyx_native_shell/Cargo.toml --example capture_shell
+cargo build --release --locked --manifest-path crates/talyx_native_shell/Cargo.toml
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_chart_pin_fixture.py PATH_TO_EXACT_CHART_CHECKOUT OUTPUT_DIR
+```
+
+The integration harness requires the exact referenced Chart checkout, reads
+only its checked-in fixture script literals, and pre-seeds a fresh disposable
+profile's local indicator folder. This avoids the Python 3.12 test image's
+unrelated authoring API reliance on ntpath.isreserved; no production Python
+code is patched. The actual Shell-branch Host and official Chart worker
+calculate indicators from a copied deterministic Market fixture, with 160
+closed synthetic bars per family. The script verifies actual worker metadata
+on the real observer socket before capturing the actual embedded Shell
+canvas with Linux Mesa/EGL, and verifies exact unchanged saved snapshot
+and chart state after capture. It also exercises the actual native derivative
+manager through a synthetic periodic perpetual liquidation feed (stacked
+and mirrored) rather than generated Chart frames. Use --metadata-only for
+worker verification without rendering, or --family for a particular family.
+Mac and Windows were not exercised. No live quotes/broker or user workspace
+is involved; screenshots are synthetic read-only integration evidence.
+
+The returned families are gap-aware line/step/area variants, negative and
+in-window positive offsets, percent/volume and tracking, same/mixed shifted
+fills with dynamic colors/NA, circle/cross/step-diamond markers, and stacked/
+mirrored liquidation columns. Positive future slots outside received provider
+history remain explicitly pending (visible in the screenshot), not guessed
+or full session-aware future projection. This is not a claim of full original
+web pixel parity, runtime control/indicator editor or writer support.

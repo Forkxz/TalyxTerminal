@@ -2546,7 +2546,7 @@ dependencies = [
 [[package]]
 name = "talyx-chart-native"
 version = "0.1.0"
-source = "git+https://github.com/Forkxz/TalyxTerminal.git?rev=5d215e208be869f77c9eb8cf55b8774978434e76#5d215e208be869f77c9eb8cf55b8774978434e76"
+source = "git+https://github.com/Forkxz/TalyxTerminal.git?rev=9a36520baf45b763d77f024918cc78c1d960b41a#9a36520baf45b763d77f024918cc78c1d960b41a"
 dependencies = [
  "chrono",
  "eframe",
