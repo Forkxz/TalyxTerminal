@@ -110,10 +110,10 @@ Talyx Market / Chart Python backend
 | History backfill/return to live and visible range | Explicit opt-in fixed Host routes, debounce visible time range, older/newer 500 bars, no redirects/proxies or retries; exact date backfill/edge margin not yet migrated |
 | Multi-chart layout and synchronized crosshairs | Pending (existing web continues to provide these) |
 | Backend Python/PyneCore numeric outputs; comparison prices; basic panes | Native line, step, area and their broken variants via native custom-data geometry, native histogram/columns; dynamic colors, exact UTC logical gaps, indicator errors, visibility, scale side/mode and pane separation |
-| Pine hline and fill | Real native price lines (no axis tag), exact zero-offset plot-to-plot/level bands, dynamic colors including per-row na/gradient top color, explicit whitespace and fillgaps, crossing-safe polygons below plots, pane lifecycle and real patched PyneCore golden |
+| Pine hline and fill | Real native price lines (no axis tag), plot-to-plot/level bands with aligned in-window offsets and target show-last, dynamic colors including per-row na/gradient top color, explicit whitespace and fillgaps, crossing-safe polygons below plots, pane lifecycle and real patched PyneCore golden |
 | Pine line/step/area families | Continuous variants bridge missing numeric values; linebr/steplinebr/areabr break at absent values or nonadjacent logical rows; isolated broken points, destination colors, explicit na, dynamic gradient areas and clipped areabr histbase; real worker golden for all six modes |
 | Pine logical offsets, show-last and trackprice | Native source-window curves/columns, clipped negative offset and in-window positive offset, explicit pending future slots, terminal price tracking, native raw percent and signed compact volume readouts |
-| Remaining rich Pine plots (future offset session projection, offset fills, stacked/inverted columns, annotations, inverted-volume absolute formatting), profile/heatmap | Pending and counted; not silently recast as ordinary lines |
+| Remaining rich Pine plots (future offset session projection, stacked/inverted columns, annotations, inverted-volume absolute formatting), profile/heatmap | Pending and counted; not silently recast as ordinary lines |
 | Order flow/DOM/footprint/heatmap, alerts, workspace save, Agent action parity | Pending; existing web remains the production path |
 
 Null volume remains null in the Talyx domain data and in the render-bar
@@ -159,8 +159,7 @@ color, crossing splits, no-fill na, gap bridging, no extra axis tags and removal
 on visibility changes. The added custom fill series contributes its actual two
 bounds to autoscale. Hlines use real native PriceLine handles; a subpane anchor
 series supplies that pane's range and has no last-value tag. Native legend
-presentation for those auxiliary series is still a parity detail. Nonzero
-offset fills and special no-scale placement remain pending, not silently approximated.
+presentation for those auxiliary series is still a parity detail. Future offset slots and special no-scale placement remain pending, not silently approximated.
 
 The additional `tests/fixtures/pine_curve_golden.ndjson` contains four actual
 patched-PyneCore synthetic indicator streams with all six curve modes, real
@@ -195,11 +194,28 @@ movement, reveal of known offset values, nonuniform/projected times, and
 raw percent units (5 means 5%, not 500%). Column and curve volume use native
 signed K/M/B units, not the web client's range-dependent precision; offset
 axis tag/legend pixel parity, session-aware future slots, inverted-volume
-absolute units, and nonzero-offset or show-last fills remain pending.
+absolute units remain pending.
 ```sh
 PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_pine_offset_golden.py
 cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- \
   --capture-fixture crates/talyx_chart_native/tests/fixtures/pine_offset_golden.ndjson offsets.png
+```
+
+The actual patched worker fixture `tests/fixtures/pine_fill_offset_golden.ndjson`
+covers equal positive offsets, unequal positive/negative offsets, dynamic NA,
+negative-offset gradient top colors, and target-window show-last. Unlike the
+boundary plots, the fill begins at `barCount - show_last` on the **target**
+logical index, reading each raw boundary at `logical - its_offset` and its
+color at `logical - common_offset` (or unshifted logical if offsets differ).
+Boundary plot visibility windows do not truncate fill data. The current
+received window is the only timestamp source; a forming-bar update reveals
+known shifted values with its actual timestamp. Clipped boundaries and
+explicit NA remain gaps, hline prices remain constant, and extreme offsets
+cannot overflow the source index. Unavailable future slots remain pending.
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_pine_fill_offset_golden.py
+cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- \
+  --capture-fixture crates/talyx_chart_native/tests/fixtures/pine_fill_offset_golden.ndjson fill-offset.png
 ```
 
 A physical native GUI integration on macOS/Windows, a production Chart/Market Host session with live market data, and actual visual parity remain to be verified. The fixed HTTP routes are exercised against a disposable loopback test server; the six projection goldens are generated by the actual Python backend source. The headless test uses the widget's real paint path, not a claim

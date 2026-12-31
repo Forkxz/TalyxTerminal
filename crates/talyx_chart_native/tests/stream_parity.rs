@@ -1416,3 +1416,158 @@ fn logical_offsets_clip_unknown_sessions_and_show_last_zero() {
     let (rows, pending) = plot_rows(&f, &json!({"offset":i64::MIN}));
     assert!(rows.is_empty() && !pending);
 }
+
+#[test]
+fn actual_patched_pyne_worker_fill_offsets_align_targets_colors_and_window() {
+    use eframe::egui::Color32;
+    use egui_charts::{
+        model::BarData,
+        widget::{Chart, SeriesId},
+    };
+    use talyx_chart_native::{
+        rich_view::{BandPoint, RichContent, band_segments, plan},
+        series_view::ExternalView,
+    };
+    let mut f = Feed::default();
+    for line in include_str!("fixtures/pine_fill_offset_golden.ndjson").lines() {
+        frame(&mut f, serde_json::from_str(line).unwrap()).unwrap();
+    }
+    let times = f.bars().map(|b| b.time).collect::<Vec<_>>();
+    let panes = [
+        ("price".into(), 2.),
+        ("same".into(), 1.),
+        ("mixed".into(), 1.),
+        ("past".into(), 1.),
+    ];
+    let (plans, pending) = plan(&f, &panes);
+    assert_eq!(pending, 5); // 3 positive curves and 2 fills with future slots
+    let band = |name: &str| {
+        let RichContent::Fill { points, bridge } = &plans
+            .iter()
+            .find(|p| p.key.0 == name && p.key.1 == "fill#0")
+            .unwrap()
+            .content
+        else {
+            panic!()
+        };
+        (points, *bridge)
+    };
+    let (same, bridge) = band("same");
+    assert!(!bridge);
+    assert_eq!(same.len(), 30);
+    assert_eq!(same[0].time.timestamp_millis(), times[130]);
+    assert_eq!(same[0].bounds, None); // source 127 has na color
+    assert_eq!(same[1].bounds, None); // source 128 has na value
+    assert_eq!(same[2].bounds, Some([18., 9.])); // source 129 despite boundary's show_last=10
+    assert_eq!(
+        same[2].color,
+        Color32::from_rgba_unmultiplied(76, 175, 80, 128)
+    );
+    assert_eq!(same.last().unwrap().bounds, Some([12., 3.])); // source 156
+    assert_eq!(same.last().unwrap().time.timestamp_millis(), times[159]);
+
+    let (mixed, bridge) = band("mixed");
+    assert!(bridge);
+    assert_eq!(mixed.len(), 33);
+    assert_eq!(mixed[0].time.timestamp_millis(), times[127]);
+    assert_eq!(mixed[0].bounds, Some([26., 9.])); // source 131/125
+    assert_eq!(
+        mixed[0].color,
+        Color32::from_rgba_unmultiplied(41, 98, 255, 115)
+    ); // COLOR at 127
+    assert_eq!(mixed[4].bounds, None); // target 131 color na, not either source
+    assert_eq!(mixed[3].bounds, None); // source 128 for second plot na
+    assert!(
+        band_segments(mixed, true, 0..mixed.len())
+            .iter()
+            .any(|(a, b)| b - a > 1)
+    );
+    assert!(mixed[29..].iter().all(|p| p.bounds.is_none())); // no source 160+ for negative offset
+
+    let (past, _) = band("past");
+    assert_eq!(past.len(), 160);
+    assert_eq!(past[0].bounds, Some([17., 3.]));
+    assert_eq!(
+        past[0].color,
+        Color32::from_rgba_unmultiplied(156, 39, 176, 89)
+    ); // source 2 gradient top
+    assert_eq!(
+        past[1].color,
+        Color32::from_rgba_unmultiplied(8, 153, 129, 89)
+    );
+    assert_eq!(past[157].bounds, Some([24., 10.]));
+    assert!(past[158..].iter().all(|p| p.bounds.is_none()));
+
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.pending_outputs, 5);
+    let id = view.rich.fill_series("same", "fill#0").unwrap();
+    assert_eq!(chart.custom_points::<BandPoint>(id), same);
+    // Advance by a real, deliberately non-uniform timestamp; now a previously
+    // pending shifted value is renderable, while the target show_last moves.
+    let t = times[159] + 180000;
+    frame(
+        &mut f,
+        json!({"type":"update","bar":bar(t,100.),"replay":false}),
+    )
+    .unwrap();
+    chart.set_data(SeriesId::MAIN, f.bars().filter_map(render_bar).collect());
+    view.sync(&mut chart, &f);
+    assert_eq!(view.rich.fill_series("same", "fill#0"), Some(id));
+    let shifted = chart.custom_points::<BandPoint>(id);
+    assert_eq!(shifted.len(), 30);
+    assert_eq!(shifted[0].time.timestamp_millis(), times[131]);
+    assert_eq!(shifted.last().unwrap().time.timestamp_millis(), t);
+    assert_eq!(shifted.last().unwrap().bounds, Some([13., 4.]));
+}
+
+#[test]
+fn fill_mixed_plot_hline_and_zero_window_guard_index_bounds() {
+    use talyx_chart_native::rich_view::{RichContent, plan};
+    let mut f = Feed::default();
+    let mut d = doc(1, "AAA", "candles");
+    d["document"]["indicators"] = json!([{"id":"i","paneId":"price","visible":true}]);
+    frame(&mut f, d).unwrap();
+    let times = [60000, 120000, 360000, 420000];
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            times.iter().map(|&t| bar(t, 100.)).collect(),
+            json!({}),
+        ),
+    )
+    .unwrap();
+    frame(
+        &mut f,
+        json!({"type":"indicator","instanceId":"i","op":"replace","time":times,
+        "meta":[{"id":"a","kind":"plot","offset":-1,"show_last":1},
+            {"id":"h","kind":"hline","price":10.},
+            {"id":"mixed","kind":"fill","plot1":"a","hline2":"h","show_last":3,"color":"#123456"},
+            {"id":"zero","kind":"fill","plot1":"a","hline2":"h","show_last":0,"color":"#123456"},
+            {"id":"extreme","kind":"plot","offset":i64::MIN},
+            {"id":"extreme-fill","kind":"fill","plot1":"extreme","hline2":"h","color":"#123456"}],
+        "values":{"a":[1.,2.,3.,4.],"extreme":[1.,2.,3.,4.]}}),
+    )
+    .unwrap();
+    let (plans, pending) = plan(&f, &[("price".into(), 1.)]);
+    assert_eq!(pending, 0);
+    let band = |name: &str| {
+        let RichContent::Fill { points, .. } =
+            &plans.iter().find(|p| p.key.1 == name).unwrap().content
+        else {
+            panic!()
+        };
+        points
+    };
+    assert_eq!(
+        band("mixed").iter().map(|p| p.bounds).collect::<Vec<_>>(),
+        vec![Some([3., 10.]), Some([4., 10.]), None]
+    );
+    assert_eq!(band("mixed")[1].time.timestamp_millis(), 360000);
+    assert!(band("zero").is_empty());
+    assert!(band("extreme-fill").iter().all(|p| p.bounds.is_none()));
+}

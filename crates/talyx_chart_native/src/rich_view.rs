@@ -183,13 +183,11 @@ fn level<'a>(meta: &Value, data: &'a IndicatorData, plot: &str, hline: &str) -> 
             .meta
             .iter()
             .find(|v| text(v, "kind") == Some("plot") && text(v, "id") == Some(id))?;
-        if source.get("offset").and_then(Value::as_i64).unwrap_or(0) != 0 {
-            return None;
-        }
         return Some(Level::Plot(
             id.to_owned(),
             data,
             source.get("force_overlay").and_then(Value::as_bool) == Some(true),
+            source.get("offset").and_then(Value::as_i64).unwrap_or(0),
         ));
     }
     let id = text(meta, hline)?;
@@ -203,21 +201,35 @@ fn level<'a>(meta: &Value, data: &'a IndicatorData, plot: &str, hline: &str) -> 
     Some(Level::Constant(p))
 }
 enum Level<'a> {
-    Plot(String, &'a IndicatorData, bool),
+    Plot(String, &'a IndicatorData, bool, i64),
     Constant(f64),
 }
 impl Level<'_> {
-    fn value(&self, time: i64) -> Option<f64> {
+    fn value(&self, logical: usize, times: &[i64]) -> Option<f64> {
         match self {
-            Self::Plot(id, data, _) => data.rows.value(id, time),
+            Self::Plot(id, data, _, offset) => {
+                let source = source_time(logical, *offset, times)?;
+                data.rows.value(id, source)
+            }
             Self::Constant(p) => Some(*p),
         }
     }
     fn overlay(&self) -> bool {
-        matches!(self, Self::Plot(_, _, true))
+        matches!(self, Self::Plot(_, _, true, _))
+    }
+    fn offset(&self) -> i64 {
+        match self {
+            Self::Plot(_, _, _, offset) => *offset,
+            Self::Constant(_) => 0,
+        }
     }
 }
-/// Plan only verified zero-offset Pine fills and constant reference lines.
+fn source_time(logical: usize, offset: i64, times: &[i64]) -> Option<i64> {
+    let source = usize::try_from(logical as i128 - i128::from(offset)).ok()?;
+    times.get(source).copied()
+}
+/// Plan Pine fills at real target timestamps. Unknown future slots are pending,
+/// not synthetic calendar timestamps.
 pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
     let mut out = vec![];
     let mut pending = 0;
@@ -419,15 +431,6 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
                         .with_axis_label(false),
                 )
             } else {
-                if meta.get("offset").and_then(Value::as_i64).unwrap_or(0) != 0
-                    || meta
-                        .get("show_last")
-                        .and_then(Value::as_i64)
-                        .is_some_and(|n| n > 0)
-                {
-                    pending += 1;
-                    continue;
-                }
                 let (Some(a), Some(b)) = (
                     level(meta, data, "plot1", "hline1"),
                     level(meta, data, "plot2", "hline2"),
@@ -459,12 +462,34 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
                 });
                 let ready = !hlines || !has_plots || computed;
                 let dynamic = meta.get("dynamic").and_then(Value::as_bool) == Some(true);
-                let points = feed
-                    .bars()
-                    .filter_map(|bar| {
-                        let time = DateTime::from_timestamp_millis(bar.time)?;
+                let times = feed.bars().map(|b| b.time).collect::<Vec<_>>();
+                // Unlike plot(), the original fill() calls seriesOutput with a
+                // TARGET logical index: show_last applies to target rows, and
+                // the plot boundaries' own show_last never limits their raw values.
+                let first = meta
+                    .get("show_last")
+                    .and_then(Value::as_i64)
+                    .map(|n| (times.len() as i128 - i128::from(n)).max(0))
+                    .unwrap_or(0);
+                let future = a.offset().max(b.offset()).max(0);
+                if future > 0 && first < times.len() as i128 + i128::from(future) {
+                    pending += 1;
+                }
+                let first = first.min(times.len() as i128) as usize;
+                let color_offset = if a.offset() == b.offset() {
+                    a.offset()
+                } else {
+                    0
+                };
+                let points = times
+                    .iter()
+                    .enumerate()
+                    .skip(first)
+                    .filter_map(|(logical, &target)| {
+                        let time = DateTime::from_timestamp_millis(target)?;
                         let raw = if dynamic {
-                            data.color(plot, bar.time)
+                            source_time(logical, color_offset, &times)
+                                .and_then(|source| data.color(plot, source))
                         } else {
                             None
                         };
@@ -479,8 +504,8 @@ pub fn plan(feed: &Feed, panes: &[(String, f32)]) -> (Vec<PlannedRich>, usize) {
                             .or(own);
                         let fill = color(user, own, Color32::TRANSPARENT);
                         let bounds = if ready && fill.is_some() {
-                            a.value(bar.time)
-                                .zip(b.value(bar.time))
+                            a.value(logical, &times)
+                                .zip(b.value(logical, &times))
                                 .map(|(a, b)| [a, b])
                         } else {
                             None
