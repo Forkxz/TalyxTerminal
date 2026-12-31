@@ -35,6 +35,13 @@ pub struct ExternalView {
     last_revision: Option<u64>,
 }
 impl ExternalView {
+    pub fn pane(&self, name: &str) -> Option<PaneId> {
+        if name == "price" {
+            Some(PaneId::MAIN)
+        } else {
+            self.panes.get(name).copied()
+        }
+    }
     pub fn count(&self) -> usize {
         self.series.len()
     }
@@ -319,7 +326,7 @@ fn values_to_bars(feed: &Feed, data: &RowData, plot: &str) -> Vec<Bar> {
         })
         .collect()
 }
-fn parse_color(s: &str) -> Option<Color32> {
+pub(crate) fn parse_color(s: &str) -> Option<Color32> {
     let h = s.strip_prefix('#')?;
     if !matches!(h.len(), 6 | 8) || !h.is_ascii() {
         return None;

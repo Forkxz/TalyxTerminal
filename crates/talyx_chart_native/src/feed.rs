@@ -19,12 +19,15 @@ pub struct Feed {
     pub box_size: Option<f64>,
     pub price_format: Option<PriceFormat>,
     pub document: Option<Document>,
+    pub drawing_group: Option<String>,
     pub revision: Option<u64>,
     pub status: Option<String>,
     pub problem: Option<serde_json::Value>,
     pub delay_minutes: Option<f64>,
     pub status_since: Option<i64>,
     pub replay: bool,
+    replay_known: bool,
+    pub navigation: Option<crate::wire::Navigation>,
     pub replay_at: Option<i64>,
     pub replay_end: bool,
     pub unsupported_frames: usize,
@@ -52,6 +55,8 @@ impl Feed {
         self.loaded = false;
         self.forming = None;
         self.revision = None;
+        self.replay_known = false;
+        self.navigation = None;
         self.indicators.clear();
         self.comparisons.clear();
         self.indicator_errors.clear();
@@ -80,13 +85,19 @@ impl Feed {
         self.delay_minutes = None;
         self.status_since = None;
         self.replay = false;
+        self.replay_known = false;
+        self.navigation = None;
         self.replay_at = None;
         self.replay_end = false;
     }
     /// True only when price data or document presentation changed: redraw once per UI frame.
     pub fn apply(&mut self, frame: Frame) -> Result<bool, WireError> {
         match frame {
-            Frame::Document { revision, document } => {
+            Frame::Document {
+                revision,
+                document,
+                drawing_group,
+            } => {
                 if self.revision.is_some_and(|old| revision < old) {
                     return Ok(false);
                 }
@@ -125,12 +136,13 @@ impl Feed {
                     });
                 }
                 self.document = Some(document);
+                self.drawing_group = drawing_group;
                 self.revision = Some(revision);
                 Ok(true)
             }
             Frame::Bars(frame) => self.apply_bars(*frame),
             Frame::Update { bar, replay } => {
-                if !self.loaded {
+                if !self.loaded || replay != self.replay {
                     return Ok(false);
                 }
                 bar.validate()?;
@@ -145,7 +157,6 @@ impl Feed {
                 if changed_time {
                     self.prune_series();
                 }
-                self.replay = replay;
                 if self.closed.is_empty() && self.partial {
                     self.partial = false;
                 }
@@ -169,8 +180,13 @@ impl Feed {
             }
             Frame::Replay { active, at, end } => {
                 self.replay = active;
+                self.replay_known = true;
                 self.replay_at = at;
                 self.replay_end = end;
+                Ok(false)
+            }
+            Frame::Navigate(nav) => {
+                self.navigation = Some(nav);
                 Ok(false)
             }
             Frame::Indicator(frame) => {
@@ -289,7 +305,9 @@ impl Feed {
                 }
             }
         }
-        self.replay = frame.replay;
+        if !self.replay_known {
+            self.replay = frame.replay;
+        }
         let drop = self.closed.len().saturating_sub(MAX_BARS);
         if drop > 0 {
             self.closed.drain(..drop);

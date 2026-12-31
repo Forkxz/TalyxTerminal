@@ -114,13 +114,19 @@ fn run_fixture(path: PathBuf, tx: &SyncSender<Event>, stop: &AtomicBool) {
             continue;
         }
         match send_frame(tx, line.as_bytes()) {
-            Ok(true) => {}
+            FrameOutcome::Continue => {}
             _ => return,
         }
     }
     let _ = tx.send(Event::Finished);
 }
-fn send_frame(tx: &SyncSender<Event>, payload: &[u8]) -> Result<bool, ()> {
+enum FrameOutcome {
+    Continue,
+    Finished,
+    Reconnect,
+    Stop,
+}
+fn send_frame(tx: &SyncSender<Event>, payload: &[u8]) -> FrameOutcome {
     match wire::parse(payload) {
         Ok(Message::End(error)) => {
             if let Some(problem) = error {
@@ -128,22 +134,42 @@ fn send_frame(tx: &SyncSender<Event>, payload: &[u8]) -> Result<bool, ()> {
                     .get("code")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
-                tx.send(Event::Error(format!("Chart stream ended ({code})")))
-                    .map_err(|_| ())?;
+                if tx
+                    .send(Event::Error(format!("Chart stream ended ({code})")))
+                    .is_err()
+                {
+                    return FrameOutcome::Stop;
+                }
+                if matches!(
+                    code,
+                    "not_found" | "permission_denied" | "invalid_input" | "unauthorized"
+                ) {
+                    FrameOutcome::Stop
+                } else {
+                    FrameOutcome::Reconnect
+                }
+            } else if tx.send(Event::Finished).is_ok() {
+                FrameOutcome::Finished
             } else {
-                tx.send(Event::Finished).map_err(|_| ())?;
+                FrameOutcome::Stop
             }
-            Ok(false)
         }
         Ok(message) => {
-            tx.send(Event::Data(Box::new(message))).map_err(|_| ())?;
-            Ok(true)
+            if tx.send(Event::Data(Box::new(message))).is_ok() {
+                FrameOutcome::Continue
+            } else {
+                FrameOutcome::Stop
+            }
         }
         Err(e) => {
-            tx.send(Event::Error(format!("Rejected frame: {e}")))
-                .map_err(|_| ())?;
-            // Continuing after a corrupt incremental frame may desynchronize the chart.
-            Err(())
+            if tx
+                .send(Event::Error(format!("Rejected frame: {e}")))
+                .is_ok()
+            {
+                FrameOutcome::Reconnect
+            } else {
+                FrameOutcome::Stop
+            }
         }
     }
 }
@@ -206,9 +232,9 @@ fn run_live(url: Url, tx: &SyncSender<Event>, stop: &AtomicBool) {
                             Err(_) => break,
                         };
                         match send_frame(tx, &payload) {
-                            Ok(true) => delay = 500,
-                            Ok(false) => return, // explicit server end
-                            Err(()) => break,    // reconnect from fresh replace
+                            FrameOutcome::Continue => delay = 500,
+                            FrameOutcome::Finished | FrameOutcome::Stop => return,
+                            FrameOutcome::Reconnect => break,
                         }
                     }
                 }

@@ -7,3 +7,7 @@ pub mod adapter;
 pub mod series;
 
 pub mod series_view;
+
+pub mod controls;
+
+pub mod drawing_view;

@@ -373,3 +373,190 @@ fn native_backend_line_and_comparison_have_separate_panes_and_preserve_gaps() {
     assert_eq!(view.count(), 1);
     assert_eq!(f.indicator_errors["rsi"], "test");
 }
+
+#[test]
+fn navigation_and_replay_ignore_racing_live_ticks() {
+    let mut f = Feed::default();
+    frame(&mut f, bars("replace", vec![bar(60000, 10.)], json!({}))).unwrap();
+    frame(
+        &mut f,
+        json!({"type":"replay","active":true,"at":60000,"end":false}),
+    )
+    .unwrap();
+    assert!(
+        !frame(
+            &mut f,
+            json!({"type":"update","bar":bar(120000,18.),"replay":false})
+        )
+        .unwrap()
+    );
+    assert!(f.forming().is_none());
+    assert!(
+        frame(
+            &mut f,
+            json!({"type":"update","bar":bar(120000,12.),"replay":true})
+        )
+        .unwrap()
+    );
+    assert_eq!(f.forming().unwrap().close, 12.);
+    frame(
+        &mut f,
+        json!({"type":"navigate","requestId":"n","op":"goto_range","from":60000,"to":120000}),
+    )
+    .unwrap();
+    assert_eq!(f.navigation.as_ref().unwrap().op, "goto_range");
+}
+
+#[test]
+fn original_python_projection_golden_frames_preserve_exact_display_rows() {
+    let cases: Value =
+        serde_json::from_str(include_str!("fixtures/projection_golden.json")).unwrap();
+    for case in cases.as_array().unwrap() {
+        let kind = case["kind"].as_str().unwrap();
+        let mut f = Feed::default();
+        frame(&mut f, doc(1, "GOLDEN", kind)).unwrap();
+        for step in case["frames"].as_array().unwrap() {
+            frame(&mut f, step["frame"].clone()).unwrap_or_else(|error| panic!("{kind}: {error}"));
+            let expected = &step["expected"];
+            assert_eq!(
+                f.closed().len(),
+                expected["time"].as_array().unwrap().len(),
+                "{kind}"
+            );
+            for (i, bar) in f.closed().iter().enumerate() {
+                assert_eq!(Some(bar.time), expected["time"][i].as_i64(), "{kind}");
+                assert_eq!(
+                    bar.source_time,
+                    expected["sourceTime"][i].as_i64(),
+                    "{kind}"
+                );
+                assert_eq!(
+                    Some(bar.close_time),
+                    expected["closeTime"][i].as_i64(),
+                    "{kind}"
+                );
+                for (value, key) in [
+                    (bar.open, "open"),
+                    (bar.high, "high"),
+                    (bar.low, "low"),
+                    (bar.close, "close"),
+                ] {
+                    let want = expected[key][i].as_f64().unwrap();
+                    assert!(
+                        (value - want).abs() < 1e-10,
+                        "{kind} {key}: {value} != {want}"
+                    );
+                }
+                assert_eq!(bar.volume, expected["volume"][i].as_f64(), "{kind}");
+            }
+        }
+        let mut chart =
+            egui_charts::widget::Chart::new(egui_charts::model::BarData::from_bars(vec![]));
+        chart.set_chart_type(document_renderer(kind));
+        chart.set_data(
+            egui_charts::widget::SeriesId::MAIN,
+            f.bars().filter_map(render_bar).collect(),
+        );
+        assert_eq!(
+            chart.bars(egui_charts::widget::SeriesId::MAIN).len(),
+            f.closed().len(),
+            "{kind} display rows lost"
+        );
+    }
+}
+
+#[test]
+fn committed_drawing_preview_preserves_utc_anchors_and_cannot_be_cleared_locally() {
+    use egui_charts::{model::BarData, widget::Chart};
+    use talyx_chart_native::{drawing_view::StoredDrawings, series_view::ExternalView};
+    let mut f = Feed::default();
+    let mut document = doc(1, "AAA", "candles");
+    document["drawingGroup"] = json!("saved-instrument");
+    document["document"]["drawings"] = json!({"saved-instrument":[
+        {"id":"line-1","tool":"trendline","paneId":"price","visible":true,"locked":true,
+         "points":[{"time":60001,"price":10.},{"time":120010,"price":12.}],
+         "style":{"color":"#ffbb44","lineWidth":2.},"settings":{},"visibility":{}},
+        {"id":"hide","tool":"hline","paneId":"price","visible":true,
+         "points":[{"time":60000,"price":10.}],
+         "style":{},"settings":{},"visibility":{"minutes":{"enabled":false,"from":1,"to":60}}}
+    ],"other-group":[{"id":"not-shown","tool":"hline","points":[{"time":60000,"price":10.}]}]});
+    frame(&mut f, document.clone()).unwrap();
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            vec![bar(60000, 10.), bar(120000, 11.), bar(180000, 12.)],
+            json!({}),
+        ),
+    )
+    .unwrap();
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut drawings = StoredDrawings::default();
+    let panes = ExternalView::default();
+    drawings.sync(&mut chart, &f, &panes);
+    assert_eq!(drawings.count(), 1);
+    let d = &chart.drawings().drawings[0];
+    assert!(!d.saveable);
+    assert!(!d.user_edit_enabled);
+    let anchors = chart.drawing_points(d.id).unwrap();
+    assert_eq!(anchors[0].0.timestamp_millis(), 60001);
+    assert_eq!(anchors[1].0.timestamp_millis(), 120010);
+    chart.drawings_mut().clear_all();
+    assert_eq!(chart.drawings().drawings.len(), 1);
+    document["revision"] = json!(2);
+    document["drawingGroup"] = json!("other-empty");
+    frame(&mut f, document).unwrap();
+    drawings.sync(&mut chart, &f, &panes);
+    assert_eq!(drawings.count(), 0);
+    assert!(chart.drawings().drawings.is_empty());
+}
+
+#[test]
+fn temporary_server_end_reconnects_before_next_replace() {
+    use tungstenite::{Message as Ws, accept};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut ws = accept(tcp).unwrap();
+        ws.send(Ws::Text(
+            json!({"end":{"code":"provider_restarted","message":"fixture restart"}})
+                .to_string()
+                .into(),
+        ))
+        .unwrap();
+        drop(ws);
+        let (tcp, _) = listener.accept().unwrap();
+        let mut ws = accept(tcp).unwrap();
+        ws.send(Ws::Text(
+            bars("replace", vec![bar(120000, 18.)], json!({}))
+                .to_string()
+                .into(),
+        ))
+        .unwrap();
+        ws.send(Ws::Text(json!({"end":null}).to_string().into()))
+            .unwrap();
+    });
+    let worker = spawn(Source::Live(
+        chart_url(&format!("http://{addr}"), "w", "c", "s").unwrap(),
+    ));
+    let mut f = Feed::default();
+    let mut connections = 0;
+    loop {
+        match worker.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Event::Connected => connections += 1,
+            Event::Connecting | Event::Disconnected | Event::Error(_) => f.await_replace(),
+            Event::Data(m) => {
+                if let Message::Frame(m) = *m {
+                    f.apply(m).unwrap();
+                }
+            }
+            Event::Finished => break,
+        }
+    }
+    server.join().unwrap();
+    assert_eq!(connections, 2);
+    assert_eq!(f.closed()[0].close, 18.);
+}

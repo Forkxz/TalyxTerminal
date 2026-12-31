@@ -1,0 +1,149 @@
+//! Explicit opt-in controls for the existing Chart document/window. Only fixed loopback
+//! Chart navigation/replay routes are permitted; nothing related to orders or persistence.
+use crate::transport::chart_url;
+use serde_json::{Value, json};
+use std::{
+    sync::mpsc::{self, Receiver, SyncSender},
+    thread,
+    time::Duration,
+};
+use url::Url;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Older { bars: usize },
+    Newer { bars: usize },
+    JumpLatest,
+    View { left: i64, right: i64 },
+    ViewLatest { bars: usize },
+    ReplayStart { at: i64 },
+    ReplayStep { bars: usize },
+    ReplayStop,
+}
+impl Action {
+    fn request(&self, chart: &str) -> (&'static str, Value) {
+        match *self {
+            Self::Older { bars } => (
+                "charts/backfill",
+                json!({"chartId":chart,"bars":bars.clamp(1,50000),"direction":"backward"}),
+            ),
+            Self::Newer { bars } => (
+                "charts/backfill",
+                json!({"chartId":chart,"bars":bars.clamp(1,50000),"direction":"forward"}),
+            ),
+            Self::JumpLatest => ("charts/jump-latest", json!({"chartId":chart})),
+            Self::View { left, right } => (
+                "charts/view",
+                json!({"chartId":chart,"left":left,"right":right}),
+            ),
+            Self::ViewLatest { bars } => (
+                "charts/view",
+                json!({"chartId":chart,"bars":bars.clamp(1,50000)}),
+            ),
+            Self::ReplayStart { at } => (
+                "replay/start",
+                json!({"chartId":chart,"at":at,"syncChartIds":[]}),
+            ),
+            Self::ReplayStep { bars } => (
+                "replay/step",
+                json!({"chartId":chart,"bars":bars.clamp(1,1000),"syncChartIds":[]}),
+            ),
+            Self::ReplayStop => ("replay/stop", json!({"chartId":chart,"syncChartIds":[]})),
+        }
+    }
+    pub fn is_view(&self) -> bool {
+        matches!(self, Self::View { .. } | Self::ViewLatest { .. })
+    }
+}
+
+pub struct Response {
+    pub action: Action,
+    pub result: Result<Value, String>,
+}
+
+pub struct Controls {
+    tx: SyncSender<Action>,
+    rx: Receiver<Response>,
+    pub pending: bool,
+}
+impl Controls {
+    pub fn new(
+        origin: &str,
+        workspace: &str,
+        chart: &str,
+        session: &str,
+    ) -> Result<Self, &'static str> {
+        // Share the websocket origin validation: no arbitrary URL, credentials, redirects or proxies.
+        let mut base = chart_url(origin, workspace, chart, session)?;
+        base.set_query(None);
+        base.set_path("/m/chart/");
+        base.set_scheme("http").map_err(|_| "Invalid origin")?;
+        let (workspace, chart, session) =
+            (workspace.to_owned(), chart.to_owned(), session.to_owned());
+        let (action_tx, action_rx) = mpsc::sync_channel(1);
+        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .max_redirects(0)
+                .timeout_global(Some(Duration::from_secs(60)))
+                .http_status_as_error(false)
+                .build()
+                .new_agent();
+            while let Ok(action) = action_rx.recv() {
+                let action: Action = action;
+                let (route, body) = action.request(&chart);
+                let result = post(&agent, &base, route, &workspace, &session, body);
+                if result_tx.send(Response { action, result }).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            tx: action_tx,
+            rx: result_rx,
+            pending: false,
+        })
+    }
+    pub fn send(&mut self, action: Action) -> bool {
+        if self.pending {
+            return false;
+        }
+        if self.tx.try_send(action).is_err() {
+            return false;
+        }
+        self.pending = true;
+        true
+    }
+    pub fn poll(&mut self) -> Option<Response> {
+        let response = self.rx.try_recv().ok()?;
+        self.pending = false;
+        Some(response)
+    }
+}
+fn post(
+    agent: &ureq::Agent,
+    base: &Url,
+    route: &str,
+    workspace: &str,
+    session: &str,
+    body: Value,
+) -> Result<Value, String> {
+    let address = base.join(route).map_err(|_| "Invalid chart action route")?;
+    let mut response = agent
+        .post(address.as_str())
+        .header("x-talyx-workspace", workspace)
+        .header("x-talyx-session", session)
+        .send_json(&body)
+        .map_err(|_| "Chart Host request failed; its outcome may be unknown".to_owned())?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "Chart Host rejected action (HTTP {status}); no automatic retry"
+        ));
+    }
+    response
+        .body_mut()
+        .read_json()
+        .map_err(|_| "Chart Host returned an unreadable response".into())
+}

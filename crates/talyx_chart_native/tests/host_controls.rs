@@ -1,0 +1,94 @@
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    thread,
+    time::Duration,
+};
+use talyx_chart_native::controls::{Action, Controls};
+
+#[test]
+fn fixed_private_http_backfill_route_and_one_inflight() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(&mut tcp);
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            if line == "\r\n" {
+                break;
+            }
+            headers.push_str(&line);
+        }
+        assert!(headers.starts_with("POST /m/chart/charts/backfill HTTP/1.1\r\n"));
+        let headers = headers.to_lowercase();
+        assert!(headers.contains("x-talyx-workspace: ws-1"));
+        assert!(headers.contains("x-talyx-session: session-1"));
+        let len = headers
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("content-length: ")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+            })
+            .unwrap();
+        let mut payload = vec![0; len];
+        reader.read_exact(&mut payload).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
+            serde_json::json!({"chartId":"chart-1","bars":500,"direction":"backward"})
+        );
+        let body = r#"{"loaded":500,"reachedStart":false,"hasMoreAfter":true}"#;
+        write!(tcp,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+    });
+    let mut client =
+        Controls::new(&format!("http://{addr}"), "ws-1", "chart-1", "session-1").unwrap();
+    assert!(client.send(Action::Older { bars: 500 }));
+    assert!(!client.send(Action::ReplayStep { bars: 1 }));
+    let timeout = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(r) = client.poll() {
+            assert_eq!(r.action, Action::Older { bars: 500 });
+            assert_eq!(r.result.unwrap()["loaded"], 500);
+            break;
+        }
+        assert!(std::time::Instant::now() < timeout);
+        thread::sleep(Duration::from_millis(5));
+    }
+    server.join().unwrap();
+    assert!(!client.pending);
+}
+#[test]
+fn reject_non_loopback_and_no_redirect() {
+    assert!(Controls::new("http://example.com", "w", "c", "s").is_err());
+    assert!(Controls::new("http://127.0.0.1:80/path", "w", "c", "s").is_err());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    other.set_nonblocking(true).unwrap();
+    let target = other.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut buffer = [0; 1024];
+        let _ = tcp.read(&mut buffer);
+        write!(tcp,"HTTP/1.1 302 Found\r\nLocation: http://{target}/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    let mut client =
+        Controls::new(&format!("http://{addr}"), "w", "c", "sensitive-session").unwrap();
+    assert!(client.send(Action::JumpLatest));
+    let timeout = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(r) = client.poll() {
+            assert!(r.result.is_err());
+            break;
+        }
+        assert!(std::time::Instant::now() < timeout);
+        thread::sleep(Duration::from_millis(5));
+    }
+    server.join().unwrap();
+    assert!(other.accept().is_err());
+}

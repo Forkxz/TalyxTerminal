@@ -168,7 +168,8 @@ pub struct Document {
 impl Document {
     pub fn symbol(&self) -> &str {
         self.instrument
-            .get("symbol")
+            .get("displaySymbol")
+            .or_else(|| self.instrument.get("symbol"))
             .and_then(Value::as_str)
             .or_else(|| self.instrument.get("instrumentId").and_then(Value::as_str))
             .unwrap_or("Chart")
@@ -180,10 +181,17 @@ impl Document {
             .unwrap_or("unknown")
     }
     pub fn same_series(&self, other: &Self) -> bool {
-        self.instrument == other.instrument
-            && self.series == other.series
+        same_identity(&self.instrument, &other.instrument, "instrumentId")
+            && same_identity(&self.series, &other.series, "seriesId")
             && self.chart_type == other.chart_type
             && self.projection == other.projection
+    }
+}
+
+fn same_identity(a: &Value, b: &Value, key: &str) -> bool {
+    match (a.get(key), b.get(key)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a == b,
     }
 }
 
@@ -225,11 +233,23 @@ pub struct ComparisonFrame {
     pub price_format: Option<PriceFormat>,
 }
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Navigation {
+    pub request_id: String,
+    pub op: String,
+    pub at: Option<i64>,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    pub auto_scale: Option<bool>,
+}
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Frame {
     Document {
         revision: u64,
         document: Document,
+        #[serde(rename = "drawingGroup")]
+        drawing_group: Option<String>,
     },
     Bars(Box<BarsFrame>),
     Update {
@@ -253,6 +273,7 @@ pub enum Frame {
         at: Option<i64>,
         end: bool,
     },
+    Navigate(Navigation),
     Indicator(Box<IndicatorFrame>),
     Comparison(Box<ComparisonFrame>),
     IndicatorError {

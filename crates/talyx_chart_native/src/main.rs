@@ -17,6 +17,8 @@ use std::{
 };
 use talyx_chart_native::{
     adapter::{document_renderer as renderer, render_bar},
+    controls::{Action, Controls},
+    drawing_view::StoredDrawings,
     feed::{Feed, MAX_BARS},
     series_view::ExternalView,
     transport::{Event, Source, Worker},
@@ -100,11 +102,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     }
+    let mut controls = None;
     let (source, fixture) = match args.as_slice() {
         [flag, path] if flag == "--fixture" => (Source::Fixture(PathBuf::from(path)), true),
         [flag, host, workspace, chart] if flag == "--live" => {
             let session = std::env::var("TALYX_WINDOW_SESSION")
                 .map_err(|_| "TALYX_WINDOW_SESSION is required")?;
+            controls = Some(Controls::new(host, workspace, chart, &session)?);
             (
                 Source::Live(talyx_chart_native::transport::chart_url(
                     host, workspace, chart, &session,
@@ -127,7 +131,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eframe::run_native(
         "Talyx • Native Chart (preview)",
         options,
-        Box::new(move |_| Ok(Box::new(NativeChart::new(source, fixture)))),
+        Box::new(move |_| {
+            let mut app = NativeChart::new(source, fixture);
+            app.controls = controls;
+            Ok(Box::new(app))
+        }),
     )?;
     Ok(())
 }
@@ -143,6 +151,12 @@ struct NativeChart {
     last_document: Option<talyx_chart_native::wire::Document>,
     studies: [Option<SeriesId>; 4],
     external: ExternalView,
+    drawings: StoredDrawings,
+    controls: Option<Controls>,
+    control_shared: bool,
+    control_status: Option<String>,
+    last_reported_view: Option<Action>,
+    pending_view: Option<(Action, std::time::Instant)>,
     use_dark: bool,
 }
 impl NativeChart {
@@ -161,6 +175,12 @@ impl NativeChart {
             last_document: None,
             studies: [None; 4],
             external: ExternalView::default(),
+            drawings: StoredDrawings::default(),
+            controls: None,
+            control_shared: false,
+            control_status: None,
+            last_reported_view: None,
+            pending_view: None,
             use_dark: true,
         }
     }
@@ -228,6 +248,7 @@ impl NativeChart {
             }
         }
         if !dirty {
+            self.apply_navigation();
             return;
         }
         // A same-time forming tick may update one bar without copying 50,000 history rows.
@@ -240,6 +261,7 @@ impl NativeChart {
             && let Some(bar) = render_bar(forming)
         {
             self.chart.update(SeriesId::MAIN, bar);
+            self.apply_navigation();
             return;
         }
         if let Some(document) = &self.feed.document {
@@ -247,9 +269,15 @@ impl NativeChart {
                 .last_document
                 .as_ref()
                 .is_none_or(|old| !old.same_series(document));
+            if self
+                .last_document
+                .as_ref()
+                .is_none_or(|old| old.symbol() != document.symbol())
+            {
+                self.chart.set_symbol(document.symbol());
+            }
             if changed {
                 self.chart.drawings_mut().clear_all();
-                self.chart.set_symbol(document.symbol());
                 if let Some(interval) = timeframe(document.timeframe()) {
                     self.chart.set_timeframe(interval);
                 }
@@ -283,6 +311,247 @@ impl NativeChart {
         };
         self.chart.set_data(SeriesId::MAIN, bars);
         self.external.sync(&mut self.chart, &self.feed);
+        self.drawings
+            .sync(&mut self.chart, &self.feed, &self.external);
+        self.apply_navigation();
+    }
+    fn apply_navigation(&mut self) {
+        if !self.feed.loaded {
+            return;
+        }
+        let Some(nav) = self.feed.navigation.take() else {
+            return;
+        };
+        let date = |ms: Option<i64>| ms.and_then(chrono::DateTime::from_timestamp_millis);
+        match nav.op.as_str() {
+            "goto_time" => {
+                if let Some(at) = date(nav.at) {
+                    self.chart.scroll_to_time(at);
+                }
+            }
+            "goto_range" => {
+                if let Some(from) = date(nav.from) {
+                    if let Some(to) = date(nav.to)
+                        && from < to
+                    {
+                        let range = egui_charts::widget::VisibleTimeRange::new(from, to);
+                        if !self.chart.set_visible_time_range(range) {
+                            self.chart.scroll_to_time(from);
+                        }
+                    } else {
+                        self.chart.scroll_to_time(from);
+                    }
+                }
+            }
+            "jump_latest" => self.chart.scroll_to_real_time(false),
+            "reset_view" => self.chart.reset_chart_view(),
+            "set_auto_scale" => {
+                if let Some(auto) = nav.auto_scale {
+                    let scale = self.chart.price_scale_mut();
+                    if auto {
+                        scale.reset();
+                    } else {
+                        let range = scale.range();
+                        scale.set_range(range.min, range.max);
+                    }
+                }
+            }
+            _ => {
+                self.control_status = Some(format!("Unsupported navigation: {}", nav.op));
+            }
+        }
+    }
+    fn controls_busy(&self) -> bool {
+        self.controls
+            .as_ref()
+            .is_some_and(|controls| controls.pending)
+    }
+    fn send_action(&mut self, action: Action) {
+        if self.control_shared
+            && let Some(controls) = self.controls.as_mut()
+            && controls.send(action.clone())
+        {
+            if action.is_view() {
+                self.last_reported_view = Some(action);
+            } else {
+                self.control_status = Some("Waiting for the Host stream…".into());
+            }
+        }
+    }
+    fn poll_control(&mut self) {
+        let Some(response) = self.controls.as_mut().and_then(Controls::poll) else {
+            return;
+        };
+        match response.result {
+            Ok(result) => match response.action {
+                Action::Older { .. } | Action::Newer { .. } => {
+                    let count = result.get("loaded").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if count == 0 {
+                        if let Some(reached) = result.get("reachedStart").and_then(|v| v.as_bool())
+                        {
+                            self.feed.has_more_before = !reached;
+                        }
+                        if let Some(more) = result.get("hasMoreAfter").and_then(|v| v.as_bool()) {
+                            self.feed.has_more_after = more;
+                        }
+                    }
+                    self.control_status = Some(format!(
+                        "Host history response: {count} rows; chart updates on stream."
+                    ));
+                }
+                Action::JumpLatest => {
+                    self.chart.scroll_to_real_time(false);
+                    self.control_status = Some("Host latest requested; waiting for stream.".into());
+                }
+                Action::ReplayStart { .. } | Action::ReplayStep { .. } | Action::ReplayStop => {
+                    self.control_status =
+                        Some("Host replay request accepted; state follows stream.".into());
+                }
+                _ => {}
+            },
+            Err(error) => {
+                self.control_status = Some(error);
+                // Do not repeat a failed command or continue sending viewport mutations automatically.
+                self.control_shared = false;
+                self.pending_view = None;
+                self.last_reported_view = None;
+            }
+        }
+    }
+    fn view_action(&self) -> Option<Action> {
+        let range = self.chart.visible_time_range()?;
+        let mut visible = self.feed.bars().filter(|bar| {
+            bar.time >= range.from.timestamp_millis() && bar.time <= range.to.timestamp_millis()
+        });
+        let first = visible.next()?.time;
+        let mut last = first;
+        let mut count = 1;
+        for bar in visible {
+            last = bar.time;
+            count += 1;
+        }
+        if self.feed.bars().last().is_some_and(|bar| bar.time == last) && !self.feed.has_more_after
+        {
+            Some(Action::ViewLatest { bars: count })
+        } else {
+            Some(Action::View {
+                left: first,
+                right: last,
+            })
+        }
+    }
+    fn report_visible_range(&mut self) {
+        if !self.control_shared
+            || !self.feed.loaded
+            || self.feed.partial
+            || !self.feed.complete_window()
+        {
+            return;
+        }
+        let Some(action) = self.view_action() else {
+            return;
+        };
+        if self.last_reported_view.as_ref() == Some(&action) {
+            self.pending_view = None;
+            return;
+        }
+        if let Some((candidate, since)) = self.pending_view.as_ref()
+            && candidate == &action
+        {
+            if since.elapsed() >= Duration::from_millis(400) && !self.controls_busy() {
+                self.pending_view = None;
+                self.send_action(action);
+            }
+        } else {
+            self.pending_view = Some((action, std::time::Instant::now()));
+        }
+    }
+    fn show_host_controls(&mut self, ui: &mut egui::Ui) {
+        if self.controls.is_none() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(
+                    &mut self.control_shared,
+                    "Control shared chart history / replay",
+                )
+                .changed()
+            {
+                self.last_reported_view = None;
+                self.pending_view = None;
+                self.control_status = None;
+            }
+            if !self.control_shared {
+                return;
+            }
+            ui.label("Affects the same open chart's runtime; no persisted edits or orders.");
+            let ready = self.feed.loaded
+                && !self.feed.partial
+                && self.feed.complete_window()
+                && !self.controls_busy();
+            if ui
+                .add_enabled(
+                    ready && self.feed.has_more_before && !self.feed.replay,
+                    egui::Button::new("Older 500"),
+                )
+                .clicked()
+            {
+                self.send_action(Action::Older { bars: 500 });
+            }
+            if ui
+                .add_enabled(
+                    ready && self.feed.has_more_after && !self.feed.replay,
+                    egui::Button::new("Newer 500"),
+                )
+                .clicked()
+            {
+                self.send_action(Action::Newer { bars: 500 });
+            }
+            if ui
+                .add_enabled(
+                    ready && !self.feed.replay,
+                    egui::Button::new("Return to live"),
+                )
+                .clicked()
+            {
+                self.send_action(Action::JumpLatest);
+            }
+            let at = self.chart.visible_time_range().and_then(|r| {
+                self.feed
+                    .bars()
+                    .find(|b| b.time >= r.from.timestamp_millis())
+                    .map(|b| b.time)
+            });
+            if ui
+                .add_enabled(
+                    ready && !self.feed.replay && at.is_some(),
+                    egui::Button::new("Replay from view start"),
+                )
+                .clicked()
+                && let Some(at) = at
+            {
+                self.send_action(Action::ReplayStart { at });
+            }
+            if ui
+                .add_enabled(
+                    ready && self.feed.replay && !self.feed.replay_end,
+                    egui::Button::new("Step 1"),
+                )
+                .clicked()
+            {
+                self.send_action(Action::ReplayStep { bars: 1 });
+            }
+            if ui
+                .add_enabled(ready && self.feed.replay, egui::Button::new("Stop replay"))
+                .clicked()
+            {
+                self.send_action(Action::ReplayStop);
+            }
+        });
+        if let Some(status) = &self.control_status {
+            ui.label(status);
+        }
     }
     fn toggle_study(&mut self, ui: &mut egui::Ui, i: usize, label: &str) {
         let mut active = self.studies[i].is_some();
@@ -305,6 +574,7 @@ impl NativeChart {
 impl NativeChart {
     fn render_ui(&mut self, ui: &mut egui::Ui) {
         self.drain();
+        self.poll_control();
         let theme = if self.use_dark {
             Theme::dark()
         } else {
@@ -315,7 +585,7 @@ impl NativeChart {
         egui::Panel::top("chart-controls").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("TALYX / CHART");
-                ui.label(if self.fixture { "OFFLINE FIXTURE" } else { "READ-ONLY HOST STREAM" });
+                ui.label(if self.fixture { "OFFLINE FIXTURE" } else if self.control_shared { "HOST STREAM + OPT-IN CONTROLS" } else { "READ-ONLY HOST STREAM" });
                 ui.separator();
                 ui.label(self.transport);
                 if let Some(status) = &self.feed.status { ui.label(format!("Market: {status}")); }
@@ -323,7 +593,7 @@ impl NativeChart {
                 if self.feed.replay { ui.label("BACKEND REPLAY"); }
                 if self.feed.live_only { ui.label("LIVE ONLY"); }
                 if self.feed.partial || (self.feed.loaded && !self.feed.complete_window()) { ui.label("LOADING HISTORY"); }
-                if self.feed.has_more_before { ui.label("Older history available (fetch not migrated)"); }
+                if self.feed.has_more_before { ui.label("Older history available"); }
                 ui.checkbox(&mut self.use_dark, "Dark");
             });
             ui.horizontal_wrapped(|ui| {
@@ -353,7 +623,10 @@ impl NativeChart {
                 ui.label("Local studies:");
                 for (i, label) in ["SMA20", "EMA50", "RSI14", "BB20"].iter().enumerate() { self.toggle_study(ui, i, label); }
             });
+            self.show_host_controls(ui);
             ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Stored drawings: {} (read-only)",self.drawings.count()));
+                if self.drawings.pending>0 {ui.label(format!("{} drawing tools pending",self.drawings.pending));}
                 ui.label("Local drawings:");
                 for (name, tool) in [("Cursor", None), ("Trend", Some(DrawingToolType::TrendLine)), ("Fib", Some(DrawingToolType::FibonacciRetracement))] {
                     if ui.button(name).clicked() { self.chart.drawings_mut().set_active_tool(tool); }
@@ -379,6 +652,7 @@ impl NativeChart {
             // Consume widget events even when this read-only preview does not act on them.
             for _ in self.chart.drain_events() {}
         });
+        self.report_visible_range();
         if !self.fixture || self.transport != "Fixture complete (offline)" {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
