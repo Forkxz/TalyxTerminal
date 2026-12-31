@@ -1,0 +1,894 @@
+//! Home, Workspaces, installed Community catalog and native workspace previews.
+//! Module panel content remains explicit placeholders until the module UI ports land.
+use crate::{
+    bridge::{self, Endpoint, Reply},
+    model::{Catalog, NativeWorkspace, SavedInfo, Summary, Tile},
+    theme::{Palette, Theme},
+};
+use chrono::{Local, Offset, Utc};
+use eframe::egui::{
+    self, Align, Align2, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
+};
+use std::{sync::mpsc, time::Duration};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Home,
+    Workspaces,
+    Community,
+    Workspace,
+}
+
+pub struct Shell {
+    endpoint: Option<Endpoint>,
+    source: &'static str,
+    catalog: Catalog,
+    ready: bool,
+    fetching: bool,
+    loading_workspace: bool,
+    status: Option<String>,
+    screen: Screen,
+    theme: Theme,
+    settings: bool,
+    query: String,
+    workspaces: Vec<NativeWorkspace>,
+    active: Option<String>,
+    serial: u64,
+    tx: mpsc::Sender<Reply>,
+    rx: mpsc::Receiver<Reply>,
+    logo: Option<egui::TextureHandle>,
+}
+
+impl Shell {
+    pub fn live(endpoint: Endpoint) -> Self {
+        let mut shell = Self::base(Some(endpoint), "Host · read-only");
+        shell.refresh();
+        shell
+    }
+
+    pub fn offline() -> Self {
+        let mut shell = Self::base(None, "Offline · no Host data");
+        shell.ready = true;
+        shell
+    }
+
+    fn base(endpoint: Option<Endpoint>, source: &'static str) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            endpoint,
+            source,
+            catalog: Catalog::default(),
+            ready: false,
+            fetching: false,
+            loading_workspace: false,
+            status: None,
+            screen: Screen::Home,
+            theme: Theme::Dark,
+            settings: false,
+            query: String::new(),
+            workspaces: vec![],
+            active: None,
+            serial: 0,
+            tx,
+            rx,
+            logo: None,
+        }
+    }
+
+    fn refresh(&mut self) {
+        if self.fetching {
+            return;
+        }
+        if let Some(endpoint) = &self.endpoint {
+            self.fetching = true;
+            self.status = None;
+            bridge::fetch_catalog(endpoint.clone(), self.tx.clone());
+        }
+    }
+
+    fn open_saved(&mut self, info: &SavedInfo) {
+        if self.workspaces.iter().any(|w| w.id == info.workspace_id) {
+            self.active = Some(info.workspace_id.clone());
+            self.screen = Screen::Workspace;
+            return;
+        }
+        if self.loading_workspace {
+            return;
+        }
+        if let Some(endpoint) = &self.endpoint {
+            self.loading_workspace = true;
+            self.status = None;
+            bridge::fetch_workspace(endpoint.clone(), info.snapshot_id.clone(), self.tx.clone());
+        }
+    }
+
+    fn new_workspace(&mut self) {
+        self.serial += 1;
+        let id = format!("scratch-{}", self.serial);
+        self.active = Some(id.clone());
+        self.workspaces.push(NativeWorkspace::scratch(id));
+        self.screen = Screen::Workspace;
+    }
+
+    fn drain(&mut self) {
+        while let Ok(reply) = self.rx.try_recv() {
+            match reply {
+                Reply::Catalog(result) => {
+                    self.fetching = false;
+                    match result {
+                        Ok(catalog) => {
+                            self.catalog = catalog;
+                            self.ready = true;
+                            self.status = None;
+                        }
+                        Err(error) => {
+                            self.status = Some(error);
+                        }
+                    }
+                }
+                Reply::Loaded(result) => {
+                    self.loading_workspace = false;
+                    match result.and_then(NativeWorkspace::from_loaded) {
+                        Ok(workspace) => {
+                            self.active = Some(workspace.id.clone());
+                            self.workspaces.push(workspace);
+                            self.screen = Screen::Workspace;
+                        }
+                        Err(error) => self.status = Some(error),
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn render(&mut self, ui: &mut egui::Ui) {
+        self.drain();
+        let ctx = ui.ctx().clone();
+        // Clock and asynchronous response polling. No high-frequency shader repaint.
+        ctx.request_repaint_after(if self.fetching || self.loading_workspace {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(1)
+        });
+        let p = self.theme.palette();
+        self.ensure_logo(&ctx);
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+        let bounds = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(bounds, 0, p.bg);
+        self.header(ui, p);
+        ui.separator();
+        match self.screen {
+            Screen::Home => self.home(ui, p),
+            Screen::Workspaces => self.manager(ui, p),
+            Screen::Community => self.community(ui, p),
+            Screen::Workspace => self.workspace(ui, p),
+        }
+        if self.settings {
+            let mut open = self.settings;
+            egui::Window::new("Settings")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .default_width(310.0)
+                .show(&ctx, |ui| {
+                    ui.label("Appearance");
+                    ui.horizontal(|ui| {
+                        let mut theme = self.theme;
+                        ui.selectable_value(&mut theme, Theme::Dark, "Obsidian");
+                        ui.selectable_value(&mut theme, Theme::Light, "Alabaster");
+                        if theme != self.theme {
+                            self.theme = theme;
+                            theme.apply(&ctx);
+                        }
+                    });
+                    ui.separator();
+                    ui.label("Native shell preview");
+                    ui.label("No host settings or saved layouts are changed by this app.");
+                });
+            self.settings = open;
+        }
+    }
+
+    fn ensure_logo(&mut self, ctx: &egui::Context) {
+        if self.logo.is_some() {
+            return;
+        }
+        if let Ok(img) = image::load_from_memory(include_bytes!(
+            "../../../web/src/shell/assets/talyx-logo-round.png"
+        )) {
+            let img = img.to_rgba8();
+            let size = [img.width() as usize, img.height() as usize];
+            self.logo = Some(ctx.load_texture(
+                "talyx-mark",
+                egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
+                Default::default(),
+            ));
+        }
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, p: Palette) {
+        ui.horizontal(|ui| {
+            if let Some(logo) = &self.logo {
+                if ui
+                    .add(egui::Image::new((logo.id(), Vec2::splat(28.0))).sense(Sense::click()))
+                    .clicked()
+                {
+                    self.screen = Screen::Home;
+                }
+            } else if ui.button("TALYX").clicked() {
+                self.screen = Screen::Home;
+            }
+            ui.add_space(8.0);
+            for (screen, name) in [
+                (Screen::Home, "Home"),
+                (Screen::Workspaces, "Workspaces"),
+                (Screen::Community, "Community"),
+            ] {
+                if ui.selectable_label(self.screen == screen, name).clicked() {
+                    self.screen = screen;
+                    self.query.clear();
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Settings").clicked() {
+                    self.settings = true;
+                }
+                if ui
+                    .add_enabled(
+                        self.endpoint.is_some() && !self.fetching,
+                        egui::Button::new("Refresh"),
+                    )
+                    .clicked()
+                {
+                    self.refresh();
+                }
+                ui.label(
+                    RichText::new(if self.fetching {
+                        "Loading Host…"
+                    } else {
+                        self.source
+                    })
+                    .size(11.0)
+                    .color(p.muted),
+                );
+            });
+        });
+        if self.fetching || self.loading_workspace {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Reading TALYX Host…");
+            });
+        }
+        if let Some(error) = &self.status {
+            ui.colored_label(p.danger, error);
+            if self.ready {
+                ui.label(
+                    RichText::new("Previously loaded data may be stale.")
+                        .small()
+                        .color(p.muted),
+                );
+            }
+        }
+    }
+
+    fn home(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let avail = ui.available_size();
+        let h = avail.y.max(505.0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(avail.x.max(360.0), h), Sense::hover());
+            let painter = ui.painter_at(rect);
+            self.theme.backdrop(&painter, rect);
+            let side = (rect.width() * 0.044).clamp(24.0, 80.0);
+            let top = (rect.height() * 0.044).clamp(16.0, 52.0);
+            let clock = Pos2::new(rect.left() + side, rect.top() + top);
+            self.paint_clock(&painter, clock, rect.width() - 2.0 * side, rect.height(), p);
+            let narrow = rect.width() < 680.0;
+            let card_top = rect.top() + rect.height() * 0.54;
+            let cards = Rect::from_min_max(
+                Pos2::new(rect.left() + side, card_top),
+                Pos2::new(rect.right() - side, rect.bottom() - 20.0),
+            );
+            let (left, right) = if narrow {
+                let split = cards.center().y;
+                (
+                    Rect::from_min_max(cards.min, Pos2::new(cards.right(), split - 5.0)),
+                    Rect::from_min_max(Pos2::new(cards.left(), split + 5.0), cards.max),
+                )
+            } else {
+                let first = (cards.width() - 20.0) / 2.2;
+                (
+                    Rect::from_min_size(cards.min, Vec2::new(first, cards.height())),
+                    Rect::from_min_max(
+                        Pos2::new(cards.left() + first + 20.0, cards.top()),
+                        cards.max,
+                    ),
+                )
+            };
+            let recent = self.catalog.workspaces.saved.first().cloned();
+            let left_response = ui.interact(left, ui.scope_id().with("recent"), Sense::click());
+            card(&painter, left, p, left_response.hovered());
+            let header = Rect::from_min_max(left.min, Pos2::new(left.right(), left.top() + 35.0));
+            let all = ui.interact(header, ui.scope_id().with("all"), Sense::click());
+            painter.text(
+                header.left_center() + Vec2::new(16.0, 0.0),
+                Align2::LEFT_CENTER,
+                if recent.is_some() {
+                    "Recent workspace"
+                } else {
+                    "Workspaces"
+                },
+                FontId::proportional(14.0),
+                p.text,
+            );
+            painter.text(
+                header.right_center() - Vec2::new(16.0, 0.0),
+                Align2::RIGHT_CENTER,
+                "All workspaces  ›",
+                FontId::proportional(12.0),
+                p.muted,
+            );
+            painter.line_segment(
+                [header.left_bottom(), header.right_bottom()],
+                Stroke::new(1.0, p.edge),
+            );
+            if let Some(info) = &recent {
+                if left.height() > 125.0 {
+                    let preview = Rect::from_min_max(
+                        left.min + Vec2::new(14.0, 45.0),
+                        left.max - Vec2::new(14.0, 52.0),
+                    );
+                    paint_summary(&painter, preview, info.summary.as_ref(), p);
+                }
+                painter.text(
+                    left.left_bottom() + Vec2::new(16.0, -25.0),
+                    Align2::LEFT_CENTER,
+                    &info.name,
+                    FontId::proportional(20.0),
+                    p.text,
+                );
+            } else {
+                painter.text(
+                    left.center() + Vec2::new(0.0, 5.0),
+                    Align2::CENTER_CENTER,
+                    "+ New workspace",
+                    FontId::proportional(22.0),
+                    p.text,
+                );
+                if left.height() > 135.0 {
+                    painter.text(
+                        left.center_bottom() - Vec2::new(0.0, 24.0),
+                        Align2::CENTER_CENTER,
+                        "Start with an empty native preview",
+                        FontId::proportional(12.0),
+                        p.muted,
+                    );
+                }
+            }
+            if all.clicked() {
+                self.screen = Screen::Workspaces;
+            } else if left_response.clicked() {
+                if let Some(info) = recent {
+                    self.open_saved(&info);
+                } else {
+                    self.new_workspace();
+                }
+            }
+            let community = ui.interact(right, ui.scope_id().with("community"), Sense::click());
+            card(&painter, right, p, community.hovered());
+            let filtered: Vec<_> = self
+                .catalog
+                .modules
+                .iter()
+                .filter(|m| m.launcher())
+                .collect();
+            if right.height() > 125.0 && !filtered.is_empty() {
+                let tile_area = Rect::from_min_max(
+                    right.min + Vec2::new(24.0, 24.0),
+                    right.max - Vec2::new(24.0, 74.0),
+                );
+                let box_size = (tile_area.width() / 5.0 - 8.0).clamp(20.0, 66.0);
+                let rows = (tile_area.height() / (box_size + 10.0))
+                    .floor()
+                    .clamp(0.0, 4.0) as usize;
+                for i in 0..rows * 5 {
+                    let x = i % 5;
+                    let y = i / 5;
+                    let module = filtered[i % filtered.len()];
+                    let tile = Rect::from_min_size(
+                        tile_area.min
+                            + Vec2::new(x as f32 * (box_size + 10.0), y as f32 * (box_size + 10.0)),
+                        Vec2::splat(box_size),
+                    );
+                    painter.rect(
+                        tile,
+                        12,
+                        p.raised.gamma_multiply(0.8),
+                        Stroke::new(1.0, p.edge),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        tile.center(),
+                        Align2::CENTER_CENTER,
+                        module.name.chars().next().unwrap_or('?').to_string(),
+                        FontId::proportional(24.0),
+                        p.ember_text,
+                    );
+                }
+            }
+            painter.text(
+                right.left_bottom() + Vec2::new(18.0, -42.0),
+                Align2::LEFT_CENTER,
+                "Community",
+                FontId::proportional(28.0),
+                p.text,
+            );
+            painter.text(
+                right.left_bottom() + Vec2::new(18.0, -18.0),
+                Align2::LEFT_CENTER,
+                "Installed modules · Native catalog",
+                FontId::proportional(12.0),
+                p.muted,
+            );
+            if community.clicked() {
+                self.screen = Screen::Community;
+            }
+        });
+    }
+
+    fn paint_clock(
+        &self,
+        painter: &egui::Painter,
+        at: Pos2,
+        available: f32,
+        height: f32,
+        p: Palette,
+    ) {
+        let now = Local::now();
+        let hm = now.format("%H:%M").to_string();
+        let size = (height * 0.105).clamp(48.0, 92.0);
+        let time_galley = painter.layout_no_wrap(hm, FontId::proportional(size), p.text);
+        let tw = time_galley.size().x;
+        painter.galley(at, time_galley, p.text);
+        painter.text(
+            at + Vec2::new(tw + 8.0, 8.0),
+            Align2::LEFT_TOP,
+            now.format("%S").to_string(),
+            FontId::proportional(20.0),
+            p.subtle,
+        );
+        painter.text(
+            at + Vec2::new(0.0, size + 10.0),
+            Align2::LEFT_TOP,
+            format!(
+                "{}  ·  Local UTC{}",
+                now.format("%A, %d %B"),
+                now.format("%:z")
+            ),
+            FontId::proportional(14.0),
+            p.muted,
+        );
+        let width = available.clamp(200.0, 500.0);
+        let row_height = 42.0;
+        let line_y = at.y + size + 40.0;
+        painter.line_segment(
+            [Pos2::new(at.x, line_y), Pos2::new(at.x + width, line_y)],
+            Stroke::new(1.0, p.edge),
+        );
+        let world = [
+            ("New York", chrono_tz::America::New_York),
+            ("London", chrono_tz::Europe::London),
+            ("Frankfurt", chrono_tz::Europe::Berlin),
+            ("Hong Kong", chrono_tz::Asia::Hong_Kong),
+            ("Tokyo", chrono_tz::Asia::Tokyo),
+            ("Sydney", chrono_tz::Australia::Sydney),
+        ];
+        let utc = now.with_timezone(&Utc);
+        for (i, (name, tz)) in world.into_iter().enumerate() {
+            let city = utc.with_timezone(&tz);
+            let pos = Pos2::new(
+                at.x + (i % 3) as f32 * width / 3.0,
+                line_y + 10.0 + (i / 3) as f32 * row_height,
+            );
+            painter.text(
+                pos,
+                Align2::LEFT_TOP,
+                name,
+                FontId::proportional(11.5),
+                p.muted,
+            );
+            let time = city.format("%H:%M").to_string();
+            painter.text(
+                pos + Vec2::new(0.0, 14.5),
+                Align2::LEFT_TOP,
+                &time,
+                FontId::proportional(18.0),
+                p.text,
+            );
+            let offset =
+                (city.offset().fix().local_minus_utc() - now.offset().local_minus_utc()) / 60;
+            let note = if city.date_naive() < now.date_naive() {
+                "Yesterday".into()
+            } else if city.date_naive() > now.date_naive() {
+                "Tomorrow".into()
+            } else if offset == 0 {
+                "Same time".into()
+            } else {
+                format!("{:+}h", offset as f32 / 60.0)
+            };
+            painter.text(
+                pos + Vec2::new(56.0, 18.5),
+                Align2::LEFT_TOP,
+                note,
+                FontId::proportional(10.0),
+                p.subtle,
+            );
+        }
+    }
+
+    fn manager(&mut self, ui: &mut egui::Ui, p: Palette) {
+        ui.add_space(15.0);
+        ui.horizontal(|ui| {
+            ui.heading("Workspaces");
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("+ New workspace").clicked() {
+                    self.new_workspace();
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Search workspaces"));
+            });
+        });
+        ui.label(
+            RichText::new(
+                "Saved Host layouts (read-only) · Native scratch workspaces are session-only",
+            )
+            .small()
+            .color(p.muted),
+        );
+        if !self.catalog.workspaces.unreadable.is_empty() {
+            ui.colored_label(
+                p.ember_text,
+                format!(
+                    "{} unreadable workspace files",
+                    self.catalog.workspaces.unreadable.len()
+                ),
+            );
+        }
+        let list: Vec<_> = self
+            .catalog
+            .workspaces
+            .saved
+            .iter()
+            .filter(|x| x.name.to_lowercase().contains(&self.query.to_lowercase()))
+            .cloned()
+            .collect();
+        if list.is_empty() {
+            ui.add_space(25.0);
+            ui.label(if self.fetching {
+                "Loading saved workspaces…"
+            } else if self.ready {
+                "No matching saved workspaces"
+            } else {
+                "Host catalog unavailable"
+            });
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for info in list {
+                egui::Frame::new()
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.0, p.edge))
+                    .corner_radius(10)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::new(112.0, 66.0), Sense::hover());
+                            paint_summary(ui.painter(), r, info.summary.as_ref(), p);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&info.name).strong().size(16.0));
+                                ui.label(RichText::new(&info.saved_at).small().color(p.muted));
+                                let open = self
+                                    .catalog
+                                    .open
+                                    .iter()
+                                    .find(|x| x.workspace_id == info.workspace_id);
+                                if let Some(open) = open {
+                                    ui.colored_label(
+                                        p.ember_text,
+                                        if open.unsaved == Some(true) {
+                                            "Open on Host · unsaved changes not included"
+                                        } else {
+                                            "Open on Host"
+                                        },
+                                    );
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.loading_workspace,
+                                        egui::Button::new("Open native preview"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_saved(&info);
+                                }
+                            });
+                        });
+                    });
+            }
+            if self.catalog.open.iter().any(|o| o.snapshot_id.is_none()) {
+                ui.label(RichText::new("Unsaved Host workspaces").strong());
+                for open in self.catalog.open.iter().filter(|o| o.snapshot_id.is_none()) {
+                    ui.label(format!(
+                        "{} · not available in saved preview",
+                        open.name.as_deref().unwrap_or("Untitled")
+                    ));
+                }
+            }
+            for w in self.workspaces.clone().iter().filter(|w| !w.saved) {
+                if ui
+                    .button(format!("{} · Scratch preview", w.title))
+                    .clicked()
+                {
+                    self.active = Some(w.id.clone());
+                    self.screen = Screen::Workspace;
+                }
+            }
+        });
+    }
+
+    fn community(&mut self, ui: &mut egui::Ui, p: Palette) {
+        ui.add_space(15.0);
+        ui.horizontal(|ui| {
+            ui.heading("Community");
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Search modules"));
+            });
+        });
+        ui.label(RichText::new("Installed · Host manifest and runtime state. Discover, install and module panels not migrated.").small().color(p.muted));
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let query = self.query.to_lowercase();
+            for module in self.catalog.modules.clone().iter().filter(|m| {
+                m.id != "platform"
+                    && format!("{} {}", m.name, m.id)
+                        .to_lowercase()
+                        .contains(&query)
+            }) {
+                egui::Frame::new()
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.0, p.edge))
+                    .corner_radius(10)
+                    .inner_margin(14)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(45.0), Sense::hover());
+                            ui.painter().rect_filled(r, 9, p.raised);
+                            ui.painter().text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                module.name.chars().next().unwrap_or('?'),
+                                FontId::proportional(22.0),
+                                p.ember_text,
+                            );
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{}  v{}", module.name, module.version))
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} · {}",
+                                        module.source,
+                                        if !module.enabled {
+                                            "disabled"
+                                        } else {
+                                            &module.state
+                                        }
+                                    ))
+                                    .small()
+                                    .color(
+                                        if module.state == "ready" {
+                                            p.success
+                                        } else {
+                                            p.muted
+                                        },
+                                    ),
+                                );
+                                ui.label(&module.description);
+                                if let Some(problem) = &module.problem {
+                                    ui.colored_label(p.danger, problem);
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(
+                                        module.launcher(),
+                                        egui::Button::new("Launch preview"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.new_workspace();
+                                    self.serial += 1;
+                                    if let Some(w) = self.workspaces.last_mut() {
+                                        w.title = format!("{} workspace", module.name);
+                                        w.add_panel(format!("p-{}", self.serial), module);
+                                    }
+                                }
+                            });
+                        });
+                    });
+            }
+        });
+    }
+
+    fn workspace(&mut self, ui: &mut egui::Ui, p: Palette) {
+        ui.horizontal_wrapped(|ui| {
+            let mut remove = None;
+            for w in &self.workspaces {
+                if ui
+                    .selectable_label(self.active.as_ref() == Some(&w.id), &w.title)
+                    .clicked()
+                {
+                    self.active = Some(w.id.clone());
+                }
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Close native preview only")
+                    .clicked()
+                {
+                    remove = Some(w.id.clone());
+                }
+            }
+            if let Some(id) = remove {
+                self.workspaces.retain(|w| w.id != id);
+                if self.active.as_ref() == Some(&id) {
+                    self.active = self.workspaces.last().map(|w| w.id.clone());
+                }
+            }
+            if ui.button("+").clicked() {
+                self.new_workspace();
+            }
+        });
+        let Some(w) = self
+            .workspaces
+            .iter_mut()
+            .find(|w| Some(&w.id) == self.active.as_ref())
+        else {
+            self.screen = Screen::Home;
+            return;
+        };
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.heading(&w.title);
+            ui.label(
+                RichText::new(if w.saved {
+                    "Read-only saved layout"
+                } else {
+                    "Unsaved native scratch"
+                })
+                .color(p.ember_text),
+            );
+        });
+        if w.saved {
+            ui.label(RichText::new("Native layout preview only; existing module UIs and workspace state remain untouched.").small().color(p.muted));
+            let (r, _) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width().min(680.0), 180.0),
+                Sense::hover(),
+            );
+            paint_summary(ui.painter(), r, w.preview.as_ref(), p);
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Add module:");
+                for module in self.catalog.modules.iter().filter(|m| m.launcher()) {
+                    if ui.button(&module.name).clicked() {
+                        self.serial += 1;
+                        w.add_panel(format!("p-{}", self.serial), module);
+                    }
+                }
+                if self.catalog.modules.is_empty() {
+                    ui.label("Connect to Host to see installed modules.");
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            let mut remove = None;
+            for panel in &w.panels {
+                if ui
+                    .selectable_label(w.selected.as_ref() == Some(&panel.id), panel.label())
+                    .clicked()
+                {
+                    w.selected = Some(panel.id.clone());
+                }
+                if !w.saved && ui.small_button("×").clicked() {
+                    remove = Some(panel.id.clone());
+                }
+            }
+            if let Some(id) = remove {
+                w.close_panel(&id);
+            }
+        });
+        let (body, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), ui.available_height().max(90.0)),
+            Sense::hover(),
+        );
+        let painter = ui.painter_at(body);
+        painter.rect(
+            body,
+            8,
+            p.panel,
+            Stroke::new(1.0, p.edge),
+            StrokeKind::Inside,
+        );
+        if let Some(panel) = w
+            .selected
+            .as_ref()
+            .and_then(|id| w.panels.iter().find(|p| &p.id == id))
+        {
+            painter.text(
+                body.center() - Vec2::new(0.0, 12.0),
+                Align2::CENTER_CENTER,
+                panel.label(),
+                FontId::proportional(22.0),
+                p.text,
+            );
+            painter.text(
+                body.center() + Vec2::new(0.0, 15.0),
+                Align2::CENTER_CENTER,
+                "Module rendering pending Rust port",
+                FontId::proportional(13.0),
+                p.muted,
+            );
+        } else {
+            painter.text(
+                body.center(),
+                Align2::CENTER_CENTER,
+                "Empty workspace",
+                FontId::proportional(18.0),
+                p.muted,
+            );
+        }
+    }
+}
+
+impl eframe::App for Shell {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render(ui);
+    }
+}
+
+fn card(painter: &egui::Painter, rect: Rect, p: Palette, hovered: bool) {
+    painter.rect(
+        rect,
+        18,
+        p.card.gamma_multiply(0.94),
+        Stroke::new(1.0, if hovered { p.ember } else { p.edge }),
+        StrokeKind::Inside,
+    );
+}
+
+/// Host-created normalized preview tiles, not fabricated charts/screenshots.
+fn paint_summary(painter: &egui::Painter, rect: Rect, summary: Option<&Summary>, p: Palette) {
+    painter.rect(rect, 5, p.bg, Stroke::new(1.0, p.edge), StrokeKind::Inside);
+    let clip = painter.with_clip_rect(rect);
+    let tiles = summary.map(|s| s.tiles.as_slice()).unwrap_or(&[]);
+    for tile in tiles.iter().filter(|t| t.valid()) {
+        let r = tile_rect(rect, tile).shrink(2.0);
+        clip.rect(r, 2, p.panel, Stroke::new(1.0, p.edge), StrokeKind::Inside);
+        if r.width() > 38.0 && r.height() > 20.0 {
+            clip.text(
+                r.left_top() + Vec2::splat(5.0),
+                Align2::LEFT_TOP,
+                &tile.module,
+                FontId::proportional(11.0),
+                p.muted,
+            );
+        }
+    }
+}
+pub fn tile_rect(rect: Rect, tile: &Tile) -> Rect {
+    Rect::from_min_size(
+        rect.min + Vec2::new(rect.width() * tile.x, rect.height() * tile.y),
+        Vec2::new(rect.width() * tile.w, rect.height() * tile.h),
+    )
+}
