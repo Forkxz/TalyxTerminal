@@ -64,6 +64,7 @@ pub struct IndicatorData {
     pub rows: RowData,
     pub meta: Vec<Value>,
     pub dynamic_colors: BTreeSet<String>,
+    pub color_rows: BTreeMap<String, BTreeMap<i64, Value>>,
     pub behind_chart: bool,
     pub no_scale: bool,
     pub rich_outputs_pending: bool,
@@ -87,12 +88,29 @@ impl IndicatorData {
             .apply(frame.op, &frame.time, &frame.values, from, allowed)?;
         if frame.op == RowOp::Replace {
             self.dynamic_colors.clear();
+            self.color_rows.clear();
             self.rich_outputs_pending = false;
         }
         if let Some(meta) = frame.meta {
             self.meta = meta;
         }
         self.dynamic_colors.extend(frame.colors.keys().cloned());
+        if frame.op == RowOp::Splice
+            && let Some(start) = from
+        {
+            for rows in self.color_rows.values_mut() {
+                rows.split_off(&start);
+            }
+        }
+        for (plot, values) in frame.colors {
+            let rows = self.color_rows.entry(plot).or_default();
+            for (&time, color) in frame.time.iter().zip(values) {
+                if allowed.contains(&time) {
+                    rows.insert(time, color);
+                }
+            }
+        }
+        self.retain(allowed);
         if let Some(behind) = frame.behind_chart {
             self.behind_chart = behind;
         }
@@ -111,6 +129,15 @@ impl IndicatorData {
         .into_iter()
         .any(|value| value.is_some_and(|v| !v.is_null()));
         Ok(())
+    }
+    pub fn retain(&mut self, allowed: &BTreeSet<i64>) {
+        self.rows.retain(allowed);
+        for rows in self.color_rows.values_mut() {
+            rows.retain(|time, _| allowed.contains(time));
+        }
+    }
+    pub fn color(&self, plot: &str, time: i64) -> Option<&Value> {
+        self.color_rows.get(plot)?.get(&time)
     }
 }
 

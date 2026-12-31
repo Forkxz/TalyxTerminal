@@ -18,6 +18,7 @@ use std::{
 use talyx_chart_native::{
     adapter::{document_renderer as renderer, render_bar},
     controls::{Action, Controls},
+    drawing_commit::{Draft, eligible, record},
     drawing_view::StoredDrawings,
     feed::{Feed, MAX_BARS},
     series_view::ExternalView,
@@ -154,6 +155,10 @@ struct NativeChart {
     drawings: StoredDrawings,
     controls: Option<Controls>,
     control_shared: bool,
+    enable_drawing_add: bool,
+    draft_selection: Option<usize>,
+    reviewed_drawing: Option<(Draft, bool)>,
+    sent_drawings: std::collections::BTreeSet<usize>,
     control_status: Option<String>,
     last_reported_view: Option<Action>,
     pending_view: Option<(Action, std::time::Instant)>,
@@ -178,6 +183,10 @@ impl NativeChart {
             drawings: StoredDrawings::default(),
             controls: None,
             control_shared: false,
+            enable_drawing_add: false,
+            draft_selection: None,
+            reviewed_drawing: None,
+            sent_drawings: std::collections::BTreeSet::new(),
             control_status: None,
             last_reported_view: None,
             pending_view: None,
@@ -403,6 +412,11 @@ impl NativeChart {
                     self.chart.scroll_to_real_time(false);
                     self.control_status = Some("Host latest requested; waiting for stream.".into());
                 }
+                Action::AddDrawing { .. } => {
+                    if self.reviewed_drawing.is_some() {
+                        self.control_status=Some("Drawing commit accepted; waiting for the new document revision. Workspace save is separate.".into());
+                    }
+                }
                 Action::ReplayStart { .. } | Action::ReplayStep { .. } | Action::ReplayStop => {
                     self.control_status =
                         Some("Host replay request accepted; state follows stream.".into());
@@ -410,11 +424,149 @@ impl NativeChart {
                 _ => {}
             },
             Err(error) => {
+                if matches!(response.action, Action::AddDrawing { .. })
+                    && self.reviewed_drawing.is_none()
+                {
+                    return;
+                }
                 self.control_status = Some(error);
                 // Do not repeat a failed command or continue sending viewport mutations automatically.
                 self.control_shared = false;
+                self.enable_drawing_add = false;
                 self.pending_view = None;
                 self.last_reported_view = None;
+            }
+        }
+    }
+    fn reconcile_drawing_add(&mut self) {
+        let confirmed = self
+            .reviewed_drawing
+            .as_ref()
+            .is_some_and(|(draft, sent)| *sent && draft.confirmed(&self.feed));
+        if !confirmed {
+            return;
+        }
+        let (draft, _) = self.reviewed_drawing.take().expect("confirmed draft");
+        if record(&self.chart, draft.local_id, &draft.record_id).is_ok_and(|r| r == draft.record) {
+            self.chart.drawings_mut().delete_drawing(draft.local_id);
+        }
+        self.draft_selection = None;
+        self.control_status = Some(
+            "New drawing confirmed in the Chart document. Existing workspace save is separate."
+                .into(),
+        );
+    }
+    fn show_drawing_add(&mut self, ui: &mut egui::Ui) {
+        if self.controls.is_none() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut self.enable_drawing_add,
+                "Allow explicit new drawing additions",
+            );
+            if !self.enable_drawing_add {
+                return;
+            }
+            ui.label("Appends local price-pane drawings only; stored drawings remain read-only.");
+            let candidates = self
+                .chart
+                .drawings()
+                .drawings
+                .iter()
+                .filter(|d| eligible(&self.chart, d.id) && !self.sent_drawings.contains(&d.id))
+                .map(|d| (d.id, format!("{:?} #{}", d.tool_type, d.id)))
+                .collect::<Vec<_>>();
+            if self
+                .draft_selection
+                .is_none_or(|id| !candidates.iter().any(|(n, _)| *n == id))
+            {
+                self.draft_selection = candidates.first().map(|(id, _)| *id);
+            }
+            egui::ComboBox::from_id_salt("save-drawing-selected")
+                .selected_text(
+                    candidates
+                        .iter()
+                        .find(|(id, _)| Some(*id) == self.draft_selection)
+                        .map(|(_, s)| s.as_str())
+                        .unwrap_or("No eligible local drawing"),
+                )
+                .show_ui(ui, |ui| {
+                    for (id, label) in &candidates {
+                        ui.selectable_value(&mut self.draft_selection, Some(*id), label);
+                    }
+                });
+            let ready = self.transport == "Receiving"
+                && !self.controls_busy()
+                && self.reviewed_drawing.is_none();
+            if ui
+                .add_enabled(
+                    ready && self.draft_selection.is_some(),
+                    egui::Button::new("Review add"),
+                )
+                .clicked()
+                && let Some(id) = self.draft_selection
+            {
+                match Draft::review(&self.chart, &self.feed, id) {
+                    Ok(d) => {
+                        self.reviewed_drawing = Some((d, false));
+                        self.control_status = None;
+                    }
+                    Err(e) => self.control_status = Some(e.into()),
+                }
+            }
+        });
+        if let Some((draft, sent)) = self.reviewed_drawing.as_ref() {
+            if *sent {
+                ui.label(format!(
+                    "Awaiting Chart revision/record {}. Never automatically resend.",
+                    draft.record_id
+                ));
+                if ui
+                    .add_enabled(
+                        !self.controls_busy(),
+                        egui::Button::new("Stop tracking (do not resend)"),
+                    )
+                    .clicked()
+                {
+                    self.reviewed_drawing = None;
+                }
+            } else {
+                ui.label(format!(
+                    "Review: {} → current group {} at revision {}. Adds ONE new record only.",
+                    draft.record["tool"].as_str().unwrap_or("drawing"),
+                    draft.group,
+                    draft.base_revision
+                ));
+                let valid = self.enable_drawing_add
+                    && self.transport == "Receiving"
+                    && !self.controls_busy()
+                    && draft.matches_current(&self.chart, &self.feed);
+                if !valid {
+                    ui.label("Chart revision, group, drawing, or connection changed. Cancel and review again.");
+                }
+                let mut do_send = false;
+                let mut cancel = false;
+                ui.horizontal(|ui| {
+                    do_send = ui
+                        .add_enabled(valid, egui::Button::new("Confirm add to Chart"))
+                        .clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+                if do_send {
+                    let action = Action::AddDrawing {
+                        base_revision: draft.base_revision,
+                        record: draft.record.clone(),
+                    };
+                    if self.controls.as_mut().is_some_and(|c| c.send(action)) {
+                        self.sent_drawings.insert(draft.local_id);
+                        if let Some((_, sent)) = self.reviewed_drawing.as_mut() {
+                            *sent = true;
+                        }
+                    }
+                } else if cancel {
+                    self.reviewed_drawing = None;
+                }
             }
         }
     }
@@ -575,6 +727,7 @@ impl NativeChart {
     fn render_ui(&mut self, ui: &mut egui::Ui) {
         self.drain();
         self.poll_control();
+        self.reconcile_drawing_add();
         let theme = if self.use_dark {
             Theme::dark()
         } else {
@@ -628,13 +781,14 @@ impl NativeChart {
                 ui.label(format!("Stored drawings: {} (read-only)",self.drawings.count()));
                 if self.drawings.pending>0 {ui.label(format!("{} drawing tools pending",self.drawings.pending));}
                 ui.label("Local drawings:");
-                for (name, tool) in [("Cursor", None), ("Trend", Some(DrawingToolType::TrendLine)), ("Fib", Some(DrawingToolType::FibonacciRetracement))] {
+                for (name, tool) in [("Cursor", None), ("Trend", Some(DrawingToolType::TrendLine)), ("H-line",Some(DrawingToolType::HorizontalLine)), ("V-line",Some(DrawingToolType::VerticalLine)), ("Fib", Some(DrawingToolType::FibonacciRetracement))] {
                     if ui.button(name).clicked() { self.chart.drawings_mut().set_active_tool(tool); }
                 }
                 if ui.button("Clear local drawings").clicked() { self.chart.drawings_mut().clear_all(); }
                 if self.feed.unsupported_frames > 0 { ui.label(format!("{} event frames not yet rendered", self.feed.unsupported_frames)); }
                 if self.external.pending_outputs > 0 { ui.label(format!("{} rich/unsupported plots pending", self.external.pending_outputs)); }
             });
+            self.show_drawing_add(ui);
             if let Some(doc) = &self.feed.document && matches!(doc.chart_type.as_str(), "renko" | "kagi" | "point_figure" | "line_break" | "range" | "heikin_ashi" | "footprint") {
                 ui.label("Backend-projected data are displayed without re-projecting; specialized rendering and full parity pending.");
             }

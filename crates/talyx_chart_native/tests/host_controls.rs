@@ -92,3 +92,65 @@ fn reject_non_loopback_and_no_redirect() {
     server.join().unwrap();
     assert!(other.accept().is_err());
 }
+
+#[test]
+fn add_drawing_posts_one_revision_guarded_append_and_conflict_never_retries() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let record: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/native_drawing.json")).unwrap();
+    let expected = record.clone();
+    let server = thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(&mut tcp);
+        let mut heads = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            heads.push_str(&line);
+        }
+        assert!(heads.starts_with("POST /m/chart/charts/commit HTTP/1.1\r\n"));
+        let len = heads
+            .to_lowercase()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("content-length: ")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+            })
+            .unwrap();
+        let mut payload = vec![0; len];
+        reader.read_exact(&mut payload).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
+            serde_json::json!({"chartId":"chart-1","baseRevision":42,"commands":[{"type":"drawing.add","value":expected}],"syncChartIds":[]})
+        );
+        let body = r#"{"error":"conflict","revision":43}"#;
+        write!(tcp,"HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(listener.accept().is_err()); // no retries
+    });
+    let mut client = Controls::new(&format!("http://{addr}"), "w", "chart-1", "s").unwrap();
+    assert!(client.send(Action::AddDrawing {
+        base_revision: 42,
+        record: record.clone()
+    }));
+    assert!(!client.send(Action::AddDrawing {
+        base_revision: 42,
+        record
+    }));
+    let timeout = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(r) = client.poll() {
+            assert!(r.result.unwrap_err().contains("409"));
+            break;
+        }
+        assert!(std::time::Instant::now() < timeout);
+        thread::sleep(Duration::from_millis(5));
+    }
+    server.join().unwrap();
+}

@@ -11,3 +11,5 @@ pub mod series_view;
 pub mod controls;
 
 pub mod drawing_view;
+
+pub mod drawing_commit;

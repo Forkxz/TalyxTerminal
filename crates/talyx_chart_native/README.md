@@ -1,4 +1,4 @@
-# Talyx native Chart — milestones 1–3
+# Talyx native Chart — milestones 1–4
 
 This is the opt-in native Chart front end for the existing Talyx module. It is
 implemented in Rust (eframe/egui + egui-charts), not in a browser/webview.
@@ -41,9 +41,20 @@ Never put a session in the command line, fixtures, logs or source code.
 The launcher resolves one fixed release executable from the local checkout,
 validates the IDs, and uses the existing trusted desktop IPC and loopback
 Host. No arbitrary executable or remote host is accepted. Auth remains
-enforced by Host's existing private route. The preview is read-only by default; users may explicitly enable shared chart history/replay controls, which modify only that open chart's runtime feed. It never submits broker orders or changes persisted Chart state.
+enforced by Host's existing private route. The preview is read-only by default; users may explicitly enable shared chart history/replay controls, which modify only that open chart's runtime feed. It never submits broker orders. A separate, disabled-by-default opt-in allows a completed local drawing to be appended to the current Chart document. The user reviews and confirms the exact add at the active document revision; a stale revision or changed drawing/group blocks sending. Workspace save remains separate, existing stored drawings are read-only, and no automatic retry follows a conflict or uncertain response.
 Release packaging and independent native workspace/session creation are
 future milestones.
+
+To add a local drawing in a live native preview, create a Trend, H-line or
+V-line, enable **Allow explicit new drawing additions**, pick the local
+drawing, click **Review add**, then **Confirm add to Chart**. Only one
+`drawing.add` is posted with the exact `baseRevision` and no peer-chart IDs.
+Review is invalidated if the document revision, drawing group or local
+geometry/style changes. The local preview is removed only when the stream
+shows the added unique drawing ID and the local drawing has not changed.
+On conflict/transport failure it remains visible; never automatically
+repeat the same request. This updates the open Chart document, not the
+saved workspace snapshot. The original web Chart can still save it normally.
 
 Optional reproducible image capture on Linux Mesa/EGL (actual app paint,
 no desktop display or mock image):
@@ -77,14 +88,14 @@ Talyx Market / Chart Python backend
 | 50,000 closed bar bound and one forming bar; UTC millisecond timestamps | Implemented and tested |
 | Candles, OHLC, hollow, line, area, HLC, step and other standard document styles | Native renderer |
 | Pan/zoom/crosshair, latest view, dark/light, price precision | Native widget and controls |
-| SMA20, EMA50, RSI14, BB20 and basic trend/Fibonacci editing tools | Local preview only; no persisted edits |
+| SMA20, EMA50, RSI14, BB20 and basic trend/horizontal/vertical/Fibonacci editing tools | Local preview; explicit version-guarded append for supported local price-pane line/rectangle drawings; Fibonacci stays local |
 | Committed drawings | Read-only trend/ray/extended line, horizontal/vertical/cross line and rectangle, exact UTC anchors and basic styles/visibility, active group and pane mapping |
 | Heikin-Ashi/brick/Kagi/P&F/range | 36 golden replace/splice cases from the original six Python projections preserve display rows exactly; basic candles only until specialized renderer parity |
 | Backend replay/status/delay | Read/display state; explicit native replay start/step/stop + incoming navigation events; ignore racing live forming ticks during replay |
 | History backfill/return to live and visible range | Explicit opt-in fixed Host routes, debounce visible time range, older/newer 500 bars, no redirects/proxies or retries; exact date backfill/edge margin not yet migrated |
 | Multi-chart layout and synchronized crosshairs | Pending (existing web continues to provide these) |
-| Backend Python/PyneCore numeric line outputs; comparison prices; basic panes | Implemented for static solid zero-offset line plots, display-time alignment, gaps, indicator errors, visibility, scale side/mode, and pane separation |
-| Rich Pine plots (dynamic colors, histogram/area shapes, fill, hline, annotations, offsets, volume/percent specialized display), profile/heatmap | Pending and counted; not silently recast as ordinary lines |
+| Backend Python/PyneCore numeric outputs; comparison prices; basic panes | Native line/stepline/histogram/columns/static area plus solid/dashed/dotted lines; dynamic colors and explicit na transparency for line/step/columns, display-time alignment, gaps, indicator errors, visibility, scale side/mode, pane separation |
+| Remaining rich Pine plots (dynamic area fill, broken lines, stacked columns, fill, hline, annotations, offsets, volume/percent specialized display), profile/heatmap | Pending and counted; not silently recast as ordinary lines |
 | Order flow/DOM/footprint/heatmap, alerts, workspace save, Agent action parity | Pending; existing web remains the production path |
 
 Null volume remains null in the Talyx domain data and in the render-bar
@@ -102,10 +113,10 @@ can merge one renderer bar rather than copying the whole history.
 
 In the cloud Linux workspace, Rust 1.101 installed locally:
 
-- `cargo check --locked` and 17 Rust regression tests passed, including a local
+- `cargo check --locked` and 20 Rust regression tests passed, including a local
   authenticated-route-shaped WebSocket server test, null-volume projected
-  rows, headless egui rendering, revisions, reconnect, 50k retention, backend-computed series alignment, separate native panes and null gaps, authenticated-route-shaped HTTP controls, redirect refusal, original Python projection golden frames, replay race, drawing UTC anchors, and reconnect after a transient server end.
-- `--headless-fixture`: 220 bars, 885 paint shapes on the first full frame; the synthetic fixture exercises SMA, RSI in a separate pane a comparison on the left scale, and two read-only saved drawings. A 1440×900 PNG was generated by Mesa llvmpipe using real egui_glow painting.
+  rows, headless egui rendering, revisions, reconnect, 50k retention, backend-computed series alignment, separate native panes and null gaps, authenticated-route-shaped HTTP controls, redirect refusal, original Python projection golden frames, replay race, drawing UTC anchors, reconnect after a transient server end, revision/group/geometry guard, exactly one HTTP drawing.add under 409 conflict, and colored histogram/step/area/na gap mapping. The actual Python ChartCommit and apply contract are independently verified with `PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/verify_drawing_contract.py` from repo root; the old record remains exact and duplicate IDs are rejected.
+- `--headless-fixture`: 220 bars, 1032 paint shapes on the first full frame; the synthetic fixture exercises SMA, RSI and synthetic MACD (including dynamic histogram, step signal) in separate panes, comparison on the left scale and two read-only saved drawings. A 1440×900 PNG was generated by Mesa llvmpipe using real egui_glow painting.
 - Existing web and desktop TypeScript checks passed.
 - Desktop suite: 24 pass/1 skip/1 fail (26 total), including both new native
   launcher tests passing. The exact existing Windows installer test also
@@ -117,9 +128,9 @@ of completed native GUI acceptance.
 
 ## Subsequent milestones
 
-1. Extend the basic backend plot/compare renderer to rich plot shapes and
+1. Extend supported backend plots to remaining rich plot shapes and
    exact style/axis/legend behavior; extend history controls to date-based paging and exact visible edge margins; golden tests against original frontend semantics and contracts.
-2. Translate edited native drawings into version-guarded Chart commit commands;
+2. Extend version-guarded append to explicit editing and removal of existing stored drawings;
    migrate full styles/visibility/Tool settings, synchronize layouts, settings, pane axes and workspace state. Preserve current stored drawings read-only until explicit edit controls are verified.
 3. Port specialized projection display and orderflow/DOM controls without
    double calculation; validate backend indicator/replay/alert semantics.

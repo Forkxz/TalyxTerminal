@@ -1,0 +1,1 @@
+{"id":"native-contract-fixture","tool":"trendline","points":[{"time":60001,"price":10.0},{"time":120010,"price":12.0}],"paneId":"price","text":null,"style":{"color":"#FFBB44FF","lineWidth":2.0,"lineStyle":"solid","fontSize":12.0,"textColor":"#2962FFFF"},"settings":{"extendLeft":false,"extendRight":false},"visibility":{},"locked":false,"visible":true,"sync":null}

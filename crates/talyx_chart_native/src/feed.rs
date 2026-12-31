@@ -322,7 +322,7 @@ impl Feed {
         }
         let times = self.bars().map(|bar| bar.time).collect::<BTreeSet<_>>();
         for item in self.indicators.values_mut() {
-            item.rows.retain(&times);
+            item.retain(&times);
         }
         for item in self.comparisons.values_mut() {
             item.rows.retain(&times);

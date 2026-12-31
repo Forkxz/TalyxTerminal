@@ -351,8 +351,8 @@ fn native_backend_line_and_comparison_have_separate_panes_and_preserve_gaps() {
     ));
     let mut view = ExternalView::default();
     view.sync(&mut chart, &f);
-    assert_eq!(view.count(), 2);
-    assert_eq!(view.pending_outputs, 1); // histogram not silently shown as line
+    assert_eq!(view.count(), 3);
+    assert_eq!(view.pending_outputs, 0); // histogram has a native columns renderer
     assert_eq!(
         chart.price_scale_mut().options_mut().mode,
         PriceScaleMode::Percentage
@@ -559,4 +559,172 @@ fn temporary_server_end_reconnects_before_next_replace() {
     server.join().unwrap();
     assert_eq!(connections, 2);
     assert_eq!(f.closed()[0].close, 18.);
+}
+
+#[test]
+fn drawing_review_is_revision_group_and_geometry_guarded() {
+    use egui_charts::{
+        drawings::{Drawing, DrawingToolType},
+        model::BarData,
+        widget::Chart,
+    };
+    use talyx_chart_native::drawing_commit::{Draft, eligible, record};
+    let mut f = Feed::default();
+    let mut document = doc(10, "AAA", "candles");
+    document["drawingGroup"] = json!("live-group");
+    frame(&mut f, document.clone()).unwrap();
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            vec![bar(60000, 10.), bar(120000, 11.), bar(180000, 12.)],
+            json!({}),
+        ),
+    )
+    .unwrap();
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut drawing = Drawing::new(0, DrawingToolType::TrendLine);
+    drawing.color = [255, 187, 68, 255];
+    drawing.stroke_width = 2.0;
+    drawing.font_size = 12.0;
+    let local = chart
+        .create_drawing(
+            drawing,
+            &[
+                (chrono::DateTime::from_timestamp_millis(60001).unwrap(), 10.),
+                (
+                    chrono::DateTime::from_timestamp_millis(120010).unwrap(),
+                    12.,
+                ),
+            ],
+        )
+        .unwrap();
+    assert!(eligible(&chart, local));
+    let actual = record(&chart, local, "native-contract-fixture").unwrap();
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/native_drawing.json")).unwrap();
+    assert_eq!(actual, fixture);
+    let draft = Draft::review(&chart, &f, local).unwrap();
+    assert_eq!(draft.base_revision, 10);
+    assert!(draft.matches_current(&chart, &f));
+    assert!(!draft.confirmed(&f));
+    chart
+        .drawings_mut()
+        .edit_drawing(local, |drawing| drawing.stroke_width = 3.0)
+        .unwrap();
+    assert!(!draft.matches_current(&chart, &f)); // geometry/style changed since review
+    chart
+        .drawings_mut()
+        .edit_drawing(local, |drawing| drawing.stroke_width = 2.0)
+        .unwrap();
+    assert!(draft.matches_current(&chart, &f));
+    document["drawingGroup"] = json!("other-group");
+    frame(&mut f, document.clone()).unwrap();
+    assert!(!draft.matches_current(&chart, &f));
+    document["drawingGroup"] = json!("live-group");
+    document["revision"] = json!(11);
+    frame(&mut f, document.clone()).unwrap();
+    assert!(!draft.matches_current(&chart, &f)); // don't rebase stale revision
+    let draft = Draft::review(&chart, &f, local).unwrap();
+    document["revision"] = json!(12);
+    document["document"]["drawings"]["live-group"] = json!([draft.record.clone()]);
+    frame(&mut f, document).unwrap();
+    assert!(draft.confirmed(&f));
+    assert!(!draft.matches_current(&chart, &f));
+    let mut readonly = Drawing::new(0, DrawingToolType::HorizontalLine);
+    readonly.user_edit_enabled = false;
+    let hidden = chart
+        .create_drawing(
+            readonly,
+            &[(chrono::DateTime::from_timestamp_millis(60000).unwrap(), 10.)],
+        )
+        .unwrap();
+    assert!(!eligible(&chart, hidden));
+    assert!(Draft::review(&chart, &f, hidden).is_err());
+}
+
+#[test]
+fn native_plot_shapes_dynamic_colors_and_na_preserve_values_and_gaps() {
+    use eframe::egui::Color32;
+    use egui_charts::{
+        ChartType,
+        model::{BarData, LineStyle},
+        widget::Chart,
+    };
+    use talyx_chart_native::series_view::ExternalView;
+    let mut f = Feed::default();
+    let mut document = doc(1, "AAA", "candles");
+    document["document"]["panes"] = json!([{"id":"price","height":3.0,"collapsed":false},{"id":"momentum","height":1.0,"collapsed":false}]);
+    document["document"]["indicators"] = json!([{"id":"plots","paneId":"momentum","visible":true,"name":"Rich","styles":{"step":{"lineStyle":"dashed"}}}]);
+    frame(&mut f, document.clone()).unwrap();
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            vec![bar(60000, 10.), bar(120000, 11.), bar(180000, 12.)],
+            json!({}),
+        ),
+    )
+    .unwrap();
+    frame(&mut f,json!({"type":"indicator","instanceId":"plots","op":"replace","time":[60000,120000,180000],
+       "values":{"hist":[-2.,4.,null],"area":[1.,2.,3.],"step":[1.,null,3.],"pending":[1.,2.,3.]},
+       "meta":[{"id":"hist","kind":"plot","title":"Histogram","style":"histogram","dynamic":true,"color":"#22AA22","histbase":1.0},
+               {"id":"area","kind":"plot","title":"Area","style":"area","color":"#FFAA66AA"},
+               {"id":"step","kind":"plot","title":"Step","style":"stepline","color":"#3344FF"},
+               {"id":"pending","kind":"plot","style":"linebr"}],
+       "colors":{"hist":["#FF0000FF","na",null]},"noScale":false})).unwrap();
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.count(), 3);
+    assert_eq!(view.pending_outputs, 1); // broken-line semantics remain pending
+    let (hist, hist_opt) = chart.series().find(|(_, o)| o.name == "Histogram").unwrap();
+    assert_eq!(hist_opt.chart_type, ChartType::Columns);
+    assert_eq!(hist_opt.columns_base, Some(1.0));
+    let hist_bars = chart.bars(hist);
+    assert_eq!(hist_bars[0].close, -2.);
+    assert_eq!(
+        hist_bars[0].colors.as_ref().unwrap().color,
+        Some(Color32::RED)
+    );
+    assert_eq!(hist_bars[1].close, 4.);
+    assert_eq!(
+        hist_bars[1].colors.as_ref().unwrap().color,
+        Some(Color32::TRANSPARENT)
+    );
+    assert!(hist_bars[2].is_whitespace());
+    let (_, area) = chart.series().find(|(_, o)| o.name == "Area").unwrap();
+    assert_eq!(area.chart_type, ChartType::Area);
+    assert!(area.area_style.is_some());
+    let (step, step_opt) = chart.series().find(|(_, o)| o.name == "Step").unwrap();
+    assert_eq!(step_opt.chart_type, ChartType::StepLine);
+    assert_eq!(
+        step_opt.line_style.as_ref().unwrap().style,
+        LineStyle::Dashed
+    );
+    assert!(chart.bars(step)[1].is_whitespace());
+    frame(&mut f,json!({"type":"indicator","instanceId":"plots","op":"update","time":[60000],"values":{"hist":[-1.]},"colors":{"hist":[["#00FF00FF","na"]]}})).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(chart.bars(hist)[0].close, -1.);
+    assert_eq!(
+        chart.bars(hist)[0].colors.as_ref().unwrap().color,
+        Some(Color32::GREEN)
+    );
+    // Style overrides apply to visible colors, never reveal a scripted na.
+    document["revision"] = json!(2);
+    document["document"]["indicators"][0]["styles"]["hist"] = json!({"color":"#3399FFFF"});
+    frame(&mut f, document).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(
+        chart.bars(hist)[0].colors.as_ref().unwrap().color,
+        Some(Color32::from_rgb(51, 153, 255))
+    );
+    assert_eq!(
+        chart.bars(hist)[1].colors.as_ref().unwrap().color,
+        Some(Color32::TRANSPARENT)
+    );
 }

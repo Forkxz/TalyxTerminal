@@ -1,5 +1,5 @@
 //! Explicit opt-in controls for the existing Chart document/window. Only fixed loopback
-//! Chart navigation/replay routes are permitted; nothing related to orders or persistence.
+//! Chart navigation/replay routes are permitted; plus a strictly scoped revision-guarded drawing add. Never orders or workspace save.
 use crate::transport::chart_url;
 use serde_json::{Value, json};
 use std::{
@@ -19,6 +19,7 @@ pub enum Action {
     ReplayStart { at: i64 },
     ReplayStep { bars: usize },
     ReplayStop,
+    AddDrawing { base_revision: u64, record: Value },
 }
 impl Action {
     fn request(&self, chart: &str) -> (&'static str, Value) {
@@ -49,6 +50,14 @@ impl Action {
                 json!({"chartId":chart,"bars":bars.clamp(1,1000),"syncChartIds":[]}),
             ),
             Self::ReplayStop => ("replay/stop", json!({"chartId":chart,"syncChartIds":[]})),
+            Self::AddDrawing {
+                base_revision,
+                ref record,
+            } => (
+                "charts/commit",
+                json!({"chartId":chart,"baseRevision":base_revision,
+                    "commands":[{"type":"drawing.add","value":record}],"syncChartIds":[]}),
+            ),
         }
     }
     pub fn is_view(&self) -> bool {
