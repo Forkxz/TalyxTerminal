@@ -35,7 +35,7 @@ from .app import Host
 from .catalog import PREVIEW_FIELDS, validate_preview_file
 from .files import PLATFORM_DIRECTORY, PLATFORM_LOCALES
 from .native_save import chart_manifest
-from .workspaces import NativeWriterReservation
+from .workspaces import NativeWriterReservation, NativeWindowOwner
 
 # Ensure standard ES module / stylesheet / bitmap MIME types on Windows regardless of registry overrides.
 mimetypes.add_type("text/javascript", ".js")
@@ -343,6 +343,96 @@ def create_app(host: Host) -> FastAPI:
                       "not_found": 404, "conflict": 409, "unsupported": 422}.get(exc.code, 400)
             return failed(exc, status)
 
+    @app.websocket("/ws/native-window-owner")
+    async def native_window_owner(socket: WebSocket):
+        """Connection-owned native presentation, distinct from Electron module routing.
+        Only the explicitly fenced read-only check operation exists.
+        """
+        sessions = socket.headers.getlist("x-talyx-session")
+        session = sessions[0] if len(sessions) == 1 else None
+        bridge = host.sessions.get(session)
+        if bridge is None:
+            await socket.close(code=4403)
+            return
+        await socket.accept()
+        owner = None
+        try:
+            async with asyncio.timeout(3):
+                input = NativeSaveCheck.model_validate(await socket.receive_json())
+            process = host.supervisor.processes.get("chart")
+            item = host.catalog.modules.get("chart")
+            endpoint = process.endpoint if process else None
+
+            def verify():
+                if (host.sessions.get(session) is not bridge or session in host.shell_sessions
+                        or host.workspaces.session_workspace(session) is not None):
+                    raise ContractError("permission_denied", "Independent native bridge required")
+                if (host.boot_id != input.bootId or host.supervisor.processes.get("chart") is not process
+                        or not process or process.state != "ready" or process.endpoint is not endpoint
+                        or not endpoint or endpoint.pid != input.pid or not item
+                        or host.catalog.modules.get("chart") is not item or item.source != "official"
+                        or not item.enabled or item.digest != input.digest):
+                    raise ContractError("unavailable", "Native owner module generation changed")
+                record = host.workspaces.open_record(input.workspaceId)
+                writer = host.workspaces.native_writer_reservations.get(input.workspaceId)
+                if (record["snapshotId"] != input.snapshotId or record["hasWindow"] or record["unsaved"] is True
+                        or host.workspaces.chart_window_streams.get(input.workspaceId)
+                        or (writer is not None and not writer.revoked.is_set())):
+                    raise ContractError("conflict", "Workspace is not available for native presentation")
+                if owner is not None and (owner.revoked.is_set()
+                        or host.workspaces.native_window_owners.get(input.workspaceId) is not owner):
+                    raise ContractError("conflict", "Native owner generation revoked")
+
+            async with host.workspaces.lock:
+                saved = await host.workspaces.load(input.snapshotId)
+                verify()
+                if saved["workspaceId"] != input.workspaceId or saved["revision"] != input.revision:
+                    raise ContractError("conflict", "Snapshot changed")
+                if "chart" not in {p["kind"].removeprefix("module:") for p in saved["workspace"]["panels"]}:
+                    raise ContractError("unsupported", "Native owner currently supports Chart workspaces")
+                previous = host.workspaces.native_window_owners.get(input.workspaceId)
+                if previous is not None and not previous.revoked.is_set():
+                    raise ContractError("conflict", "Another native window presents this workspace")
+                if any(p.session == session and not p.revoked.is_set() for p in host.workspaces.native_window_owners.values()):
+                    raise ContractError("conflict", "This native window already presents a workspace")
+                owner = NativeWindowOwner(input.workspaceId, session, input.snapshotId, input.revision)
+                host.workspaces.native_window_owners[input.workspaceId] = owner
+                await socket.send_json({"generation": owner.generation, "writeAuthorized": False})
+            while True:
+                # Lease timeout is bounded even for a suspended/dead process; each
+                # operation must carry its actual epoch and monotonically increasing sequence.
+                reading = asyncio.create_task(socket.receive_json())
+                revoked = asyncio.create_task(owner.revoked.wait())
+                try:
+                    done, _ = await asyncio.wait((reading, revoked), timeout=8, return_when=asyncio.FIRST_COMPLETED)
+                    if revoked in done or reading not in done:
+                        return
+                    operation = reading.result()
+                finally:
+                    for task in (reading, revoked):
+                        task.cancel()
+                    await asyncio.gather(reading, revoked, return_exceptions=True)
+                if (not isinstance(operation, dict) or set(operation) != {"op", "generation", "sequence"}
+                        or operation["op"] != "check" or operation["generation"] != owner.generation
+                        or type(operation["sequence"]) is not int or operation["sequence"] != owner.sequence + 1):
+                    raise ContractError("permission_denied", "Invalid or replayed native owner operation")
+                async with host.workspaces.lock:
+                    saved = await host.workspaces.load(input.snapshotId)
+                    verify()
+                    if saved["workspaceId"] != input.workspaceId or saved["revision"] != input.revision:
+                        raise ContractError("conflict", "Snapshot changed")
+                    owner.sequence = operation["sequence"]
+                    # Only scope/liveness is acknowledged, no panel routing/write.
+                    await socket.send_json({"generation": owner.generation, "sequence": owner.sequence,
+                                            "writeAuthorized": False})
+        except (ContractError, ValueError, TimeoutError, WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            if owner is not None:
+                host.workspaces.release_native_window_owner(owner)
+            with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                await socket.close(code=1012)
+
     @app.websocket("/ws/native-writer-reservation")
     async def native_writer_reservation(socket: WebSocket):
         """Two live connections own separate Host and Chart candidate reservations.
@@ -394,6 +484,9 @@ def create_app(host: Host) -> FastAPI:
                 if saved["workspaceId"] != input.workspaceId or saved["revision"] != input.revision:
                     raise ContractError("conflict", "Snapshot changed")
                 charts = chart_manifest(saved["workspace"])
+                owner = host.workspaces.native_window_owners.get(input.workspaceId)
+                if owner is not None and not owner.revoked.is_set():
+                    raise ContractError("conflict", "A native window is presenting this workspace")
                 candidates = host.workspaces.native_writer_reservations
                 previous = candidates.get(input.workspaceId)
                 if previous is not None and not previous.revoked.is_set():

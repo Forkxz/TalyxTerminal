@@ -118,6 +118,67 @@ impl Endpoint {
         Ok(result)
     }
 
+    /// Claim the native presented-window generation, not an Electron panel or
+    /// editor. The actual UI lifecycle holds this session; only scope checks exist.
+    pub fn native_window_owner(&self, info: &SavedInfo) -> Result<NativeOwnerSession, String> {
+        let mut bridge = self.connect()?;
+        let before = bridge.verify_scope(info)?;
+        if before.has_window || before.unsaved == Some(true) {
+            return Err("Ordinary workspace window is active".into());
+        }
+        let module = bridge.module_record("chart")?.module;
+        let tcp = TcpStream::connect_timeout(&self.socket, Duration::from_secs(4))
+            .map_err(|e| e.to_string())?;
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        tcp.set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        let mut url = self.url.clone();
+        url.set_path("/ws/native-window-owner");
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| e.to_string())?;
+        request.headers_mut().insert(
+            "x-talyx-session",
+            bridge
+                .stamp
+                .session_id
+                .parse()
+                .map_err(|_| "Invalid session header")?,
+        );
+        let (mut ws, _) = tungstenite::client(request, tcp).map_err(|e| e.to_string())?;
+        ws.send(Message::Text(
+            json!({
+                "workspaceId":info.workspace_id,"snapshotId":info.snapshot_id,
+                "revision":info.revision,"bootId":bridge.stamp.boot_id,
+                "pid":module.pid,"digest":module.digest,
+            })
+            .to_string()
+            .into(),
+        ))
+        .map_err(|e| e.to_string())?;
+        let receipt = ws.read().map_err(|e| e.to_string())?;
+        let value: Value = serde_json::from_str(receipt.to_text().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let generation = value["generation"]
+            .as_str()
+            .ok_or("Native owner generation missing")?
+            .to_owned();
+        if generation.len() != 32
+            || !generation.bytes().all(|b| b.is_ascii_hexdigit())
+            || value != json!({"generation":generation,"writeAuthorized":false})
+        {
+            return Err("Invalid native window-owner receipt".into());
+        }
+        Ok(NativeOwnerSession {
+            ws,
+            _bridge: bridge,
+            generation,
+            sequence: 0,
+        })
+    }
+
     /// Acquire a real Host+Chart candidate reservation. This is deliberately
     /// not an editing session: no write token/commit method is returned.
     pub fn reserve_native_writer<'a>(
@@ -206,6 +267,101 @@ impl Endpoint {
                 .to_owned(),
         };
         Ok(bridge)
+    }
+}
+
+/// A real native presentation connection. It never provides generic call,
+/// mutation or commit functions, and its bridge stays alive until disposal.
+pub struct NativeOwnerSession {
+    ws: WebSocket<TcpStream>,
+    _bridge: Bridge,
+    generation: String,
+    sequence: u64,
+}
+
+impl NativeOwnerSession {
+    pub fn generation(&self) -> &str {
+        &self.generation
+    }
+    pub fn check(&mut self) -> Result<(), String> {
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or("Owner sequence exhausted")?;
+        self.ws
+            .send(Message::Text(
+                json!({"op":"check","generation":self.generation,
+            "sequence":sequence})
+                .to_string()
+                .into(),
+            ))
+            .map_err(|e| e.to_string())?;
+        let receipt = self.ws.read().map_err(|e| e.to_string())?;
+        let value: Value = serde_json::from_str(receipt.to_text().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        if value
+            != json!({"generation":self.generation,"sequence":sequence,"writeAuthorized":false})
+        {
+            return Err("Owner operation fence refused".into());
+        }
+        self.sequence = sequence;
+        Ok(())
+    }
+}
+
+impl Drop for NativeOwnerSession {
+    fn drop(&mut self) {
+        let _ = self.ws.close(None);
+    }
+}
+
+/// UI-frame lifetime worker. Only App::ui starts/renews it, not render() or
+/// screenshots. Loss of visibility, navigation or process/session closes it;
+/// a stale or revoked generation is never automatically resurrected.
+pub struct NativeOwnerWorker {
+    presented: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+}
+
+impl NativeOwnerWorker {
+    pub fn start(endpoint: Endpoint, info: SavedInfo) -> Self {
+        use std::time::Instant;
+        let presented = std::sync::Arc::new(std::sync::Mutex::new(Some(Instant::now())));
+        let heartbeat = presented.clone();
+        thread::spawn(move || {
+            let Ok(mut owner) = endpoint.native_window_owner(&info) else {
+                return;
+            };
+            loop {
+                let live = heartbeat
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+                if !live || owner.check().is_err() {
+                    break;
+                }
+                for _ in 0..10 {
+                    if heartbeat.lock().map_or(true, |g| g.is_none()) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+        Self { presented }
+    }
+    pub fn presented(&self) {
+        if let Ok(mut last) = self.presented.lock() {
+            *last = Some(std::time::Instant::now());
+        }
+    }
+}
+
+impl Drop for NativeOwnerWorker {
+    fn drop(&mut self) {
+        if let Ok(mut last) = self.presented.lock() {
+            *last = None;
+        }
     }
 }
 

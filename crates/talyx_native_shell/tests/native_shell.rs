@@ -861,3 +861,40 @@ fn actual_native_writer_candidate() {
     let workspace = NativeWorkspace::from_loaded(after).unwrap();
     assert!(workspace.save_request("Native writer fixture").is_err());
 }
+
+#[test]
+#[ignore = "Only run through live_native_window_owner.py against isolated Host"]
+fn actual_native_window_owner() {
+    assert_eq!(
+        std::env::var("TALYX_NATIVE_DISPOSABLE_HOST").unwrap(),
+        "yes"
+    );
+    let endpoint = Endpoint::new(
+        &std::env::var("TALYX_NATIVE_TEST_HOST").unwrap(),
+        &std::env::var("TALYX_NATIVE_TEST_ORIGIN").unwrap(),
+    )
+    .unwrap();
+    let mut bridge = endpoint.connect().unwrap();
+    let info = bridge
+        .catalog()
+        .unwrap()
+        .workspaces
+        .saved
+        .into_iter()
+        .find(|r| r.name == "Native owner fixture")
+        .unwrap();
+    let mut owner = endpoint.native_window_owner(&info).unwrap();
+    let generation = owner.generation().to_owned();
+    owner.check().unwrap();
+    owner.check().unwrap();
+    assert!(endpoint.native_window_owner(&info).is_err());
+    assert!(endpoint.reserve_native_writer(&mut bridge, &info).is_err());
+    drop(owner);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let mut later = endpoint.native_window_owner(&info).unwrap();
+    assert_ne!(later.generation(), generation);
+    later.check().unwrap();
+    drop(later);
+    let workspace = NativeWorkspace::from_loaded(bridge.load(&info.snapshot_id).unwrap()).unwrap();
+    assert!(workspace.save_request("Native owner fixture").is_err());
+}

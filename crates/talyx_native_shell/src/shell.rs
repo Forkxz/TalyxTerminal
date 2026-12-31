@@ -54,6 +54,7 @@ pub struct Shell {
     dragged_tab: Option<(String, String)>,
     registry: Registry,
     worker: Option<ReadWorker>,
+    native_owner: Option<(SavedInfo, bridge::NativeOwnerWorker)>,
     #[cfg(test)]
     dock_body: Option<Rect>,
     tx: mpsc::Sender<Reply>,
@@ -65,6 +66,15 @@ impl Shell {
     pub fn live(endpoint: Endpoint) -> Self {
         let mut shell = Self::base(Some(endpoint), "Local Host");
         shell.refresh();
+        shell
+    }
+
+    /// Explicit launch into a saved workspace; ownership still requires a
+    /// presented eframe App::ui frame, not construction/headless rendering.
+    pub fn live_open(endpoint: Endpoint, snapshot: String) -> Self {
+        let mut shell = Self::live(endpoint.clone());
+        shell.loading_workspace = true;
+        bridge::fetch_workspace(endpoint, snapshot, shell.tx.clone());
         shell
     }
 
@@ -97,6 +107,7 @@ impl Shell {
             dragged_tab: None,
             registry: Registry::default(),
             worker,
+            native_owner: None,
             #[cfg(test)]
             dock_body: None,
             tx,
@@ -1383,6 +1394,30 @@ impl Shell {
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render(ui);
+        // This callback belongs to the actual eframe window; render() also
+        // serves headless capture/tests and does not claim presentation.
+        let scope = if self.screen == Screen::Workspace
+            && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false))
+        {
+            self.workspaces
+                .iter()
+                .find(|w| Some(w.id.as_str()) == self.active.as_deref())
+                .and_then(|w| w.info.clone())
+        } else {
+            None
+        };
+        if self.native_owner.as_ref().map(|(info, _)| info) != scope.as_ref() {
+            self.native_owner = None;
+            if let (Some(info), Some(endpoint)) = (scope, self.endpoint.clone()) {
+                self.native_owner = Some((
+                    info.clone(),
+                    bridge::NativeOwnerWorker::start(endpoint, info),
+                ));
+            }
+        }
+        if let Some((_, worker)) = &self.native_owner {
+            worker.presented();
+        }
     }
 }
 

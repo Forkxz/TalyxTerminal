@@ -374,3 +374,63 @@ kill/restart with changed PID, and ordinary original rename and chart edit
 revocation, retaining exact opaque snapshot state. The Rust integration
 checks candidate lifetime and competing reservation refusal without exposing
 any save path. No production workspace, broker or live data is used.
+
+### Genuine native presentation lifecycle and fenced check (stage 9)
+
+The actual eframe App::ui callback (not headless render or screenshot
+code) starts and renews a native owner connection while an active saved
+Chart-containing workspace is presented. Home/other-screen navigation,
+changing the active workspace, minimized viewport, disposal or loss of
+UI-frame liveness releases it. The independent owner worker holds its own
+authentic loopback bridge and dedicated /ws/native-window-owner socket.
+An explicit --open-snapshot ID startup option opens a saved workspace
+using the same native UI lifecycle; --check-host remains headless and
+never claims ownership.
+
+This is native **presentation ownership**, not a fully mounted Chart
+editing/module owner. One live generation is admitted per workspace
+and per native bridge, under the existing snapshot lock, with exact
+workspace/snapshot/revision, Host boot, ready official Chart process PID
+and digest and actual bridge identity validation. The owner is a separate
+registry from both observer and writer candidate and from Electron's
+workspace.shown. Existing ordinary window/stream admission wins and
+revokes native ownership; existing Electron navigation and module routing
+are left unchanged (native presentation alone yields ui_required for
+Chart navigation). Native observers remain independently read-only; a
+separate native writer candidate and native presentation owner cannot
+displace one another. The new registry is never persisted.
+
+The only owner operation is a fenced read-only scope/liveness check:
+it needs the exact connection generation and next integer sequence,
+rechecks snapshot and live Host/module/session/window identity under the
+workspace lock, and returns writeAuthorized: false. Wrong/replayed or
+skipped sequences, wrong generations, unexpected fields and any proposed
+write/save operation terminate the owner. No heartbeats for eight seconds
+also releases a suspended owner. Bridge disconnect, normal close, native
+process death or module restart revokes the generation, and identity-based
+release cannot remove a replacement. The Rust worker does not silently
+reclaim a revoked owner; a fresh active presentation obtains a new epoch.
+
+This still does **not** register a native module panel as Electron, give
+live Chart editing or navigation, prove native OS process authentication
+beyond the existing actual authenticated local bridge, or authorize a
+write. The scope check is not a cross-process transaction fence for
+mutations; future operations must implement module-specific atomic fences,
+real editor flush, onSaved and journal/compensation/recovery before
+existing workspace overwrite or Chart editing is enabled. No existing
+saved workspace or Chart state is rewritten by the owner.
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_window_owner.py --rust
+```
+
+The optional --gui path uses a disposable X11 display with python-xlib,
+the actual compiled native executable (TALYX_NATIVE_GUI_BINARY), and real
+XTEST input. It verifies real eframe frame heartbeats, click navigation
+to Home releasing ownership, orderly WM_DELETE_WINDOW close, new process
+epoch and SIGKILL release. The integration additionally races genuine
+bridge sessions, checks replay/stale/unsupported operation refusal,
+ordinary original Chart stream/navigation acknowledgement and
+workspace.shown precedence, official worker process restart/PID change,
+original snapshot rename and unchanged opaque data. No user workspace,
+broker, live data or external credentials are involved.

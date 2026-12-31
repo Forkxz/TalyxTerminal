@@ -61,6 +61,18 @@ class NativeWriterReservation:
     revoked: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
 
+@dataclass(eq=False)
+class NativeWindowOwner:
+    """Presented native workspace generation, not a module or Electron window."""
+    workspace_id: str
+    session: str = field(repr=False)
+    snapshot_id: str
+    revision: str
+    generation: str = field(default_factory=lambda: uuid4().hex)
+    revoked: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    sequence: int = 0
+
+
 class Workspaces:
     def __init__(self, root: Path, folders_root: Path, private_roots: tuple[Path, ...]):
         self.folders_root, self.private_roots = folders_root, private_roots
@@ -73,6 +85,7 @@ class Workspaces:
         # Observer admission is distinct from Electron's shown-window registry.
         self.native_chart_previews: dict[str, NativeChartPreview] = {}
         self.native_writer_reservations: dict[str, NativeWriterReservation] = {}
+        self.native_window_owners: dict[str, NativeWindowOwner] = {}
         self.chart_window_streams: dict[str, set[object]] = {}
         self.sessions: dict[str, dict] = {}       # window session -> {workspaceId, moduleInstances, unsaved}
         self._shown_events: dict[str, set[asyncio.Event]] = {}
@@ -285,6 +298,9 @@ class Workspaces:
                     self._shown_events.pop(workspace_id, None)
 
     def window_closed(self, session: str) -> None:
+        for owner in list(self.native_window_owners.values()):
+            if owner.session == session:
+                owner.revoked.set()
         for reservation in list(self.native_writer_reservations.values()):
             if reservation.session == session:
                 reservation.revoked.set()
@@ -345,6 +361,8 @@ class Workspaces:
             return lease
 
     def revoke_native_chart_preview(self, workspace_id: str, reason: str) -> None:
+        if (owner := self.native_window_owners.get(workspace_id)) is not None:
+            owner.revoked.set()
         # Ordinary workspace changes invalidate both independent reservations.
         if (reservation := self.native_writer_reservations.get(workspace_id)) is not None:
             reservation.revoked.set()
@@ -352,12 +370,19 @@ class Workspaces:
             lease.revoke(reason)
 
     def invalidate_native_chart_modules(self) -> None:
+        for owner in self.native_window_owners.values():
+            owner.revoked.set()
         # A module generation change invalidates native writer candidates.
         for reservation in self.native_writer_reservations.values():
             reservation.revoked.set()
         for lease in list(self.native_chart_previews.values()):
             if not lease.module_valid():
                 lease.revoke("Preview bridge or Chart module changed")
+
+    def release_native_window_owner(self, owner: NativeWindowOwner) -> None:
+        owner.revoked.set()
+        if self.native_window_owners.get(owner.workspace_id) is owner:
+            del self.native_window_owners[owner.workspace_id]
 
     def release_native_chart_preview(self, lease: NativeChartPreview) -> None:
         lease.revoke("Preview closed")
