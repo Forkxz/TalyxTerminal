@@ -41,15 +41,16 @@ def receipts(data,ws):
         return [json.loads(row[0]) for row in db.execute(f"SELECT receipt FROM {TABLE} WHERE workspace=?",(ws,))]
 
 @asynccontextmanager
-async def fixture(fault=None,multi=False):
+async def fixture(fault=None,multi=False,save=False,save_fault=None):
     # All edits only in this fresh temporary profile, never a user workspace.
     with tempfile.TemporaryDirectory(prefix="talyx-native-editor-fixture-") as name:
-        d=Path(name);authority=Authority(d)
+        d=Path(name);authority=Authority(d);authority.save_fault=save_fault
         official=prepare(d/"modules",("market",))
         entry=official/"market/backend/entry.py";entry.write_text(market_source(entry.read_text(),ROOT,"text"))
         chart=official/"chart";shutil.copytree(ROOT/"modules/chart",chart,symlinks=True)
         backend=chart/"backend"
         shutil.copyfile(HERE/"native_editor_worker_fixture.py",backend/"native_editor_worker_fixture.py")
+        if save:shutil.copyfile(HERE/"native_editor_save_worker_fixture.py",backend/"native_editor_save_worker_fixture.py")
         cfg=backend/"native-editor-fixture-private.json"
         cfg.write_text(json.dumps({"ticket":authority.worker_ticket,"database":str(d/"data"/CHART_DATABASE),
                                    "fault":fault,"checkpoint":str(d/"checkpoint.json")}));cfg.chmod(0o600)
@@ -91,6 +92,9 @@ async def fixture(fault=None,multi=False):
                 approved={"workspace":ws,"snapshot":saved["snapshotId"],"snapshotRevision":saved["revision"],"boot":p.host.boot_id,
                           "pid":item["pid"],"workerDigest":item["digest"],"panel":"chart-panel","chart":cid,"baseRevision":rev,"drawing":record["id"],"epoch":1}
                 if multi:approved["slots"]=slots
+                if save:
+                    assert multi
+                    approved["saveFixture"]=True
                 authority.approve(approved)
                 yield p,d,authority,approved,saved,before,record
         finally:harness.create_app=make_app

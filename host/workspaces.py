@@ -742,6 +742,10 @@ class Workspaces:
     async def _write_snapshot(self, record: dict) -> None:
         self.revoke_native_chart_preview(record["workspaceId"], "Saved workspace revision changed")
         await asyncio.to_thread(write_json, self._snapshot_path(record["snapshotId"]), record)
+        await self.publish_saved_snapshot_metadata(record)
+
+    async def publish_saved_snapshot_metadata(self, record: dict) -> None:
+        """Original publication, only after a caller's verified snapshot write."""
         if record["workspaceId"] in self.opened:
             opened_entry = self.opened[record["workspaceId"]]
             opened_entry.update(snapshotId=record["snapshotId"], name=record["name"])

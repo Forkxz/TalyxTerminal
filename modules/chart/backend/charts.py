@@ -816,7 +816,11 @@ class Charts:
             self.drawings_changed(workspace, chart_id, None)
         if removed:
             self.prune_unreferenced_layers()
-        for entry in kept.values():
+        self.publish_saved_entries(kept.values())
+
+    def publish_saved_entries(self, entries: Iterable[Entry]) -> None:
+        """Publish only after independently successful saved row transaction."""
+        for entry in entries:
             entry.saved_revision = entry.revision
             entry.saved_document = entry.document
             self.published(entry)

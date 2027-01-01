@@ -10,13 +10,13 @@ use talyx_chart_native::{
     drawing_commit::{DrawingOutcome, DrawingReview},
     drawing_editor_ui::{DrawingEditorUi, EditorContext, EditorEvent, EditorMode},
     feed::Feed,
-    panel_participant::{ChartPanelParticipant, SaveOperation, Settle},
+    panel_participant::{ChartPanelParticipant, PreparedPanel, SaveOperation, Settle},
     scene::{ChartScene, FeedBatch},
 };
 use talyx_native_shell::{
     bridge::{
         Endpoint,
-        fixture_editor::{EditorWorker, Event, Launch, Request, SlotScope},
+        fixture_editor::{Command, EditorWorker, Event, Launch, Request, SlotScope},
     },
     theme::Theme,
 };
@@ -38,10 +38,20 @@ struct App {
     multi: bool,
     peer: Option<Peer>,
     captured: Option<String>,
+    save_mode: bool,
+    prepared: Option<PreparedPanel>,
+    save_dispatched: bool,
+    save_terminal: bool,
+    save_status: Option<String>,
 }
 impl App {
     fn retire(&mut self, reason: String) {
         self.authorized = false;
+        if self.save_dispatched && !self.save_terminal {
+            self.save_status =
+                Some("Workspace save outcome unknown; inspect durable receipt, no retry".into());
+        }
+
         if let Some(p) = &mut self.participant {
             let _ = p.disconnected(&self.chart, 1);
             if let Some(peer) = &self.peer {
@@ -58,7 +68,11 @@ impl App {
         self.feed = Feed::default();
         self.scene.reset();
         self.editor.invalidate();
-        self.error = Some(reason);
+        if self.save_terminal {
+            self.error = None;
+        } else {
+            self.error = Some(reason);
+        }
     }
     fn drain(&mut self) {
         let Some(worker) = &self.worker else {
@@ -161,6 +175,53 @@ impl App {
                         let _ = p.observe(&self.chart, 1, &self.feed);
                     }
                 }
+                Event::SaveResult(prepared, receipt, receipt_hash) => {
+                    let Some(p) = &mut self.participant else {
+                        self.retire("Save receipt without participant".into());
+                        return;
+                    };
+                    if !self.save_dispatched || self.prepared.as_ref() != Some(prepared.as_ref()) {
+                        self.retire("Wrong prepared workspace save receipt; no retry".into());
+                        return;
+                    }
+                    let result = if let Some(ref verified) = receipt {
+                        p.on_verified_saved(&prepared, verified)
+                    } else {
+                        p.cancel_save(&prepared)
+                    };
+                    if result.is_err() {
+                        self.retire("Shared participant refused terminal workspace receipt; outcomes unknown".into());
+                        return;
+                    }
+                    let committed = receipt.is_some();
+                    let dirty = p.dirty();
+                    if dirty == committed {
+                        self.retire("Terminal participant dirty state differs".into());
+                        return;
+                    }
+                    let revision = p.workspace_revision().as_str().unwrap_or("").to_owned();
+                    println!(
+                        "FIXTURE_SAVE_RESULT {}",
+                        serde_json::json!({"committed":committed,"operation":prepared.operation().id,
+                        "captureSequence":prepared.sequence(),"panelDigest":prepared.digest(),"state":prepared.state().value(),
+                        "workspaceRevision":revision,"saveReceiptHash":receipt_hash,"dirtyAfterTerminal":dirty,"verifiedSavedApplied":committed})
+                    );
+                    self.save_terminal = true;
+                    self.save_dispatched = false;
+                    self.prepared = None;
+                    self.save_status = Some(if committed {
+                        format!(
+                            "Workspace saved and verified · revision {} · receipt {}",
+                            &revision[..8],
+                            &receipt_hash[..8]
+                        )
+                    } else {
+                        format!(
+                            "Save rolled back · exact dirty current retained · receipt {}",
+                            &receipt_hash[..8]
+                        )
+                    });
+                }
                 Event::Failed(reason) => {
                     self.retire(reason);
                     return;
@@ -202,6 +263,14 @@ impl App {
         let state = p.capture(&prepared).map_err(str::to_owned)?.value().clone();
         let digest = prepared.digest().to_owned();
         let sequence = prepared.sequence();
+        if self.save_mode {
+            self.captured = Some(format!(
+                "Complete panel prepared for explicit save · digest {}",
+                &digest[..8]
+            ));
+            self.prepared = Some(prepared);
+            return Ok(());
+        }
         p.cancel_save(&prepared).map_err(str::to_owned)?;
         let value = serde_json::json!({"state":state,"digest":digest,"captureSequence":sequence,"dirtyAfterCancel":p.dirty(),
             "workspaceSaveAuthorized":false,"targetEpoch":1,"peerEpoch":self.peer.as_ref().unwrap().scope.epoch});
@@ -211,6 +280,38 @@ impl App {
             "Complete panel captured and cancelled · unsaved revisions preserved · digest {}",
             &digest[..8]
         ));
+        Ok(())
+    }
+    fn confirm_workspace_save(&mut self) -> Result<(), String> {
+        if !self.save_mode || !self.authorized || self.save_dispatched || self.save_terminal {
+            return Err("No active prepared fixture save".into());
+        }
+        let prepared = self.prepared.as_ref().ok_or("No exact prepared capture")?;
+        self.participant
+            .as_ref()
+            .ok_or("No active participant")?
+            .capture(prepared)
+            .map_err(str::to_owned)?;
+        self.save_dispatched = true;
+        self.worker
+            .as_ref()
+            .ok_or("No actual save transport")?
+            .tx
+            .try_send(Command::Save(Box::new(prepared.clone())))
+            .map_err(|_| "Workspace save dispatch uncertain; no retry".to_owned())
+    }
+    fn cancel_workspace_save(&mut self) -> Result<(), String> {
+        if self.save_dispatched {
+            return Err("Cannot cancel dispatched save".into());
+        }
+        let prepared = self.prepared.as_ref().ok_or("No capture")?;
+        self.participant
+            .as_mut()
+            .ok_or("No participant")?
+            .cancel_save(prepared)
+            .map_err(str::to_owned)?;
+        self.prepared = None;
+        self.captured = None;
         Ok(())
     }
     fn editor_event(&mut self, event: EditorEvent) -> Result<(), String> {
@@ -231,7 +332,7 @@ impl App {
                     .ok_or("Exact reviewed intent changed")?.intent.clone();
                 let action=p.confirm_dispatch(&intent,&self.feed,None).map_err(str::to_owned)?;
                 if !matches!(action,Action::UpdateDrawingAnchors{..}) {return Err("Fixture only allows anchors".into());}
-                if self.worker.as_ref().ok_or("Actual editor transport closed")?.tx.try_send(Request{intent:intent.clone(),action:action.clone()}).is_err() {
+                if self.worker.as_ref().ok_or("Actual editor transport closed")?.tx.try_send(Command::Edit(Request{intent:intent.clone(),action:action.clone()})).is_err() {
                     let _=p.acknowledge(&intent,&action,Err("Queue unavailable; outcome unknown"),None);
                     return Err("Dispatch unavailable; no retry".into());
                 }
@@ -255,7 +356,9 @@ impl eframe::App for App {
         }
         // Real eframe callback only, not a synthetic registration.
         if let Some(launch) = self.launch.take() {
-            self.worker = Some(if self.multi {
+            self.worker = Some(if self.save_mode {
+                EditorWorker::start_save_fixture(launch)
+            } else if self.multi {
                 EditorWorker::start_multi(launch)
             } else {
                 EditorWorker::start(launch)
@@ -268,13 +371,26 @@ impl eframe::App for App {
         ui.heading("TALYX · Disposable native Chart editor");
         ui.colored_label(
             egui::Color32::LIGHT_YELLOW,
-            "Authenticated fixture only · one existing anchor update · Workspace save disabled",
+            if self.save_mode {"Authenticated disposable save fixture only · complete captured panel · no production writer"}
+            else {"Authenticated fixture only · one existing anchor update · Workspace save disabled"},
         );
+        if let Some(status) = &self.save_status {
+            ui.colored_label(
+                if self.save_terminal {
+                    egui::Color32::LIGHT_GREEN
+                } else {
+                    egui::Color32::LIGHT_RED
+                },
+                status,
+            );
+        }
         if let Some(error) = &self.error {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
         let mut event = None;
         let mut capture = false;
+        let mut confirm_save = false;
+        let mut cancel_save = false;
         let peer_current = self.peer_current();
         if let Some(p) = &self.participant {
             if let Ok(view) = p.editor_view(&self.chart, 1, &self.feed) {
@@ -313,10 +429,10 @@ impl eframe::App for App {
                     &view,
                 );
                 event = self.editor.show_stored(ui, &ctx);
-                if completed {
+                if completed && !self.save_terminal {
                     ui.colored_label(
                         egui::Color32::LIGHT_GREEN,
-                        "Verified actual unsaved drawing edit · no workspace save",
+                        "Verified actual unsaved drawing edit · workspace save separate",
                     );
                 }
                 if self.multi {
@@ -328,17 +444,48 @@ impl eframe::App for App {
                         peer.map(|p| p.feed.closed().len()).unwrap_or(0)
                     ));
                     let settled = p.settle() == Settle::Ready;
-                    ui.label(if settled && peer_current && self.authorized {
+                    ui.label(if self.save_dispatched {
+                        "Workspace save pending exact durable receipt; no retry"
+                    } else if self.prepared.is_some() {
+                        "Complete panel frozen for explicit save confirmation"
+                    } else if settled && peer_current && self.authorized {
                         "Both actual editor slots settled"
                     } else {
                         "Capture blocked: both exact slots must settle"
                     });
-                    capture = ui
-                        .add_enabled(
-                            completed && settled && peer_current && self.authorized,
-                            egui::Button::new("Prepare capture and cancel"),
-                        )
-                        .clicked();
+                    if self.save_mode {
+                        capture = ui
+                            .add_enabled(
+                                completed
+                                    && settled
+                                    && peer_current
+                                    && self.authorized
+                                    && self.prepared.is_none()
+                                    && !self.save_terminal
+                                    && !self.save_dispatched,
+                                egui::Button::new("Prepare workspace save"),
+                            )
+                            .clicked();
+                        if self.prepared.is_some() && !self.save_dispatched {
+                            ui.horizontal(|ui| {
+                                confirm_save = ui
+                                    .add_enabled(
+                                        self.authorized,
+                                        egui::Button::new("Confirm workspace save"),
+                                    )
+                                    .clicked();
+                                cancel_save = ui.button("Cancel workspace save").clicked();
+                            });
+                        }
+                    } else {
+                        capture = ui
+                            .add_enabled(
+                                completed && settled && peer_current && self.authorized,
+                                egui::Button::new("Prepare capture and cancel"),
+                            )
+                            .clicked();
+                    }
+
                     if let Some(text) = &self.captured {
                         ui.colored_label(egui::Color32::LIGHT_GREEN, text);
                     }
@@ -356,6 +503,16 @@ impl eframe::App for App {
         }
         if capture {
             if let Err(error) = self.capture_cancel() {
+                self.error = Some(error);
+            }
+        }
+        if confirm_save {
+            if let Err(error) = self.confirm_workspace_save() {
+                self.error = Some(error);
+            }
+        }
+        if cancel_save {
+            if let Err(error) = self.cancel_workspace_save() {
                 self.error = Some(error);
             }
         }
@@ -390,7 +547,8 @@ impl eframe::App for App {
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let multi = args.len() == 5 && args[4] == "multi";
+    let save_mode = args.len() == 5 && args[4] == "save-fixture";
+    let multi = args.len() == 5 && (args[4] == "multi" || save_mode);
     if args.len() != 4 && !multi {
         return Err("usage: native_editor_fixture HOST ORIGIN SNAPSHOT DRAWING; ticket via private stdin pipe".into());
     }
@@ -424,6 +582,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 multi,
                 peer: None,
                 captured: None,
+                save_mode,
+                prepared: None,
+                save_dispatched: false,
+                save_terminal: false,
+                save_status: None,
             }))
         }),
     )?;

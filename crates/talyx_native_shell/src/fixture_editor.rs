@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use talyx_chart_native::{
     controls::Action,
-    panel_participant::{EditIntent, PanelBinding, PanelState, WorkspaceRevision},
+    panel_participant::{
+        EditIntent, PanelBinding, PanelState, PreparedPanel, VerifiedCommitReceipt,
+        WorkspaceRevision,
+    },
     wire::{self, Frame},
 };
 
@@ -33,15 +36,24 @@ pub enum Event {
     Frame(Box<Frame>),
     SlotFrame(SlotScope, Box<Frame>),
     Ack(EditIntent, Action, Value),
+    SaveResult(
+        Box<PreparedPanel>,
+        Option<Box<VerifiedCommitReceipt>>,
+        String,
+    ),
     Failed(String),
 }
 pub struct Request {
     pub intent: EditIntent,
     pub action: Action,
 }
+pub enum Command {
+    Edit(Request),
+    Save(Box<PreparedPanel>),
+}
 pub struct EditorWorker {
     pub rx: mpsc::Receiver<Event>,
-    pub tx: mpsc::SyncSender<Request>,
+    pub tx: mpsc::SyncSender<Command>,
     heartbeat: Arc<Mutex<Option<Instant>>>,
 }
 impl EditorWorker {
@@ -52,18 +64,21 @@ impl EditorWorker {
         }
     }
     pub fn start(launch: Launch) -> Self {
-        Self::start_inner(launch, false)
+        Self::start_inner(launch, false, false)
     }
     pub fn start_multi(launch: Launch) -> Self {
-        Self::start_inner(launch, true)
+        Self::start_inner(launch, true, false)
     }
-    fn start_inner(launch: Launch, multi: bool) -> Self {
+    pub fn start_save_fixture(launch: Launch) -> Self {
+        Self::start_inner(launch, true, true)
+    }
+    fn start_inner(launch: Launch, multi: bool, save_fixture: bool) -> Self {
         let (tx, requests) = mpsc::sync_channel(1);
         let (events, rx) = mpsc::sync_channel(128);
         let heartbeat = Arc::new(Mutex::new(Some(Instant::now())));
         let live = heartbeat.clone();
         thread::spawn(move || {
-            if let Err(error) = run(launch, requests, &events, multi, &|| {
+            if let Err(error) = run(launch, requests, &events, multi, save_fixture, &|| {
                 live.lock()
                     .ok()
                     .and_then(|t| *t)
@@ -84,9 +99,10 @@ impl Drop for EditorWorker {
 }
 fn run(
     launch: Launch,
-    requests: mpsc::Receiver<Request>,
+    requests: mpsc::Receiver<Command>,
     events: &mpsc::SyncSender<Event>,
     multi: bool,
+    save_fixture: bool,
     live: &impl Fn() -> bool,
 ) -> Result<(), String> {
     let Launch {
@@ -161,6 +177,9 @@ fn run(
                 .collect::<Vec<_>>()
         );
     }
+    if save_fixture {
+        scope["saveFixture"] = json!(true);
+    }
     let mut hello = scope.clone();
     hello["ticket"] = json!(ticket);
     socket
@@ -199,9 +218,9 @@ fn run(
     };
     events
         .try_send(Event::Ready(Box::new(Ready {
-            binding,
+            binding: binding.clone(),
             panel: state,
-            revision,
+            revision: revision.clone(),
             chart: chart.clone(),
             slots: slots.clone(),
         })))
@@ -212,39 +231,76 @@ fn run(
         .map_err(|e| e.to_string())?;
     let mut sent: Option<(EditIntent, Action, String)> = None;
     let mut acknowledged = false;
+    let mut save_sent: Option<Box<PreparedPanel>> = None;
     let mut heartbeat = Instant::now();
     while live() {
-        if heartbeat.elapsed() > Duration::from_secs(1) {
+        // While a confirmed bounded fixture transaction owns the Host lock,
+        // do not issue a competing old-revision heartbeat. The existing owner
+        // lease still expires fail-closed if terminal receipt never arrives.
+        if save_sent.is_none() && heartbeat.elapsed() > Duration::from_secs(1) {
             owner.check()?;
             heartbeat = Instant::now();
         }
-        if let Ok(req) = requests.try_recv() {
-            let Action::UpdateDrawingAnchors {
-                base_revision,
-                id,
-                points,
-            } = &req.action
-            else {
-                return Err("Only reviewed anchors supported".into());
-            };
-            if sent.is_some()
-                || req.intent.chart_id() != chart
-                || req.intent.epoch() != 1
-                || req.intent.sequence() != 1
-                || req.intent.action() != req.action
-                || *base_revision != base
-                || id != &drawing
-            {
-                return Err("Unmatched/replayed native editor command".into());
-            }
-            owner.check()?;
-            let operation = uuid::Uuid::new_v4().simple().to_string();
-            let body = json!({"kind":"edit","scope":scope,"operation":operation,"sequence":1,"confirmed":true,
+        if let Ok(command) = requests.try_recv() {
+            match command {
+                Command::Edit(req) => {
+                    let Action::UpdateDrawingAnchors {
+                        base_revision,
+                        id,
+                        points,
+                    } = &req.action
+                    else {
+                        return Err("Only reviewed anchors supported".into());
+                    };
+                    if sent.is_some()
+                        || req.intent.chart_id() != chart
+                        || req.intent.epoch() != 1
+                        || req.intent.sequence() != 1
+                        || req.intent.action() != req.action
+                        || *base_revision != base
+                        || id != &drawing
+                    {
+                        return Err("Unmatched/replayed native editor command".into());
+                    }
+                    owner.check()?;
+                    let operation = uuid::Uuid::new_v4().simple().to_string();
+                    let body = json!({"kind":"edit","scope":scope,"operation":operation,"sequence":1,"confirmed":true,
                 "commit":{"chartId":chart,"baseRevision":base,"syncChartIds":[],"commands":[{"type":"drawing.update","id":id,"patch":{"points":points}}]}});
-            sent = Some((req.intent, req.action, operation));
-            socket
-                .send(Message::Text(body.to_string().into()))
-                .map_err(|_| "Edit outcome unknown; no retry")?;
+                    sent = Some((req.intent, req.action, operation));
+                    socket
+                        .send(Message::Text(body.to_string().into()))
+                        .map_err(|_| "Edit outcome unknown; no retry")?;
+                }
+                Command::Save(prepared) => {
+                    if !save_fixture
+                        || !acknowledged
+                        || save_sent.is_some()
+                        || prepared.operation().binding != binding
+                        || prepared.operation().expected_workspace_revision != revision
+                        || prepared.state().chart_ids()
+                            != slots
+                                .iter()
+                                .map(|s| s.chart.clone())
+                                .collect::<Vec<_>>()
+                                .as_slice()
+                        || slots.iter().any(|slot| {
+                            prepared.state().revision(&slot.chart)
+                                != Some(slot.revision + u64::from(slot.epoch == 1))
+                        })
+                    {
+                        return Err("Exact complete prepared native save capture refused".into());
+                    }
+                    owner.check()?;
+                    let capture = json!({"operation":prepared.operation().id,"sequence":prepared.sequence(),"panelDigest":prepared.digest(),
+                    "panelState":prepared.state().value()});
+                    let body =
+                        json!({"kind":"save","scope":scope,"capture":capture,"confirmed":true});
+                    save_sent = Some(prepared);
+                    socket
+                        .send(Message::Text(body.to_string().into()))
+                        .map_err(|_| "Workspace save outcome unknown; no retry")?;
+                }
+            }
         }
         match socket.read() {
             Ok(Message::Binary(bytes)) => {
@@ -283,6 +339,53 @@ fn run(
             Ok(Message::Text(text)) => {
                 let value: Value =
                     serde_json::from_str(&text).map_err(|_| "Malformed edit acknowledgement")?;
+                if value["kind"] == "save_result" {
+                    let Some(prepared) = &save_sent else {
+                        return Err("Unexpected workspace save receipt".into());
+                    };
+                    let new_revision =
+                        WorkspaceRevision::parse(value["workspaceRevision"].as_str())
+                            .map_err(str::to_owned)?;
+                    let receipt_hash = value["saveReceiptHash"]
+                        .as_str()
+                        .ok_or("Missing durable save receipt hash")?;
+                    let decision = value["decision"].as_str().unwrap_or("");
+                    if receipt_hash.len() != 64
+                        || !receipt_hash.bytes().all(|b| b.is_ascii_hexdigit())
+                        || value
+                            != json!({"kind":"save_result","scope":scope,"operation":prepared.operation().id,
+                            "captureSequence":prepared.sequence(),"panelDigest":prepared.digest(),"state":prepared.state().value(),
+                            "decision":decision,"workspaceRevision":new_revision.as_str(),"saveReceiptHash":receipt_hash})
+                        || !(decision == "committed"
+                            && new_revision.as_str().is_some()
+                            && new_revision != revision
+                            || decision == "aborted" && new_revision == revision)
+                    {
+                        return Err("Unmatched durable workspace save receipt; no retry".into());
+                    }
+                    let receipt = if decision == "committed" {
+                        Some(Box::new(VerifiedCommitReceipt {
+                            operation: prepared.operation().clone(),
+                            capture_sequence: prepared.sequence(),
+                            panel_digest: prepared.digest().into(),
+                            persisted_panel_state: prepared.state().value().clone(),
+                            workspace_revision: new_revision,
+                        }))
+                    } else {
+                        None
+                    };
+                    events
+                        .try_send(Event::SaveResult(
+                            prepared.clone(),
+                            receipt,
+                            receipt_hash.into(),
+                        ))
+                        .map_err(|_| "Workspace save result unavailable; no retry")?;
+                    // Both terminal outcomes close this one-shot save scope;
+                    // never heartbeat or mount against a stale saved hash.
+                    let _ = socket.close(None);
+                    return Ok(());
+                }
                 let Some((intent, action, operation)) = &sent else {
                     return Err("Unexpected editor acknowledgement".into());
                 };

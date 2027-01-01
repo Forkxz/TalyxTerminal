@@ -2023,3 +2023,53 @@ environment as above and `tests/live_native_multi_editor_fixture.py`.
 For the actual native dual-scene/pointer/capture gate, append `--multi` after the
 output directory to `tests/live_native_editor_gui.py`; the same exact feature
 example retains single-slot mode when the extra argument is absent.
+
+### Actual native dirty-current save (disposable protocol checkpoint)
+
+The same separate feature example additionally accepts the explicit
+`save-fixture` launch mode, enabled only by the in-process disposable Host
+ticket. The normal application still exposes no native save handler, and the
+ordinary Host never installs this route. A complete two-slot shared
+`PreparedPanel` is prepared from actual live editor observations, then the
+user must separately click Confirm workspace save. A prepared capture alone
+does not mutate any storage.
+
+This protocol distinguishes the live dirty current rows from their previous
+saved revision/document and the old exact Host snapshot. The immutable
+checksum journal `host/native_dirty_save.py` verifies the prior actual edit
+receipt, exact captured ordered revisions/opaque state, full raw before/after
+rows and old/new SHA-256 snapshot. The worker performs one actual synchronous
+saved-column-only SQLite CAS plus the same-DB save receipt in one transaction.
+The real worker event loop remains quiescent for a bounded decision interval,
+not merely a Host-side lock; an ordinary peer admission before Host snapshot
+replacement revokes the owner and aborts. The Host holds its real workspace
+lock, verifies exact old snapshot bytes before the fsynced atomic replacement,
+and durably records its decision. Abort restores only the original saved
+columns, keeping the live dirty current drawing. The worker terminal receipt,
+independent ledger and current/saved raw image are verified; successful
+publication shares the original Chart saved-cache and Host saved-metadata
+methods. The actual Host re-queries the live worker's saved cache and reloads
+the snapshot before returning a scoped terminal result.
+
+The actual native client validates that receipt against its exact prepared
+operation, capture sequence, panel digest, captured state and new full saved
+hash. Only a committed persisted receipt invokes the shared Chart
+`on_verified_saved`; abort invokes local cancel and retains dirty current.
+A lost receipt is explicitly unknown and never retries or grants another
+write. This is **not** cross-store atomic crash recovery: pending, conflicting
+and even terminal startup markers remain quarantined. A killed worker during
+the pending saved-column transaction cannot restart automatically into an
+unresolved profile. Recovery/reconciliation and terminal release must be
+verified separately before any production activation.
+
+Actual disposable protocol oracle:
+```bash
+TALYX_NATIVE_DISPOSABLE_EDITOR=yes TALYX_NO_AUTO_LAUNCH=1 \
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_dirty_save_fixture.py
+```
+Actual native save GUI (same locked feature example and private Xvfb):
+```bash
+TALYX_NATIVE_DISPOSABLE_EDITOR=yes TALYX_NO_AUTO_LAUNCH=1 \
+TALYX_NATIVE_EDITOR_BINARY="$PWD/crates/talyx_native_shell/target/release/examples/native_editor_fixture" \
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_dirty_save_gui.py /tmp/native-dirty-save-ui
+```

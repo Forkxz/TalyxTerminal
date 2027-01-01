@@ -26,7 +26,7 @@ async def serve_native_editor_fixture(app, socket: WebSocket):
         require(app.store.path.resolve()==Path(config["database"]).resolve(), "Not the disposable fixture store")
         claim=await asyncio.wait_for(socket.receive_json(),3)
         fields={"ticket","workspace","snapshot","snapshotRevision","boot","pid","workerDigest","owner","writer","panel","chart","baseRevision","drawing","epoch"}
-        require(set(claim) in (fields,fields|{"slots"})
+        require(set(claim) in (fields,fields|{"slots"},fields|{"slots","saveFixture"})
                 and secrets.compare_digest(claim["ticket"],config["ticket"]) and claim["pid"]==os.getpid()
                 and claim["workspace"]==socket.headers.get("x-talyx-workspace") and claim["epoch"]==1,
                 "Private fixture Host ticket or identity refused")
@@ -112,8 +112,16 @@ async def serve_native_editor_fixture(app, socket: WebSocket):
             if reservation.is_set():return
             await socket.send_json({"kind":"ack","scope":binding,"operation":value["operation"],"sequence":1,"status":200,"result":result})
         late=asyncio.create_task(socket.receive_json());tasks.append(late)
-        await asyncio.wait((late,*producers,revoked),timeout=120,return_when=asyncio.FIRST_COMPLETED)
-        # Any duplicate or second operation retires the lease (never retry).
+        done,_=await asyncio.wait((late,*producers,revoked),timeout=120,return_when=asyncio.FIRST_COMPLETED)
+        if late in done and not reservation.is_set() and binding.get("saveFixture") is True:
+            payload=late.result()
+            if payload.get("kind")=="save_begin":
+                # Real original worker, private fixture coordinator only.
+                from .native_editor_save_worker_fixture import execute
+                execute(app,identity,binding,payload)
+                terminal=asyncio.create_task(socket.receive_json());tasks.append(terminal)
+                await asyncio.wait((terminal,*producers,revoked),timeout=30,return_when=asyncio.FIRST_COMPLETED)
+        # Any duplicate/second operation or terminal retires; never retry.
     except (ContractError,ValueError,KeyError,TypeError,TimeoutError,WebSocketDisconnect,RuntimeError,OSError):
         pass
     finally:

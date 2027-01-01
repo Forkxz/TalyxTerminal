@@ -16,12 +16,16 @@ from websockets.exceptions import ConnectionClosed,InvalidHandshake
 from talyx_sdk import ContractError
 from host.native_save import chart_manifest
 from host.workspaces import NativeChartModuleOwner
+from host.files import finish_before_cancel
+from native_editor_save_host_fixture import coordinate
 
 class Authority:
     def __init__(self, root: Path):
         self.root=root.resolve()
         self.ticket=secrets.token_hex(32);self.worker_ticket=secrets.token_hex(32)
         self.approved=None;self.used=False
+        self.save_fault=None
+        self.database_checkpoint=asyncio.Event();self.continue_save=asyncio.Event()
     def approve(self, scope):
         assert self.approved is None and not self.used
         self.approved=scope.copy()
@@ -68,7 +72,8 @@ def install(app,host,authority: Authority):
             incoming=await asyncio.wait_for(socket.receive_json(),3)
             fields={"ticket","workspace","snapshot","snapshotRevision","boot","pid","workerDigest",
                     "owner","panel","chart","baseRevision","drawing","epoch"}
-            require(set(incoming) in (fields,fields|{"slots"}),"Malformed editor claim")
+            require(set(incoming) in (fields,fields|{"slots"},fields|{"slots","saveFixture"}),"Malformed editor claim")
+            require("saveFixture" not in incoming or incoming["saveFixture"] is True,"Invalid fixture save opt-in")
             slots=slots_of(incoming)
             multi="slots" in incoming
             ws=incoming["workspace"]; presentation=host.workspaces.native_window_owners.get(ws)
@@ -171,8 +176,15 @@ def install(app,host,authority: Authority):
                     # revokes; an already dispatched write is resolved at the
                     # synchronous worker CAS and may be unknown to this client.
                     await upstream.send(json.dumps(value))
-                # Subsequent payload is never forwarded (including replay).
-                await socket.receive_json()
+                # Replay/general second edit never forwarded. Only a separate
+                # explicitly opted-in fixture save after exact edit ACK.
+                save=await socket.receive_json()
+                if scope.get("saveFixture") is True and acked and set(save)=={"kind","scope","capture","confirmed"}                         and save["kind"]=="save" and save["scope"]==scope and save["confirmed"] is True:
+                    result=await finish_before_cancel(coordinate(host,authority,scope,save["capture"],upstream,verify,routes))
+                    verify()
+                    await socket.send_json(result)
+                    # Terminal receipt persists; no repeat save or mutation.
+                    await socket.receive_json()
             tasks=[asyncio.create_task(forward()),asyncio.create_task(receive()),
                    asyncio.create_task(module.revoked.wait()),asyncio.create_task(presentation.revoked.wait())]
             await asyncio.wait(tasks,timeout=120,return_when=asyncio.FIRST_COMPLETED)
