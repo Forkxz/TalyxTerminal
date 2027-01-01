@@ -187,3 +187,55 @@ If the independently selected in-flight ledger has been poisoned by
 that failure, its original fail-closed rule persists for this Host
 lifetime (fresh connection is not a claim of restored call-ledger
 availability). No implicit retry/fallback.
+
+### Stage 72: selected exclusive native module socket ownership
+
+Only the in-process disposable Linux fixture constructor can opt into
+`native_socket=True` (mutually exclusive with Stage 71 framing). This
+uses a separate raw IPv4 loopback listener within the same original Host.
+Original one-time hello/token/module/PID/receipt checks now share one
+authorization routine. Before admission Python alone performs the
+original frame parser with exact socket reads, no read-ahead: a bounded
+1 MiB envelope/16 MiB body, original hello timeout, and at most 128
+accepted handlers. No post-hello bytes are read until admission.
+Once admitted, a single Python socket detach transfers its existing fd
+to an owning Rust TcpStream, including failure ownership. No dup,
+`StreamReader`, Python recv/send or additional socket transport exists
+for this selected connection after transfer. Actual socket read/write,
+Stage 71 incremental frame boundaries, outbound encoding, and pending
+FIFO now run in Rust; Python selector callbacks observe readiness only.
+Original JSON envelope parsing, authorization, endpoint identity, caller,
+payload meaning, callbacks and delivery remain Python. Bytes are opaque
+to native. This is not a new public socket API or a production switch.
+
+Native logical inbound pending is bounded as in Stage 71. Outbound
+full retained frame bytes are bounded to 32 MiB and 4096 frames, including
+a partially-sent front until freed. These are logical bounds (not exact
+allocator RSS/kernel buffers or global Host memory). Transmit pump
+allows at most 256 KiB per turn, original FIFO order preserved; selected
+drain waits until queue empty (stricter than asyncio low watermark);
+endpoint's original timeout and flush lock remain. No replay or fallback,
+including overflow which closes the exact socket, removes original
+endpoint and leaves already-admitted calls unknown. Normal lifecycle and
+original authorization determine fresh generation; separate poisoned
+native call ledger remains fail-closed for Host lifetime. On EOF, stop,
+close, or fault native fd drops only after selector read/write registrations
+are removed; waiter wakes to closed handle. Raw accept cancellation
+and handler cleanup precede listener drop; selected stop_all uses the existing
+finish-before-cancel ownership guard. No claim of in-process memory
+isolation, non-Linux behavior, detached worker cleanup, or production
+transport compatibility.
+
+Run `tests/live_socket.py` and `tests/live_socket_receipt.py` with existing
+verified isolated worker, sealed native library and catalog test binary.
+Real original SDK sends hello + first event in one write; inspect kernel
+pending bytes via FIONREAD, exact same socket inode and current child
+receipt after detach. Exercise no-adoption wrong token/oversize/short
+hello/actual wrong child PID/stale/malformed receipt/early cancellation,
+real bidirectional calls/stream/event, fragments, invalid/oversize/truncated/
+EOF with fresh SDK identity, exact slow reader and queue overflow,
+original Host.close. Compare matched actual synthetic original 10,000-row
+pages in A/B/C/C/B/A (Python framing, Stage 71, Stage 72, all four native
+ledgers held constant). Measurements are fixture-local and descriptive;
+no speed guarantee. Original SDK, Market/providers, Chart, main and
+normal Host startup unchanged. No production qualification.

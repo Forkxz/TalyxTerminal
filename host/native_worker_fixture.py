@@ -292,7 +292,7 @@ class NativeWorkerFixture:
     No CLI/environment/remote option, generic executable or arguments,
     or production Market/Chart/provider worker path.
     """
-    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False):
+    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False, native_socket=False):
         self._binary=_verified_binary(binary,digest)
         if (waiting_binary is None)!=(waiting_digest is None):raise NativeWorkerUnavailable()
         self._waiting_raw=_verified_binary(waiting_binary,waiting_digest) if waiting_binary is not None else None
@@ -308,6 +308,8 @@ class NativeWorkerFixture:
         self._events_enabled=events
         self._events=None
         if type(framing) is not bool or (framing and self._waiting_raw is None):raise NativeWorkerUnavailable()
+        if type(native_socket) is not bool or (native_socket and (framing or self._waiting_raw is None)):raise NativeWorkerUnavailable()
+        self.native_socket=native_socket
         self._framing_enabled=framing
         self._framing_generations=set()
         if (restart_binary is None)!=(restart_digest is None):raise NativeWorkerUnavailable()
@@ -388,6 +390,18 @@ class NativeWorkerFixture:
             raise NativeWorkerUnavailable()
         from kernel.native_framing import NativeConnection
         gate.framing=NativeConnection(self._waiting.lib,reader,writer)
+        self._framing_generations.add(gate.generation)
+        return gate.framing
+
+    def create_socket(self,process,gate,pid,sock):
+        if (not self.native_socket or not self._bound or self._closed or self._waiting is None
+                or process.supervisor.native_worker_fixture is not self
+                or gate is not process.native_launch or gate.framing is not None
+                or gate.generation in self._framing_generations or len(self._framing_generations)>=65536
+                or not gate.admits(process,pid)):
+            raise NativeWorkerUnavailable()
+        from kernel.native_socket import NativeSocket
+        gate.framing=NativeSocket(self._waiting.lib,sock)
         self._framing_generations.add(gate.generation)
         return gate.framing
 

@@ -1,0 +1,187 @@
+"""Explicit disposable Linux raw listener and single owned native IPC socket.
+
+The original supervisor authorizes the exact hello before the only fd handoff.
+The asyncio selector observes readiness only after handoff, with no socket IO.
+"""
+from __future__ import annotations
+import asyncio
+import ctypes
+import socket
+import orjson
+from talyx_sdk import wire
+from talyx_sdk.errors import ContractError
+from talyx_sdk.i18n import platform_t
+from .native_framing import FrameUnavailable,NativeConnection,_HEAD,_BODY,_BUFFER,_CHUNK
+
+_QUEUE=32*1024*1024
+
+class ExactHelloReader:
+    def __init__(self,sock):
+        self.sock=sock;self.bytes_read=0
+    async def readexactly(self,n):
+        if not 0<=n<=_HEAD+_BODY:raise FrameUnavailable("hello-size")
+        data=bytearray()
+        while len(data)<n:
+            chunk=await asyncio.get_running_loop().sock_recv(self.sock,n-len(data))
+            if not chunk:raise asyncio.IncompleteReadError(bytes(data),n)
+            data.extend(chunk)
+        if self.bytes_read==0:
+            if n!=8:raise FrameUnavailable("hello-header")
+            h,b=wire.HEADER.unpack(data)
+            if not 0<h<=_HEAD or b>_BODY:raise FrameUnavailable("hello-size")
+        self.bytes_read+=n
+        return bytes(data)
+
+class RawListener:
+    """Only the selected disposable fixture uses raw accepts."""
+    def __init__(self,handler):
+        self.handler=handler
+        self.sock=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+        self.sock.setblocking(False);self.sock.bind(("127.0.0.1",0));self.sock.listen(100)
+        self.sockets=(self.sock,)
+        self.tasks={};self.closed=False;self.errors=0
+        self.accept=asyncio.create_task(self._accept())
+    async def _accept(self):
+        loop=asyncio.get_running_loop()
+        while not self.closed:
+            sock,_=await loop.sock_accept(self.sock)
+            # Keep hello tasks bounded too, independent of native generation cap.
+            if len(self.tasks)>=128:sock.close();continue
+            t=asyncio.create_task(self.handler(sock));self.tasks[t]=sock;t.add_done_callback(self._done)
+    def _done(self,t):
+        sock=self.tasks.pop(t,None)
+        if sock is not None:sock.close() # detached or never-started holder
+        if not t.cancelled() and t.exception() is not None:self.errors+=1
+    def close(self):
+        self.closed=True;self.accept.cancel()
+        for t in list(self.tasks):t.cancel()
+    async def wait_closed(self):
+        await asyncio.gather(self.accept,*list(self.tasks),return_exceptions=True)
+        # Accept cancellation has retired its selector registration before drop.
+        self.sock.close()
+
+class NativeSocket:
+    """Own one fd via Rust. No Python socket reads, writes or duplicate after detach."""
+    def __init__(self,lib,sock):
+        self.lib=lib
+        self.loop=asyncio.get_running_loop()
+        lib.talyx_socket_abi.argtypes=[];lib.talyx_socket_abi.restype=ctypes.c_uint32
+        if lib.talyx_socket_abi()!=1 or wire.MAX_BODY!=_BODY or wire.HEADER.format!="<II":raise FrameUnavailable("socket-abi")
+        lib.talyx_socket_adopt.argtypes=[ctypes.c_int];lib.talyx_socket_adopt.restype=ctypes.c_void_p
+        for name in ("recv","pump"):
+            f=getattr(lib,"talyx_socket_"+name);f.argtypes=[ctypes.c_void_p];f.restype=ctypes.c_int32
+        for name in ("peek","counts"):
+            f=getattr(lib,"talyx_socket_"+name);f.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint32)];f.restype=ctypes.c_int32
+        lib.talyx_socket_take.argtypes=[ctypes.c_void_p,ctypes.c_void_p,ctypes.c_size_t];lib.talyx_socket_take.restype=ctypes.c_int32
+        lib.talyx_socket_enqueue.argtypes=[ctypes.c_void_p,ctypes.c_void_p,ctypes.c_size_t,ctypes.c_void_p,ctypes.c_size_t];lib.talyx_socket_enqueue.restype=ctypes.c_int32
+        lib.talyx_socket_free.argtypes=[ctypes.c_void_p];lib.talyx_socket_free.restype=None
+        self.fd=sock.detach()
+        self.handle=lib.talyx_socket_adopt(self.fd) # consumes detached fd even on refusal
+        if not self.handle:raise FrameUnavailable("socket-adopt")
+        self.reason=None;self.reading=False;self.read_ready=asyncio.Event();self.drained=asyncio.Event();self.drained.set()
+        self.read_registered=False;self.write_registered=False
+        self.metrics={k:0 for k in ("chunks","read_bytes","frames","partial_reads","coalesced_frames","max_pending","encoded_frames","encoded_bytes","max_queued","max_allocated","read_waits","write_waits")}
+    def _check(self):
+        if asyncio.get_running_loop() is not self.loop or not self.handle:raise FrameUnavailable(self.reason or "closed")
+    def _fail(self,reason):
+        if self.reason is None:self.reason=reason
+        self.close()
+        raise FrameUnavailable(reason)
+    def _status(self,status):
+        if status==0:return
+        self._fail({-2:"oversize",-3:"truncated",-4:"clean-eof",-5:"socket-io",-6:"queue-capacity"}.get(status,"native-socket"))
+    def _counts(self):
+        self._check()
+        values=(ctypes.c_uint32*3)()
+        self._status(self.lib.talyx_socket_counts(self.handle,values))
+        a,b,c=values
+        if a>_BUFFER or not 0<=b<=c<=_QUEUE:self._fail("native-count")
+        self.metrics["max_pending"]=max(self.metrics["max_pending"],a)
+        self.metrics["max_queued"]=max(self.metrics["max_queued"],b)
+        self.metrics["max_allocated"]=max(self.metrics["max_allocated"],c)
+        return a,b,c
+    def get_write_buffer_size(self):
+        return self._counts()[1] if self.handle else 0
+    @property
+    def transport(self):return self
+    def is_closing(self):return not self.handle
+    async def read_frame(self):
+        self._check()
+        if self.reading:self._fail("dual-reader")
+        self.reading=True
+        try:
+            while True:
+                self._check()
+                lengths=(ctypes.c_uint32*2)()
+                status=self.lib.talyx_socket_peek(self.handle,lengths)
+                if status==1:
+                    h,b=lengths;before=self._counts()[0]
+                    if not 0<h<=_HEAD or not 0<=b<=_BODY or before<8+h+b:self._fail("native-length")
+                    raw=bytearray(h+b);out=(ctypes.c_ubyte*len(raw)).from_buffer(raw)
+                    self._status(self.lib.talyx_socket_take(self.handle,out,len(raw)))
+                    after=self._counts()[0]
+                    if before-after!=8+h+b:self._fail("native-consume")
+                    if after:self.metrics["coalesced_frames"]+=1
+                    try:
+                        env=orjson.loads(memoryview(raw)[:h])
+                        if type(env) is not dict:raise ValueError("object")
+                    except ValueError:self._fail("invalid-envelope")
+                    self.metrics["frames"]+=1
+                    return env,bytes(memoryview(raw)[h:])
+                self._status(status)
+                if self._counts()[0]:self.metrics["partial_reads"]+=1
+                n=self.lib.talyx_socket_recv(self.handle)
+                if n<0:self._status(n)
+                if n:
+                    if n>_CHUNK:self._fail("native-read")
+                    self.metrics["chunks"]+=1;self.metrics["read_bytes"]+=n;continue
+                self.read_ready.clear()
+                self.loop.add_reader(self.fd,self.read_ready.set);self.read_registered=True
+                self.metrics["read_waits"]+=1
+                try:await self.read_ready.wait()
+                finally:
+                    if self.read_registered:self.loop.remove_reader(self.fd);self.read_registered=False
+        finally:self.reading=False
+    def _pump(self):
+        if not self.handle:return
+        try:
+            self._status(self.lib.talyx_socket_pump(self.handle))
+            pending=self._counts()[1]
+            if pending:
+                self.drained.clear()
+                if not self.write_registered:
+                    self.loop.add_writer(self.fd,self._pump);self.write_registered=True;self.metrics["write_waits"]+=1
+            else:
+                if self.write_registered:self.loop.remove_writer(self.fd);self.write_registered=False
+                self.drained.set()
+        except FrameUnavailable:
+            # A selector callback cannot report to the original sender; waking
+            # the read loop retires that exact original endpoint and pending calls.
+            pass
+    def deliver_frame(self,envelope,body=b""):
+        head=orjson.dumps(envelope)
+        if len(body)>wire.MAX_BODY:
+            raise ContractError("too_large",platform_t("A frame carries at most {MAX_BODY} bytes; this one has {value}. Page the result or hand over a file reference",MAX_BODY=wire.MAX_BODY,value=len(body)),{"bytes":len(body)},execution="failed")
+        if len(head)>_HEAD:raise ContractError("too_large","Selected native frame envelope exceeds 1 MiB",{"bytes":len(head)},execution="failed")
+        if not isinstance(body,(bytes,bytearray,memoryview)):raise TypeError("body must be bytes-like")
+        if type(body) is not bytes:body=bytes(body)
+        try:
+            self._check()
+            self._status(self.lib.talyx_socket_enqueue(self.handle,NativeConnection._ptr(head),len(head),NativeConnection._ptr(body),len(body)))
+            self.metrics["encoded_frames"]+=1;self.metrics["encoded_bytes"]+=8+len(head)+len(body)
+            self._counts();self._pump();self._check()
+        except FrameUnavailable:
+            raise ContractError("unavailable","Selected native socket unavailable; no fallback",execution="unknown",effects="may_have_occurred") from None
+    async def drain(self):
+        self._check();await self.drained.wait();self._check()
+    def close(self):
+        if not self.handle:return
+        if asyncio.get_running_loop() is not self.loop:raise FrameUnavailable("loop")
+        # Remove selector registrations *before* native socket drop, avoiding
+        # fd reuse and stale callbacks. Old read waiter sees closed handle.
+        if self.read_registered:self.loop.remove_reader(self.fd);self.read_registered=False
+        if self.write_registered:self.loop.remove_writer(self.fd);self.write_registered=False
+        handle=self.handle;self.handle=None
+        self.lib.talyx_socket_free(handle)
+        if self.reason is None:self.reason="closed"
+        self.read_ready.set();self.drained.set()

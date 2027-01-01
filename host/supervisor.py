@@ -75,7 +75,10 @@ class ModuleEndpoint(Endpoint):
 
     def deliver(self, envelope: dict, body: bytes = b"") -> None:
         if not self.writer.is_closing():
-            self.writer.write(self.framing.encode(envelope,body) if self.framing is not None else wire.frame(envelope,body))
+            if self.framing is self.writer:
+                self.framing.deliver_frame(envelope,body)
+            else:
+                self.writer.write(self.framing.encode(envelope,body) if self.framing is not None else wire.frame(envelope,body))
 
     async def flush(self, timeout: float = 1.0) -> None:
         async with self._drain_lock:
@@ -532,7 +535,11 @@ class Supervisor:
         return process.directory.parents[process.package.count(".")]
 
     async def listen(self) -> None:
-        self.server = await asyncio.start_server(self._connected, "127.0.0.1", 0, limit=2 ** 26)
+        if self.native_worker_fixture is not None and self.native_worker_fixture.native_socket:
+            from kernel.native_socket import RawListener
+            self.server=RawListener(self._raw_connected)
+        else:
+            self.server = await asyncio.start_server(self._connected, "127.0.0.1", 0, limit=2 ** 26)
         self.port = self.server.sockets[0].getsockname()[1]
 
     async def _connected(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -542,42 +549,17 @@ class Supervisor:
         except (TimeoutError, asyncio.IncompleteReadError, ConnectionError):
             writer.close()
             return
-        process = self.tokens.pop(envelope.get("token", ""), None) if envelope.get("t") == "hello" else None
-        if process is None or envelope.get("module") != process.module_id:
-            if process is not None and process.native_launch is not None:
-                process._refuse_native_hello(process.native_launch)
-            log.warning("Refused a module connection with an unknown token")
+        try:
+            authorized=await self._authorize_hello(envelope)
+        except asyncio.CancelledError:
+            writer.close()
+            raise
+        if authorized is None:
             writer.close()
             return
-        pid = envelope.get("pid")
-        if type(pid) is not int or pid <= 0:
-            if process.native_launch is not None:
-                process._refuse_native_hello(process.native_launch)
-            log.warning("Refused %s connection without a valid process ID", process.module_id)
-            writer.close()
-            return
+        process,pid,gate=authorized
         framing=None
         if self.native_worker_fixture is not None:
-            gate = process.native_launch
-            if gate is None:
-                writer.close()
-                return
-            gate.hello_pid = pid
-            gate.hello_seen.set()
-            try:
-                await asyncio.wait_for(gate.admission.wait(), _RECEIPT_SECONDS + 1)
-            except TimeoutError:
-                process._refuse_native_hello(gate)
-                writer.close()
-                return
-            except asyncio.CancelledError:
-                process._refuse_native_hello(gate)
-                writer.close()
-                raise
-            if not gate.admits(process, pid):
-                process._refuse_native_hello(gate)
-                writer.close()
-                return
             try:
                 framing=self.native_worker_fixture.create_framing(process,gate,pid,reader,writer)
             except (ContractError,OSError,ValueError,AttributeError):
@@ -585,6 +567,67 @@ class Supervisor:
                 writer.close()
                 return
         await process.serve(reader, writer, pid, framing=framing)
+
+    async def _authorize_hello(self,envelope):
+        process = self.tokens.pop(envelope.get("token", ""), None) if envelope.get("t") == "hello" else None
+        if process is None or envelope.get("module") != process.module_id:
+            if process is not None and process.native_launch is not None:
+                process._refuse_native_hello(process.native_launch)
+            log.warning("Refused a module connection with an unknown token")
+            return None
+        pid = envelope.get("pid")
+        if type(pid) is not int or pid <= 0:
+            if process.native_launch is not None:
+                process._refuse_native_hello(process.native_launch)
+            log.warning("Refused %s connection without a valid process ID", process.module_id)
+            return None
+        gate=None
+        if self.native_worker_fixture is not None:
+            gate = process.native_launch
+            if gate is None:
+                return None
+            gate.hello_pid = pid
+            gate.hello_seen.set()
+            try:
+                await asyncio.wait_for(gate.admission.wait(), _RECEIPT_SECONDS + 1)
+            except TimeoutError:
+                process._refuse_native_hello(gate)
+                return None
+            except asyncio.CancelledError:
+                process._refuse_native_hello(gate)
+                raise
+            if not gate.admits(process, pid):
+                process._refuse_native_hello(gate)
+                return None
+        return process,pid,gate
+
+    async def _raw_connected(self,sock):
+        from kernel.native_socket import ExactHelloReader
+        import socket
+        conn=None
+        try:
+            sock.setsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF,wire.SOCKET_BUFFER)
+            sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,wire.SOCKET_BUFFER)
+            sock.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+            reader=ExactHelloReader(sock)
+            envelope,_=await asyncio.wait_for(wire.read_frame(reader),30)
+            if type(envelope) is not dict or type(envelope.get("token")) is not str:return
+            authorized=await self._authorize_hello(envelope)
+            if authorized is None:return
+            process,pid,gate=authorized
+            try:
+                conn=self.native_worker_fixture.create_socket(process,gate,pid,sock)
+            except (ContractError,OSError,ValueError,AttributeError,ConnectionError):
+                process._refuse_native_hello(gate)
+                return
+            await process.serve(None,conn,pid,framing=conn)
+        except (TimeoutError,asyncio.IncompleteReadError,ConnectionError,ValueError,OSError):
+            return
+        finally:
+            if conn is not None:conn.close()
+            if sock.fileno()>=0:asyncio.get_running_loop().remove_reader(sock.fileno())
+            sock.close() # detached socket has no fd
+
 
     def redact_text(self, module_id: str, text: str) -> str:
         return self._redactor(module_id, text) if self._redactor is not None else text
@@ -605,6 +648,18 @@ class Supervisor:
         self.processes[process.module_id] = process
 
     async def stop_all(self) -> None:
+        if self.native_worker_fixture is not None and self.native_worker_fixture.native_socket:
+            async def retire():
+                try:
+                    await asyncio.gather(*(process.stop() for process in self.processes.values()), return_exceptions=True)
+                finally:
+                    if self.server is not None:
+                        self.server.close()
+                        await self.server.wait_closed()
+            # Original stop authority remains. Cancellation cannot return
+            # with the selected raw listener or its owned fd tasks still live.
+            await finish_before_cancel(retire())
+            return
         await asyncio.gather(*(process.stop() for process in self.processes.values()), return_exceptions=True)
         if self.server is not None:
             self.server.close()

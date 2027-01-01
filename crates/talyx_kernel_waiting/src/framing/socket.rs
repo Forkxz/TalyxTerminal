@@ -1,0 +1,309 @@
+//! Selected Linux socket owner. Python selector observes readiness, never reads or writes this fd.
+use super::*;
+use std::{
+    collections::VecDeque,
+    ffi::c_void,
+    io::{ErrorKind, Read, Write},
+    net::TcpStream,
+    os::fd::FromRawFd,
+};
+const QUEUE: usize = 32 * 1024 * 1024;
+const FRAMES: usize = 4096;
+const EOF: i32 = -4;
+const IO: i32 = -5;
+const FULL: i32 = -6;
+struct Socket {
+    tcp: TcpStream,
+    decoder: Decoder,
+    queue: VecDeque<Vec<u8>>,
+    offset: usize,
+    allocated: usize,
+    pending: usize,
+    poison: i32,
+}
+impl Socket {
+    fn fail(&mut self, code: i32) -> i32 {
+        self.poison = code;
+        self.queue.clear();
+        self.offset = 0;
+        self.allocated = 0;
+        self.pending = 0;
+        code
+    }
+    fn recv(&mut self) -> i32 {
+        if self.poison != 0 {
+            return self.poison;
+        }
+        match self.decoder.peek() {
+            Ok(None) => {}
+            Ok(Some(_)) => return BAD,
+            Err(x) => return self.fail(x),
+        }
+        let mut buf = [0; CHUNK];
+        match self.tcp.read(&mut buf) {
+            Ok(0) => {
+                let x = self.decoder.finish();
+                self.fail(if x == 0 { EOF } else { x })
+            }
+            Ok(n) => {
+                let x = self.decoder.feed(&buf[..n]);
+                if x != 0 { self.fail(x) } else { n as i32 }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => 0,
+            Err(_) => self.fail(IO),
+        }
+    }
+    fn enqueue(&mut self, h: &[u8], b: &[u8]) -> i32 {
+        if self.poison != 0 {
+            return self.poison;
+        }
+        let n = HEADER + h.len() + b.len();
+        if self.allocated + n > QUEUE || self.queue.len() >= FRAMES {
+            return self.fail(FULL);
+        }
+        let mut raw = Vec::new();
+        if raw.try_reserve_exact(n).is_err() {
+            return self.fail(BAD);
+        }
+        raw.resize(n, 0);
+        let x = encode(h, b, &mut raw);
+        if x != 0 {
+            return self.fail(x);
+        }
+        self.pending += n;
+        self.allocated += n;
+        self.queue.push_back(raw);
+        0
+    }
+    fn pump(&mut self) -> i32 {
+        if self.poison != 0 {
+            return self.poison;
+        }
+        let mut budget = 4 * CHUNK;
+        while budget > 0 {
+            let Some(front) = self.queue.front() else {
+                return 0;
+            };
+            let end = (self.offset + budget).min(front.len());
+            match self.tcp.write(&front[self.offset..end]) {
+                Ok(0) => return self.fail(IO),
+                Ok(n) => {
+                    budget -= n;
+                    self.offset += n;
+                    self.pending -= n;
+                    if self.offset == front.len() {
+                        self.allocated -= front.len();
+                        self.queue.pop_front();
+                        self.offset = 0;
+                    }
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    break;
+                }
+                Err(_) => return self.fail(IO),
+            }
+        }
+        0
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn talyx_socket_abi() -> u32 {
+    1
+}
+/// Takes ownership unconditionally of one valid detached fd, even on refusal.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_socket_adopt(fd: i32) -> *mut c_void {
+    if fd < 0 {
+        return std::ptr::null_mut();
+    }
+    let tcp = unsafe { TcpStream::from_raw_fd(fd) };
+    if tcp.set_nonblocking(true).is_err()
+        || tcp.local_addr().map_or(true, |a| !a.ip().is_loopback())
+        || tcp.peer_addr().map_or(true, |a| !a.ip().is_loopback())
+    {
+        return std::ptr::null_mut();
+    }
+    Box::into_raw(Box::new(Socket {
+        tcp,
+        decoder: Decoder::default(),
+        queue: VecDeque::new(),
+        offset: 0,
+        allocated: 0,
+        pending: 0,
+        poison: 0,
+    }))
+    .cast()
+}
+macro_rules! sock {
+    ($h:ident,$s:ident,$e:expr) => {{
+        if $h.is_null() {
+            return BAD;
+        }
+        catch_unwind(AssertUnwindSafe(|| {
+            let $s = unsafe { &mut *$h.cast::<Socket>() };
+            $e
+        }))
+        .unwrap_or(BAD)
+    }};
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_socket_recv(h: *mut c_void) -> i32 {
+    sock!(h, s, s.recv())
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_socket_peek(h: *mut c_void, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return BAD;
+    }
+    sock!(h, s, {
+        if s.poison != 0 {
+            return s.poison;
+        }
+        match s.decoder.peek() {
+            Ok(Some((a, b))) => {
+                unsafe {
+                    *out = a as u32;
+                    *out.add(1) = b as u32;
+                }
+                1
+            }
+            Ok(None) => 0,
+            Err(x) => s.fail(x),
+        }
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_socket_take(h: *mut c_void, out: *mut u8, n: usize) -> i32 {
+    if out.is_null() || n == 0 || n > HEAD + BODY {
+        return BAD;
+    }
+    sock!(h, s, {
+        if s.poison != 0 {
+            return s.poison;
+        }
+        s.decoder.take(unsafe { slice::from_raw_parts_mut(out, n) })
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_socket_enqueue(
+    h: *mut c_void,
+    head: *const u8,
+    a: usize,
+    body: *const u8,
+    b: usize,
+) -> i32 {
+    if head.is_null() || a == 0 || a > HEAD || b > BODY || (b > 0 && body.is_null()) {
+        return BAD;
+    }
+    sock!(
+        h,
+        s,
+        s.enqueue(
+            unsafe { slice::from_raw_parts(head, a) },
+            if b == 0 {
+                &[]
+            } else {
+                unsafe { slice::from_raw_parts(body, b) }
+            }
+        )
+    )
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_socket_pump(h: *mut c_void) -> i32 {
+    sock!(h, s, s.pump())
+}
+/// Returns exact inbound pending and outbound pending/allocated counts, not payload.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_socket_counts(h: *mut c_void, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return BAD;
+    }
+    sock!(h, s, {
+        if s.poison != 0 {
+            return s.poison;
+        }
+        unsafe {
+            *out = s.decoder.pending() as u32;
+            *out.add(1) = s.pending as u32;
+            *out.add(2) = s.allocated as u32;
+        }
+        0
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_socket_free(h: *mut c_void) {
+    if !h.is_null() {
+        unsafe {
+            drop(Box::from_raw(h.cast::<Socket>()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::Duration;
+    fn pair() -> (Socket, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        (
+            Socket {
+                tcp,
+                decoder: Decoder::default(),
+                queue: VecDeque::new(),
+                offset: 0,
+                allocated: 0,
+                pending: 0,
+                poison: 0,
+            },
+            peer,
+        )
+    }
+    #[test]
+    fn native_fifo_and_receive_opaque() {
+        let (mut s, mut peer) = pair();
+        assert_eq!(s.enqueue(b"{}", b"abc"), 0);
+        assert_eq!(s.enqueue(b"{ }", b"def"), 0);
+        assert_eq!(s.pump(), 0);
+        assert_eq!(s.pending, 0);
+        assert_eq!(s.allocated, 0);
+        let mut a = [0; 27];
+        peer.read_exact(&mut a).unwrap();
+        assert_eq!(&a[..8], &[2, 0, 0, 0, 3, 0, 0, 0]);
+        assert_eq!(&a[8..13], b"{}abc");
+        assert_eq!(&a[13..21], &[3, 0, 0, 0, 3, 0, 0, 0]);
+        assert_eq!(&a[21..], b"{ }def");
+        peer.write_all(&a).unwrap();
+        for _ in 0..100 {
+            if s.recv() > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(s.decoder.peek(), Ok(Some((2, 3))));
+        let mut first = [0; 5];
+        assert_eq!(s.decoder.take(&mut first), 0);
+        assert_eq!(&first, b"{}abc");
+        assert_eq!(s.decoder.peek(), Ok(Some((3, 3))));
+    }
+    #[test]
+    fn bounded_frame_and_byte_admission_poison() {
+        let (mut s, _) = pair();
+        for _ in 0..FRAMES {
+            assert_eq!(s.enqueue(b"{}", b""), 0);
+        }
+        assert_eq!(s.enqueue(b"{}", b""), FULL);
+        assert_eq!(s.pump(), FULL);
+        assert_eq!(s.pending, 0);
+        let (mut s, _) = pair();
+        let body = vec![0; BODY];
+        assert_eq!(s.enqueue(b"{}", &body), 0);
+        assert_eq!(s.enqueue(b"{}", &body), FULL);
+        assert_eq!(s.pending, 0);
+        assert_eq!(s.allocated, 0);
+    }
+}

@@ -337,3 +337,6 @@ mod tests {
         assert_eq!(d.peek(), Err(BAD));
     }
 }
+
+#[cfg(target_os = "linux")]
+mod socket;

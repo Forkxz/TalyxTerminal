@@ -70,8 +70,8 @@ if os.environ.get("TALYX_MODULE")=="echo":
         return raw
     wire.frame=_coalesced_hello
 """
-def fixture(framing,bench=False):
-    f=NativeWorkerFixture(BINARY,SHA,waiting_binary=LIB,waiting_digest=DIGEST,inflight=True,streams=True,events=True,framing=framing)
+def fixture(framing,bench=False,native_socket=False):
+    f=NativeWorkerFixture(BINARY,SHA,waiting_binary=LIB,waiting_digest=DIGEST,inflight=True,streams=True,events=True,framing=framing,native_socket=native_socket)
     setup(f);entry=f.official/"echo/backend/entry.py"
     if not bench:
         entry.write_text(entry.read_text()+STREAM_EXTRA+EXTRA);write_contract(f.official/"echo")
@@ -202,8 +202,8 @@ async def corrupt_encode():
             assert p.process("echo").native_launch.framing is not conn
             print("PASS actual native malformed returned encode bytes caught before original writer, already-admitted unknown, SDK synthetic action marker absent, exact fresh authenticated generation",flush=True)
     finally:f.close()
-async def benchmark(framing):
-    f,_=fixture(framing,bench=True);lags=[];stop=asyncio.Event()
+async def benchmark(framing,native_socket=False):
+    f,_=fixture(framing,bench=True,native_socket=native_socket);lags=[];stop=asyncio.Event()
     async def probe():
         while not stop.is_set():
             start=time.perf_counter();await asyncio.sleep(.005);lags.append((time.perf_counter()-start-.005)*1000)
@@ -215,7 +215,7 @@ async def benchmark(framing):
             finally:stop.set();await t
             elapsed=time.perf_counter()-start
             assert len(r["pages"])==300 and r["ticks"]
-            result={"framing":"native" if framing else "original","pages":300,"rows_per_page":10000,"elapsed_s":round(elapsed,3),"pages_per_s":round(300/elapsed,2),"ticks":len(r["ticks"]),"lag_samples":len(lags)}
+            result={"framing":"native-socket" if native_socket else "native" if framing else "original","pages":300,"rows_per_page":10000,"elapsed_s":round(elapsed,3),"pages_per_s":round(300/elapsed,2),"ticks":len(r["ticks"]),"lag_samples":len(lags)}
             for name,values in (("page_ms",r["pages"]),("tick_ms",r["ticks"]),("loop_lag_ms",lags)):
                 result[name]={f"p{int(p*100)}":percentile(values,p) for p in (.5,.95,.99)}
             print("PASS matched actual original two-hop benchmark "+json.dumps(result,sort_keys=True),flush=True)
