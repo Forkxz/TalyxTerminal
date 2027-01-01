@@ -28,7 +28,8 @@ from talyx_sdk.jobs import Job, spawn
 
 from kernel.router import Endpoint, Router
 from .native_catalog import NativeCatalog, NativeCatalogUnavailable
-from .native_worker_fixture import NativeWorkerFixture, NativeWorkerUnavailable
+from .native_worker_fixture import NativeLaunch, NativeWorkerFixture, NativeWorkerUnavailable, _RECEIPT_SECONDS
+from .files import finish_before_cancel
 
 log = logging.getLogger("talyx.modules")
 FAILURES = 3
@@ -115,6 +116,7 @@ class ModuleProcess:
         self.wanted = False
         self.ready_event = asyncio.Event()
         self.watcher: asyncio.Task | None = None
+        self.native_launch: NativeLaunch | None = None
         self.activities: dict[str, dict] = {}
 
     async def start(self) -> None:
@@ -142,18 +144,77 @@ class ModuleProcess:
                 [self.python, "-B", "-X", "utf8", "-m", "talyx_sdk.process"], allow_breakaway=True, env=env, cwd=str(root),
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         else:
+            gate = self.native_launch = NativeLaunch()
+            gate.task = asyncio.create_task(fixture.launch(self, gate=gate, env=env, cwd=str(root),
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT))
             try:
-                self.process, self.job = await fixture.launch(self, env=env, cwd=str(root),
-                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-            except NativeWorkerUnavailable as exc:
-                self.supervisor.tokens.pop(self.token, None)
-                self.token = None
-                self.wanted = False
-                self.state, self.problem = "failed", exc.message
-                self.supervisor.router.provider_failed(self.module_id, exc)
-                self.supervisor.changed(self)
+                # Cancellation must not abandon an OS child before its
+                # original Job has been delivered to the provisional gate.
+                await asyncio.shield(gate.task)
+                self.process, self.job = gate.commit(self)
+            except asyncio.CancelledError:
+                if self.native_launch is gate:
+                    self.wanted = False
+                    self._revoke_native_launch(gate)
+                    if self.supervisor.processes.get(self.module_id) in (None, self):
+                        self.supervisor.router.provider_failed(self.module_id, NativeWorkerUnavailable())
+                    self.supervisor.changed(self)
+                try:
+                    await finish_before_cancel(gate.abort())
+                finally:
+                    # Do not publish a completed stop before actual cleanup.
+                    if self.native_launch is gate and gate.cleanup_task is not None and gate.cleanup_task.done():
+                        if not gate.cleanup_task.cancelled() and gate.cleanup_task.exception() is None:
+                            self.state = "stopped"
+                        else:
+                            self.state, self.problem = "failed", NativeWorkerUnavailable().message
+                        self.supervisor.changed(self)
+                raise
+            except Exception:
+                # Any unexpected selected boundary failure refuses launch
+                # without exposing private exception details or falling back.
+                exc = NativeWorkerUnavailable()
+                if self.native_launch is gate:
+                    # Explicit stop/reload may already have revoked this
+                    # generation. Never mark a replacement failed or retry.
+                    failed = self.wanted
+                    self.wanted = False
+                    self._revoke_native_launch(gate)
+                    if failed:
+                        self.state, self.problem = "failed", exc.message
+                        if self.supervisor.processes.get(self.module_id) in (None, self):
+                            self.supervisor.router.provider_failed(self.module_id, exc)
+                        self.supervisor.changed(self)
+                await finish_before_cancel(gate.abort())
                 return
+            self.watcher = asyncio.create_task(self._watch(self.process))
+            # One synchronous commit: original process/Job and watcher
+            # installed before pending authenticated hello can enter serve.
+            gate.admission.set()
+            return
         self.watcher = asyncio.create_task(self._watch(self.process))
+
+    def _revoke_native_launch(self, gate: NativeLaunch) -> None:
+        gate.revoke()
+        if self.native_launch is gate:
+            if self.supervisor.tokens.get(self.token) is self:
+                self.supervisor.tokens.pop(self.token, None)
+            self.token = None
+
+    def _refuse_native_hello(self, gate: NativeLaunch) -> None:
+        # Authentication remains original; this only constrains selected
+        # admission to the exact current OS-child receipt.
+        if self.native_launch is not gate or gate.revoked.is_set() or not self.wanted:
+            return
+        self._revoke_native_launch(gate)
+        self.wanted = False
+        exc = NativeWorkerUnavailable()
+        self.state, self.problem = "failed", exc.message
+        if self.supervisor.processes.get(self.module_id) is self:
+            self.supervisor.router.provider_failed(self.module_id, exc)
+        self.supervisor.changed(self)
+        if gate.committed:
+            asyncio.create_task(self.stop())
 
     async def _watch(self, process: asyncio.subprocess.Process) -> None:
         tail = b""
@@ -216,6 +277,8 @@ class ModuleProcess:
         self.supervisor.changed(self)
 
     def _gone(self, *, stopped: bool) -> None:
+        if self.native_launch is not None:
+            self._revoke_native_launch(self.native_launch)
         if self.token:
             self.supervisor.tokens.pop(self.token, None)
         if self.endpoint is not None:
@@ -232,6 +295,26 @@ class ModuleProcess:
         activation stays failed, with its reason."""
         self.wanted = False
         failed = self.state == "failed"
+        gate = self.native_launch
+        if gate is not None and not gate.committed:
+            self._revoke_native_launch(gate)
+            if self.supervisor.processes.get(self.module_id) in (None, self):
+                self.supervisor.router.provider_failed(self.module_id, NativeWorkerUnavailable())
+            try:
+                await finish_before_cancel(gate.abort())
+            except asyncio.CancelledError:
+                # Pending stop cancellation is returned only after the
+                # single owned cleanup finishes. Publish that outcome.
+                if gate.cleanup_task is not None and gate.cleanup_task.done() and not gate.cleanup_task.cancelled() and gate.cleanup_task.exception() is None:
+                    self.state = "failed" if failed else "stopped"
+                else:
+                    self.state, self.problem = "failed", NativeWorkerUnavailable().message
+                self.supervisor.changed(self)
+                raise
+            except NativeWorkerUnavailable:
+                self.state, self.problem = "failed", NativeWorkerUnavailable().message
+                self.supervisor.changed(self)
+                raise
         process = self.process
         if process is not None and process.returncode is None:
             self.job.terminate() if self.job else process.kill()
@@ -245,6 +328,9 @@ class ModuleProcess:
 
     async def restart(self) -> None:
         """Kill the process now (stuck or misbehaving); it starts again like after a crash."""
+        if self.native_launch is not None and not self.native_launch.committed:
+            await self.stop()
+            return
         if self.job is not None:
             self.job.terminate()
         elif self.process is not None:
@@ -390,14 +476,39 @@ class Supervisor:
             return
         process = self.tokens.pop(envelope.get("token", ""), None) if envelope.get("t") == "hello" else None
         if process is None or envelope.get("module") != process.module_id:
+            if process is not None and process.native_launch is not None:
+                process._refuse_native_hello(process.native_launch)
             log.warning("Refused a module connection with an unknown token")
             writer.close()
             return
         pid = envelope.get("pid")
         if type(pid) is not int or pid <= 0:
+            if process.native_launch is not None:
+                process._refuse_native_hello(process.native_launch)
             log.warning("Refused %s connection without a valid process ID", process.module_id)
             writer.close()
             return
+        if self.native_worker_fixture is not None:
+            gate = process.native_launch
+            if gate is None:
+                writer.close()
+                return
+            gate.hello_pid = pid
+            gate.hello_seen.set()
+            try:
+                await asyncio.wait_for(gate.admission.wait(), _RECEIPT_SECONDS + 1)
+            except TimeoutError:
+                process._refuse_native_hello(gate)
+                writer.close()
+                return
+            except asyncio.CancelledError:
+                process._refuse_native_hello(gate)
+                writer.close()
+                raise
+            if not gate.admits(process, pid):
+                process._refuse_native_hello(gate)
+                writer.close()
+                return
         await process.serve(reader, writer, pid)
 
     def redact_text(self, module_id: str, text: str) -> str:

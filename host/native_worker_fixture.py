@@ -1,12 +1,16 @@
 """Explicit disposable Linux worker executor, not a production launch route."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
+import struct
 import sys
 import tempfile
 
@@ -16,10 +20,153 @@ from .secrets import MemorySecrets
 
 _ALLOWED = frozenset({"echo","consumer","late","sample_ext"})
 _MAX_BINARY = 32 * 1024 * 1024
+_RECEIPT = struct.Struct(">4sB3x16sIIIIQQQQ")
+_RECEIPT_SECONDS = 5.0
+_CLEANUP_SECONDS = 5.0
 
 class NativeWorkerUnavailable(ContractError):
     def __init__(self):
         super().__init__("unavailable","Selected native fixture worker unavailable; no Python fallback")
+
+def _identity(pid):
+    """Only kernel identity fields for exact owned fixture PIDs."""
+    try:
+        fields=Path(f"/proc/{pid}/stat").read_text().rsplit(") ",1)[1].split()
+        if fields[0] in ("Z","X","x"):raise NativeWorkerUnavailable()
+        return int(fields[1]),int(fields[2]),int(fields[3]),int(fields[19])
+    except (OSError,ValueError,IndexError) as exc:
+        raise NativeWorkerUnavailable() from exc
+
+def _inode(path):
+    try:
+        st=Path(path).stat()
+        return st.st_dev,st.st_ino
+    except OSError as exc:raise NativeWorkerUnavailable() from exc
+
+@dataclass(frozen=True)
+class NativeLaunchReceipt:
+    generation: bytes
+    parent: int
+    wrapper: int
+    worker: int
+    guardian: int
+    starts: tuple[int,int,int,int]
+    binary_inode: tuple[int,int]
+
+    @classmethod
+    def decode(cls,raw,generation,binary_inode):
+        if type(raw) is not bytes or len(raw)!=_RECEIPT.size or raw[5:8]!=b"\0\0\0":
+            raise NativeWorkerUnavailable()
+        magic,version,nonce,parent,wrapper,worker,guardian,*starts=_RECEIPT.unpack(raw)
+        if (magic!=b"TWLR" or version!=1 or nonce!=generation or parent!=os.getpid()
+                or len({parent,wrapper,worker,guardian})!=4 or min(parent,wrapper,worker,guardian)<=1
+                or any(v<=0 for v in starts)):
+            raise NativeWorkerUnavailable()
+        return cls(nonce,parent,wrapper,worker,guardian,tuple(starts),binary_inode)
+
+    def verify(self,process,job):
+        if (process is None or job is None or job.process is not process or not job.own_process_group
+                or process.pid!=self.wrapper or process.returncode is not None):
+            raise NativeWorkerUnavailable()
+        _,_,_,parent_start=_identity(self.parent)
+        if parent_start!=self.starts[0]:raise NativeWorkerUnavailable()
+        for pid,ppid,start in ((self.wrapper,self.parent,self.starts[1]),(self.worker,self.wrapper,self.starts[2]),
+                               (self.guardian,self.wrapper,self.starts[3])):
+            if _identity(pid)!=(ppid,self.wrapper,self.wrapper,start):
+                raise NativeWorkerUnavailable()
+        if (_inode(f"/proc/{self.wrapper}/exe")!=self.binary_inode or
+                _inode(f"/proc/{self.guardian}/exe")!=self.binary_inode or
+                _inode(f"/proc/{self.worker}/exe")!=_inode(sys.executable)):
+            raise NativeWorkerUnavailable()
+
+class NativeLaunch:
+    """One provisional launch before original Host admits hello.
+    Shielded prepare owns original spawn; single cleanup task owns failed/
+    cancelled generations. No credentials in generation or receipt.
+    """
+    def __init__(self):
+        self.generation=secrets.token_bytes(16)
+        self.revoked=asyncio.Event()
+        self.admission=asyncio.Event()
+        self.hello_seen=asyncio.Event()
+        self.hello_pid=None
+        self.task=None
+        self.cleanup_task=None
+        self.process=None
+        self.job=None
+        self.receipt=None
+        self.committed=False
+
+    def revoke(self):
+        self.revoked.set()
+        self.admission.set()
+
+    def commit(self,owner):
+        if (self.revoked.is_set() or self.committed or self.receipt is None
+                or self.receipt.generation!=self.generation or owner.native_launch is not self
+                or not owner.wanted or owner.supervisor.processes.get(owner.module_id) is not owner):
+            raise NativeWorkerUnavailable()
+        self.receipt.verify(self.process,self.job)
+        if self.hello_seen.is_set() and self.hello_pid!=self.receipt.worker:
+            raise NativeWorkerUnavailable()
+        self.committed=True
+        return self.process,self.job
+
+    def admits(self,owner,pid):
+        if (self.revoked.is_set() or not self.committed or self.receipt is None or owner.native_launch is not self
+                or not owner.wanted or owner.supervisor.processes.get(owner.module_id) is not owner
+                or owner.process is not self.process or owner.job is not self.job or pid!=self.receipt.worker):
+            return False
+        try:self.receipt.verify(self.process,self.job)
+        except NativeWorkerUnavailable:return False
+        return True
+
+    async def _cleanup(self):
+        # Wait until the shielded prepare task owns the actual Job or fails.
+        if self.task is not None:
+            await asyncio.gather(self.task,return_exceptions=True)
+        if self.committed or self.process is None:return
+        process,job=self.process,self.job
+        async def drain():
+            if process.stdout is not None:
+                while await process.stdout.read(8192):pass
+        try:
+            job.terminate()
+            await asyncio.wait_for(asyncio.gather(drain(),process.wait()),_CLEANUP_SECONDS)
+        except (TimeoutError,OSError) as exc:
+            raise NativeWorkerUnavailable() from exc
+        finally:job.close()
+        self.process,self.job=None,None
+
+    async def abort(self):
+        self.revoke()
+        if self.cleanup_task is None:self.cleanup_task=asyncio.create_task(self._cleanup())
+        await asyncio.shield(self.cleanup_task)
+
+async def _receive_receipt(fd):
+    result=bytearray()
+    deadline=asyncio.get_running_loop().time()+_RECEIPT_SECONDS
+    loop=asyncio.get_running_loop()
+    while True:
+        try:chunk=os.read(fd,_RECEIPT.size+1-len(result))
+        except BlockingIOError:
+            ready=loop.create_future()
+            def readable():
+                if not ready.done():ready.set_result(None)
+            loop.add_reader(fd,readable)
+            try:
+                remaining=deadline-loop.time()
+                if remaining<=0:raise NativeWorkerUnavailable()
+                await asyncio.wait_for(ready,remaining)
+            except TimeoutError as exc:raise NativeWorkerUnavailable() from exc
+            finally:loop.remove_reader(fd)
+            continue
+        except OSError as exc:raise NativeWorkerUnavailable() from exc
+        if not chunk:break
+        result.extend(chunk)
+        if len(result)>_RECEIPT.size:raise NativeWorkerUnavailable()
+    if len(result)!=_RECEIPT.size:raise NativeWorkerUnavailable()
+    return bytes(result)
 
 class NativeWorkerFixture:
     """Own a fresh private temp root; no existing profile can be selected.
@@ -96,10 +243,11 @@ class NativeWorkerFixture:
         finally:
             if fd is not None:os.close(fd)
 
-    async def launch(self,process,*,env,cwd,stdin,stdout,stderr):
+    async def launch(self,process,*,gate=None,env,cwd,stdin,stdout,stderr):
         # Only an actual original Host's one-time registered launch.
         if (not self._bound or self._closed or not self._root_valid()
                 or process.supervisor.native_worker_fixture is not self
+                or gate is None or gate is not process.native_launch or gate.revoked.is_set()
                 or process.module_id not in _ALLOWED or process.package!=process.module_id
                 or process.entry!="backend.entry" or Path(process.python).absolute()!=Path(sys.executable).absolute()
                 or not process.wanted or process.state!="starting" or not process.token
@@ -116,11 +264,34 @@ class NativeWorkerFixture:
         if fingerprint in self._launches:raise NativeWorkerUnavailable()
         self._launches.add(fingerprint)
         with self._sealed() as fd:
+            read_fd,write_fd=os.pipe2(os.O_CLOEXEC|os.O_NONBLOCK)
             try:
-                return await spawn([f"/proc/self/fd/{fd}","--fixture-worker",str(os.getpid()),process.python],
-                    allow_breakaway=True,env=env,cwd=cwd,stdin=stdin,stdout=stdout,stderr=stderr,pass_fds=(fd,))
-            except OSError as exc:
-                raise NativeWorkerUnavailable() from exc
+                binary=os.fstat(fd);binary_inode=(binary.st_dev,binary.st_ino)
+                try:
+                    gate.process,gate.job=await spawn([
+                        f"/proc/self/fd/{fd}","--fixture-worker",str(os.getpid()),process.python,
+                        str(write_fd),gate.generation.hex()],allow_breakaway=True,env=env,cwd=cwd,
+                        stdin=stdin,stdout=stdout,stderr=stderr,pass_fds=(fd,write_fd))
+                except OSError as exc:
+                    raise NativeWorkerUnavailable() from exc
+                finally:
+                    os.close(write_fd);write_fd=None
+                if gate.revoked.is_set():raise NativeWorkerUnavailable()
+                receive=asyncio.create_task(_receive_receipt(read_fd))
+                revoked=asyncio.create_task(gate.revoked.wait())
+                try:
+                    await asyncio.wait((receive,revoked),return_when=asyncio.FIRST_COMPLETED)
+                    if gate.revoked.is_set():raise NativeWorkerUnavailable()
+                    raw=receive.result()
+                finally:
+                    for task in (receive,revoked):
+                        if not task.done():task.cancel()
+                    await asyncio.gather(receive,revoked,return_exceptions=True)
+                gate.receipt=NativeLaunchReceipt.decode(raw,gate.generation,binary_inode)
+                gate.receipt.verify(gate.process,gate.job)
+            finally:
+                if write_fd is not None:os.close(write_fd)
+                os.close(read_fd)
 
     def close(self):
         # Caller owns original Host lifecycle; close after it has stopped.

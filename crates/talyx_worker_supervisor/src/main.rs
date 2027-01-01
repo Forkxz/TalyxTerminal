@@ -85,7 +85,7 @@ mod linux {
     // Guardian is a group witness, not an external kill agent. On
     // abrupt wrapper death its private CLOEXEC pipe closes. Child uses
     // only async-signal-safe syscalls, no logging/env inspection.
-    fn guardian(group: libc::pid_t) -> (libc::pid_t, libc::c_int) {
+    fn guardian(group: libc::pid_t, receipt_fd: libc::c_int) -> (libc::pid_t, libc::c_int) {
         let mut pipe = [-1; 2];
         if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
             refuse()
@@ -94,6 +94,7 @@ mod linux {
         if pid == 0 {
             unsafe {
                 libc::close(pipe[1]);
+                libc::close(receipt_fd);
                 libc::close(0);
                 libc::close(1);
                 libc::close(2);
@@ -124,6 +125,120 @@ mod linux {
         }
         (pid, pipe[1])
     }
+    // Only kernel identity metadata for known parent and directly
+    // owned child PIDs, never command line or environment.
+    fn identity(pid: libc::pid_t) -> Option<(libc::pid_t, libc::pid_t, libc::pid_t, u64)> {
+        let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let fields = raw
+            .rsplit_once(") ")?
+            .1
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        if matches!(*fields.first()?, "Z" | "X" | "x") {
+            return None;
+        }
+        Some((
+            fields.get(1)?.parse().ok()?,
+            fields.get(2)?.parse().ok()?,
+            fields.get(3)?.parse().ok()?,
+            fields.get(19)?.parse().ok()?,
+        ))
+    }
+    fn receipt_fd(arg: &std::ffi::OsStr) -> libc::c_int {
+        let Some(fd) = arg
+            .to_str()
+            .and_then(|v| v.parse::<libc::c_int>().ok())
+            .filter(|fd| *fd >= 3)
+        else {
+            refuse()
+        };
+        unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if libc::fstat(fd, &mut st) != 0
+                || st.st_mode & libc::S_IFMT != libc::S_IFIFO
+                || flags < 0
+                || flags & libc::O_ACCMODE != libc::O_WRONLY
+                || flags & libc::O_NONBLOCK == 0
+                || libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) != 0
+            {
+                refuse();
+            }
+        }
+        fd
+    }
+    fn generation(arg: &std::ffi::OsStr) -> [u8; 16] {
+        let Some(raw) = arg.to_str().filter(|s| {
+            s.len() == 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) else {
+            refuse()
+        };
+        let mut generation = [0u8; 16];
+        for (i, pair) in raw.as_bytes().chunks_exact(2).enumerate() {
+            let Ok(value) = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16) else {
+                refuse()
+            };
+            generation[i] = value;
+        }
+        generation
+    }
+    // One fixed-size versioned big-endian receipt. No module name,
+    // token, route, environment, credential or worker body.
+    fn send_receipt(
+        fd: libc::c_int,
+        generation: [u8; 16],
+        parent: libc::pid_t,
+        wrapper: libc::pid_t,
+        worker: libc::pid_t,
+        guard: libc::pid_t,
+    ) {
+        let Some((_, _, _, parent_start)) = identity(parent) else {
+            fatal_group()
+        };
+        let Some((ppid, pgid, sid, wrapper_start)) = identity(wrapper) else {
+            fatal_group()
+        };
+        let Some((wppid, wpgid, wsid, worker_start)) = identity(worker) else {
+            fatal_group()
+        };
+        let Some((gppid, gpgid, gsid, guardian_start)) = identity(guard) else {
+            fatal_group()
+        };
+        if (ppid, pgid, sid) != (parent, wrapper, wrapper)
+            || (wppid, wpgid, wsid) != (wrapper, wrapper, wrapper)
+            || (gppid, gpgid, gsid) != (wrapper, wrapper, wrapper)
+            || worker == guard
+        {
+            fatal_group();
+        }
+        let mut raw = [0u8; 72];
+        raw[..4].copy_from_slice(b"TWLR");
+        raw[4] = 1;
+        raw[8..24].copy_from_slice(&generation);
+        for (i, pid) in [parent, wrapper, worker, guard].into_iter().enumerate() {
+            raw[24 + 4 * i..28 + 4 * i].copy_from_slice(&(pid as u32).to_be_bytes());
+        }
+        for (i, start) in [parent_start, wrapper_start, worker_start, guardian_start]
+            .into_iter()
+            .enumerate()
+        {
+            raw[40 + 8 * i..48 + 8 * i].copy_from_slice(&start.to_be_bytes());
+        }
+        loop {
+            let n = unsafe { libc::write(fd, raw.as_ptr().cast(), raw.len()) };
+            if n == raw.len() as isize {
+                break;
+            }
+            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            fatal_group();
+        }
+        unsafe { libc::close(fd) };
+    }
+
     fn wait_pid(pid: libc::pid_t, options: libc::c_int) -> io::Result<(libc::pid_t, i32)> {
         loop {
             let mut status = 0;
@@ -161,7 +276,7 @@ mod linux {
     }
     pub fn run() -> ! {
         let args = env::args_os().collect::<Vec<_>>();
-        if args.len() != 4 || args[1] != "--fixture-worker" || !Path::new(&args[3]).is_absolute() {
+        if args.len() != 6 || args[1] != "--fixture-worker" || !Path::new(&args[3]).is_absolute() {
             refuse()
         }
         let Some(parent) = args[2].to_str().and_then(|s| s.parse::<libc::pid_t>().ok()) else {
@@ -169,8 +284,10 @@ mod linux {
         };
         let group = own_group();
         verify_sealed(&args[0]);
+        let receipt = receipt_fd(&args[4]);
+        let generation = generation(&args[5]);
         guard_parent(parent);
-        let (guard, control) = guardian(group);
+        let (guard, control) = guardian(group, receipt);
         // Fixed original SDK command. Inherited ordinary worker environment
         // is never read, transmitted over IPC or logged by this executor.
         let mut command = Command::new(&args[3]);
@@ -208,6 +325,7 @@ mod linux {
         };
         let worker = child.id() as libc::pid_t;
         drop(child);
+        send_receipt(receipt, generation, parent, group, worker, guard);
         let status = loop {
             let Ok((pid, status)) = wait_pid(-1, 0) else {
                 fatal_group()

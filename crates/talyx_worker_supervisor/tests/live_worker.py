@@ -130,6 +130,9 @@ def ownership(p,mid,selected):
     children=direct_children(wrapper);assert len(children)==2 and worker in children,children
     guardian=next(x for x in children if x!=worker)
     assert os.getpgid(guardian)==wrapper and os.getsid(guardian)==wrapper
+    gate=process.native_launch
+    assert gate.committed and gate.receipt.worker==worker and gate.receipt.guardian==guardian
+    gate.receipt.verify(process.process,process.job)
     assert "talyx-fixture-worker" in os.readlink(f"/proc/{wrapper}/exe")
     assert os.readlink(f"/proc/{wrapper}/exe")==os.readlink(f"/proc/{guardian}/exe")
     # Guardian holds exactly private control fd, no stdio; SDK has no
@@ -207,7 +210,7 @@ async def live(selected,sentinel):
                     # The real ready worker's original launch token is
                     # already consumed by authenticated SDK hello. Replay
                     # through the private launcher must refuse before spawn.
-                    try:await fixture.launch(p.process("echo"),env={},cwd=str(ROOT),stdin=-3,stdout=-1,stderr=-2)
+                    try:await fixture.launch(p.process("echo"),gate=p.process("echo").native_launch,env={},cwd=str(ROOT),stdin=-3,stdout=-1,stderr=-2)
                     except NativeWorkerUnavailable:pass
                     else:raise AssertionError("Original one-time launch was replayable")
                     for event,expected in (("exit-zero",0),("exit",7),("worker-term",-signal.SIGTERM),("worker-kill",-signal.SIGKILL),
@@ -308,13 +311,16 @@ def refusal_tests():
         except NativeWorkerUnavailable:pass
         else:raise AssertionError("Foreign profile bound")
         assert not conf.data_dir.exists()
-        base=[str(BINARY),"--fixture-worker",str(os.getpid()),sys.executable]
-        assert subprocess.run(base,start_new_session=True,capture_output=True).returncode==125
-        with fixture._sealed() as fd:
-            path=f"/proc/self/fd/{fd}"
-            for parent,session,extra in [(os.getpid()+1,True,[]),(os.getpid(),False,[]),(os.getpid(),True,["extra"])]:
-                res=subprocess.run([path,"--fixture-worker",str(parent),sys.executable]+extra,pass_fds=(fd,),start_new_session=session,capture_output=True)
-                assert res.returncode==125 and res.stdout==b"" and res.stderr==b"Native fixture worker launch refused\n"
+        rfd,wfd=os.pipe2(os.O_CLOEXEC|os.O_NONBLOCK)
+        try:
+            base=[str(BINARY),"--fixture-worker",str(os.getpid()),sys.executable,str(wfd),"ab"*16]
+            assert subprocess.run(base,pass_fds=(wfd,),start_new_session=True,capture_output=True).returncode==125
+            with fixture._sealed() as fd:
+                path=f"/proc/self/fd/{fd}"
+                for parent,session,extra in [(os.getpid()+1,True,[]),(os.getpid(),False,[]),(os.getpid(),True,["extra"])]:
+                    res=subprocess.run([path,"--fixture-worker",str(parent),sys.executable,str(wfd),"ab"*16]+extra,pass_fds=(fd,wfd),start_new_session=session,capture_output=True)
+                    assert res.returncode==125 and res.stdout==b"" and res.stderr==b"Native fixture worker launch refused\n"
+        finally:os.close(wfd);os.close(rfd)
         print("PASS wrong SHA, foreign root, unsealed binary, wrong parent, non-owned group and extra argv refusal without launching a worker",flush=True)
     finally:fixture.close()
 

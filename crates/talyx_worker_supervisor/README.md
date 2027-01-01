@@ -119,3 +119,85 @@ its final assertion is unchanged. Stage62 parent and this stage's
 `_ready`, `_watch`, `_gone`, `_disconnected` and `stop` method
 sources were compared exactly and are unchanged. No production
 admission or stop rule is modified.
+
+## Stage 64: native launch receipt/commit and cancellation-safe ownership
+
+The fixture-only executor now writes one fixed **72-byte** versioned,
+big-endian receipt to a separate inherited nonblocking private pipe,
+closes it, then waits/reaps the actual SDK child as before. The
+receipt contains only an independent opaque 16-byte launch generation,
+actual parent/wrapper/SDK/guardian PIDs and their kernel start identities.
+It does not contain a token, credential, module metadata, environment,
+route, caller or payload. The receipt writer must be a write-only
+nonblocking pipe, and is marked CLOEXEC; the guardian closes it
+explicitly and the SDK cannot inherit it. Exact length, EOF, magic,
+version, reserved bytes, generation and non-reused process identity
+are required. Rust checks parent/group/session before emission.
+Python independently verifies exact actual original Job/wrapper
+PID, original parent, same-session/group SDK/guardian parentage and
+start times, exact sealed wrapper/guardian inode and original
+interpreter inode; no signal is issued using untrusted receipt PIDs.
+
+The original one-time authenticated SDK hello is consumed only by
+the original Supervisor. Selected early hello waits on its *own*
+generation's admission event: no endpoint or provider-ready is
+published until the independently verified receipt commits,
+the original Host owns the process and Job, and the actual hello PID
+matches the receipt's SDK PID. The original SDK may execute its
+ordinary local startup in the disposable fixture before admission;
+the gate prevents **Host endpoint/dispatch**, not a sandbox of SDK
+code. Default Python path is unchanged.
+
+A shielded provisional task owns actual spawn and staged Job before
+commit. Stop/reload/caller cancellation revokes the original token
+and this generation synchronously, fails queued calls without
+dispatch, and waits a single cleanup task (original Job/guardian
+scope only) for actual OS spawn delivery and cleanup. Provisional
+output is drained/discarded safely, not admitted as a module endpoint.
+Cancellation is returned after cleanup, not after just requesting a
+stop. Wrong/missing receipt or wrong authenticated hello PID fails
+closed without retrying that invalid generation or falling back to
+Python. Committed generations retain original watch/stop/backoff and
+endpoint policy. This does not introduce a production profile/CLI,
+generic command runner, detached-process/init guarantee or complete
+native Supervisor. Global interpreter shutdown/concurrent multiple
+independent hardware/process faults and non-Linux remain unqualified.
+
+Actual Linux original Host and fixed real SDK fixture verification:
+- zero, truncated, oversized raw private pipe and the real
+  five-second no-response receipt deadline refused;
+- genuine early authenticated SDK hello and queued window call
+  observed while acceptance of actual native receipt was deliberately
+  delayed by the test boundary; no ready endpoint/call until exact
+  commit and ordinary original SDK ready;
+- actual caller cancellation **after real OS spawn but before Job
+  delivery**, pending original stop cancellation at same boundary,
+  actual original stop and reload before commit, each revoking
+  original token and waiting exact group cleanup; no stale generation
+  admission/dispatch, caller cancellation returned only after cleanup;
+- seven actual spawned generations with corrupted receipt at receiver
+  boundary: truncated, trailing, prior valid generation replay, wrong
+  nonce, foreign sentinel PID, wrong start identity and reserved-byte
+  corruption, all fail closed, no endpoint/retry, exact owned identities
+  gone and unrelated sentinel alive;
+- actual wrapper or guardian SIGKILL before receipt acceptance; both
+  failed, no endpoint/retry, exact group gone; actual copied fixture
+  SDK worker's hello transmitted original authenticated token but a
+  wrong claimed PID, refused against independently observed SDK child;
+- actual independent echo/consumer remained unchanged. Prior full
+  native worker fixture (normal/signal exit, wrapper/guardian faults,
+  TERM-resistant descendants, exact stdout, normal original stop/reload,
+  actual Host SIGKILL and crash upgrade rollback) repeated with the
+  receipt gate. Harness still reaps its own adopted stopped orphan
+  identities; no production init reaping claim.
+
+```sh
+# Same build and environment as Stage63.
+python -B crates/talyx_worker_supervisor/tests/live_receipt.py
+python -B crates/talyx_worker_supervisor/tests/live_worker.py
+```
+
+Next isolated larger boundary: stateful native restart/backoff actor
+that owns generation/timers, not launch authorization, while original
+Host validates current process, stop/reload, one-time launch receipt
+and ordinary endpoint/rollback authority. Do not broaden worker access.
