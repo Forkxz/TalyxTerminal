@@ -388,3 +388,199 @@ fn real_recorded_only_dom_context_never_relabels_history_as_a_live_book() {
             .any(|x| x == "Session update" || x == "Session snapshot")
     );
 }
+
+// Exercise actual shared scene at three persisted native rail widths.
+// Only precision in the synthetic fixture document changes; recorded
+// orderbook rows and scope remain exactly those of the existing fixture.
+#[cfg(all(target_os = "linux", feature = "headless-capture"))]
+#[path = "../src/capture.rs"]
+mod capture;
+
+#[derive(Clone, Debug)]
+struct PaintedText {
+    text: String,
+    rect: Rect,
+    clip: Rect,
+}
+fn painted(shape: &Shape, clip: Rect, out: &mut Vec<PaintedText>) {
+    match shape {
+        Shape::Vec(v) => v.iter().for_each(|s| painted(s, clip, out)),
+        Shape::Text(t) => out.push(PaintedText {
+            text: t.galley.text().to_owned(),
+            rect: Rect::from_min_size(t.pos, t.galley.size()),
+            clip,
+        }),
+        _ => {}
+    }
+}
+fn painted_output(out: &egui::FullOutput) -> Vec<PaintedText> {
+    let mut result = Vec::new();
+    for c in &out.shapes {
+        painted(&c.shape, c.clip_rect, &mut result);
+    }
+    result
+}
+fn precision_frame(
+    ctx: &egui::Context,
+    f: &Feed,
+    s: &mut ChartScene,
+    width: f32,
+    time: f64,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    s.prepare_paint(f, &Theme::dark(), None, true);
+    ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1120., 800.))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        },
+        |ui| {
+            // Same persisted panel state that real width resizing updates.
+            let salt = ui
+                .scope_id()
+                .with(("talyx-dom", f.document.as_ref().map(|d| d.id.as_str())));
+            let panel = ui.scope_id().with_salt(egui::IdSalt::new(salt));
+            ctx.data_mut(|d| {
+                d.insert_persisted(
+                    panel,
+                    egui::containers::panel::PanelState {
+                        outer_rect: Rect::from_min_size(
+                            Pos2::new(1120. - width, 0.),
+                            egui::vec2(width, 800.),
+                        ),
+                    },
+                )
+            });
+            s.show_dom(ui, f, &Theme::dark(), true, Context::OfflineFixture);
+            egui::CentralPanel::default().show(ui, |ui| {
+                s.show(ui);
+            });
+        },
+    )
+}
+#[test]
+fn high_precision_dom_real_egui_text_geometry_and_full_hover_value() {
+    let mut f = feed(CHART);
+    f.document.as_mut().unwrap().display["precision"] = json!(20);
+    let c = cache(&f, RAW);
+    let raw = c.latest(&f).unwrap().clone();
+    let model = dom_view::ladder(&raw.book, 50);
+    let prices: Vec<_> = model
+        .asks
+        .rows
+        .iter()
+        .chain(&model.bids.rows)
+        .map(|r| dom_view::format_price(r.price, 20))
+        .collect();
+    let mut s = scene(&f, c.clone());
+    s.set_dom_visible(true);
+    for width in [248., 296., 440.] {
+        let ctx = egui::Context::default();
+        #[cfg(all(target_os = "linux", feature = "headless-capture"))]
+        let mut capture =
+            if width == 248. && std::env::var_os("TALYX_DOM_PRECISION_CAPTURE").is_some() {
+                Some(capture::Capture::new(1120, 800).unwrap())
+            } else {
+                None
+            };
+        let mut paint = vec![];
+        for i in 0..4 {
+            let output = precision_frame(&ctx, &f, &mut s, width, i as f64 * 0.1, vec![]);
+            paint = painted_output(&output);
+            #[cfg(all(target_os = "linux", feature = "headless-capture"))]
+            if let Some(capture) = capture.as_mut() {
+                capture.paint(&ctx, output);
+            }
+        }
+        #[cfg(all(target_os = "linux", feature = "headless-capture"))]
+        if let Some(capture) = capture.as_ref() {
+            capture
+                .png(&std::path::PathBuf::from(
+                    std::env::var_os("TALYX_DOM_PRECISION_CAPTURE").unwrap(),
+                ))
+                .unwrap();
+        }
+        let cells: Vec<_> = paint
+            .iter()
+            .filter(|t| {
+                t.clip.left() >= 1120. - width - 1.
+                    && t.clip.width() < width - 2.
+                    && t.clip.height() <= 44.
+                    && t.clip.height() >= 10.
+                    && t.clip.intersects(t.rect)
+            })
+            .collect();
+        assert!(cells.len() >= 9, "width={width} cells={cells:?}");
+        assert!(cells.iter().any(|t| t.text == "Price"));
+        assert!(cells.iter().any(|t| t.text == "Size"));
+        assert!(cells.iter().any(|t| t.text == "Total"));
+        let mid = cells
+            .iter()
+            .find(|t| t.text.starts_with("Mid "))
+            .expect("mid");
+        let spread = cells
+            .iter()
+            .find(|t| t.text.starts_with("Spread "))
+            .expect("spread");
+        assert!(mid.rect.bottom() <= spread.rect.top() || mid.rect.right() <= spread.rect.left());
+        if width <= 296. {
+            assert!(mid.rect.bottom() <= spread.rect.top(), "{mid:?} {spread:?}");
+        }
+        for (i, t) in cells.iter().enumerate() {
+            assert!(
+                t.rect.left() >= t.clip.left() - 0.5 && t.rect.right() <= t.clip.right() + 0.5,
+                "text overflows cell width at {width}: {t:?}"
+            );
+            for other in &cells[i + 1..] {
+                assert!(
+                    !t.rect.shrink(0.5).intersects(other.rect.shrink(0.5)),
+                    "overlap at {width}: {t:?} {other:?}"
+                );
+            }
+        }
+        if width == 248. {
+            let elided = cells
+                .iter()
+                .find(|t| {
+                    t.text.ends_with('…')
+                        && prices
+                            .iter()
+                            .any(|p| p.starts_with(t.text.trim_end_matches('…')))
+                })
+                .expect("explicit price ellipsis in narrow panel");
+            let full = prices
+                .iter()
+                .find(|p| p.starts_with(elided.text.trim_end_matches('…')))
+                .unwrap();
+            let pointer = elided.clip.center();
+            let mut hover = vec![];
+            for i in 0..12 {
+                hover = painted_output(&precision_frame(
+                    &ctx,
+                    &f,
+                    &mut s,
+                    width,
+                    1. + i as f64 * 0.15,
+                    if i == 0 {
+                        vec![egui::Event::PointerMoved(pointer)]
+                    } else {
+                        vec![]
+                    },
+                ));
+            }
+            assert!(
+                hover.iter().any(|t| &t.text == full),
+                "full value {full} missing from actual hover: {hover:?}"
+            );
+        }
+        assert_eq!(s.orderbook(), &c);
+        println!(
+            "DOM precision20 rail={width} cells={} midpoint={:?} spread={:?}",
+            cells.len(),
+            mid.rect,
+            spread.rect
+        );
+    }
+}

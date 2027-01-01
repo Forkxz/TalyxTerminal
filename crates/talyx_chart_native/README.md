@@ -1230,3 +1230,77 @@ fixture route, private user profile, live provider, or notification.
 ```sh
 PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/verify_live_replay_session.py
 ```
+
+## DOM high-precision layout and native CPU paint baseline
+
+The shared read-only DOM rail now measures actual egui mono-font
+galleys before rendering midpoint and spread. When the two full labels
+cannot fit with a gap, they occupy two disjoint rows; the ladder depth
+budget accounts for the extra height. Each price/size/total cell has
+its own measured clip/hit rectangle. Text uses its normal size first,
+then a 9-point minimum, then an explicit ellipsis only if necessary.
+Hovering exposes the complete original formatted value (not a newly
+rounded price); no change is made to source precision, raw records,
+depth math, cumulative quantity, or authorization. Both standalone
+and embedded renderers use this same rail. The normal short midpoint
+case retains the single-row layout. The existing original-web ladder,
+quantity, height and price-format references still pass.
+
+The real egui geometry test applies 20 decimal places to the existing
+synthetic scoped fixture document, leaves the Market observations
+unchanged, paints at persisted outer rail widths 248, 296 and 440px,
+and checks the actual clipped label text rectangles for disjointness.
+It additionally moves a pointer over an elided price and checks that
+the actual tooltip paints the full formatted price; optional native
+Mesa/EGL capture writes an actual 1120x800 rendered frame, not a mock.
+
+```sh
+cargo test --release --locked --manifest-path crates/talyx_chart_native/Cargo.toml --test dom_ladder
+TALYX_DOM_PRECISION_CAPTURE="$PWD/dom-precision20.png" LIBGL_ALWAYS_SOFTWARE=1 cargo test \
+  --release --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml \
+  --test dom_ladder high_precision_dom_real_egui_text_geometry_and_full_hover_value -- --nocapture
+```
+
+The opt-in benchmark uses deterministic synthetic OHLCV and an existing
+empty-indicator candle document; 10,000 and 50,000 closed bars are
+installed via the actual FeedBatch/ChartScene code (not a fabricated
+timing or a direct widget shortcut). The viewport is 1280x760 with the
+default 120 visible bars. The input frames are constructed before the
+timer; the first timer measures validated Feed reduction and scene sync,
+and the second measures prepare_paint, egui run_ui and CPU tessellation.
+It excludes fixture generation, JSON transport parsing, texture upload,
+GPU rasterization, desktop input/display latency, and overlays. New
+scene/context initial measurements use eight samples, warm same-time
+forming updates and closed appends 40 each; p95 uses nearest rank
+(the maximum of the eight cold samples). Canonical values, retention
+at the 50,000 closed-row cap, forming/closed transitions, and empty
+owned output counts are checked outside the timers on every sample.
+No time threshold is asserted in CI.
+
+Observed single cloud release run (Rust 1.101.0, AMD EPYC 7763,
+9 logical CPUs visible, concurrent unrelated work on the cloud;
+milliseconds, **not** an Electron or native GPU comparison):
+
+| Closed history | Operation | Feed+scene p50/p95 | Paint+tessellation p50/p95 |
+| ---: | --- | ---: | ---: |
+| 10,000 | Initial new scene/context | 4.089 / 6.900 | 4.568 / 11.565 |
+| 10,000 | Same-time forming | 0.018 / 0.027 | 0.813 / 1.133 |
+| 10,000 | Closed append | 6.167 / 8.431 | 1.114 / 1.350 |
+| 50,000 | Initial new scene/context | 20.777 / 92.281 | 6.820 / 14.966 |
+| 50,000 | Same-time forming | 0.031 / 0.053 | 0.806 / 1.406 |
+| 50,000 | Closed append | 22.001 / 32.277 | 2.534 / 4.473 |
+
+All measured frames produced 527 egui shapes and seven tessellated
+primitives. The appending cost grows with retained history despite
+the fixed visible window: the present safe closed-append path rebuilds
+the main series and resynchronizes row-dependent views. Same-time
+forming is already incremental. A separate guarded closed-append
+optimization should preserve duplicate/late correction, retention,
+forming-bar overlap, owned overlays, local viewport/crosshair and
+replay behavior, with the same benchmark and an exact full-rebuild
+reference; this baseline intentionally does not weaken those guards.
+
+```sh
+cargo test --release --locked --manifest-path crates/talyx_chart_native/Cargo.toml \
+  --test native_paint_benchmark actual_native_cpu_paint_10k_50k -- --ignored --nocapture
+```

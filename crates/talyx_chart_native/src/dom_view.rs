@@ -9,6 +9,8 @@ use egui_charts::theme::Theme;
 
 const ROW_HEIGHT: f32 = 20.;
 const MID_HEIGHT: f32 = 30.;
+const STACKED_MID_HEIGHT: f32 = 44.;
+const TEXT_GAP: f32 = 4.;
 pub fn levels_for_height(h: f32) -> usize {
     if !h.is_finite() || h <= MID_HEIGHT {
         return 8;
@@ -413,29 +415,47 @@ impl DomView {
                     })
                     .unwrap_or(2);
                 let height = (ui.available_height() - 68.).max(0.);
-                let model = ladder(&record.book, levels_for_height(height));
                 let width = ui.available_width();
-                let (header, _) = ui.allocate_exact_size(Vec2::new(width, 22.), Sense::hover());
-                let painter = ui.painter();
-                let small = FontId::monospace(11.);
-                for (text, x) in [("Price", 0.03), ("Size", 0.72), ("Total", 0.98)] {
-                    painter.text(
-                        Pos2::new(header.left() + header.width() * x, header.center().y),
-                        if x < 0.1 {
-                            Align2::LEFT_CENTER
-                        } else {
-                            Align2::RIGHT_CENTER
-                        },
-                        text,
-                        small.clone(),
+                let (header, response) =
+                    ui.allocate_exact_size(Vec2::new(width, 22.), Sense::hover());
+                for (i, (label, cell)) in ["Price", "Size", "Total"]
+                    .into_iter()
+                    .zip(column_cells(header))
+                    .enumerate()
+                {
+                    paint_cell(
+                        ui,
+                        cell,
+                        response.id.with(i),
+                        label,
+                        11.,
+                        i == 0,
                         theme.chart.axis_text,
                     );
                 }
-                egui::ScrollArea::vertical()
+                let model = egui::ScrollArea::vertical()
                     .max_height(height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.;
+                        // Best prices and spread are independent of visible depth (at
+                        // least one level is retained). Measure using the actual
+                        // scroll viewport before choosing the visible depth.
+                        let depth = levels_for_height(height);
+                        let mut model = ladder(&record.book, depth);
+                        let (mid, spread) = midpoint_labels(&model, precision);
+                        let width = ui.available_width();
+                        let stacked =
+                            midpoint_stacked(ui, width, &mid, &spread, theme.chart.axis_text);
+                        let mid_height = if stacked {
+                            STACKED_MID_HEIGHT
+                        } else {
+                            MID_HEIGHT
+                        };
+                        let fitted_depth = levels_for_height(height - (mid_height - MID_HEIGHT));
+                        if fitted_depth != depth {
+                            model = ladder(&record.book, fitted_depth);
+                        }
                         for row in &model.asks.rows {
                             paint_row(
                                 ui,
@@ -445,47 +465,27 @@ impl DomView {
                                 theme.chart.axis_text,
                             );
                         }
-                        let (r, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), MID_HEIGHT),
-                            Sense::hover(),
-                        );
+                        let (r, response) =
+                            ui.allocate_exact_size(Vec2::new(width, mid_height), Sense::hover());
                         ui.painter().rect_filled(r, 1., theme.ui.panel_bg_secondary);
-                        let mid = model
-                            .midpoint
-                            .map(|n| format_price(n, precision))
-                            .unwrap_or_else(|| "—".into());
-                        let a = if model.crossed {
-                            "Crossed book"
-                        } else if model.asks.best.is_some() && model.bids.best.is_some() {
-                            "Mid"
-                        } else {
-                            "One-side best"
-                        };
-                        ui.painter().text(
-                            r.left_center() + Vec2::new(5., 0.),
-                            Align2::LEFT_CENTER,
-                            format!("{a} {mid}"),
-                            FontId::monospace(12.),
+                        let [mid_cell, spread_cell] =
+                            midpoint_cells(ui, r, &mid, &spread, stacked, theme.chart.axis_text);
+                        paint_cell(
+                            ui,
+                            mid_cell,
+                            response.id.with("mid"),
+                            &mid,
+                            12.,
+                            true,
                             theme.chart.axis_text,
                         );
-                        let spread = model
-                            .spread
-                            .map(|s| {
-                                format!(
-                                    "Spread {}{}",
-                                    format_price(s, precision),
-                                    model
-                                        .spread_pct
-                                        .map(|v| format!(" ({v:.2}%)"))
-                                        .unwrap_or_default()
-                                )
-                            })
-                            .unwrap_or_else(|| "Spread —".into());
-                        ui.painter().text(
-                            r.right_center() - Vec2::new(4., 0.),
-                            Align2::RIGHT_CENTER,
-                            spread,
-                            FontId::monospace(11.),
+                        paint_cell(
+                            ui,
+                            spread_cell,
+                            response.id.with("spread"),
+                            &spread,
+                            11.,
+                            stacked,
                             theme.chart.axis_text,
                         );
                         for row in &model.bids.rows {
@@ -497,7 +497,9 @@ impl DomView {
                                 theme.chart.axis_text,
                             );
                         }
-                    });
+                        model
+                    })
+                    .inner;
                 ui.separator();
                 let bid_share = model.bid_share.clamp(0., 100.);
                 ui.horizontal(|ui| {
@@ -535,36 +537,152 @@ impl DomView {
         }
     }
 }
-fn paint_row(ui: &mut egui::Ui, row: &LadderRow, precision: usize, color: Color32, text: Color32) {
-    let (r, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::hover());
+// All labels have independent hit/clip rectangles. The ellipsis is display
+// only; hovering always exposes the complete formatted numeric value.
+fn paint_cell(
+    ui: &mut egui::Ui,
+    cell: Rect,
+    id: egui::Id,
+    full: &str,
+    size: f32,
+    left: bool,
+    color: Color32,
+) {
     let painter = ui.painter();
+    let mut galley = painter.layout_no_wrap(full.to_owned(), FontId::monospace(size), color);
+    if galley.size().x > cell.width() {
+        galley = painter.layout_no_wrap(full.to_owned(), FontId::monospace(9.), color);
+    }
+    if galley.size().x > cell.width() {
+        let mut short = full.to_owned();
+        loop {
+            short.pop();
+            galley = painter.layout_no_wrap(format!("{short}…"), FontId::monospace(9.), color);
+            if galley.size().x <= cell.width() || short.is_empty() {
+                break;
+            }
+        }
+    }
+    let anchor = if left {
+        cell.left_center()
+    } else {
+        cell.right_center()
+    };
+    let align = if left {
+        Align2::LEFT_CENTER
+    } else {
+        Align2::RIGHT_CENTER
+    };
+    let pos = align.anchor_size(anchor, galley.size()).min;
+    painter.with_clip_rect(cell).galley(pos, galley, color);
+    ui.interact(cell, id, Sense::hover()).on_hover_text(full);
+}
+fn column_cells(r: Rect) -> [Rect; 3] {
+    // A little more width for high precision prices, with a physical gap
+    // between every adjacent pair even when values are extremely long.
+    let split1 = r.left() + r.width() * 0.52;
+    let split2 = r.left() + r.width() * 0.76;
+    [
+        Rect::from_min_max(
+            Pos2::new(r.left() + 4., r.top()),
+            Pos2::new(split1 - TEXT_GAP / 2., r.bottom()),
+        ),
+        Rect::from_min_max(
+            Pos2::new(split1 + TEXT_GAP / 2., r.top()),
+            Pos2::new(split2 - TEXT_GAP / 2., r.bottom()),
+        ),
+        Rect::from_min_max(
+            Pos2::new(split2 + TEXT_GAP / 2., r.top()),
+            Pos2::new(r.right() - 4., r.bottom()),
+        ),
+    ]
+}
+fn midpoint_labels(model: &Ladder, precision: usize) -> (String, String) {
+    let mid = model
+        .midpoint
+        .map(|n| format_price(n, precision))
+        .unwrap_or_else(|| "—".into());
+    let a = if model.crossed {
+        "Crossed book"
+    } else if model.asks.best.is_some() && model.bids.best.is_some() {
+        "Mid"
+    } else {
+        "One-side best"
+    };
+    let spread = model
+        .spread
+        .map(|s| {
+            format!(
+                "Spread {}{}",
+                format_price(s, precision),
+                model
+                    .spread_pct
+                    .map(|v| format!(" ({v:.2}%)"))
+                    .unwrap_or_default()
+            )
+        })
+        .unwrap_or_else(|| "Spread —".into());
+    (format!("{a} {mid}"), spread)
+}
+fn midpoint_widths(ui: &egui::Ui, mid: &str, spread: &str, color: Color32) -> (f32, f32) {
+    let painter = ui.painter();
+    (
+        painter
+            .layout_no_wrap(mid.to_owned(), FontId::monospace(12.), color)
+            .size()
+            .x,
+        painter
+            .layout_no_wrap(spread.to_owned(), FontId::monospace(11.), color)
+            .size()
+            .x,
+    )
+}
+fn midpoint_stacked(ui: &egui::Ui, width: f32, mid: &str, spread: &str, color: Color32) -> bool {
+    let (a, b) = midpoint_widths(ui, mid, spread, color);
+    a + b + 9. + TEXT_GAP > width
+}
+fn midpoint_cells(
+    ui: &egui::Ui,
+    r: Rect,
+    mid: &str,
+    spread: &str,
+    stacked: bool,
+    color: Color32,
+) -> [Rect; 2] {
+    let r = Rect::from_min_max(r.min + Vec2::new(5., 0.), r.max - Vec2::new(4., 0.));
+    if stacked {
+        let y = r.center().y;
+        [
+            Rect::from_min_max(r.min, Pos2::new(r.right(), y - 1.)),
+            Rect::from_min_max(Pos2::new(r.left(), y + 1.), r.max),
+        ]
+    } else {
+        let (a, b) = midpoint_widths(ui, mid, spread, color);
+        let split = r.left() + a + ((r.width() - a - b) / 2.).max(0.);
+        [
+            Rect::from_min_max(r.min, Pos2::new(split - TEXT_GAP / 2., r.bottom())),
+            Rect::from_min_max(Pos2::new(split + TEXT_GAP / 2., r.top()), r.max),
+        ]
+    }
+}
+fn paint_row(ui: &mut egui::Ui, row: &LadderRow, precision: usize, color: Color32, text: Color32) {
+    let (r, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::hover());
     let fill = r.left() + r.width() * (row.pct / 100.).clamp(0., 1.) as f32;
-    painter.rect_filled(
+    ui.painter().rect_filled(
         Rect::from_min_max(r.min, Pos2::new(fill, r.bottom())),
         0.,
         color.gamma_multiply(0.22),
     );
-    let font = FontId::monospace(11.5);
-    painter.text(
-        r.left_center() + Vec2::new(4., 0.),
-        Align2::LEFT_CENTER,
+    for (i, (value, cell)) in [
         format_price(row.price, precision),
-        font.clone(),
-        text,
-    );
-    painter.text(
-        Pos2::new(r.left() + r.width() * 0.72, r.center().y),
-        Align2::RIGHT_CENTER,
         compact_qty(row.qty),
-        font.clone(),
-        text,
-    );
-    painter.text(
-        r.right_center() - Vec2::new(4., 0.),
-        Align2::RIGHT_CENTER,
         compact_qty(row.cum),
-        font,
-        text,
-    );
+    ]
+    .into_iter()
+    .zip(column_cells(r))
+    .enumerate()
+    {
+        paint_cell(ui, cell, response.id.with(i), &value, 11.5, i == 0, text);
+    }
 }
