@@ -1,9 +1,10 @@
 """Fail-closed startup admission for unresolved native save checkpoints.
 
 There is deliberately no writer, recovery command, cleanup, or grant here.
-The SQLite ledger is independent of chart.db: it can quarantine startup but
-does NOT prove a chart mutation committed atomically with its transaction ID.
-No marker is created by ordinary Host/Chart startup.
+The independent SQLite ledger alone does NOT prove a chart mutation committed
+atomically with its transaction ID. Also inspect the reserved same-Chart-DB
+receipt table read-only, if present. No marker or receipt table is created by
+ordinary Host/Chart startup.
 """
 from __future__ import annotations
 
@@ -18,6 +19,9 @@ import orjson
 
 HOST_MARKER = "platform/native-save-fence.json"
 CHART_LEDGER = "modules/chart/native-save-fence.sqlite3"
+CHART_DATABASE = "modules/chart/chart.db"
+# Stage-16 reserved receipt table; ordinary startup never creates it.
+CHART_RECEIPT_TABLE = "native_save_transaction_receipt"
 MAX_MARKER = 4096
 MAX_LEDGER = 1024 * 1024
 
@@ -144,9 +148,52 @@ def _chart_marker(path: Path) -> FenceMarker | None:
         db.close()
 
 
-def admission_state(root: Path) -> str:
-    """Only absence on both sides is clear; terminal markers also quarantine.
+def database_receipt(path: Path) -> FenceMarker | None:
+    """Read the actual Chart SQLite receipt, including committed WAL frames.
 
+    No fixture application, mutation, schema creation or startup release.
+    A valid ordinary database with no reserved table is clear. An unreadable
+    existing database cannot prove receipt absence and quarantines startup.
+    """
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        for suffix in ("-wal", "-shm", "-journal"):
+            try:
+                path.with_name(path.name + suffix).lstat()
+            except FileNotFoundError:
+                continue
+            raise InvalidFence("Orphaned Chart database sidecar")
+        return None
+    _require(stat.S_ISREG(info.st_mode) and info.st_size > 0, "Invalid Chart database")
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            sidecar = path.with_name(path.name + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        _require(stat.S_ISREG(sidecar.st_mode), "Invalid Chart database sidecar")
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)
+    try:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        kind = db.execute("SELECT type FROM sqlite_schema WHERE name=?", (CHART_RECEIPT_TABLE,)).fetchone()
+        if kind is None:
+            return None
+        _require(kind == ("table",), "Invalid Chart receipt schema")
+        rows = db.execute(f"SELECT singleton,length(marker),typeof(marker) FROM {CHART_RECEIPT_TABLE} LIMIT 2").fetchall()
+        _require(len(rows)==1 and rows[0][0]==1 and rows[0][2]=="blob"
+                 and 0 < rows[0][1] <= MAX_MARKER, "Missing, oversized or ambiguous Chart receipt")
+        value = db.execute(f"SELECT marker FROM {CHART_RECEIPT_TABLE} WHERE singleton=1").fetchone()[0]
+        return FenceMarker.decode(value)
+    finally:
+        db.close()
+
+
+def admission_state(root: Path) -> str:
+    """Only absence of both participant markers and the DB receipt is clear.
+
+    Terminal markers and orphan/mismatched same-DB receipts also quarantine.
     The result never authorizes a write or grants recovery. Identity comparison
     includes transaction, intent hash, full scope and historical owner, not
     merely equality of the current chart/snapshot images.
@@ -154,8 +201,16 @@ def admission_state(root: Path) -> str:
     try:
         host = _host_marker(root / HOST_MARKER)
         chart = _chart_marker(root / CHART_LEDGER)
+        receipt = database_receipt(root / CHART_DATABASE)
     except (InvalidFence, OSError, sqlite3.Error, ValueError):
         return "invalid"
+    if receipt is not None:
+        if host is None and chart is None:
+            return "chart-db-only"
+        if any(marker is not None and marker != receipt for marker in (host, chart)):
+            return "conflict"
+        # One independent marker missing still quarantines; matching terminal
+        # receipts never authorize admission or marker deletion.
     if host is None and chart is None:
         return "clear"
     if host is None:

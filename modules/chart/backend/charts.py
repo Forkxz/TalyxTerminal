@@ -261,6 +261,10 @@ class Charts:
         self.entries: dict[str, Entry] = {}
         self.writer_reservations: dict[str, asyncio.Event] = {}
         self.native_module_reservations: dict[str, asyncio.Event] = {}
+        # Read-only exact worker ownership evidence; never a mutation grant.
+        # Stored separately so the ordinary reservation revocation semantics
+        # and all production module operations remain unchanged.
+        self.native_module_identities: dict[str, object] = {}
         self.store.before_write = self.revoke_writer_reservations
         self.listeners: dict[str, list[Callable[[Entry, ChartDocument], None]]] = {}
         self.changed: list[Callable[[str, str, ChartDocument | None], None]] = []  # alerts follow drawings

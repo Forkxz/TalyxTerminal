@@ -1,0 +1,460 @@
+"""Actual official live Chart worker receipt/row transaction, disposable ONLY.
+
+Production worker routes and write fence are unmodified. A test-only entry is
+copied into a temporary official module catalog, starts the original ChartApp,
+and adds a local fixture controller. Actual Host snapshot lock + module owner
+identity fence the one synthetic candidate. Parent SIGKILLs the actual worker
+or Host at the live SQL boundary. No user profile or production writer.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+from contextlib import closing
+from copy import deepcopy
+from dataclasses import replace
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import shutil
+import signal
+import sys
+import tempfile
+import time
+from uuid import uuid4
+
+import orjson
+import psutil
+
+ROOT=Path(__file__).resolve().parents[3]
+sys.path.insert(0,str(ROOT/"tests/platform"))
+from harness import prepare, running, route
+from host.instance import HostInstance, HostAlreadyRunning
+from host.native_journal import Image, Journal
+from host.native_transaction import decide, identity
+from live_native_chart_module import bridge, claim, heartbeat, identity as host_identity
+from live_native_durability import connect, durable, install_fixture, observed, write_rows
+from live_native_startup_fence import (
+    exited, launch, stop, read_profile, refuse_cli, mark_host, mark_chart, reset_fixture_only, with_offline_lock,
+)
+from live_native_same_db_receipt import seed_other_workspace, read_other, actual_worker_pids
+from talyx_sdk.native_save_fence import (
+    CHART_DATABASE, CHART_RECEIPT_TABLE, HOST_MARKER, CHART_LEDGER,
+    admission_state, database_receipt,
+)
+
+JOURNAL="platform/native-save-live-fixture-journal.json"
+
+
+def control(root):
+    return root/"data/modules/chart/native-live-fixture-control"
+
+
+def request(root,journal,op,prepared=None,confirm=False,fault=None):
+    cfg=json.loads((control(root)/"config.json").read_bytes())
+    key=uuid4().hex
+    payload={"requestId":key,"token":cfg["token"],"op":op,
+             "journal":base64.b64encode(journal.encode()).decode(),
+             "prepared":prepared,"confirm":confirm,"fault":fault}
+    durable(control(root)/"request.json",json.dumps(payload).encode())
+    return key
+
+
+async def reply(root,key):
+    path=control(root)/f"reply-{key}.json"
+    async with asyncio.timeout(12):
+        while not path.exists():
+            await asyncio.sleep(.03)
+    return json.loads(path.read_bytes())
+
+
+def worker_info(p):
+    return {k:v.process.pid for k,v in p.host.supervisor.processes.items()}
+
+
+async def host_case(root,pipe,template,fault,ordinary,orphan):
+    data=root/"data"
+    lock=HostInstance(data)
+    lock.acquire({"port":0})
+    try:
+        async with running(root,official_root=root/"modules",wait=("market","chart")) as p:
+            host=p.host
+            ws=template.workspace
+            cid,_,rev,*_=template.before.rows[0]
+            saved=await host.workspaces.load(template.snapshot_id)
+            assert orjson.dumps(saved) and read_profile(data,template)==template.before
+            b,stamp=await bridge(p)
+            owner=await claim(p,"native-window-owner",stamp,host_identity(p,stamp,ws,saved))
+            assert owner and not owner[1]["writeAuthorized"]
+            beats=asyncio.create_task(heartbeat(*owner))
+            mod=await claim(p,"native-chart-module",stamp,
+                host_identity(p,stamp,ws,saved,ownerGeneration=owner[1]["generation"],chartId=cid,chartRevision=rev))
+            assert mod and mod[1]["streamReady"] and not mod[1]["writeAuthorized"]
+            actual=host_identity(p,stamp,ws,saved)
+            intent=replace(template,txn=uuid4().hex,boot=stamp["bootId"],pid=actual["pid"],digest=actual["digest"],
+                           owner=owner[1]["generation"],module=mod[1]["generation"])
+            j=Journal(intent,"prepared")
+            process=p.process("chart")
+            pids=actual_worker_pids(p)
+            created=process_identities(pids)
+            # Historical identity alone is not sufficient: actual current
+            # connection, exact scope and live worker generation required.
+            wrong=Journal(replace(intent,owner=uuid4().hex),"prepared")
+            assert not (await reply(root,request(root,wrong,"prepare")))["ok"]
+            wrong=Journal(replace(intent,pid=intent.pid+1),"prepared")
+            assert not (await reply(root,request(root,wrong,"prepare")))["ok"]
+            wrong=Journal(replace(intent,digest="0"*32),"prepared")
+            assert not (await reply(root,request(root,wrong,"prepare")))["ok"]
+            wrong=Journal(replace(intent,module=uuid4().hex),"prepared")
+            assert not (await reply(root,request(root,wrong,"prepare")))["ok"]
+            r=await reply(root,request(root,j,"prepare"))
+            assert r["ok"] and r["pid"]==intent.pid and r["identity"]==identity(intent).intent_hash and not r["writeAuthorized"]
+            # Explicit fixture confirmation is required and consumed on
+            # failure; replaying the old preparation is also denied.
+            assert not (await reply(root,request(root,j,"commit",r["prepareId"],False,"before-begin")))["ok"]
+            assert not (await reply(root,request(root,j,"commit",r["prepareId"],True,"before-begin")))["ok"]
+            r=await reply(root,request(root,j,"prepare"))
+            assert r["ok"]
+
+            if ordinary:
+                # Genuine earlier ordinary operation revokes the original
+                # module generation even after a successful prepare.
+                edited=await p.call("chart.write_chart",{"operation":{"op":"edit","chartId":cid,"baseRevision":rev,
+                    "changes":[{"kind":"drawing","tool":"hline",
+                    "points":[{"time":"2026-12-31T02:00:00Z","price":141.0}]}]}},workspace=ws)
+                layout=deepcopy(saved["workspace"])
+                layout["panels"][0]["state"]["state"]["revisions"][cid]=edited["revision"]
+                await p.call("platform.workspace.save",{"name":"Ordinary live fixture","workspace":layout,
+                    "snapshotId":intent.snapshot_id,"expectedRevision":saved["revision"]},workspace=ws)
+                await route(p,"chart","POST","/charts/save",ws,{"charts":[{"chartId":cid,"revision":edited["revision"]}]})
+                newer=read_profile(data,intent)
+                assert newer!=intent.before and newer!=intent.after
+                denied=await reply(root,request(root,j,"commit",r["prepareId"],True,"before-begin"))
+                assert not denied["ok"] and "owner" in denied["reason"].lower(),denied
+                assert read_profile(data,intent)==newer and database_receipt(data/CHART_DATABASE) is None
+                assert admission_state(data)=="clear"
+                pipe.send(("ordinary",{"intent":intent,"newer":newer,"pids":list(pids),"created":created}))
+            else:
+                async with host.workspaces.lock:
+                    # Real Host-side live owner/session/snapshot/module checks.
+                    presentation=host.workspaces.native_window_owners[ws]
+                    module_owner=host.workspaces.native_chart_module_owners[ws]
+                    assert presentation.generation==intent.owner and presentation.session==stamp["session"]
+                    assert module_owner.presentation is presentation and module_owner.chart_id==cid
+                    assert not presentation.revoked.is_set() and not module_owner.revoked.is_set()
+                    assert host.sessions.get(stamp["session"]) is not None
+                    assert process.endpoint.pid==intent.pid and process.state=="ready"
+                    assert host.boot_id==intent.boot and host.catalog.modules["chart"].digest==intent.digest
+                    assert not host.workspaces.sessions and not host.workspaces.chart_window_streams.get(ws)
+                    assert await host.workspaces.load(intent.snapshot_id)==orjson.loads(intent.before.snapshot)
+                    mark_host(data,identity(intent))
+                    durable(data/JOURNAL,j.encode())
+                    mark_chart(data,identity(intent))
+                    assert admission_state(data)=="pending"
+                    key=request(root,j,"commit",r["prepareId"],True,fault)
+                    pipe.send(("armed",{"intent":intent,"worker":intent.pid,"host":os.getpid(),
+                                         "pids":list(pids),"created":created,"requestId":key}))
+                    # Hold the actual Host snapshot lock through the live
+                    # worker boundary. Parent kills actual worker or Host.
+                    old=process.process
+                    async with asyncio.timeout(18):
+                        while old.returncode is None:
+                            if (control(root)/f"reply-{key}.json").exists():
+                                raise AssertionError(json.loads((control(root)/f"reply-{key}.json").read_bytes()))
+                            await asyncio.sleep(.03)
+                # Supervisor attempts real replacement workers. All must fail
+                # before module data migration/readiness under durable gate.
+                async with asyncio.timeout(35):
+                    while process.state!="failed":
+                        await asyncio.sleep(.05)
+                assert process.process.pid!=intent.pid and process.process.returncode==3
+                logs="\n".join(process.output)
+                status="chart-db-only" if orphan else "pending"
+                assert f"Native save recovery required ({status}); Chart startup refused" in logs,logs
+                replacements=actual_worker_pids(p)
+                pipe.send(("quarantined",{"replacement":process.process.pid,"pids":list(replacements),
+                                         "created":process_identities(replacements)}))
+            beats.cancel()
+            await asyncio.gather(beats,return_exceptions=True)
+            await mod[0].close();await owner[0].close();await b.close()
+    finally:
+        lock.close()
+
+
+def child_main(root,pipe,template,fault,ordinary=False,orphan=False):
+    try:
+        asyncio.run(host_case(root,pipe,template,fault,ordinary,orphan))
+    except BaseException as exc:
+        pipe.send(("error",repr(exc)))
+        raise
+    finally:
+        pipe.close()
+
+
+def receive(pipe,status,timeout=40):
+    assert pipe.poll(timeout),f"Timed out awaiting {status}"
+    result=pipe.recv()
+    assert result[0]==status,result
+    return result[1]
+
+
+def start_case(root,template,fault,ordinary=False,orphan=False):
+    ctx=multiprocessing.get_context("spawn")
+    parent,child=ctx.Pipe()
+    proc=ctx.Process(target=child_main,args=(root,child,template,fault,ordinary,orphan))
+    proc.start();child.close()
+    return proc,parent
+
+
+def checkpoint(root,info,fault):
+    path=control(root)/"checkpoint.json"
+    deadline=time.monotonic()+12
+    while time.monotonic()<deadline:
+        if path.exists():
+            value=json.loads(path.read_bytes())
+            if value["phase"]==fault:
+                assert value=={"transaction":info["intent"].txn,"phase":fault,"pid":info["worker"]}
+                return
+        time.sleep(.03)
+    raise AssertionError(f"Actual worker did not reach {fault}")
+
+
+def process_identities(pids):
+    result={}
+    for pid in pids:
+        try:
+            result[pid]=psutil.Process(pid).create_time()
+        except psutil.NoSuchProcess:
+            pass
+    return result
+
+
+def exact_alive(pid,created):
+    if pid not in created:
+        return False
+    try:
+        process=psutil.Process(pid)
+        return process.create_time()==created[pid] and process.status()!=psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
+
+def kill_exact(pid,created):
+    assert exact_alive(pid,created),"Test process identity disappeared/reused"
+    os.kill(pid,signal.SIGKILL)
+
+
+def wait_exact_exit(pid,created,timeout=15):
+    deadline=time.monotonic()+timeout
+    while time.monotonic()<deadline:
+        if not exact_alive(pid,created):
+            return True
+        time.sleep(.03)
+    return not exact_alive(pid,created)
+
+
+def cleanup_process(proc,pipe,known=None):
+    if proc.is_alive():
+        proc.kill()
+        proc.join(10)
+    for pid in known or {}:
+        if not wait_exact_exit(pid,known,2):
+            # Only exact PID + creation time captured from this real
+            # temporary profile. Never kill a reused PID.
+            if exact_alive(pid,known):
+                kill_exact(pid,known)
+            assert wait_exact_exit(pid,known)
+    pipe.close()
+
+
+def offline_compensation(root,intent):
+    """Narrow offline recovery demonstration after actual live worker kill.
+
+    Host snapshot is still before. Apply same-db receipt/row compensation
+    under the real profile lock; no production recovery or release API.
+    """
+    data=root/"data"
+    def reconcile():
+        j=Journal.decode((data/JOURNAL).read_bytes())
+        assert j==Journal(intent,"prepared")
+        snapshot=data/"platform/snapshots"/(intent.snapshot_id+".json")
+        assert snapshot.read_bytes()==intent.before.snapshot and admission_state(data)=="pending"
+        with closing(connect(data/CHART_DATABASE)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            current=observed(snapshot,db,intent.workspace)
+            receipt=database_receipt(data/CHART_DATABASE)
+            decision=decide(j,receipt,current)
+            abort=identity(intent,"aborted")
+            if decision=="compensate-database":
+                write_rows(db,intent.workspace,intent.after.rows,intent.before.rows)
+                assert db.execute(f"UPDATE {CHART_RECEIPT_TABLE} SET marker=? WHERE singleton=1 AND marker=?",
+                                  (abort.encode(),identity(intent).encode())).rowcount==1
+            elif decision=="abort-unapplied":
+                db.execute(f"CREATE TABLE {CHART_RECEIPT_TABLE}(singleton INTEGER PRIMARY KEY CHECK(singleton=1),marker BLOB NOT NULL)")
+                db.execute(f"INSERT INTO {CHART_RECEIPT_TABLE} VALUES(1,?)",(abort.encode(),))
+            else:
+                raise AssertionError(decision)
+            db.execute("COMMIT")
+        durable(data/JOURNAL,Journal(intent,"aborted").encode())
+        assert read_profile(data,intent)==intent.before and database_receipt(data/CHART_DATABASE)==abort
+        assert decide(Journal(intent,"aborted"),abort,intent.before)=="retain-abort"
+    with_offline_lock(data,reconcile)
+    # Same-db terminal identity disagrees with pending independent markers;
+    # matching terminal identities still quarantine, as does orphan receipt.
+    assert admission_state(data)=="conflict"
+    refuse_cli(root,"conflict")
+    with_offline_lock(data,lambda:(mark_host(data,identity(intent,"aborted")),mark_chart(data,identity(intent,"aborted"))))
+    refuse_cli(root,"terminal")
+    with_offline_lock(data,lambda:reset_fixture_only(data))
+    refuse_cli(root,"chart-db-only")
+    # Explicitly discard only this test-owned terminal receipt AFTER proof;
+    # never implemented in or exposed by production startup.
+    def release():
+        assert read_profile(data,intent)==intent.before
+        receipt=database_receipt(data/CHART_DATABASE)
+        assert decide(Journal.decode((data/JOURNAL).read_bytes()),receipt,intent.before)=="retain-abort"
+        with closing(connect(data/CHART_DATABASE)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(f"DROP TABLE {CHART_RECEIPT_TABLE}")
+            db.execute("COMMIT")
+    with_offline_lock(data,release)
+    assert admission_state(data)=="clear"
+
+
+def verify_reopen(root,original_modules,intent):
+    data=root/"data"
+    lock=HostInstance(data);lock.acquire({"port":0})
+    async def run():
+        async with running(root,official_root=original_modules,wait=("market","chart")) as p:
+            saved=await p.host.workspaces.load(intent.snapshot_id)
+            assert saved==orjson.loads(intent.before.snapshot)
+            rows=await p.call("chart.read_chart",{"view":"list"},workspace=intent.workspace)
+            assert rows["charts"][0]["revision"]==intent.before.rows[0][2]
+            return process_identities(actual_worker_pids(p))
+    try:
+        created=asyncio.run(run())
+        # A warmed Pine subprocess may outlive normal Host/worker shutdown.
+        # Verify actual PID+creation time, explicitly terminate a known
+        # fixture descendant if needed, and keep the profile lock until all
+        # known participants are gone. No assumption of automatic reaping.
+        for pid in created:
+            if not wait_exact_exit(pid,created,3):
+                if exact_alive(pid,created):
+                    kill_exact(pid,created)
+                    print("Terminated lingering known fixture descendant under profile lock",flush=True)
+                assert wait_exact_exit(pid,created)
+    finally:
+        lock.close()
+
+
+def main():
+    if sys.platform!="linux":
+        raise RuntimeError("Live SIGKILL experiment requires Linux")
+    with tempfile.TemporaryDirectory(prefix="talyx-native-live-receipt-") as directory:
+        root=Path(directory)
+        original=prepare(root/"modules",("market",))
+        (original/"chart").symlink_to(ROOT/"modules/chart",target_is_directory=True)
+        seed,pipe,ready=launch(root,should_seed=True)
+        template=ready["intent"]
+        known=[x.pid for x in psutil.Process(ready["host"]).children(recursive=True)]
+        stop(seed,pipe)
+        assert all(exited(pid) for pid in known)
+        other_ws,other_sid,other_image=seed_other_workspace(root)
+        actual= root/"worker-fixture-modules"
+        actual.mkdir()
+        (actual/"market").symlink_to(original/"market",target_is_directory=True)
+        shutil.copytree(ROOT/"modules/chart",actual/"chart")
+        manifest=actual/"chart/talyx.module.json"
+        definition=json.loads(manifest.read_bytes())
+        definition["entries"]["backend"]="backend.fixture_receipt_entry"
+        manifest.write_text(json.dumps(definition))
+        shutil.copyfile(Path(__file__).with_name("live_native_worker_fixture_entry.py"),actual/"chart/backend/fixture_receipt_entry.py")
+
+        def trial(name):
+            sub=root/name
+            sub.mkdir()
+            shutil.copytree(root/"data",sub/"data")
+            shutil.copytree(root/"user",sub/"user")
+            (sub/"modules").symlink_to(actual,target_is_directory=True)
+            data=sub/"data"
+            with_offline_lock(data,lambda:install_fixture(data/"platform/snapshots"/(template.snapshot_id+".json"),
+                              data/CHART_DATABASE,template))
+            c=control(sub);c.mkdir()
+            (c/"config.json").write_text(json.dumps({"dataRoot":str(data.resolve()),"token":uuid4().hex+uuid4().hex,
+                                                    "fixture":"isolated-native-live-receipt-v1"}))
+            assert read_profile(data,template)==template.before and read_other(sub,other_ws,other_sid)==other_image
+            return sub
+
+        for fault,host_kill,orphan in (("before-begin",False,False),("receipt-uncommitted",False,False),
+                                      ("rows-uncommitted",False,False),("database-committed",False,False),
+                                      ("rows-uncommitted",True,False),("database-committed",False,True)):
+            sub=trial(("host-kill-" if host_kill else "orphan-worker-" if orphan else "worker-kill-")+fault)
+            proc,pipe=start_case(sub,template,fault,orphan=orphan)
+            info=None
+            try:
+                info=receive(pipe,"armed")
+                assert info["host"]==proc.pid and info["worker"]!=proc.pid
+                checkpoint(sub,info,fault)
+                if orphan:
+                    # Explicit non-cooperating fault injection only: discard
+                    # fixture guard files while actual worker is stopped at
+                    # its committed SQL checkpoint. The same-DB receipt ALONE
+                    # must quarantine the independently restarted worker.
+                    assert database_receipt(sub/"data"/CHART_DATABASE)==identity(info["intent"])
+                    reset_fixture_only(sub/"data")
+                    assert admission_state(sub/"data")=="chart-db-only"
+                if host_kill:
+                    os.kill(proc.pid,signal.SIGKILL)
+                    proc.join(15);assert proc.exitcode==-signal.SIGKILL
+                    # A live worker stopped synchronously at a transaction
+                    # boundary may outlive the killed Host: prove actual
+                    # participant death before offline storage inspection.
+                    if not wait_exact_exit(info["worker"],info["created"],1):
+                        kill_exact(info["worker"],info["created"])
+                else:
+                    kill_exact(info["worker"],info["created"])
+                    quarantine=receive(pipe,"quarantined",45)
+                    assert quarantine["replacement"]!=info["worker"]
+                    proc.join(25);assert proc.exitcode==0
+                    assert all(wait_exact_exit(pid,quarantine["created"]) for pid in quarantine["pids"])
+                assert all(wait_exact_exit(pid,info["created"]) for pid in info["pids"])
+                intent=info["intent"];data=sub/"data"
+                current=read_profile(data,intent)
+                receipt=database_receipt(data/CHART_DATABASE)
+                if fault=="database-committed":
+                    assert current==Image(intent.before.snapshot,intent.after.rows) and receipt==identity(intent)
+                    assert decide(Journal(intent,"prepared"),receipt,current)=="compensate-database"
+                else:
+                    assert current==intent.before and receipt is None
+                    assert decide(Journal(intent,"prepared"),receipt,current)=="abort-unapplied"
+                assert read_other(sub,other_ws,other_sid)==other_image
+                refuse_cli(sub,"chart-db-only" if orphan else "pending")
+                if fault in ("receipt-uncommitted","database-committed") and not host_kill and not orphan:
+                    offline_compensation(sub,intent)
+                    verify_reopen(sub,original,intent)
+                    assert read_profile(data,intent)==intent.before and read_other(sub,other_ws,other_sid)==other_image
+                print("Actual live", "Host" if host_kill else "Chart worker", "SIGKILL at",fault,
+                      "verified exact scoped rows/receipt and restart quarantine", "orphan" if orphan else "paired",flush=True)
+            finally:
+                cleanup_process(proc,pipe,info["created"] if info else None)
+
+        sub=trial("ordinary-wins")
+        proc,pipe=start_case(sub,template,"before-begin",True)
+        info=None
+        try:
+            info=receive(pipe,"ordinary")
+            proc.join(25);assert proc.exitcode==0
+            assert read_profile(sub/"data",info["intent"])==info["newer"]
+            assert database_receipt(sub/"data"/CHART_DATABASE) is None and admission_state(sub/"data")=="clear"
+            assert read_other(sub,other_ws,other_sid)==other_image
+            assert all(wait_exact_exit(pid,info["created"]) for pid in info["pids"])
+        finally:
+            cleanup_process(proc,pipe,info["created"] if info else None)
+        print("Verified 5 actual live worker SIGKILL trials (including orphan same-DB restart) + actual Host SIGKILL with worker death barrier, "
+              "two offline compensated real worker checkpoints/reopens, owner/module/PID/digest mismatch, explicit confirmation/replay refusal, "
+              "ordinary newer edit wins, unrelated raw rows and snapshot retained; no shipped native writer.",flush=True)
+
+
+if __name__=="__main__":
+    main()

@@ -4,6 +4,7 @@ The only executable action is an explicitly confirmed, revision-fenced read.
 from __future__ import annotations
 import asyncio
 import contextlib
+from dataclasses import dataclass
 from uuid import uuid4
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -13,10 +14,20 @@ from talyx_sdk.native_module import NativeModuleClaim, NativeModuleOperation, Na
 from .flows import ChartFlow
 
 
+@dataclass(frozen=True)
+class NativeModuleIdentity:
+    owner_generation: str
+    generation: str
+    chart_id: str
+    revision: int
+    reservation: asyncio.Event
+
+
 async def serve_native_module(app, socket: WebSocket, workspace: str):
     await socket.accept()
     reservation = None
     flow = None
+    identity = None
     tasks = []
     try:
         async with asyncio.timeout(3):
@@ -74,6 +85,9 @@ async def serve_native_module(app, socket: WebSocket, workspace: str):
         if ready_task not in done:
             raise ContractError("unavailable", "Chart module stream did not become ready")
         verify()
+        identity = NativeModuleIdentity(claim.ownerGeneration, generation, claim.chartId,
+                                        claim.chartRevision, reservation)
+        app.charts.native_module_identities[workspace] = identity
         await socket.send_json({"generation":generation,"ownerGeneration":claim.ownerGeneration,
             "chartId":claim.chartId,"chartRevision":claim.chartRevision,"streamReady":True,"writeAuthorized":False})
         while True:
@@ -95,6 +109,8 @@ async def serve_native_module(app, socket: WebSocket, workspace: str):
         for task in tasks:
             if not task.done():task.cancel()
         await asyncio.gather(*tasks,return_exceptions=True)
+        if identity is not None and app.charts.native_module_identities.get(workspace) is identity:
+            del app.charts.native_module_identities[workspace]
         if reservation is not None:
             reservation.set()
             if app.charts.native_module_reservations.get(workspace) is reservation:

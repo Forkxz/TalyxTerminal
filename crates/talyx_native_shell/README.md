@@ -855,3 +855,105 @@ transaction/compensation/release boundaries. No production native editor or
 existing workspace overwrite is enabled. Filesystem power-loss and macOS
 Apple Silicon CPython 3.13 / Windows actual GUI acceptance remain separate.
 The exact stage-14 Chart pin is unchanged.
+
+### Stage 16: actual live Chart worker-owned receipt checkpoint (disposable only)
+
+Production changes are limited to two **read-only** capabilities: internal
+worker module owner identity metadata (exact presentation/module generation,
+chart ID/revision, same revocable reservation, removed on connection disposal)
+and startup quarantine of the reserved
+`native_save_transaction_receipt` table in actual `modules/chart/chart.db`.
+Neither production module-owner operation fences nor Host/Chart public/private
+routes allow a write. Ordinary startup creates no receipt table. The shared
+reader inspects the actual SQLite database read-only, including committed WAL
+frames, never immutable mode. A healthy ordinary Chart DB without that table is
+clear if the two earlier independent markers are absent. An orphan receipt
+(`chart-db-only`), any mismatch including phase, incomplete participant markers,
+matching pending or terminal identities, or corrupt/ambiguous receipt fail
+closed. An unreadable existing Chart DB cannot establish receipt absence and is
+conservatively quarantined; this may also block an unrelated corrupt Chart DB.
+There is no silent repair, schema creation, automatic marker deletion or
+production recovery command. Startup checks remain before Host migrations and
+Chart data upgrade/readiness.
+
+`tests/live_native_worker_receipt.py` starts the genuine original Host and
+official Chart to capture actual before/candidate saved chart rows plus a
+separate unrelated workspace. Only inside newly created disposable profile
+copies it installs a copied official module catalog with the extra
+`live_native_worker_fixture_entry.py` as its backend entry. That entry imports
+and starts the original Chart module, original ChartApp, original Store,
+ordinary capabilities, routes and live ChartFlow. Its extra local file
+controller exists **only in the temporary copied fixture**, requires an exact
+test-profile identity/token, registers no HTTP, WS, action or production
+mutation hook, and cannot be selected by the shipped Chart manifest. No
+production user input or real workspace can initiate this protocol.
+
+The fixture uses the actual Host presentation/module-owner stream, verifies
+live Host boot/worker PID/digest and exact saved snapshot under the real Host
+snapshot lock, and binds a new transaction to actual worker PID, module/
+presentation generations and complete validated before/after journal intent.
+Worker preparation is read-only: strict complete saved revisions, actual
+live Chart document and exact raw rows/file bytes, no pending workspace open,
+ordinary flow or competing reservation, and exactly one independent hline
+addition in a real ordinary-worker-validated candidate document. Prepare
+produces a one-shot fixture identity with `writeAuthorized:false`; a subsequent
+explicit confirmed test command must match it. The actual worker independently reads its current official PID/digest via the
+original SDK Host connection before both fixture phases. Wrong PID/digest/
+owner/module generation, lack of confirmation, replay, and ordinary revocation after prepare refuse. This is a
+narrow **fixture** flush/preflight, not actual native panel prepareSave/onSaved.
+
+After Host fixture fsyncs exact journal and both independent quarantine markers,
+the **live official worker's actual Store SQLite connection** sets FULL
+synchronous and begins IMMEDIATE under the final exact owner/row check.
+The worker event loop executes without await from verification through
+commit. The reserved same-DB receipt insertion and one scoped Chart
+current/saved revision/document CAS are in the same transaction. Ordinary
+reservation revocation occurs before the mutation. The fixture exits or is
+killed after commit: it is not allowed to serve stale in-memory Chart caches
+or subsequent ordinary actions after a partial save. The Host snapshot has
+not been written and no distributed commit or successful editor save is
+claimed.
+
+The test parent sends SIGKILL to the actual live Chart worker at before-begin,
+receipt-uncommitted, rows-uncommitted and database-committed boundaries;
+another trial deliberately deletes only its fixture-owned independent guards
+at the committed worker checkpoint to verify the **same-DB receipt alone**
+quarantines actual replacement worker startup. It also kills the actual Host
+at the live worker uncommitted boundary and proves that old worker's death
+before offline inspection (a stopped synchronous worker can outlive the
+killed Host). Exact test PIDs/creation times are checked before kill. The disposable
+reopen barrier also waits for known worker/descendants and explicitly terminates
+a lingering known fixture descendant under profile lock if necessary, rather
+than assuming normal shutdown reaps every process. Actual
+replacement workers fail before migration/readiness; real production Host
+CLI starts refuse unresolved/terminal/mismatched/orphan markers.
+
+The same-DB receipt and exact scoped row effects roll back together before
+SQLite commit; after it, the receipt and after Chart rows exist together
+while raw Host snapshot stays before. Two narrowly scoped **offline fixture**
+compensations restore exact before rows and aborted receipt atomically after
+actual kill, check journal/receipt, then explicitly clean up only these proved
+test-owned terminal markers/receipt under profile lock and reopen the actual
+original Host and Chart worker. The production startup path never performs
+that release. A real earlier ordinary edit/save revokes the actual worker
+owner after prepare; confirmed fixture commit is refused and its newer raw
+rows and snapshot remain unchanged, without writing markers. Unrelated raw
+Chart rows and opaque saved snapshot remain unchanged in all trials.
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" PYTHONDONTWRITEBYTECODE=1 \
+  python crates/talyx_native_shell/tests/live_native_worker_receipt.py
+```
+
+**Remaining:** actual worker-local SQLite commit is evidenced, but the fixture
+deliberately stops before full Host snapshot commit, cache publication,
+production module flush/onSaved, terminal decision/release, and actual
+coordinated cancellation/rollback/live recovery. The fixture-only control
+path is not a native editor and must not be installed for any user. Future
+production work must provide scoped durable lock/admission across Host and
+worker, real module lifecycle/flush, user confirmation, atomic visibility or
+compensation and actual kill/restart at the complete two-store live boundaries,
+including terminal release; no native production mutation or existing
+workspace overwrite enabled. Chart pin unchanged; no UI changes.
+Linux process experiment only, macOS/Windows actual GUI and filesystem
+power-loss guarantees are separate.
