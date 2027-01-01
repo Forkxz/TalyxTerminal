@@ -29,6 +29,7 @@ from talyx_sdk.jobs import Job, spawn
 from kernel.router import Endpoint, Router
 from .native_catalog import NativeCatalog, NativeCatalogUnavailable
 from .native_worker_fixture import NativeLaunch, NativeWorkerFixture, NativeWorkerUnavailable, _RECEIPT_SECONDS
+from .native_restart_fixture import NativeRestartUnavailable
 from .files import finish_before_cancel
 
 log = logging.getLogger("talyx.modules")
@@ -117,6 +118,7 @@ class ModuleProcess:
         self.ready_event = asyncio.Event()
         self.watcher: asyncio.Task | None = None
         self.native_launch: NativeLaunch | None = None
+        self.native_restart_slot: bytes | None = None
         self.activities: dict[str, dict] = {}
 
     async def start(self) -> None:
@@ -145,6 +147,8 @@ class ModuleProcess:
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         else:
             gate = self.native_launch = NativeLaunch()
+            if fixture.restart_actor is not None and self.native_restart_slot is None:
+                self.native_restart_slot = secrets.token_bytes(16)
             gate.task = asyncio.create_task(fixture.launch(self, gate=gate, env=env, cwd=str(root),
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT))
             try:
@@ -228,11 +232,28 @@ class ModuleProcess:
         code = await process.wait()
         if process is not self.process:
             return
+        gate = self.native_launch
         self._gone(stopped=not self.wanted)
         if not self.wanted:
+            if gate is not None:
+                await gate.retire_actor()
             return
         ran = time.monotonic() - self.started_at
-        self.failures = 0 if ran > STABLE_SECONDS else self.failures + 1
+        expected = 0 if ran > STABLE_SECONDS else self.failures + 1
+        decision = None
+        if gate is not None and gate.restart_actor is not None:
+            try:
+                if not gate.committed or not gate.actor_registered or gate.receipt is None or gate.receipt.generation != gate.generation:
+                    raise NativeRestartUnavailable()
+                # Actor owns generation/failure budget and actual timer;
+                # original elapsed/expected only guard exact eligibility.
+                decision = await gate.restart_actor.exited(gate.restart_slot, gate.generation, ran, expected)
+            except NativeRestartUnavailable:
+                self._refuse_native_restart(gate)
+                return
+            self.failures = decision.failures
+        else:
+            self.failures = expected
         if self.failures >= FAILURES:
             self.state = "failed"
             tail_lines = list(self.output)[-PROBLEM_TAIL_LINES:]
@@ -247,9 +268,37 @@ class ModuleProcess:
             self.supervisor.changed(self)
             return
         log.warning("%s exited with code %s; starting it again", self.module_id, code)
-        await asyncio.sleep(min(0.2 * 2 ** self.failures, 2.0))
-        if self.wanted and self.process is process:
-            await self._launch()
+        if decision is not None:
+            try:
+                due = await gate.restart_actor.wait_due(decision)
+            except NativeRestartUnavailable:
+                self._refuse_native_restart(gate)
+                return
+            # Never accept a due event as launch authorization. The
+            # original Host still owns this exact exited generation,
+            # original wanted/current process/slot, and fresh launch token.
+            if (due and self.wanted and self.process is process and process.returncode is not None
+                    and self.native_launch is gate and gate.committed and gate.receipt is not None
+                    and gate.receipt.generation == gate.generation
+                    and self.supervisor.processes.get(self.module_id) is self):
+                await self._launch()
+            elif self.wanted and self.native_launch is gate:
+                self._refuse_native_restart(gate)
+        else:
+            await asyncio.sleep(min(0.2 * 2 ** self.failures, 2.0))
+            if self.wanted and self.process is process:
+                await self._launch()
+
+    def _refuse_native_restart(self, gate: NativeLaunch) -> None:
+        if (self.native_launch is not gate or not self.wanted
+                or self.supervisor.processes.get(self.module_id) is not self):
+            return
+        self.wanted = False
+        exc = NativeRestartUnavailable()
+        self.state, self.problem = "failed", exc.message
+        self.supervisor.router.provider_failed(self.module_id, exc)
+        self.supervisor.changed(self)
+        gate.begin_retire_actor()
 
     def _redact(self, text: str) -> str:
         if self.supervisor is None:
@@ -296,6 +345,8 @@ class ModuleProcess:
         self.wanted = False
         failed = self.state == "failed"
         gate = self.native_launch
+        if gate is not None and gate.committed:
+            gate.begin_retire_actor()
         if gate is not None and not gate.committed:
             self._revoke_native_launch(gate)
             if self.supervisor.processes.get(self.module_id) in (None, self):
@@ -323,6 +374,8 @@ class ModuleProcess:
             await asyncio.gather(self.watcher, return_exceptions=True)
         if self.endpoint is not None or self.job is not None:
             self._gone(stopped=True)
+        if gate is not None and gate.actor_registered:
+            await finish_before_cancel(gate.retire_actor())
         self.state = "failed" if failed else "stopped"
         self.supervisor.changed(self)
 

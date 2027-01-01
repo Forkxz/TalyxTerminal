@@ -105,6 +105,8 @@ async def cancelled_spawn(p,w):
         await unavailable(call);await gone(owned)
         assert proc.state=="stopped" and not proc.wanted and proc.endpoint is None
         assert gate.cleanup_task.done() and not gate.committed
+        if gate.restart_actor is not None:
+            assert gate.actor_registered and gate.actor_retire_task.done()
     print("PASS actual caller cancellation after OS spawn before Job delivery: original token revoked, caller not returned until exact cleanup; no provisional dispatch",flush=True)
     await stop_late(p)
 

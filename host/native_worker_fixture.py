@@ -96,6 +96,22 @@ class NativeLaunch:
         self.job=None
         self.receipt=None
         self.committed=False
+        self.restart_actor=None
+        self.restart_slot=None
+        self.actor_registered=False
+        self.actor_retire_task=None
+
+    def begin_retire_actor(self):
+        if not self.actor_registered:return
+        if self.actor_retire_task is None:
+            async def retire():
+                try:await self.restart_actor.retire(self.restart_slot,self.generation)
+                except ContractError:pass # never block/undo original group stop or permit retry
+            self.actor_retire_task=asyncio.create_task(retire())
+
+    async def retire_actor(self):
+        self.begin_retire_actor()
+        if self.actor_retire_task is not None:await asyncio.shield(self.actor_retire_task)
 
     def revoke(self):
         self.revoked.set()
@@ -125,7 +141,10 @@ class NativeLaunch:
         # Wait until the shielded prepare task owns the actual Job or fails.
         if self.task is not None:
             await asyncio.gather(self.task,return_exceptions=True)
-        if self.committed or self.process is None:return
+        if self.committed:return
+        if self.process is None:
+            await self.retire_actor()
+            return
         process,job=self.process,self.job
         async def drain():
             if process.stdout is not None:
@@ -135,7 +154,9 @@ class NativeLaunch:
             await asyncio.wait_for(asyncio.gather(drain(),process.wait()),_CLEANUP_SECONDS)
         except (TimeoutError,OSError) as exc:
             raise NativeWorkerUnavailable() from exc
-        finally:job.close()
+        finally:
+            job.close()
+            await self.retire_actor()
         self.process,self.job=None,None
 
     async def abort(self):
@@ -168,6 +189,46 @@ async def _receive_receipt(fd):
     if len(result)!=_RECEIPT.size:raise NativeWorkerUnavailable()
     return bytes(result)
 
+def _verified_binary(binary: Path, digest: str):
+    if sys.platform != "linux" or not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest):
+        raise NativeWorkerUnavailable()
+    binary=Path(binary)
+    if not binary.is_absolute() or binary.is_symlink():
+        raise NativeWorkerUnavailable()
+    try:
+        fd=os.open(binary,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+        with os.fdopen(fd,"rb") as stream:
+            st=os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or not 0<st.st_size<=_MAX_BINARY:
+                raise NativeWorkerUnavailable()
+            raw=stream.read(_MAX_BINARY+1)
+        if len(raw)!=st.st_size or hashlib.sha256(raw).hexdigest()!=digest:
+            raise NativeWorkerUnavailable()
+    except OSError as exc:
+        raise NativeWorkerUnavailable() from exc
+    return raw
+
+@contextmanager
+def _sealed_binary(raw,label):
+    import fcntl
+    fd=None
+    try:
+        fd=os.memfd_create(label,os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
+        with os.fdopen(os.dup(fd),"wb") as stream:
+            stream.write(raw);stream.flush()
+        os.fchmod(fd,0o500)
+        seals=(getattr(fcntl,"F_SEAL_WRITE",0x0008)|getattr(fcntl,"F_SEAL_GROW",0x0004)
+               |getattr(fcntl,"F_SEAL_SHRINK",0x0002)|getattr(fcntl,"F_SEAL_SEAL",0x0001))
+        fcntl.fcntl(fd,getattr(fcntl,"F_ADD_SEALS",1033),seals)
+        if fcntl.fcntl(fd,getattr(fcntl,"F_GET_SEALS",1034))&seals!=seals:
+            raise NativeWorkerUnavailable()
+        yield fd
+    except (OSError,AttributeError) as exc:
+        raise NativeWorkerUnavailable() from exc
+    finally:
+        if fd is not None:os.close(fd)
+
+
 class NativeWorkerFixture:
     """Own a fresh private temp root; no existing profile can be selected.
 
@@ -175,24 +236,13 @@ class NativeWorkerFixture:
     No CLI/environment/remote option, generic executable or arguments,
     or production Market/Chart/provider worker path.
     """
-    def __init__(self, binary: Path, digest: str):
-        if sys.platform != "linux" or not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest):
-            raise NativeWorkerUnavailable()
-        binary=Path(binary)
-        if not binary.is_absolute() or binary.is_symlink():
-            raise NativeWorkerUnavailable()
-        try:
-            fd=os.open(binary,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
-            with os.fdopen(fd,"rb") as stream:
-                st=os.fstat(stream.fileno())
-                if not stat.S_ISREG(st.st_mode) or not 0<st.st_size<=_MAX_BINARY:
-                    raise NativeWorkerUnavailable()
-                raw=stream.read(_MAX_BINARY+1)
-            if len(raw)!=st.st_size or hashlib.sha256(raw).hexdigest()!=digest:
-                raise NativeWorkerUnavailable()
-        except OSError as exc:
-            raise NativeWorkerUnavailable() from exc
-        self._binary=raw
+    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None):
+        self._binary=_verified_binary(binary,digest)
+        if (restart_binary is None)!=(restart_digest is None):raise NativeWorkerUnavailable()
+        self.restart_actor=None
+        if restart_binary is not None:
+            from .native_restart_fixture import NativeRestartController
+            self.restart_actor=NativeRestartController(restart_binary,restart_digest)
         self._temp=tempfile.TemporaryDirectory(prefix="talyx-worker-fixture-")
         self.root=Path(self._temp.name).resolve()
         self._bound=False
@@ -225,23 +275,16 @@ class NativeWorkerFixture:
 
     @contextmanager
     def _sealed(self):
-        import fcntl
-        fd=None
-        try:
-            fd=os.memfd_create("talyx-fixture-worker",os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
-            with os.fdopen(os.dup(fd),"wb") as stream:
-                stream.write(self._binary);stream.flush()
-            os.fchmod(fd,0o500)
-            seals=(getattr(fcntl,"F_SEAL_WRITE",0x0008)|getattr(fcntl,"F_SEAL_GROW",0x0004)
-                   |getattr(fcntl,"F_SEAL_SHRINK",0x0002)|getattr(fcntl,"F_SEAL_SEAL",0x0001))
-            fcntl.fcntl(fd,getattr(fcntl,"F_ADD_SEALS",1033),seals)
-            if fcntl.fcntl(fd,getattr(fcntl,"F_GET_SEALS",1034))&seals!=seals:
-                raise NativeWorkerUnavailable()
+        with _sealed_binary(self._binary,"talyx-fixture-worker") as fd:
             yield fd
-        except (OSError,AttributeError) as exc:
-            raise NativeWorkerUnavailable() from exc
-        finally:
-            if fd is not None:os.close(fd)
+
+    async def start_restart_actor(self):
+        if self.restart_actor is not None:
+            if not self._bound or self._closed or not self._root_valid():raise NativeWorkerUnavailable()
+            await self.restart_actor.start(self.root)
+
+    async def close_restart_actor(self):
+        if self.restart_actor is not None:await self.restart_actor.close()
 
     async def launch(self,process,*,gate=None,env,cwd,stdin,stdout,stderr):
         # Only an actual original Host's one-time registered launch.
@@ -263,6 +306,12 @@ class NativeWorkerFixture:
         fingerprint=hashlib.sha256(process.token.encode()).digest()
         if fingerprint in self._launches:raise NativeWorkerUnavailable()
         self._launches.add(fingerprint)
+        if self.restart_actor is not None:
+            gate.restart_actor=self.restart_actor
+            gate.restart_slot=process.native_restart_slot
+            await self.restart_actor.begin(gate.restart_slot,gate.generation,process.failures)
+            gate.actor_registered=True
+            if gate.revoked.is_set():raise NativeWorkerUnavailable()
         with self._sealed() as fd:
             read_fd,write_fd=os.pipe2(os.O_CLOEXEC|os.O_NONBLOCK)
             try:

@@ -201,3 +201,82 @@ Next isolated larger boundary: stateful native restart/backoff actor
 that owns generation/timers, not launch authorization, while original
 Host validates current process, stop/reload, one-time launch receipt
 and ordinary endpoint/rollback authority. Do not broaden worker access.
+
+## Stage 65: stateful native restart/backoff actor (separate fixture opt-in)
+
+A separate sealed local `talyx-restart-controller` is now optionally
+owned for the lifetime of the same disposable Linux fixture Host.
+No production CLI, real profile, worker/provider access or generic
+command facility. It runs in its own original Job/session, verifies
+the exact sealed executable and actual parent, has only a minimal
+environment and parent-death KILL. The fixed **56-byte** private
+protocol contains sequence, opaque slot and current receipt
+generation, operation and original elapsed time fact; replies carry
+only those identifiers, status, failure count and delay. No SDK/
+worker PID, token, credential, route, module name, body or private
+environment data. The controller's own actual parent PID is supplied
+only at bootstrap for ownership validation.
+
+Native actor owns the state machine and **actual monotonic due
+timer**, including independent slot scheduling, original strict
+`elapsed > 30.0s` stable reset, failure budget of three, and
+200/400/800ms waits (counts 0/1/2). It uses original Host's measured
+elapsed fact, not an approximate native startup timestamp, and
+Python independently checks expected count/eligibility. For the
+selected path the Host does not use its old Python restart sleep.
+Control reader queue 32, at most 256 slots/4096 distinct launch
+generations, Host pending bound 64, exact sequence, fixed frames,
+3s request/transport deadline and bounded due/cleanup. Tombstones
+prevent retired-slot or generation replay. Mismatched shape/
+identity, incorrect or prematurely delivered due, actor death and
+timeout fail closed; no respawn/fallback. RETIRED atomically cancels
+waiting due on the reader side. Queued controls cannot starve other
+elapsed native timers. A due event is **not launch authorization**:
+the original Host revalidates wanted/current process, actual
+committed receipt/current generation and original fresh one-time
+SDK token before starting another worker. Original stop/reload,
+Job ownership, endpoint/auth/dispatch, and rollback remain
+authoritative; cancellation/invalid provisional receipt retires
+that generation. Unselected fixture/default Python behavior stays
+unchanged, and no business-module provider or real profile is used.
+
+Locked optimized Rust: 3 actor state/threshold/order/retirement
+tests, both native binaries built. Actual Linux original Host and
+real authenticated native SDK worker:
+- malformed/truncated/sequence/nonfinite private input refused;
+  normal EOF, real sealed actor parent/session/PGID and minimal
+  environment confirmed;
+- actual rapid crash exhaustion after native due **400.46ms,
+  800.38ms**, then no fourth launch; actual >30s stable worker
+  (30.208s) resets failure count to zero and native due **200.31ms**;
+  two concurrent independent original SDK slots observed overlapping
+  native due **400.33, 401.43ms**, fresh authenticated receipts;
+- actual original stop during native pending 400ms wait cancels
+  due; actual native true due delayed across old original reload/
+  retirement is never used to launch old generation; new slot only
+  after original reload; explicit native foreign-exit/retired-slot/
+  generation-replay refusal;
+- prior genuine cancellation after OS spawn before Job delivery
+  also passes with actor registered and retired; actual crashing
+  installed SDK exhausts native budget then original upgrade rolls
+  1.1.0 back to 1.0.0 with exact prior note/version;
+- native actor SIGKILL and SIGSTOP/3s timeout leave already-running
+  actual authenticated workers unaffected; subsequent real SDK
+  crash fails closed, no Python retry. Actual normal original Host
+  close reaps actor and SDK groups; true separate Host SIGKILL
+  stops/reaps actor, both SDK groups and a TERM-resistant same-group
+  descendant; unrelated sentinel never affected.
+
+No fixed latency SLA under arbitrary system load, production
+init/reaping/detached-process/hardware/multiple concurrent fault
+qualification or Mac/Windows acceptance is claimed. Stage63–64
+fixture limits remain.
+
+```sh
+cd crates/talyx_worker_supervisor
+cargo build --locked --release --bins
+cd ../..
+# Same fixture environment as Stage64, additionally:
+export TALYX_RESTART_CONTROLLER_BINARY="$PWD/crates/talyx_worker_supervisor/target/release/talyx-restart-controller"
+python -B crates/talyx_worker_supervisor/tests/live_restart.py
+```

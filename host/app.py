@@ -770,6 +770,8 @@ class Host:
         except BaseException:
             if self.native_catalog is not None:
                 self.native_catalog.close()
+            if self.config.native_worker_fixture is not None:
+                await finish_before_cancel(self.config.native_worker_fixture.close_restart_actor())
             raise
 
     async def _start_runtime(self) -> None:
@@ -777,6 +779,8 @@ class Host:
         require_clear(self.config.data_dir, "Host")
         if self.native_catalog is not None:
             self.native_catalog.start()
+        if self.config.native_worker_fixture is not None:
+            await self.config.native_worker_fixture.start_restart_actor()
         self.stall = stall.watch("host")
         await asyncio.to_thread(self.calls.sweep)
         await self.notifications.start()
@@ -848,6 +852,8 @@ class Host:
         finally:
             if self.native_catalog is not None:
                 self.native_catalog.close()
+            if self.config.native_worker_fixture is not None:
+                await finish_before_cancel(self.config.native_worker_fixture.close_restart_actor())
 
     async def _close_runtime(self) -> None:
         self._closing = True
