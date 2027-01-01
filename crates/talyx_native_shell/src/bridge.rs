@@ -1942,3 +1942,7 @@ mod capability_metadata_tests {
         server.join().unwrap();
     }
 }
+
+#[cfg(feature = "fixture-native-editor")]
+#[path = "fixture_editor.rs"]
+pub mod fixture_editor;

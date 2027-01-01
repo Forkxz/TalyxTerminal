@@ -1,0 +1,271 @@
+//! Feature-only actual disposable native editor transport. No default Shell
+//! route or broad RPC; actual eframe owner + one pipe ticket + one typed action.
+use super::*;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use talyx_chart_native::{
+    controls::Action,
+    panel_participant::{EditIntent, PanelBinding, PanelState, WorkspaceRevision},
+    wire::{self, Frame},
+};
+
+pub struct Launch {
+    pub endpoint: Endpoint,
+    pub snapshot: String,
+    pub drawing: String,
+    pub ticket: String,
+}
+pub struct Ready {
+    pub binding: PanelBinding,
+    pub panel: PanelState,
+    pub revision: WorkspaceRevision,
+    pub chart: String,
+}
+pub enum Event {
+    Ready(Box<Ready>),
+    Frame(Box<Frame>),
+    Ack(EditIntent, Action, Value),
+    Failed(String),
+}
+pub struct Request {
+    pub intent: EditIntent,
+    pub action: Action,
+}
+pub struct EditorWorker {
+    pub rx: mpsc::Receiver<Event>,
+    pub tx: mpsc::SyncSender<Request>,
+    heartbeat: Arc<Mutex<Option<Instant>>>,
+}
+impl EditorWorker {
+    /// Call only from the real native App::ui presentation callback.
+    pub fn presented(&self) {
+        if let Ok(mut time) = self.heartbeat.lock() {
+            *time = Some(Instant::now());
+        }
+    }
+    pub fn start(launch: Launch) -> Self {
+        let (tx, requests) = mpsc::sync_channel(1);
+        let (events, rx) = mpsc::channel();
+        let heartbeat = Arc::new(Mutex::new(Some(Instant::now())));
+        let live = heartbeat.clone();
+        thread::spawn(move || {
+            if let Err(error) = run(launch, requests, &events, &|| {
+                live.lock()
+                    .ok()
+                    .and_then(|t| *t)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
+            }) {
+                let _ = events.send(Event::Failed(error));
+            }
+        });
+        Self { rx, tx, heartbeat }
+    }
+}
+impl Drop for EditorWorker {
+    fn drop(&mut self) {
+        if let Ok(mut time) = self.heartbeat.lock() {
+            *time = None;
+        }
+    }
+}
+fn run(
+    launch: Launch,
+    requests: mpsc::Receiver<Request>,
+    events: &mpsc::Sender<Event>,
+    live: &impl Fn() -> bool,
+) -> Result<(), String> {
+    let Launch {
+        endpoint,
+        snapshot,
+        drawing,
+        ticket,
+    } = launch;
+    if !live() || ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Explicit disposable editor pipe ticket required".into());
+    }
+    let mut bridge = endpoint.connect()?;
+    let loaded = bridge.load(&snapshot)?;
+    let [panel] = loaded.workspace.panels.as_slice() else {
+        return Err("One exact existing Chart panel required".into());
+    };
+    let state = crate::participant_inventory::chart_panel_state(panel)?;
+    let [chart] = state.chart_ids() else {
+        return Err("One exact Chart fixture required".into());
+    };
+    let chart = chart.clone();
+    let base = state.revision(&chart).ok_or("Missing saved revision")?;
+    let revision = WorkspaceRevision::parse(Some(&loaded.info.revision)).map_err(str::to_owned)?;
+    let panel_id = panel.id.clone();
+    drop(bridge);
+    let mut owner = endpoint.native_window_owner(&loaded.info)?;
+    owner.check()?;
+    let module = owner._bridge.module_record("chart")?.module;
+    let pid = module.pid.ok_or("Official worker unavailable")?;
+    let tcp = TcpStream::connect_timeout(&endpoint.socket, Duration::from_secs(4))
+        .map_err(|e| e.to_string())?;
+    tcp.set_read_timeout(Some(Duration::from_secs(8)))
+        .map_err(|e| e.to_string())?;
+    tcp.set_write_timeout(Some(Duration::from_secs(3)))
+        .map_err(|e| e.to_string())?;
+    let mut url = endpoint.url.clone();
+    url.set_path("/ws/native-chart-editor-fixture");
+    let mut request = url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| e.to_string())?;
+    request.headers_mut().insert(
+        "x-talyx-session",
+        owner
+            ._bridge
+            .stamp
+            .session_id
+            .parse()
+            .map_err(|_| "Invalid bridge session")?,
+    );
+    let (mut socket, _) = tungstenite::client(request, tcp).map_err(|e| e.to_string())?;
+    let mut scope = json!({"workspace":loaded.info.workspace_id,"snapshot":snapshot,"snapshotRevision":loaded.info.revision,
+        "boot":owner._bridge.stamp.boot_id,"pid":pid,"workerDigest":module.digest,"owner":owner.generation,"panel":panel_id,
+        "chart":chart,"baseRevision":base,"drawing":drawing,"epoch":1});
+    let mut hello = scope.clone();
+    hello["ticket"] = json!(ticket);
+    socket
+        .send(Message::Text(hello.to_string().into()))
+        .map_err(|_| "Editor claim failed")?;
+    drop(hello);
+    let value: Value = serde_json::from_str(
+        socket
+            .read()
+            .map_err(|_| "Editor claim refused")?
+            .to_text()
+            .map_err(|_| "Invalid editor acknowledgement")?,
+    )
+    .map_err(|_| "Invalid editor acknowledgement")?;
+    for key in ["writer", "module"] {
+        let id = value["scope"][key]
+            .as_str()
+            .ok_or("Editor generation missing")?;
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid editor generation".into());
+        }
+        scope[key] = json!(id);
+    }
+    if value
+        != json!({"kind":"ready","scope":scope,"editorAuthorized":true,"workspaceSaveAuthorized":false})
+    {
+        return Err("Exact disposable editor scope refused".into());
+    }
+    let binding = PanelBinding {
+        workspace_id: loaded.info.workspace_id,
+        panel_id,
+        host_boot: owner._bridge.stamp.boot_id.clone(),
+        presentation: owner.generation.clone(),
+        module_generation: scope["module"].as_str().unwrap().into(),
+        owner_generation: scope["writer"].as_str().unwrap().into(),
+    };
+    events
+        .send(Event::Ready(Box::new(Ready {
+            binding,
+            panel: state,
+            revision,
+            chart: chart.clone(),
+        })))
+        .map_err(|_| "Presentation dismissed")?;
+    socket
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .map_err(|e| e.to_string())?;
+    let mut sent: Option<(EditIntent, Action, String)> = None;
+    let mut acknowledged = false;
+    let mut heartbeat = Instant::now();
+    while live() {
+        if heartbeat.elapsed() > Duration::from_secs(1) {
+            owner.check()?;
+            heartbeat = Instant::now();
+        }
+        if let Ok(req) = requests.try_recv() {
+            let Action::UpdateDrawingAnchors {
+                base_revision,
+                id,
+                points,
+            } = &req.action
+            else {
+                return Err("Only reviewed anchors supported".into());
+            };
+            if sent.is_some()
+                || req.intent.chart_id() != chart
+                || req.intent.epoch() != 1
+                || req.intent.sequence() != 1
+                || req.intent.action() != req.action
+                || *base_revision != base
+                || id != &drawing
+            {
+                return Err("Unmatched/replayed native editor command".into());
+            }
+            owner.check()?;
+            let operation = uuid::Uuid::new_v4().simple().to_string();
+            let body = json!({"kind":"edit","scope":scope,"operation":operation,"sequence":1,"confirmed":true,
+                "commit":{"chartId":chart,"baseRevision":base,"syncChartIds":[],"commands":[{"type":"drawing.update","id":id,"patch":{"points":points}}]}});
+            sent = Some((req.intent, req.action, operation));
+            socket
+                .send(Message::Text(body.to_string().into()))
+                .map_err(|_| "Edit outcome unknown; no retry")?;
+        }
+        match socket.read() {
+            Ok(Message::Binary(bytes)) => match wire::parse(&bytes).map_err(|e| e.to_string())? {
+                wire::Message::Frame(frame) => {
+                    if let Frame::Document {
+                        document, revision, ..
+                    } = &frame
+                    {
+                        if document.id != chart
+                            || (*revision != base && !(sent.is_some() && *revision == base + 1))
+                        {
+                            return Err("Foreign or stale editor document".into());
+                        }
+                    }
+                    events
+                        .send(Event::Frame(Box::new(frame)))
+                        .map_err(|_| "Presentation dismissed")?;
+                }
+                _ => return Err("Unexpected editor frame".into()),
+            },
+            Ok(Message::Text(text)) => {
+                let value: Value =
+                    serde_json::from_str(&text).map_err(|_| "Malformed edit acknowledgement")?;
+                let Some((intent, action, operation)) = &sent else {
+                    return Err("Unexpected editor acknowledgement".into());
+                };
+                if acknowledged
+                    || value
+                        != json!({"kind":"ack","scope":scope,"operation":operation,"sequence":1,"status":200,"result":value["result"]})
+                    || !value["result"].is_object()
+                {
+                    return Err("Unmatched editor acknowledgement; no retry".into());
+                }
+                acknowledged = true;
+                events
+                    .send(Event::Ack(
+                        intent.clone(),
+                        action.clone(),
+                        value["result"].clone(),
+                    ))
+                    .map_err(|_| "Presentation dismissed")?;
+            }
+            Ok(Message::Close(_)) => return Err("Editor lease retired".into()),
+            Ok(Message::Ping(_) | Message::Pong(_)) => {}
+            Ok(_) => return Err("Unexpected editor transport message".into()),
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => {
+                return Err(
+                    "Editor lease lost; any dispatched outcome unknown, do not resend".into(),
+                );
+            }
+        }
+    }
+    let _ = socket.close(None);
+    Ok(())
+}

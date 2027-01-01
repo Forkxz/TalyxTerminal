@@ -1,0 +1,106 @@
+"""Copied into one disposable official Chart worker; never shipped/registered.
+Actual private ChartFlow, original reducer, typed single edit permit and atomic
+receipt. On ordinary admission the original reservation is revoked.
+"""
+from __future__ import annotations
+import asyncio
+import contextlib
+import json
+import os
+from pathlib import Path
+import secrets
+from uuid import uuid4
+
+from fastapi import WebSocket, WebSocketDisconnect
+from talyx_sdk import ContractError, wire
+from .document import drawing_group
+from .flows import ChartFlow
+from .native_editor_write import NativeEditorIdentity, NativeEditorWrite, TABLE, digest, require
+from .wire import ChartCommit,ChartMutationState
+
+async def serve_native_editor_fixture(app, socket: WebSocket):
+    await socket.accept()
+    reservation=flow=identity=None; tasks=[]
+    try:
+        config=json.loads(Path(__file__).with_name("native-editor-fixture-private.json").read_text())
+        require(app.store.path.resolve()==Path(config["database"]).resolve(), "Not the disposable fixture store")
+        claim=await asyncio.wait_for(socket.receive_json(),3)
+        require(set(claim)=={"ticket","workspace","snapshot","snapshotRevision","boot","pid","workerDigest","owner","writer","panel","chart","baseRevision","drawing","epoch"}
+                and secrets.compare_digest(claim["ticket"],config["ticket"]) and claim["pid"]==os.getpid()
+                and claim["workspace"]==socket.headers.get("x-talyx-workspace") and claim["epoch"]==1,
+                "Private fixture Host ticket or identity refused")
+        ws=claim["workspace"];cid=claim["chart"];base=claim["baseRevision"]
+        charts=app.charts; owners=charts.native_module_reservations
+        require(not any(key[0]==ws and flows for registry in (app.flows,app.preview_flows) for key,flows in registry.items())
+                and not any(r is not None and not r.is_set() for r in (owners.get(ws),charts.writer_reservations.get(ws))),
+                "Ordinary stream or existing native reservation wins")
+        charts.check_native_save(ws,[{"chartId":cid,"revision":base}])
+        require(app.store.db.execute("SELECT 1 FROM sqlite_schema WHERE name=?",(TABLE,)).fetchone() is None
+                or app.store.db.execute(f"SELECT 1 FROM {TABLE} WHERE workspace=?",(ws,)).fetchone() is None,
+                "Editor outcome already recorded; no remount")
+        entry=charts.entry(ws,cid)
+        drawing=[r for r in entry.document.drawings.get(drawing_group(entry.document),[]) if r.id==claim["drawing"]]
+        require(len(drawing)==1 and drawing[0].sync is None and not drawing[0].locked,"Exact drawing not independently editable")
+        reservation=asyncio.Event();owners[ws]=reservation
+        identity=NativeEditorIdentity(ws,claim["snapshot"],claim["snapshotRevision"],claim["boot"],claim["pid"],
+            claim["workerDigest"],claim["owner"],uuid4().hex,claim["writer"],claim["panel"],cid,base,claim["drawing"],1,reservation)
+        charts.native_module_identities[ws]=identity
+        # This private flow is not an ordinary latest flow or observer.
+        flow=ChartFlow(charts,app.hub,app.indicators,ws,cid,signals=app.signals);flow.start()
+        binding={k:claim[k] for k in claim if k!="ticket"}|{"module":identity.module}
+        await socket.send_json({"kind":"ready","scope":binding,"editorAuthorized":True,"workspaceSaveAuthorized":False})
+        async def frames():
+            async for item in flow.out:
+                if reservation.is_set():return
+                if item.get("type")=="document":require(item["document"]["id"]==cid,"Foreign Chart frame")
+                await socket.send_bytes(wire.encode(item))
+        producer=asyncio.create_task(frames());revoked=asyncio.create_task(reservation.wait());tasks.extend((producer,revoked))
+        # Exactly one typed update. Do not expose generic private route RPCs.
+        request=asyncio.create_task(socket.receive_json());tasks.append(request)
+        done,_=await asyncio.wait((request,producer,revoked),timeout=120,return_when=asyncio.FIRST_COMPLETED)
+        if request not in done or reservation.is_set():return
+        value=request.result()
+        require(set(value)=={"kind","scope","operation","sequence","confirmed","commit"} and value["kind"]=="edit"
+                and value["scope"]==binding and value["sequence"]==1 and value["confirmed"] is True,
+                "Editor operation scope or sequence refused")
+        commit=ChartCommit.model_validate(value["commit"])
+        require(commit.chartId==cid and commit.baseRevision==base and not commit.syncChartIds and len(commit.commands)==1,
+                "Foreign/stale/synchronized Chart commit refused")
+        # Resolve the drawing-only command through original Chart code. Its
+        # native permit verifies exact command shape and owner again after await.
+        res=await charts.resolve(entry.document,commit.commands)
+        permit=NativeEditorWrite(identity,value["operation"],1,digest(res))
+        async def checkpoint(phase):
+            if config.get("fault")==phase:
+                path=Path(config["checkpoint"])
+                path.write_text(json.dumps({"phase":phase,"pid":os.getpid(),"operation":value["operation"]}))
+                # Lab controller kills this exact actual process. No ACK or
+                # retry; never continue after a lost controller.
+                await asyncio.sleep(15)
+                os._exit(87)
+        await checkpoint("before_commit")
+        result=charts.commit_resolved(entry,res,native_editor=permit)
+        # The ordinary FastAPI /charts/commit route serializes this exact
+        # response model, including its default empty syncedCharts list.
+        # Do not hand-build or weaken the shared ACK schema.
+        result=ChartMutationState.model_validate(result).model_dump(mode="json",by_alias=True)
+        await checkpoint("after_commit")
+        # Own flow has received the original notification. Both orderings are
+        # legal; the client must reconcile ACK and its authoritative Feed.
+        await socket.send_json({"kind":"ack","scope":binding,"operation":value["operation"],"sequence":1,"status":200,"result":result})
+        late=asyncio.create_task(socket.receive_json());tasks.append(late)
+        await asyncio.wait((late,producer,revoked),timeout=120,return_when=asyncio.FIRST_COMPLETED)
+        # Any duplicate or second operation retires the lease (never retry).
+    except (ContractError,ValueError,KeyError,TypeError,TimeoutError,WebSocketDisconnect,RuntimeError,OSError):
+        pass
+    finally:
+        for task in tasks:
+            if not task.done():task.cancel()
+        await asyncio.gather(*tasks,return_exceptions=True)
+        if identity is not None and app.charts.native_module_identities.get(identity.workspace) is identity:
+            del app.charts.native_module_identities[identity.workspace]
+        if reservation is not None:
+            reservation.set()
+            if app.charts.native_module_reservations.get(ws) is reservation:del app.charts.native_module_reservations[ws]
+        if flow is not None:await flow.close()
+        with contextlib.suppress(WebSocketDisconnect,RuntimeError):await socket.close(code=1012)

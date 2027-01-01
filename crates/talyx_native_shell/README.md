@@ -1943,3 +1943,54 @@ The opt-in isolated `tests/live_native_mounted_read_scope.py` checks the real
 native UI, original Host/Chart/fixture Market, separate scoped module generations,
 ordinary priority, worker restart and unchanged stored state. Linux/Xvfb only;
 no actual user workspace or external Market provider.
+
+### Actual disposable native editor (second-round, fixture only)
+
+The separate `native_editor_fixture` example is behind the
+`fixture-native-editor` Cargo feature. It is **not** part of the default Shell UI
+and does not introduce a production writer or a workspace-save endpoint. The
+normal Host never installs the fixture editor route. The explicit Python test
+harness constructs its own fresh disposable profile, copies the official
+Chart worker source with only a private fixture transport, and sends an
+ephemeral one-time ticket over the actual native process's inherited stdin
+pipe (never argv or a general desktop token). The generic Host module proxy
+refuses the private worker editor stream. The Host claim binds an actual
+presented window, allowed-origin bridge session, boot, snapshot SHA-256,
+official worker PID/digest, exact panel/Chart/drawing/revision and a unique
+writer and module generation. Neither the existing observer nor read-only
+native module lease is a writer grant.
+
+The feature example uses the pinned Chart Stage43 shared `ChartScene`,
+`FeedBatch`, `ChartPanelParticipant`, `DrawingEditorUi` and its borrowed review
+view. It forwards actual SDK frames, confirms exactly one reviewed existing
+unlocked, unsynced drawing anchor update, and requires both the exact response
+and authoritative live document. No generic RPC or retry. The hook into
+the original `Charts.commit_resolved`/command reducer and `set` path passes a
+typed owner permit; all ordinary writes retain `Store.before_write`. A final
+synchronous scoped SQLite CAS and operation identity receipt commit in the
+same Chart database transaction. Only the current Chart revision/document
+changes; saved fields and Host snapshot bytes remain untouched. Ordinary
+admission before dispatch revokes the claim. An already dispatched operation
+linearizes at its guarded worker CAS, and loss of the response is unknown
+rather than success or permission to retry. Captured identity is not a future
+authorization. This is a fixed-inventory, single-Chart experiment, **not** a
+general editor, multi-module save, rollback or production recovery mechanism.
+The next save coordinator must distinguish the live dirty pre-save image from
+the old saved image and retain unresolved outcomes across owner retirement.
+
+Run the protocol/fault oracle (Linux developer fixture; no user data):
+```bash
+TALYX_NATIVE_DISPOSABLE_EDITOR=yes TALYX_NO_AUTO_LAUNCH=1 \
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_editor_fixture.py
+```
+The actual native UI gate requires the exact locked feature example binary
+and a private Xvfb display:
+```bash
+cargo build --locked --release --manifest-path crates/talyx_native_shell/Cargo.toml \
+  --features fixture-native-editor --example native_editor_fixture
+TALYX_NATIVE_DISPOSABLE_EDITOR=yes TALYX_NO_AUTO_LAUNCH=1 \
+TALYX_NATIVE_EDITOR_BINARY="$PWD/crates/talyx_native_shell/target/release/examples/native_editor_fixture" \
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_editor_gui.py /tmp/talyx-editor-captures
+```
+Production native overwrite/save, mixed-module participation, automatic
+recovery and Mac/Windows packaging remain disabled/unverified.

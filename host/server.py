@@ -797,7 +797,7 @@ def create_app(host: Host) -> FastAPI:
         session = socket.query_params.get(WINDOW_SESSION)
         claimed = socket.query_params.get(WINDOW_WORKSPACE)
         # The writer candidate link is strictly Host-to-worker, never proxied to a user bridge.
-        if module_id == "chart" and path.rstrip("/") in {"streams/native-writer-reservation", "streams/native-chart-module"}:
+        if module_id == "chart" and path.rstrip("/") in {"streams/native-writer-reservation", "streams/native-chart-module", "streams/native-chart-editor-fixture"}:
             await socket.close(code=4403)
             return
         native = module_id == "chart" and path.startswith("streams/native-preview/")

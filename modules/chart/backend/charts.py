@@ -42,6 +42,7 @@ from .document import (
     drawing_group,
 )
 from .marketdata import Market
+from .native_editor_write import NativeEditorWrite
 from .orderflow import supports_footprint_timeframe
 
 
@@ -576,7 +577,10 @@ class Charts:
                 self._unpin_layer_digests(pinned, committed=committed)
 
     def commit_resolved(self, entry: Entry, resolved: list[dict],
-                        *, sync_chart_ids: Sequence[str] = ()) -> dict:
+                        *, sync_chart_ids: Sequence[str] = (),
+                        native_editor: NativeEditorWrite | None = None) -> dict:
+        if native_editor is not None:
+            native_editor.verify_command(self, entry, resolved, sync_chart_ids)
         try:
             document = apply(entry.document, resolved)
         except (CommandError, ValueError) as error:
@@ -587,7 +591,8 @@ class Charts:
             entry.undo = [*entry.undo, previous][-MAX_UNDO:]
             entry.redo = []
 
-        return self._commit_with_sync(entry, document, on_commit=_update_history, sync_chart_ids=sync_chart_ids)
+        return self._commit_with_sync(entry, document, on_commit=_update_history, sync_chart_ids=sync_chart_ids,
+                                      native_editor=native_editor)
 
     def step(self, workspace: str, chart_id: str, back: bool,
              *, sync_chart_ids: Sequence[str] = ()) -> dict:
@@ -610,6 +615,7 @@ class Charts:
         *,
         on_commit: Callable[[], None] | None,
         sync_chart_ids: Sequence[str],
+        native_editor: NativeEditorWrite | None = None,
     ) -> dict:
         deltas = _synced_deltas(entry.document, document) if sync_chart_ids else {}
         peer_updates: list[tuple[Entry, ChartDocument, ChartDocument, list[ChartDocument], list[ChartDocument]]] = []
@@ -630,7 +636,7 @@ class Charts:
                 next_redo = _sync_history_stack(peer.redo, next_peer, deltas)
                 peer_updates.append((peer, peer.document, next_peer, next_undo, next_redo))
         if not peer_updates:
-            self.set(entry, document, on_commit=on_commit)
+            self.set(entry, document, on_commit=on_commit, native_editor=native_editor)
             return self.state(entry)
 
         previous, revision = entry.document, entry.revision + 1
@@ -722,11 +728,15 @@ class Charts:
         self.publish(workspace, {"type": "chart_removed", "chartId": chart_id})
         return {"chartId": chart_id, "revision": entry.revision}
 
-    def set(self, entry: Entry, document: ChartDocument, *, on_commit: Callable[[], None] | None = None) -> None:
+    def set(self, entry: Entry, document: ChartDocument, *, on_commit: Callable[[], None] | None = None,
+            native_editor: NativeEditorWrite | None = None) -> None:
         """The chart's next revision: written first, so a write that fails leaves the chart (and its undo) as it was and
         the caller's base revision still current."""
         previous, revision = entry.document, entry.revision + 1
-        self.store.put_chart(entry.id, entry.workspace, revision, document.model_dump(mode="json", by_alias=True))
+        if native_editor is None:
+            self.store.put_chart(entry.id, entry.workspace, revision, document.model_dump(mode="json", by_alias=True))
+        else:
+            native_editor.write(self, entry, revision, document)
         entry.document, entry.revision = document, revision
         if on_commit is not None:
             on_commit()

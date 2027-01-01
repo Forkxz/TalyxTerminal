@@ -13,9 +13,11 @@ fixture-recorded-market = []
 fixture-layout-link = []
 # Offline actual ordinary replay-frame lab; no native replay commands.
 fixture-replay-recording = []
+# Explicit actual disposable authenticated editor; default application cannot mount.
+fixture-native-editor = []
 
 [dependencies]
-talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "567ff9b87c5607541334c940628984ab820ea374", default-features = false }
+talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "693e876c82f1b8c85438c0e3f62ab059f747f140", default-features = false }
 egui-charts = { git = "https://github.com/userFRM/egui-charts.git", rev = "125bae96e92a5720a72c5bd3d6ee35f0c781bd62", default-features = false, features = ["widget", "studies", "drawings", "timezones"] }
 eframe = { version = "=0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -51,3 +53,8 @@ required-features = ["fixture-layout-link"]
 name = "replay_recording_fixture"
 path = "examples/replay_recording_fixture.rs"
 required-features = ["fixture-replay-recording"]
+
+[[example]]
+name = "native_editor_fixture"
+path = "examples/native_editor_fixture.rs"
+required-features = ["fixture-native-editor"]
