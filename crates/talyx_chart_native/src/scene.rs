@@ -85,6 +85,7 @@ pub struct ChartScene {
     heatmaps: crate::heatmap_view::HeatmapView,
     orderbook_cache: crate::orderbook_view::Cache,
     liquidity: crate::orderbook_view::View,
+    dom: crate::dom_view::DomView,
 }
 impl Default for ChartScene {
     fn default() -> Self {
@@ -109,6 +110,7 @@ impl ChartScene {
             heatmaps: crate::heatmap_view::HeatmapView::default(),
             orderbook_cache: Default::default(),
             liquidity: Default::default(),
+            dom: Default::default(),
         }
     }
     /// Shell session invalidation can retire the entire widget. Standalone
@@ -136,6 +138,25 @@ impl ChartScene {
     }
     pub fn orderbook(&self) -> &crate::orderbook_view::Cache {
         &self.orderbook_cache
+    }
+    pub fn dom_visible(&self) -> bool {
+        self.dom.is_open()
+    }
+    pub fn set_dom_visible(&mut self, shown: bool) {
+        self.dom.set_open(shown);
+    }
+    /// The Chart library owns the DOM right rail; Shell may embed this
+    /// exact method but must supply only its verified scoped adapter cache.
+    pub fn show_dom(
+        &mut self,
+        ui: &mut eframe::egui::Ui,
+        feed: &Feed,
+        theme: &Theme,
+        available: bool,
+        context: crate::dom_view::Context,
+    ) {
+        self.dom
+            .show(ui, feed, &self.orderbook_cache, theme, available, context);
     }
     pub fn liquidity_active(&self) -> bool {
         self.liquidity.active()

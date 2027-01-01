@@ -52,6 +52,15 @@ fn timeframe_ok(s: &str) -> bool {
         })
         .is_some_and(|n| (60..86400).contains(&n))
 }
+// DOM is independent of heatmap and accepts normalized fixed/calendar chart timeframes.
+fn dom_timeframe_ok(s: &str) -> bool {
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (n, u) = s.split_at(split);
+    !n.starts_with('0')
+        && n.len() <= 9
+        && n.parse::<u32>().ok().is_some_and(|n| n > 0)
+        && matches!(u, "s" | "m" | "h" | "d" | "w" | "mo" | "y")
+}
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Scope {
@@ -64,6 +73,9 @@ pub struct Scope {
     pub historical: bool,
     pub live: bool,
     pub replay_cutoff: Option<i64>,
+    /// Explicit adapter request for the independent read-only DOM consumer.
+    #[serde(default)]
+    pub dom: bool,
 }
 /// Original vocabulary.identity.series_id: sorted UTF-8 JSON of this
 /// exact order-book identity (no reference/derived/import/adjustment anchor).
@@ -91,7 +103,8 @@ impl Scope {
         let valid_id = |v: &str| {
             !v.is_empty() && v.trim() == v && v.len() <= 256 && !v.chars().any(char::is_control)
         };
-        requested(d)
+        ((requested(d) && timeframe_ok(&self.chart_timeframe))
+            || (self.dom && dom_timeframe_ok(&self.chart_timeframe)))
             && feed.loaded
             && valid_id(&self.chart_id)
             && valid_id(&self.instrument_id)
@@ -102,7 +115,6 @@ impl Scope {
             && d.series.get("seriesId").and_then(Value::as_str) == Some(&self.chart_series_id)
             && d.series.get("timeframe").and_then(Value::as_str) == Some(&self.chart_timeframe)
             && d.series.get("sessionScope").and_then(Value::as_str) == Some(&self.session_scope)
-            && timeframe_ok(&self.chart_timeframe)
             && (self.historical || self.live)
             && s["identityVersion"].as_u64() == Some(1)
             && s["seriesId"].as_str()
@@ -430,7 +442,7 @@ impl Cache {
     pub fn apply(&mut self, feed: &Feed, e: Envelope) -> Result<(), BookError> {
         if e.generation == 0
             || !e.scope.matches(feed)
-            || !feed.document.as_ref().is_some_and(visible)
+            || (!e.scope.dom && !feed.document.as_ref().is_some_and(visible))
         {
             return Err(BookError);
         }
@@ -503,6 +515,9 @@ impl Cache {
                             return Err(BookError);
                         }
                         next.status = Some(state.into());
+                        if matches!(state, "connecting" | "history_only" | "market_closed") {
+                            next.latest_live = None;
+                        }
                         if matches!(state, "recovering" | "failed") {
                             next.revoked = true;
                             next.latest_live = None;
@@ -520,18 +535,64 @@ impl Cache {
         Ok(())
     }
     pub fn active_for(&self, feed: &Feed) -> bool {
-        self.scope.as_ref().is_some_and(|s| s.matches(feed))
+        self.scope
+            .as_ref()
+            .is_some_and(|s| s.matches(feed) && timeframe_ok(&s.chart_timeframe))
             && feed.document.as_ref().is_some_and(visible)
+    }
+    /// In a separate explicit DOM scope the heatmap need not be present or
+    /// visible. A currently active heatmap scope may display its existing
+    /// cache without any new subscription or permission.
+    pub fn dom_active_for(&self, feed: &Feed) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(|s| s.matches(feed) && (s.dom || self.active_for(feed)))
+    }
+    /// Explicit historical-only adapter result for a recorded DOM preview.
+    /// Never substitute for latest(), and never take a live observation.
+    /// A stored minute's capture instant is unknown; require its entire
+    /// bucket to fit in the received *closed* Chart window.
+    pub fn latest_recorded(&self, feed: &Feed) -> Option<&Record> {
+        let scope = self.scope.as_ref()?;
+        if !self.dom_active_for(feed)
+            || !scope.historical
+            || scope.live
+            || self.revoked
+            || !self.history_received
+        {
+            return None;
+        }
+        let end = feed.closed().last()?.close_time;
+        let first = feed.closed().first()?.time;
+        let cutoff = if feed.replay {
+            end.min(feed.replay_at?.saturating_add(1))
+        } else {
+            end
+        };
+        if cutoff <= first {
+            return None;
+        }
+        self.records.range(first..cutoff).rev().find_map(|(_, r)| {
+            (r.origin == Origin::Historical
+                && r.event_ns + 60_000 * 1_000_000 <= i128::from(cutoff) * 1_000_000)
+                .then_some(r.as_ref())
+        })
     }
     /// Live book is queryable only in the verified current generation. Historical
     /// replay uses an actual <= cutoff stored observation; never label as live.
     pub fn latest(&self, feed: &Feed) -> Option<&Record> {
-        if !self.active_for(feed) {
+        if !self.dom_active_for(feed) {
             return None;
         }
         if feed.replay {
             self.records.values().next_back().map(Arc::as_ref)
-        } else if !self.revoked && self.session_ready {
+        } else if !self.revoked
+            && self.session_ready
+            && !matches!(
+                self.status.as_deref(),
+                Some("connecting" | "history_only" | "market_closed" | "recovering" | "failed")
+            )
+        {
             self.latest_live.as_deref()
         } else {
             None

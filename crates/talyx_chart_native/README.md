@@ -871,8 +871,7 @@ scale remain unchanged. Original TS HeatmapPrimitive and buildHeatmapColumns
 provide direct single-channel P95, three geometry and 14 color references,
 including an explicit same-price peak (7, not 2+7). Actual native paint
 tests verify scoped owner, visibility, reset, replay, late overlap and
-malformed data. The right-hand DOM ladder is a separate next step; it
-will query this same typed cache instead of another independent feed.
+malformed data. The right-hand DOM ladder below queries this same typed cache instead of another independent feed.
 Actual Market access remains pending a verified authorized read-only
 Host bridge.
 
@@ -881,4 +880,61 @@ PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_orde
 node --experimental-transform-types crates/talyx_chart_native/tests/generate_orderbook_render_reference.mjs
 cargo run --locked --manifest-path crates/talyx_chart_native/Cargo.toml -- --headless-orderbook-fixture crates/talyx_chart_native/tests/fixtures/orderbook_chart_fixture.ndjson crates/talyx_chart_native/tests/fixtures/orderbook_market_golden.ndjson
 cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- --capture-fixture crates/talyx_chart_native/tests/fixtures/orderbook_chart_fixture.ndjson orderbook.png orderbook crates/talyx_chart_native/tests/fixtures/orderbook_market_golden.ndjson
+```
+
+
+## Native DOM ladder (shared read-only order book)
+
+The actual original web DOM rail is independent of chart timeframe.
+The ChartScene owns a local resizable right panel (DOM toggle/close)
+which reads the same scoped order-book Cache as liquidity heatmap.
+It never opens a second data subscription, trades, records data, edits
+the chart, or treats a snapshot as an executable quote.
+
+The original DOM math is ported: 20px rows / 30px center, min 8 and
+max 50 levels per side according to viewport height. Asks best-to-worst
+for cumulative size (then reversed for display), bids best-to-worst,
+side-relative quantity bars and summed pressure for displayed levels.
+Price/size/total columns use the original precision/grouping and
+compact-size significant decimals. Mid and spread are computed only
+from that same received observation; a crossed or one-sided book
+cannot claim a valid two-sided spread. The rail explicitly shows
+event UTC time, recorded minute/replay versus fixture session snapshot
+or update, delayed/unavailable/closed/revoked status. No stale record
+is labeled current when the transport or scope is retired. An explicit
+RecordedOnly context for a historical-only authorized transport requires
+a matched !live scope and an actual stored minute fully inside the
+received closed Chart window; it is labeled recorded, not current/live,
+and never substitutes stored history for the regular latest() book.
+
+An optional explicit DOM consumer bit on adapter subscription scope
+allows an independent daily or other normalized timeframe chart,
+without requiring a liquidity indicator. The heatmap remains
+intraday-only. Closing the rail changes local presentation only;
+hiding/removing heatmap preserves data in the expressly DOM-scoped
+cache, but changing chart identity, timeframe, series or replay scope
+retires it. An active existing heatmap scope may display its already
+received data in the DOM without changing its authority. No generic
+new Market requests are created by UI toggling; the future Shell
+transport must supply legitimately authorized scope.
+
+References are generated from the exact original DomPanel.tsx pure
+functions and literal useMemo calculation body (without JSX), plus
+original precision and compact formatting functions. 21 ladder,
+11 viewport height, 20 quantity and 8 price format reference cases
+include actual Stage26 session and conservative replay source records
+and explicit edge books. DOM fixture variants alter only adapter
+metadata (and actual original ChartDocument/series for independent
+daily DOM), not the Market payloads. The native UI test sends actual
+egui pointer press/release to the painted close control and checks that
+only the panel is hidden, the scoped data unchanged. Actual Linux
+screenshots demonstrate live-shaped offline session and recorded replay
+views with explicit offline labels. No production Market bridge is
+opened; authorized transport remains an independent Shell task.
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_dom_scope_golden.py
+node --experimental-transform-types crates/talyx_chart_native/tests/generate_dom_reference.mjs
+cargo run --locked --manifest-path crates/talyx_chart_native/Cargo.toml -- --dom-fixture crates/talyx_chart_native/tests/fixtures/orderbook_chart_fixture.ndjson crates/talyx_chart_native/tests/fixtures/dom_market_golden.ndjson
+cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- --capture-fixture crates/talyx_chart_native/tests/fixtures/orderbook_chart_fixture.ndjson dom.png dom crates/talyx_chart_native/tests/fixtures/dom_market_golden.ndjson
 ```

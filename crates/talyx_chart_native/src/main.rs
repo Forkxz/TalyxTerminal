@@ -22,14 +22,16 @@ use talyx_chart_native::{
     workspace_alerts::{Alert, AlertPriceUpdate, WorkspaceAlerts},
 };
 
-const USAGE: &str = "talyx-chart-native --fixture <ndjson> | --headless-fixture <ndjson> | --footprint-fixture <chart.ndjson> <market.ndjson> | --headless-footprint-fixture <chart.ndjson> <market.ndjson> | --orderbook-fixture <chart.ndjson> <market.ndjson> | --headless-orderbook-fixture <chart.ndjson> <market.ndjson> | --live <loopback-host-origin> <workspace-id> <chart-id>\nLive mode requires TALYX_WINDOW_SESSION in the environment; never put a session in argv.";
+const USAGE: &str = "talyx-chart-native --fixture <ndjson> | --headless-fixture <ndjson> | --footprint-fixture <chart.ndjson> <market.ndjson> | --headless-footprint-fixture <chart.ndjson> <market.ndjson> | --orderbook-fixture <chart.ndjson> <market.ndjson> | --dom-fixture <chart.ndjson> <market.ndjson> | --headless-dom-fixture <chart.ndjson> <market.ndjson> | --headless-orderbook-fixture <chart.ndjson> <market.ndjson> | --live <loopback-host-origin> <workspace-id> <chart-id>\nLive mode requires TALYX_WINDOW_SESSION in the environment; never put a session in argv.";
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if let [flag, path, extra @ ..] = args.as_slice() {
         if (flag == "--headless-fixture" && extra.is_empty())
             || (matches!(
                 flag.as_str(),
-                "--headless-footprint-fixture" | "--headless-orderbook-fixture"
+                "--headless-footprint-fixture"
+                    | "--headless-orderbook-fixture"
+                    | "--headless-dom-fixture"
             ) && extra.len() == 1)
         {
             let mut app = NativeChart::new(Source::Fixture(PathBuf::from(path)), true);
@@ -50,7 +52,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .chart
                     .set_visible_bars((app.feed.closed().len() + 2).clamp(8, 30));
             }
-            if flag == "--headless-orderbook-fixture" {
+            if matches!(
+                flag.as_str(),
+                "--headless-orderbook-fixture" | "--headless-dom-fixture"
+            ) {
+                app.scene.set_dom_visible(flag == "--headless-dom-fixture");
                 app.load_orderbook_fixture(std::path::Path::new(&extra[0]))?;
                 app.scene
                     .chart
@@ -88,7 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || (theme.len() == 2
                     && matches!(
                         theme[0].as_str(),
-                        "alerts" | "alert-editor" | "footprint" | "orderbook"
+                        "alerts" | "alert-editor" | "footprint" | "orderbook" | "dom"
                     )))
         {
             let mut app = NativeChart::new(Source::Fixture(PathBuf::from(fixture)), true);
@@ -155,7 +161,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .chart
                     .set_visible_bars((app.feed.closed().len() + 2).clamp(8, 30));
             }
-            if theme.len() == 2 && theme[0] == "orderbook" {
+            if theme.len() == 2 && matches!(theme[0].as_str(), "orderbook" | "dom") {
+                app.scene.set_dom_visible(theme[0] == "dom");
                 app.load_orderbook_fixture(std::path::Path::new(&theme[1]))?;
                 app.scene
                     .chart
@@ -193,13 +200,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut workspace_source = None;
     let mut footprint_path = None;
     let mut orderbook_path = None;
+    let mut show_dom = false;
     let (source, fixture) = match args.as_slice() {
         [flag, path] if flag == "--fixture" => (Source::Fixture(PathBuf::from(path)), true),
         [flag, path, market] if flag == "--footprint-fixture" => {
             footprint_path = Some(PathBuf::from(market));
             (Source::Fixture(PathBuf::from(path)), true)
         }
-        [flag, path, market] if flag == "--orderbook-fixture" => {
+        [flag, path, market]
+            if matches!(flag.as_str(), "--orderbook-fixture" | "--dom-fixture") =>
+        {
+            show_dom = flag == "--dom-fixture";
             orderbook_path = Some(PathBuf::from(market));
             (Source::Fixture(PathBuf::from(path)), true)
         }
@@ -237,6 +248,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.controls = controls;
             app.pending_footprint = footprint_path;
             app.pending_orderbook = orderbook_path;
+            app.scene.set_dom_visible(show_dom);
             if let Some(source) = workspace_source {
                 app.workspace_worker = Some(talyx_chart_native::transport::spawn(source));
                 app.workspace_visible = true;
@@ -1577,6 +1589,8 @@ impl NativeChart {
                 if self.feed.partial || (self.feed.loaded && !self.feed.complete_window()) { ui.label("LOADING HISTORY"); }
                 if self.feed.has_more_before { ui.label("Older history available"); }
                 ui.checkbox(&mut self.use_dark, "Dark");
+                let mut dom_open=self.scene.dom_visible();
+                if ui.checkbox(&mut dom_open,"DOM").changed(){self.scene.set_dom_visible(dom_open);}
                 if self.workspace_worker.is_some(){ui.checkbox(&mut self.workspace_visible,"Alerts");ui.label(self.workspace_transport);}
             });
             ui.horizontal_wrapped(|ui| {
@@ -1660,6 +1674,17 @@ impl NativeChart {
             self.fixture || self.transport != "Stream ended",
         );
         self.show_workspace_alerts(ui);
+        self.scene.show_dom(
+            ui,
+            &self.feed,
+            &theme,
+            self.fixture || self.transport != "Stream ended",
+            if self.fixture {
+                talyx_chart_native::dom_view::Context::OfflineFixture
+            } else {
+                talyx_chart_native::dom_view::Context::VerifiedReadOnly
+            },
+        );
         egui::CentralPanel::default().show(ui, |ui| {
             if !self.feed.loaded {
                 ui.label("Waiting for a complete initial price stream; no stale data are shown.");
