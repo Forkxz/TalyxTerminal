@@ -14,6 +14,7 @@ from contextlib import closing
 from copy import deepcopy
 from dataclasses import replace
 import json
+import hashlib
 import multiprocessing
 import os
 from pathlib import Path
@@ -33,12 +34,13 @@ from harness import prepare, running, route
 from host.instance import HostInstance, HostAlreadyRunning
 from host.native_journal import Image, Journal
 from host.native_transaction import decide, identity
-from live_native_chart_module import bridge, claim, heartbeat, identity as host_identity
+from live_native_chart_module import bridge, claim, closed, heartbeat, identity as host_identity
 from live_native_durability import connect, durable, fsync_dir, install_fixture, observed, write_rows
 from live_native_startup_fence import (
     exited, launch, stop, read_profile, refuse_cli, mark_host, mark_chart, reset_fixture_only, with_offline_lock,
 )
 from live_native_same_db_receipt import seed_other_workspace, read_other, actual_worker_pids
+from talyx_sdk.errors import ContractError
 from talyx_sdk.native_save_fence import (
     CHART_DATABASE, CHART_RECEIPT_TABLE, HOST_MARKER, CHART_LEDGER,
     admission_state, database_receipt,
@@ -163,8 +165,13 @@ async def host_case(root,pipe,template,fault,ordinary,orphan):
                     durable(data/JOURNAL,j.encode())
                     mark_chart(data,identity(intent))
                     assert admission_state(data)=="pending"
-                    dual=fault.startswith("host-") or fault.startswith("dual-")
-                    worker_fault=("dual-terminal" if fault=="dual-terminal" else "dual-store") if dual else fault
+                    publishing=fault.startswith("publish-")
+                    dual=fault.startswith("host-") or fault.startswith("dual-") or publishing
+                    if publishing:
+                        worker_fault={"publish-host-after-onsaved":"publish-after-onsaved",
+                                      "publish-bad-ack":"publish-success"}.get(fault,fault)
+                    else:
+                        worker_fault=("dual-terminal" if fault=="dual-terminal" else "dual-store") if dual else fault
                     key=request(root,j,"commit",r["prepareId"],True,worker_fault)
                     pipe.send(("armed",{"intent":intent,"worker":intent.pid,"host":os.getpid(),
                                          "pids":list(pids),"created":created,"requestId":key}))
@@ -202,7 +209,32 @@ async def host_case(root,pipe,template,fault,ordinary,orphan):
                         durable(data/JOURNAL,Journal(intent,"committed").encode())
                         await host_boundary(root,intent,"host-after-decision",fault)
                         durable(control(root)/"decision.json",json.dumps({"transaction":intent.txn,
-                                 "identity":"0"*64 if fault=="dual-bad-ack" else identity(intent).intent_hash,"decision":"committed"}).encode())
+                                 "identity":"0"*64 if fault in ("dual-bad-ack","publish-bad-ack") else identity(intent).intent_hash,"decision":"committed"}).encode())
+                    if fault=="publish-success":
+                        path=control(root)/"probe-ready.json"
+                        async with asyncio.timeout(12):
+                            while not path.exists():
+                                assert old.returncode is None
+                                await asyncio.sleep(.02)
+                        probe=json.loads(path.read_bytes())
+                        rev_after=intent.after.rows[0][2]
+                        assert probe=={"transaction":intent.txn,"identity":identity(intent).intent_hash,
+                                       "pid":intent.pid,"revision":rev_after}
+                        actual=await p.call("chart.read_chart",{"view":"list"},workspace=ws)
+                        assert actual["charts"][0]["revision"]==rev_after
+                        for base in (rev,rev_after):
+                            try:
+                                await p.call("chart.write_chart",{"operation":{"op":"edit","chartId":cid,"baseRevision":base,
+                                    "changes":[{"kind":"drawing","tool":"hline",
+                                    "points":[{"time":"2026-12-31T02:00:00Z","price":149.0}]}]}},workspace=ws)
+                            except ContractError as exc:
+                                assert exc.code=="conflict",exc
+                                if base==rev_after:
+                                    assert "quarantined" in exc.message,exc
+                            else:
+                                raise AssertionError("Ordinary write escaped terminal fixture admission")
+                        assert read_profile(data,intent)==intent.after
+                        durable(control(root)/"probe-done.json",json.dumps(probe).encode())
                     async with asyncio.timeout(18):
                         while old.returncode is None:
                             if (control(root)/f"reply-{key}.json").exists():
@@ -215,12 +247,19 @@ async def host_case(root,pipe,template,fault,ordinary,orphan):
                         await asyncio.sleep(.05)
                 assert process.process.pid!=intent.pid and process.process.returncode==3
                 logs="\n".join(process.output)
-                if fault=="dual-bad-ack":
+                if fault in ("dual-bad-ack","publish-bad-ack"):
                     assert old.returncode==88,"Worker did not fail closed after rejected ack"
-                if fault=="dual-success":
+                if fault in ("dual-success","publish-success"):
                     assert old.returncode==86
-                status="chart-db-only" if orphan else "conflict" if dual and fault!="dual-bad-ack" else "pending"
+                status="chart-db-only" if orphan else "conflict" if dual and fault not in ("dual-bad-ack","publish-bad-ack") else "pending"
                 assert f"Native save recovery required ({status}); Chart startup refused" in logs,logs
+                if publishing:
+                    # Actual previously authenticated Host module socket
+                    # must have closed; no prior-generation operation/read
+                    # reply can escape through a revoked native owner.
+                    await closed(mod[0])
+                    assert ws not in host.workspaces.native_chart_module_owners
+                    assert presentation.revoked.is_set()
                 replacements=actual_worker_pids(p)
                 pipe.send(("quarantined",{"replacement":process.process.pid,"pids":list(replacements),
                                          "created":process_identities(replacements)}))
@@ -406,6 +445,43 @@ def verify_reopen(root,original_modules,intent,expected=None):
         lock.close()
 
 
+def verify_newer_ordinary(root,original_modules,intent):
+    """After isolated terminal reconciliation/reopen, perform a new ordinary
+    edit/save with the original worker; retired transaction cannot be replayed.
+    """
+    data=root/"data"
+    lock=HostInstance(data);lock.acquire({"port":0})
+    async def run():
+        async with running(root,official_root=original_modules,wait=("market","chart")) as p:
+            saved=await p.host.workspaces.load(intent.snapshot_id)
+            cid,_,rev,*_=intent.after.rows[0]
+            assert saved==orjson.loads(intent.after.snapshot)
+            edit=await p.call("chart.write_chart",{"operation":{"op":"edit","chartId":cid,"baseRevision":rev,
+                    "changes":[{"kind":"drawing","tool":"hline","points":[{"time":"2026-12-31T03:00:00Z","price":151.0}]}]}},
+                    workspace=intent.workspace)
+            assert edit["revision"]==rev+1
+            layout=deepcopy(saved["workspace"])
+            layout["panels"][0]["state"]["state"]["revisions"][cid]=edit["revision"]
+            await p.call("platform.workspace.save",{"name":saved["name"],"summary":saved["summary"],"workspace":layout,
+                         "snapshotId":intent.snapshot_id,"expectedRevision":saved["revision"]},workspace=intent.workspace)
+            await route(p,"chart","POST","/charts/save",intent.workspace,{"charts":[{"chartId":cid,"revision":edit["revision"]}]})
+            newer=read_profile(data,intent)
+            assert newer!=intent.after and newer.rows[0][2]==newer.rows[0][4]==rev+1
+            assert database_receipt(data/CHART_DATABASE) is None
+            assert decide(Journal.decode((data/JOURNAL).read_bytes()),None,newer)=="conflict"
+            return newer,process_identities(actual_worker_pids(p))
+    try:
+        newer,created=asyncio.run(run())
+        for pid in created:
+            if not wait_exact_exit(pid,created,3):
+                if exact_alive(pid,created):
+                    kill_exact(pid,created)
+                assert wait_exact_exit(pid,created)
+        assert read_profile(data,intent)==newer and admission_state(data)=="clear"
+    finally:
+        lock.close()
+
+
 def offline_finalize_and_release(root,intent,expected_receipt):
     """Only a stopped disposable profile; prove explicit decision and
     exact same-DB receipt, then reconcile and release fixture-owned guards.
@@ -444,6 +520,7 @@ def offline_finalize_and_release(root,intent,expected_receipt):
 
 
 def main():
+    publication_only="--publication-only" in sys.argv
     if sys.platform!="linux":
         raise RuntimeError("Live SIGKILL experiment requires Linux")
     with tempfile.TemporaryDirectory(prefix="talyx-native-live-receipt-") as directory:
@@ -481,9 +558,9 @@ def main():
             assert read_profile(data,template)==template.before and read_other(sub,other_ws,other_sid)==other_image
             return sub
 
-        for fault,host_kill,orphan in (("before-begin",False,False),("receipt-uncommitted",False,False),
+        for fault,host_kill,orphan in (() if publication_only else (("before-begin",False,False),("receipt-uncommitted",False,False),
                                       ("rows-uncommitted",False,False),("database-committed",False,False),
-                                      ("rows-uncommitted",True,False),("database-committed",False,True)):
+                                      ("rows-uncommitted",True,False),("database-committed",False,True))):
             sub=trial(("host-kill-" if host_kill else "orphan-worker-" if orphan else "worker-kill-")+fault)
             proc,pipe=start_case(sub,template,fault,orphan=orphan)
             info=None
@@ -537,7 +614,7 @@ def main():
         # Genuine live two-store checkpoint, with real Host replacement
         # and worker receipt finalization. The fixture never resumes a worker
         # with stale caches or allows live native editing.
-        for fault in ("host-before-replace","host-after-replace","host-after-decision","dual-terminal","dual-bad-ack","dual-success"):
+        for fault in (() if publication_only else ("host-before-replace","host-after-replace","host-after-decision","dual-terminal","dual-bad-ack","dual-success")):
             sub=trial(fault)
             proc,pipe=start_case(sub,template,fault)
             info=None
@@ -591,6 +668,74 @@ def main():
             finally:
                 cleanup_process(proc,pipe,info["created"] if info else None)
 
+        # Faults after the exact durable two-store decision, before and
+        # after real cache/backend save event and fresh deterministic ChartFlow.
+        # Old owner must never receive a newer generation. No production release.
+        for fault in ("publish-before-cache","publish-before-onsaved","publish-after-onsaved",
+                      "publish-host-after-onsaved","publish-after-stream","publish-bad-ack","publish-success"):
+            sub=trial(fault)
+            proc,pipe=start_case(sub,template,fault)
+            info=None
+            try:
+                info=receive(pipe,"armed")
+                intent=info["intent"];data=sub/"data"
+                if fault=="publish-host-after-onsaved":
+                    checkpoint(sub,info,"publish-after-onsaved")
+                    os.kill(proc.pid,signal.SIGKILL)
+                    proc.join(15);assert proc.exitcode==-signal.SIGKILL
+                    if not wait_exact_exit(info["worker"],info["created"],1):
+                        kill_exact(info["worker"],info["created"])
+                else:
+                    if fault not in ("publish-bad-ack","publish-success"):
+                        checkpoint(sub,info,fault)
+                        kill_exact(info["worker"],info["created"])
+                    quarantine=receive(pipe,"quarantined",45)
+                    assert quarantine["replacement"]!=info["worker"]
+                    proc.join(25);assert proc.exitcode==0
+                    assert all(wait_exact_exit(pid,quarantine["created"]) for pid in quarantine["pids"])
+                assert all(wait_exact_exit(pid,info["created"]) for pid in info["pids"])
+                receipt=database_receipt(data/CHART_DATABASE)
+                j=Journal.decode((data/JOURNAL).read_bytes())
+                assert j==Journal(intent,"committed") and read_profile(data,intent)==intent.after
+                events=control(sub)/"onsaved.json"
+                frames=control(sub)/"publication.json"
+                committed=fault!="publish-bad-ack"
+                has_saved=fault in ("publish-after-onsaved","publish-host-after-onsaved","publish-after-stream","publish-success")
+                has_frame=fault in ("publish-after-stream","publish-success")
+                assert events.exists()==has_saved and frames.exists()==has_frame
+                row=intent.after.rows[0]
+                if has_saved:
+                    assert json.loads(events.read_bytes())=={"transaction":intent.txn,"identity":identity(intent).intent_hash,
+                             "pid":intent.pid,"event":{"type":"chart","chartId":row[0],"revision":row[2],"saved":True}}
+                if has_frame:
+                    frame=json.loads(frames.read_bytes())
+                    assert frame["transaction"]==intent.txn and frame["identity"]==identity(intent).intent_hash
+                    assert frame["pid"]==intent.pid and frame["oldOwnerGeneration"]==intent.owner
+                    assert frame["oldModuleGeneration"]==intent.module and frame["chartId"]==row[0]
+                    assert frame["revision"]==frame["feedRevision"]==row[2] and frame["bars"]>0
+                    assert frame["drawings"]==json.loads(row[3])["drawings"]
+                    assert frame["documentHash"]==hashlib.sha256(orjson.dumps(orjson.loads(row[3]),option=orjson.OPT_SORT_KEYS)).hexdigest()
+                    assert frame["oldOwnerReleased"] and not frame["writeAuthorized"]
+                    print("Fresh real ChartFlow",row[0],"revision",row[2],"bars",frame["bars"],flush=True)
+                assert receipt==identity(intent,"committed" if committed else "pending")
+                assert decide(j,receipt,intent.after)==("retain-commit" if committed else "finalize-commit")
+                refuse_cli(sub,"conflict" if committed else "pending")
+                if fault in ("publish-host-after-onsaved","publish-success","publish-bad-ack"):
+                    offline_finalize_and_release(sub,intent,receipt)
+                    verify_reopen(sub,original,intent,expected=intent.after)
+                    assert read_profile(data,intent)==intent.after
+                if fault=="publish-success":
+                    verify_newer_ordinary(sub,original,intent)
+                assert read_other(sub,other_ws,other_sid)==other_image
+                print("Actual live publication",fault,"onSaved",has_saved,"new flow",has_frame,
+                      "verified exact committed state and quarantine",flush=True)
+            finally:
+                cleanup_process(proc,pipe,info["created"] if info else None)
+
+        if publication_only:
+            print("Publication-only fixture cases passed",flush=True)
+            return
+
         sub=trial("ordinary-wins")
         proc,pipe=start_case(sub,template,"before-begin",True)
         info=None
@@ -605,7 +750,7 @@ def main():
             cleanup_process(proc,pipe,info["created"] if info else None)
         print("Verified 5 actual live worker SIGKILL trials (including orphan same-DB restart) + actual Host SIGKILL with worker death barrier, "
               "two offline compensated real worker checkpoints/reopens, owner/module/PID/digest mismatch, explicit confirmation/replay refusal, "
-              "6 actual live dual-store cases, 3 offline fixture terminal reconciliations/reopens, ordinary newer edit wins, unrelated raw rows and snapshot retained; no shipped native writer.",flush=True)
+              "6 actual live dual-store cases, 7 cache/onSaved/real-flow cases, 6 offline fixture terminal reconciliations/reopens, ordinary newer edit wins, unrelated raw rows and snapshot retained; no shipped native writer.",flush=True)
 
 
 if __name__=="__main__":

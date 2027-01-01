@@ -1021,3 +1021,83 @@ fixture markers/receipt, and genuinely reopen the original Host and official
 Chart with the exact after snapshot and persisted revision. This is not live
 production reconciliation or release; the ambiguous pre-decision replacement
 remains quarantined.
+
+### Stage 18: isolated post-decision cache and actual Chart save-event/flow handoff
+
+This extends only the disposable copied official Chart fixture. It does not
+modify production Host, Chart, Rust, startup admission or the pinned Chart
+dependency. No user profile, production fixture route, native owner grant
+or live terminal release is involved.
+
+After the exact durable Host committed decision and acknowledgment, the actual
+same-DB terminal receipt, exact scoped raw rows, exact saved snapshot and
+historical revoked owner/module identity must all agree before the fixture
+touches the existing live Chart Entry. The original worker stays synchronous
+from the last pre-SQL identity check until it installs the canonical current
+and saved Chart revisions/documents into that very Entry. The narrow one-hline
+fixture preserves the previous document in the ordinary undo stack with the
+ordinary history bound, clears redo, and runs the complete saved-revision
+preflight. It derives the exact one-chart manifest from the **after** snapshot,
+not a supplied list; no other Chart is adopted/deleted.
+
+The actual original `ChartApp.save` → `Charts.save` backend handler (the
+target of Electron's `onSaved`) is invoked with that complete manifest after
+the storage decision. Its real workspace stream subscription must receive the
+saved Chart event at the exact after revision, with raw terminal receipt and
+all scoped rows unchanged. This is the actual backend save hook, **not**
+execution of Electron's frontend `prepareSave/settleCharts/onSaved` callback
+or a native panel's equivalent. No unflushed client edits are admitted.
+
+Before any yielding read observation, a deliberately fixture-only Store
+write barrier refuses ordinary persistence while the terminal fixture remains
+unreleased. Old native generation revocation is verified; its original
+dedicated ChartFlow listener and worker owner must disappear, and the actual
+Host module socket must close. The original document/drawing notifier runs
+after old listener removal. A new actual local ChartFlow through the original
+worker private stream method (preview mode) must produce the exact canonical
+after document, correct current/wanted/feed revision and real nonempty replace
+bars from deterministic Market fixture data. The parent verifies a full
+document hash and drawing data, historical transaction/PID/owner generations
+and event/stream order. This local flow does **not** represent a newly
+authorized Host observer, browser/native panel or a general stream epoch
+protocol. The fixture closes the new flow and exits instead of restoring the
+ordinary write barrier or releasing quarantine.
+
+Live original Host actions at the publication barrier read the exact after
+revision; a stale ordinary write is rejected by revision, and a current
+ordinary write is rejected by the explicit **fixture-only** write barrier.
+A genuinely earlier ordinary edit already wins through the previous-stage
+preparation/revocation test. After an explicitly offline fixture-only terminal
+reconciliation/release and genuine original Host/worker reopen, the original
+ordinary edit+save can advance the revision again; the retired journal without
+its receipt is classified conflict against the newer state. There is no
+production online mutation arbitration or automatic recovery.
+
+Actual SIGKILL trials stop the worker before cache installation, before the
+backend save event, after the save event, and after the fresh flow document
+and bars. The actual Host is killed at the worker's after-save event checkpoint
+with exact old-worker death barrier. A wrong durable decision acknowledgment
+exits the actual worker without cache/save/stream publication. An uninterrupted
+case exercises the real backend event and fresh flow, then the ordinary
+reopen/advance above. Each trial checks raw scoped/other-workspace state and
+actual production startup quarantine. Three of the new terminal cases also
+demonstrate **offline fixture-only** reconciliation/release and genuine
+original Host/Chart reopen; unresolved pre-decision snapshot replacement
+remains quarantined as previously.
+
+Run the full receipt/dual-store/publication suite (optional
+`--publication-only` narrows the run during diagnostics):
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" PYTHONDONTWRITEBYTECODE=1 \
+  python crates/talyx_native_shell/tests/live_native_worker_receipt.py
+```
+
+Still required: real native client flush/prepareSave/captureState/onSaved
+acknowledgment with exact module/session/epoch/operation identity, production
+cross-Host/worker admission of *all* ordinary writers and readers, atomic
+publication to live clients, durable recovery ownership, idempotent terminal
+retention/release, confirmed scope and real multi-panel/module behavior.
+No production editing or overwrite-save is enabled. Linux actual processes
+only; CPython 3.13 and true macOS/Windows GUI/power-loss qualification remain
+separate.
