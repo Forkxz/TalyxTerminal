@@ -72,11 +72,30 @@ impl CanvasRequest {
     }
 }
 
+#[cfg(feature = "fixture-recorded-market")]
+use crate::recorded_fixture::{FixtureConfig, Page};
+#[cfg(feature = "fixture-recorded-market")]
+struct AttemptCancel(Arc<AtomicBool>);
+#[cfg(feature = "fixture-recorded-market")]
+impl Drop for AttemptCancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 pub enum CanvasEvent {
     Reset(&'static str),
     Verified,
     Data(Box<Message>),
     Failed(String),
+    #[cfg(feature = "fixture-recorded-market")]
+    Recorded {
+        generation: u32,
+        page: Page,
+    },
+    #[cfg(feature = "fixture-recorded-market")]
+    RecordedRefused {
+        generation: u32,
+    },
 }
 pub struct CanvasWorker {
     pub rx: Receiver<CanvasEvent>,
@@ -89,10 +108,31 @@ impl Drop for CanvasWorker {
 }
 impl CanvasWorker {
     pub fn start(endpoint: Endpoint, request: CanvasRequest) -> Self {
+        Self::spawn(
+            endpoint,
+            request,
+            #[cfg(feature = "fixture-recorded-market")]
+            None,
+        )
+    }
+    fn spawn(
+        endpoint: Endpoint,
+        request: CanvasRequest,
+        #[cfg(feature = "fixture-recorded-market")] fixture: Option<FixtureConfig>,
+    ) -> Self {
         let (tx, rx) = mpsc::sync_channel(128);
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
-        thread::spawn(move || run(endpoint, request, &tx, &cancel));
+        thread::spawn(move || {
+            run(
+                endpoint,
+                request,
+                &tx,
+                &cancel,
+                #[cfg(feature = "fixture-recorded-market")]
+                fixture,
+            )
+        });
         Self { rx, stop }
     }
 }
@@ -105,7 +145,8 @@ fn run(
     endpoint: Endpoint,
     request: CanvasRequest,
     tx: &SyncSender<CanvasEvent>,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
+    #[cfg(feature = "fixture-recorded-market")] fixture: Option<FixtureConfig>,
 ) {
     'attempt: for attempt in 0..3 {
         if stop.load(Ordering::Relaxed) {
@@ -163,6 +204,12 @@ fn run(
             .append_pair("talyx-preview-pid", &request.pid.to_string())
             .append_pair("talyx-preview-digest", &request.digest);
         let worker = transport::spawn(Source::Live(url));
+        #[cfg(feature = "fixture-recorded-market")]
+        let mut recorded_rx: Option<Receiver<Result<Page, String>>> = None;
+        #[cfg(feature = "fixture-recorded-market")]
+        let mut recorded_started = false;
+        #[cfg(feature = "fixture-recorded-market")]
+        let attempt_cancel = AttemptCancel(Arc::new(AtomicBool::new(false)));
         let mut check = Instant::now() + Duration::from_secs(2);
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -200,6 +247,20 @@ fn run(
                             ));
                             return;
                         }
+                        #[cfg(feature = "fixture-recorded-market")]
+                        if !recorded_started {
+                            if let Some(config) = fixture.as_ref() {
+                                recorded_started = true;
+                                recorded_rx = Some(config.start_read(
+                                    endpoint.clone(),
+                                    request.clone(),
+                                    bridge.stamp().session_id.clone(),
+                                    document.clone(),
+                                    *revision,
+                                    attempt_cancel.0.clone(),
+                                ));
+                            }
+                        }
                     }
                     if tx.send(CanvasEvent::Data(message)).is_err() {
                         return;
@@ -224,6 +285,51 @@ fn run(
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
+            // Handle transport first. An ended/reset worker drops this generation's
+            // result receiver; it cannot publish a late page into a new observer.
+            #[cfg(feature = "fixture-recorded-market")]
+            if let Some(result) = recorded_rx.as_ref().and_then(|rx| match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Recorded fixture reader ended".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            }) {
+                recorded_rx = None;
+                if let Err(reason) = &result {
+                    eprintln!("Recorded fixture read refused: {reason}");
+                }
+                let page = result.ok().filter(|page| {
+                    if request.verify(&mut bridge).is_err() {
+                        eprintln!("Recorded fixture observer revalidation refused");
+                        return false;
+                    }
+                    bridge.catalog().is_ok_and(|catalog| {
+                        catalog.boot_id == request.boot_id
+                            && catalog.modules.iter().any(|m| {
+                                m.id == "market"
+                                    && m.source == "official"
+                                    && m.enabled
+                                    && m.state == "ready"
+                                    && m.pid.map(u64::from) == page.scope["marketPid"].as_u64()
+                                    && !m.digest.is_empty()
+                                    && page.scope["marketDigest"] == m.digest
+                            })
+                    })
+                });
+                let event = match page {
+                    Some(page) => CanvasEvent::Recorded {
+                        generation: attempt + 1,
+                        page,
+                    },
+                    None => CanvasEvent::RecordedRefused {
+                        generation: attempt + 1,
+                    },
+                };
+                if tx.send(event).is_err() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -236,10 +342,39 @@ pub struct Canvas {
     pub generation: u32,
     pub status: String,
     pub error: Option<String>,
+    #[cfg(feature = "fixture-recorded-market")]
+    fixture: Option<FixtureConfig>,
+    #[cfg(feature = "fixture-recorded-market")]
+    pending_recorded: Option<(u32, Page)>,
+    #[cfg(feature = "fixture-recorded-market")]
+    recorded_state: &'static str,
 }
 impl Canvas {
     pub fn new(endpoint: Endpoint, request: CanvasRequest) -> Self {
-        let worker = CanvasWorker::start(endpoint, request.clone());
+        Self::from_worker(
+            CanvasWorker::start(endpoint, request.clone()),
+            request,
+            #[cfg(feature = "fixture-recorded-market")]
+            None,
+        )
+    }
+    #[cfg(feature = "fixture-recorded-market")]
+    pub(crate) fn new_recorded_fixture(
+        endpoint: Endpoint,
+        request: CanvasRequest,
+        fixture: FixtureConfig,
+    ) -> Self {
+        Self::from_worker(
+            CanvasWorker::spawn(endpoint, request.clone(), Some(fixture.clone())),
+            request,
+            Some(fixture),
+        )
+    }
+    fn from_worker(
+        worker: CanvasWorker,
+        request: CanvasRequest,
+        #[cfg(feature = "fixture-recorded-market")] fixture: Option<FixtureConfig>,
+    ) -> Self {
         Self {
             request,
             worker: Some(worker),
@@ -249,12 +384,36 @@ impl Canvas {
             generation: 0,
             status: "Connecting".into(),
             error: None,
+            #[cfg(feature = "fixture-recorded-market")]
+            fixture,
+            #[cfg(feature = "fixture-recorded-market")]
+            pending_recorded: None,
+            #[cfg(feature = "fixture-recorded-market")]
+            recorded_state: "waiting",
         }
     }
     fn reset(&mut self) {
         self.feed = Feed::default();
         self.scene.reset();
         self.theme_dark = None;
+        #[cfg(feature = "fixture-recorded-market")]
+        {
+            self.pending_recorded = None;
+            self.recorded_state = "reset";
+            self.report_recorded();
+        }
+    }
+    #[cfg(feature = "fixture-recorded-market")]
+    fn report_recorded(&self) {
+        if let Some(config) = &self.fixture {
+            config.report(
+                self.recorded_state,
+                self.generation,
+                &self.feed,
+                self.scene.orderbook(),
+                self.scene.main_series_matches_feed(&self.feed),
+            );
+        }
     }
     pub fn stored_drawings(&self) -> usize {
         self.scene.stored_drawings()
@@ -330,6 +489,20 @@ impl Canvas {
                     self.worker = None;
                     return;
                 }
+                #[cfg(feature = "fixture-recorded-market")]
+                CanvasEvent::Recorded { generation, page } => {
+                    if self.fixture.is_some() && generation == self.generation {
+                        self.pending_recorded = Some((generation, page));
+                    }
+                }
+                #[cfg(feature = "fixture-recorded-market")]
+                CanvasEvent::RecordedRefused { generation } => {
+                    if self.fixture.is_some() && generation == self.generation {
+                        self.pending_recorded = None;
+                        self.recorded_state = "refused";
+                        self.report_recorded();
+                    }
+                }
                 CanvasEvent::Data(message) => {
                     if let Message::Frame(frame) = *message {
                         match batch.apply(&mut self.feed, frame) {
@@ -350,6 +523,31 @@ impl Canvas {
             self.error = Some("Shared Chart scene rejected the canonical rows".into());
             self.worker = None;
             return;
+        }
+        #[cfg(feature = "fixture-recorded-market")]
+        if self.feed.loaded && self.pending_recorded.is_some() {
+            let (generation, page) = self.pending_recorded.take().unwrap();
+            if self.fixture.is_some() && generation == self.generation {
+                self.recorded_state = match page.cache(&self.feed, generation) {
+                    Ok(cache) if cache.latest_recorded(&self.feed).is_some() => {
+                        if self.scene.set_orderbook_cache(&self.feed, cache)
+                            == SceneUpdate::Rejected
+                        {
+                            "refused"
+                        } else {
+                            self.scene.set_dom_visible(true);
+                            "recorded"
+                        }
+                    }
+                    _ => {
+                        eprintln!(
+                            "Recorded fixture page not matched to a closed received Chart minute"
+                        );
+                        "refused"
+                    }
+                };
+                self.report_recorded();
+            }
         }
         // Local canvas never reports view ranges or executes incoming navigation.
         self.feed.navigation = None;
@@ -455,7 +653,23 @@ impl Canvas {
                 return;
             }
             let theme = if dark { Theme::dark() } else { Theme::light() };
-            // Shell has no authorized workspace-alert or Market subscription.
+            #[cfg(feature = "fixture-recorded-market")]
+            if self.fixture.is_some() {
+                ui.label(
+                    egui::RichText::new("DISPOSABLE FIXTURE · recorded order book only").small(),
+                );
+                if self.recorded_state == "refused" {
+                    ui.label("Recorded fixture authorization/result refused; no book displayed.");
+                }
+                self.scene.show_dom(
+                    ui,
+                    &self.feed,
+                    &theme,
+                    self.worker.is_some(),
+                    talyx_chart_native::dom_view::Context::RecordedOnly,
+                );
+            }
+            // Default Shell has no authorized workspace-alert or Market subscription.
             self.scene
                 .prepare_paint(&self.feed, &theme, None, self.worker.is_some());
             if ui.available_height() > 45. && ui.available_width() > 60. {
@@ -466,5 +680,21 @@ impl Canvas {
             ui.label("Waiting for a fresh replacement window; no stale bars displayed.");
         }
         ui.ctx().request_repaint_after(Duration::from_millis(50));
+    }
+}
+
+#[cfg(feature = "fixture-recorded-market")]
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        if let Some(config) = &self.fixture {
+            // Module/tab disposal retires the entire scene. Test signal only.
+            config.report(
+                "disposed",
+                self.generation,
+                &Feed::default(),
+                &Default::default(),
+                true,
+            );
+        }
     }
 }

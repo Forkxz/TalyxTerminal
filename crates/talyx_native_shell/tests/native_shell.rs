@@ -1210,6 +1210,10 @@ fn actual_native_save_lifecycle() {
                 }
                 _ => {}
             },
+            #[cfg(feature = "fixture-recorded-market")]
+            Ok(CanvasEvent::Recorded { .. } | CanvasEvent::RecordedRefused { .. }) => {
+                panic!("Default observer unexpectedly received fixture event")
+            }
             Ok(CanvasEvent::Failed(e)) => panic!("Real observer failed: {e}"),
             Ok(CanvasEvent::Reset(_)) => {
                 verified = false;
@@ -1232,6 +1236,10 @@ fn actual_native_save_lifecycle() {
                 Ok(CanvasEvent::Failed(_)) => break,
                 Ok(CanvasEvent::Reset(_)) => {}
                 Ok(CanvasEvent::Data(_)) | Ok(CanvasEvent::Verified) => {}
+                #[cfg(feature = "fixture-recorded-market")]
+                Ok(CanvasEvent::Recorded { .. } | CanvasEvent::RecordedRefused { .. }) => {
+                    panic!("Default observer unexpectedly received fixture event")
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(e) => panic!("Observer closed without explicit refusal: {e}"),
             }

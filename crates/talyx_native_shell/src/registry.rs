@@ -235,8 +235,14 @@ pub struct Registry {
     mounts: HashMap<PanelKey, Instance>,
     canvases: HashMap<PanelKey, Canvas>,
     serial: u64,
+    #[cfg(feature = "fixture-recorded-market")]
+    fixture: Option<crate::recorded_fixture::FixtureConfig>,
 }
 impl Registry {
+    #[cfg(feature = "fixture-recorded-market")]
+    pub(crate) fn set_recorded_fixture(&mut self, fixture: crate::recorded_fixture::FixtureConfig) {
+        self.fixture = Some(fixture);
+    }
     /// Bind a visible saved panel to a real, declared adapter. No remote calls or writes at mount time.
     /// Scope changes, module generation changes and disposal invalidate stale replies.
     pub fn bind(
@@ -388,6 +394,14 @@ impl Registry {
                 .ok_or("Chart process identity unavailable")?,
             digest: result.observation.module.digest.clone(),
         };
+        #[cfg(feature = "fixture-recorded-market")]
+        if let Some(fixture) = self.fixture.clone() {
+            self.canvases.insert(
+                key.clone(),
+                Canvas::new_recorded_fixture(endpoint, request, fixture),
+            );
+            return Ok(());
+        }
         self.canvases
             .insert(key.clone(), Canvas::new(endpoint, request));
         Ok(())

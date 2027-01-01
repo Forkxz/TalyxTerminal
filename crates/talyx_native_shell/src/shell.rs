@@ -89,6 +89,17 @@ impl Shell {
         shell
     }
 
+    #[cfg(feature = "fixture-recorded-market")]
+    pub fn live_open_recorded_fixture(
+        endpoint: Endpoint,
+        snapshot: String,
+        fixture: crate::recorded_fixture::FixtureConfig,
+    ) -> Self {
+        let mut shell = Self::live_open(endpoint, snapshot);
+        shell.registry.set_recorded_fixture(fixture);
+        shell
+    }
+
     pub fn offline() -> Self {
         let mut shell = Self::base(None, "Offline · no Host data");
         shell.ready = true;

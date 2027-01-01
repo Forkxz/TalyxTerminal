@@ -6,8 +6,12 @@ rust-version = "1.95"
 license = "Apache-2.0"
 description = "Native egui implementation of the TALYX home and workspace shell"
 
+[features]
+# Explicit disposable lab example only; default binary has no Market transport.
+fixture-recorded-market = []
+
 [dependencies]
-talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "2fc50bf977758318adece745e18ee2520929001f", default-features = false }
+talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "5a7365632054bbf7c62bab5f75d7417e4c9526bd", default-features = false }
 egui-charts = { git = "https://github.com/userFRM/egui-charts.git", rev = "125bae96e92a5720a72c5bd3d6ee35f0c781bd62", default-features = false, features = ["widget", "studies", "drawings", "timezones"] }
 eframe = { version = "=0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -27,3 +31,9 @@ libloading = "0.8"
 [[example]]
 name = "capture_shell"
 path = "examples/capture_shell.rs"
+
+
+[[example]]
+name = "recorded_market_fixture"
+path = "examples/recorded_market_fixture.rs"
+required-features = ["fixture-recorded-market"]

@@ -1415,3 +1415,63 @@ Market permissions/source cost policy, scope/window/replay validation,
 real cancellation and reconnect protocol. No live Market access or
 production writer/overwrite/recovery is enabled; the shared Chart pin
 and UI are unchanged.
+
+### Stage 25: actual recorded-only shared DOM integration (disposable fixture)
+
+Independent Chart is pinned exactly to `5a7365632054bbf7c62bab5f75d7417e4c9526bd`
+(tree `73999d985992de39c65f6e17bfc87d0027ff8842`), including shared RecordedOnly DOM.
+No independent Chart algorithm tests are repeated by Shell.
+
+The default native executable has no Market transport or new CLI option.
+Explicit non-default feature `fixture-recorded-market` only supports the
+separate `recorded_market_fixture` eframe example and the disposable test
+harness. The harness uses Stage 24's route **only injected in its fresh
+isolated Host app**, and waits for the real native Canvas observer lease.
+It reads the exact saved Chart document through the original Host-scoped
+Chart read route with that actual session, then issues the one-use
+recorded order-book grant into an owner-private temporary file. No user
+desktop token, credential issuer endpoint, generic Market call, forged
+Origin, recording, provider fetch or live Market session is introduced.
+
+The CanvasWorker's existing authenticated Chart stream owns the attempt
+and generation. The fixture read checks its exact snapshot, Chart
+revision/identity, boot, session, PID/digest, instrument, chart series,
+recorded order-book series, explicit bounded range and fill-none intent;
+uses a separate loopback-only fixed request without Origin, redirects or
+proxy; checks the identical receipt scope and current Host/Market/Chart
+identity. Retirement drops the old result receiver and cancels that
+attempt. Canvas applies a matching generation only after the original
+Chart Feed loads, passes the **unaltered original Market page** into
+shared `orderbook_view::Envelope` reset/history and `Cache::apply`,
+and installs only the shared `ChartScene` cache. No second Market parser,
+ladder, math or painter. The actual shared DOM uses the explicit
+`Context::RecordedOnly`, never a fabricated live/replay frame or quote.
+Its latest observation requires a complete historical minute inside
+the real closed Chart window, says recorded/not current/live, and ordinary
+live DOM behavior remains unchanged. Revocation, transport failure,
+scope reset, disposal or rejected result never restores retired pages.
+
+Actual fixture test: Linux Xvfb eframe example, original Host and original
+Chart and Market workers on synthetic local data; actual recorded page
+visible in shared DOM with canonical Chart bars, wrong token refused with
+zero Market dispatch/no cache, actual provider result withheld during
+ordinary Chart observer revocation and old cache retired (no late
+publication). Exact raw saved snapshot, Chart SQLite rows and Market book
+pointer/Parquet hashes unchanged. No real user workspace or production
+live/footprint/writer permission. Diagnostic fixture reports contain only
+scope-generation/render availability counts, never raw book or token.
+Compile and drive the explicit fixture only:
+
+```sh
+cargo build --locked --features fixture-recorded-market \
+  --manifest-path crates/talyx_native_shell/Cargo.toml --example recorded_market_fixture
+# With private authenticated Xvfb, actual original Market dependencies:
+TALYX_NATIVE_DISPOSABLE_MARKET=yes TALYX_NO_AUTO_LAUNCH=1 \
+ TALYX_RECORDED_FIXTURE_GUI="$PWD/crates/talyx_native_shell/target/debug/examples/recorded_market_fixture" \
+ PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_recorded_dom.py OUTPUT
+```
+
+No production credential issuer, Market transport or Mac/Windows GUI
+acceptance is established by this lab. No chart/Market implementation and
+no independent chart test algorithm is copied; Shell owns fixture
+transport/observer lifecycle, shared Chart owns data reduction and DOM.
