@@ -9,6 +9,8 @@ executes them as ordinary disposable indicators.
 import argparse
 import ast
 import asyncio
+from contextlib import closing
+import sqlite3
 import json
 import os
 from pathlib import Path
@@ -23,15 +25,20 @@ ROOT=Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/"tests/platform"))
 from harness import prepare,running,route,window_state
 
-PIN="9a36520baf45b763d77f024918cc78c1d960b41a"
-PARENT="ccc8654cc0a8d7083135c764f626fdc6b6c0d70c"
-FAMILIES={"curves":"pine_curve","offset":"pine_offset","offset-fill":"pine_fill_offset","markers":"pine_marker","liquidation":None}
+PIN="1984ef4d4a3531afb1e93cb4925b82d807956789"
+PARENT="cb5e16de7b584da34c54bca03c1256ffa59f771e"
+FAMILIES={"curves":"pine_curve","offset":"pine_offset","offset-fill":"pine_fill_offset","markers":"pine_marker","liquidation":None,
+          "annotations":"pine_annotation","ohlc":"pine_ohlc","colors":"pine_color"}
 EXPECTED={
     "curves":{"Continuous Line","Broken Line","Continuous Step","Broken Step","Dynamic Area","Broken Area","Base Reference"},
     "offset":{"Past Window","Future Window","Percent","Volume Curve","Volume Columns"},
     "offset-fill":{"Same A","Same B","Mixed A","Mixed B","Past A","Past B","Same","Mixed","Gradient"},
     "markers":{"Circles","Cross","Hidden Points","Step Diamonds"},
     "liquidation":{"Short liquidations","Long liquidations","Net liquidations","Zero"},
+    "annotations":{"Buy","Letter","Direction","Absolute","Data only","Anchor","Local","Forced"},
+    "ohlc":{"Dynamic Candles","Wick Only","Unnamed Body","All NA","Forced Candles","Local Mark",
+            "Dynamic Bars","Static Bars","Hidden Bars","Data Only"},
+    "colors":{"Base BG","Later BG","Base bars","Later bars","Local BG","Forced BG","Local bars"},
 }
 
 def scripts(reference, family):
@@ -41,6 +48,72 @@ def scripts(reference, family):
         if isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="SCRIPTS" for t in node.targets):
             return ast.literal_eval(node.value)
     raise AssertionError("Reference fixture SCRIPTS missing")
+
+
+def validate_new_family(family,meta,frames,document,bars):
+    """Actual worker contracts, not generated frames. IDs may repeat across indicators."""
+    assert document is not None
+    panes={p["id"] for p in document["panes"]}
+    instances={i["id"]:i["paneId"] for i in document["indicators"]}
+    def values(title,suffix=""):
+        m=meta[title]
+        col=frames[title]["values"][m["id"]+suffix]
+        assert len(col)>=bars
+        return col
+    def colors(title):
+        m=meta[title]
+        col=frames[title]["colors"][m["id"]]
+        assert len(col)>=bars
+        return col
+    def pane(title):
+        return instances[frames[title]["instanceId"]]
+    def local_forced(local,forced):
+        assert pane(local)==pane(forced) and pane(local)!="price" and pane(local) in panes
+        assert meta[local]["overlay"] is False and meta[forced]["overlay"] is True
+        assert meta[forced]["force_overlay"] is True
+
+    if family=="annotations":
+        assert meta["Buy"]["kind"]=="shape" and meta["Buy"]["location"]=="bottom"
+        assert meta["Buy"]["offset"]==-2 and meta["Buy"]["show_last"]==42
+        assert meta["Letter"]["kind"]=="char" and meta["Letter"]["char"]=="R" and meta["Letter"]["offset"]==2
+        assert meta["Direction"]["kind"]=="arrow" and meta["Direction"]["dynamic"]
+        assert meta["Absolute"]["location"]=="absolute" and meta["Data only"]["display"]=="data_window"
+        assert None in values("Buy") and any(v==0 for v in values("Buy"))
+        direction=values("Direction")
+        assert any(v>0 for v in direction if v is not None) and any(v<0 for v in direction if v is not None)
+        assert any(isinstance(v,list) and len(v)==2 for v in colors("Direction"))
+        assert any(isinstance(v,list) and len(v)==2 for v in colors("Buy"))
+        assert pane("Buy")=="price"
+        local_forced("Local","Forced")
+    elif family=="ohlc":
+        for title in ("Dynamic Candles","Wick Only","Unnamed Body","All NA","Forced Candles",
+                      "Dynamic Bars","Static Bars","Hidden Bars","Data Only"):
+            for field in ("open","high","low","close"):
+                values(title," ("+field+")")
+        assert meta["Dynamic Candles"]["kind"]=="candle" and meta["Dynamic Candles"]["dynamic"]
+        assert meta["Wick Only"]["color"]=="na" and meta["Wick Only"]["bordercolor"]=="na"
+        assert all(meta["All NA"][field]=="na" for field in ("color","wickcolor","bordercolor"))
+        assert None in values("Dynamic Candles"," (close)") and None not in values("Dynamic Candles"," (open)")
+        assert None in values("Dynamic Bars"," (close)")
+        assert any(isinstance(v,list) and len(v)==3 and v[0]=="na" and v[1] not in ("na",None)
+                   for v in colors("Dynamic Candles"))
+        assert any(isinstance(v,list) and len(v)==3 and v[0] is None and v[1] not in ("na",None)
+                   and v[2] is None for v in colors("Unnamed Body"))
+        assert meta["Dynamic Bars"]["kind"]=="bar" and meta["Dynamic Bars"]["format"]=="percent"
+        assert "na" in colors("Dynamic Bars") and meta["Data Only"]["display"]=="data_window"
+        local_forced("Local Mark","Forced Candles")
+        assert pane("Dynamic Candles")!=pane("Dynamic Bars") and pane("Dynamic Bars")!="price"
+    elif family=="colors":
+        for title in EXPECTED[family]:
+            assert not frames[title]["values"], "Background/bar color worker is color-only"
+            column=colors(title)
+            assert "na" in column and any(isinstance(v,str) and v.startswith("#") for v in column)
+        assert meta["Later BG"]["kind"]=="bgcolor" and meta["Later BG"]["offset"]==1
+        assert meta["Later BG"]["show_last"]==3 and meta["Later bars"]["offset"]==-1
+        assert meta["Local bars"]["kind"]=="barcolor" and meta["Local bars"]["offset"]==1
+        local_forced("Local BG","Forced BG")
+        assert pane("Base BG")=="price" and pane("Local BG")==pane("Local bars")
+        assert len(panes)>=2, "Background-only pane missing"
 
 
 async def family_capture(reference,output,family,metadata_only=False):
@@ -112,6 +185,18 @@ def fixture_columns(rows, series):
             state=window_state({"id":"chart-panel","kind":"module:chart","state":opaque})
             saved=await p.host.workspaces.save({"name":f"Synthetic {family} fixture","workspace":state},workspace)
             before=await p.host.workspaces.load(saved["snapshotId"])
+            snapshot_path=p.host.workspaces._snapshot_path(saved["snapshotId"])
+            before_bytes=snapshot_path.read_bytes()
+            database=d/"data"/"modules"/"chart"/"chart.db"
+            def chart_rows():
+                # Exact scoped persisted bytes/versions; no Store startup, SQL
+                # writes, or mutation of the actual worker DB.
+                with closing(sqlite3.connect(database.as_uri()+"?mode=ro",uri=True)) as db:
+                    db.execute("PRAGMA query_only=ON")
+                    return db.execute("SELECT id,workspace,revision,document,saved_revision,saved_document "
+                                      "FROM charts WHERE workspace=? ORDER BY id",(workspace,)).fetchall()
+            before_rows=chart_rows()
+            assert len(before_rows)==1 and before_rows[0][0]==cid
             initial=await p.call("chart.read_chart",{"view":"list"},workspace=workspace)
             origin=f"http://127.0.0.1:{p.port}/"; base=f"ws://127.0.0.1:{p.port}"
             # Probe the actual same saved observer route used by embedded Shell, then release.
@@ -122,16 +207,22 @@ def fixture_columns(rows, series):
                        "talyx-preview-snapshot":saved["snapshotId"],"talyx-preview-revision":saved["revision"],
                        "talyx-preview-boot":stamp["bootId"],"talyx-preview-pid":module["pid"],
                        "talyx-preview-digest":module["digest"]}
-                meta={};bars=0; missing=False; stacked=False; mirrored=False; derivative_frames={}
+                meta={};bars=0; missing=False; stacked=False; mirrored=False; derivative_frames={};plot_frames={};document=None
                 async with websockets.connect(base+f"/m/chart/streams/native-preview/{cid}?"+urlencode(query)) as sock:
                     async with asyncio.timeout(40):
-                        while not EXPECTED[family] <= meta.keys() or bars<160 or (family=="liquidation" and not (stacked and mirrored and missing)):
+                        while (not EXPECTED[family] <= meta.keys() or bars<160 or document is None
+                               or (family=="liquidation" and not (stacked and mirrored and missing))):
                             item=json.loads(await sock.recv())
-                            if item.get("type")=="bars" and item.get("op")=="replace":
+                            if item.get("type")=="document":
+                                document=item["document"]
+                                assert document["id"]==cid
+                            elif item.get("type")=="bars" and item.get("op")=="replace":
                                 bars=len(item["time"])
                             elif item.get("type")=="indicator" and item.get("op")=="replace":
                                 for plot in item["meta"]:
-                                    meta[plot.get("title") or plot["id"]]=plot
+                                    title=plot.get("title") or plot["id"]
+                                    meta[title]=plot
+                                    plot_frames[title]=item
                                     stacked|=plot.get("stackWith")=="long_liq"
                                     mirrored|=plot.get("invert") is True
                                 if family=="liquidation":
@@ -140,7 +231,7 @@ def fixture_columns(rows, series):
                             elif item.get("type")=="indicator_error" or set(item)=={"end"}:
                                 raise AssertionError(item)
                 assert not p.host.workspaces.sessions
-                assert bars>=160 and missing,(family,bars,missing)
+                assert bars>=160 and (missing or family=="colors"),(family,bars,missing)
                 if family=="curves":
                     assert {"line","linebr","stepline","steplinebr","area","areabr"} <= {m.get("style") for m in meta.values()}
                 elif family=="offset":
@@ -154,10 +245,14 @@ def fixture_columns(rows, series):
                 elif family=="markers":
                     assert meta["Circles"]["style"]=="circles" and meta["Cross"]["style"]=="cross"
                     assert meta["Step Diamonds"]["style"]=="stepline_diamond" and meta["Hidden Points"]["linewidth"]==0
+                else:
+                    validate_new_family(family,meta,plot_frames,document,bars)
             async with asyncio.timeout(10):
                 while p.host.workspaces.native_chart_previews:await asyncio.sleep(.05)
             if metadata_only:
                 assert await p.host.workspaces.load(saved["snapshotId"])==before
+                assert snapshot_path.read_bytes()==before_bytes and chart_rows()==before_rows
+                assert await p.call("chart.read_chart",{"view":"list"},workspace=workspace)==initial
                 print(f"{family}: real {bars} bars, metadata verified {list(meta)}",flush=True)
                 return
             target=output/family
@@ -171,10 +266,12 @@ def fixture_columns(rows, series):
             async with asyncio.timeout(15):
                 while (await p.call("market.subscribers"))["sessions"]:await asyncio.sleep(.05)
             assert await p.host.workspaces.load(saved["snapshotId"])==before
+            assert snapshot_path.read_bytes()==before_bytes and chart_rows()==before_rows
             assert await p.call("chart.read_chart",{"view":"list"},workspace=workspace)==initial
             print(f"{family}: real {bars} bars, {len(meta)} worker outputs, opaque snapshot/chart unchanged, actual embedded capture {screenshot}",flush=True)
             (target/"worker-metadata.json").write_text(json.dumps({"family":family,"bars":bars,"plots":meta,
-                "shellParent":PARENT,"chartPin":PIN,"synthetic":True,"renderer":"Linux Mesa/EGL actual egui Shell","derivativeFrames":derivative_frames},indent=2))
+                "shellParent":PARENT,"chartPin":PIN,"synthetic":True,"renderer":"Linux Mesa/EGL actual egui Shell","derivativeFrames":derivative_frames,
+                "paneIds":document["panes"],"indicatorPanes":document["indicators"],"persistedSnapshotAndChartRowsUnchanged":True},indent=2))
 
 
 async def main():

@@ -713,3 +713,51 @@ enabled. Linux verification only; separate authorized Apple Silicon CPython
 ```sh
 PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_startup_fence.py
 ```
+
+### Stage 14: independent read-only Chart dependency checkpoint
+
+This checkpoint updates **only** the embedded `talyx-chart-native` Git pin
+and lock from `9a36520baf45b763d77f024918cc78c1d960b41a` to the separately
+verified standalone commit
+`1984ef4d4a3531afb1e93cb4925b82d807956789` (tree
+`5c7ad898a283da8e4a742b4ba9e2919af56845e4`). The egui-charts pin is
+unchanged. The Shell does not copy or merge the standalone Chart backend;
+it runs the existing Shell branch's actual Host and official Chart worker
+through its existing read-only observer admission.
+
+The pin-fixture harness reads the exact reference checkout's checked-in
+Pine script literals, installs them only in a new isolated synthetic
+Market/Host profile and captures the actual embedded egui canvas via Linux
+Mesa/EGL. In addition to the previous curve/offset/fill/marker/liquidation
+families, it checks real 160-bar worker streams for:
+
+- **Annotations:** shape/char/signed arrow, dynamic per-point colors,
+  absolute/above/below placement, offset/show_last, data-window-only
+  metadata, local and force-overlay placement on actual separate panes.
+- **OHLC:** independent open/high/low/close columns and missing closes,
+  independent candle body/wick/border color channels including explicit NA
+  versus unspecified channel, local/forced candles, OHLC bars and
+  percent/volume/data-window formats.
+- **Colors:** multiple background and price-bar color streams, color-only
+  worker values, explicit NA and dynamic values, offset/show_last,
+  forced background, and a genuine background-only local pane.
+
+Run from the Shell checkout with dependencies installed in an isolated
+environment and the exact Chart reference checkout next to it:
+
+```sh
+cargo build --locked --manifest-path crates/talyx_native_shell/Cargo.toml --example capture_shell
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_chart_pin_fixture.py \
+  ../TalyxTerminal-shell-chart-ref /tmp/talyx-pin-captures
+```
+
+Use `--family annotations --family ohlc --family colors` for only the new
+fixtures. Metadata is asserted before rendering, and workspace bytes and
+Chart list are checked unchanged after the disposable observer and real
+embedded capture. PNGs are actual Linux synthetic UI captures, not
+concept images, live market data or Electron pixel parity. The prior
+native owner/module operation, startup quarantine and offline durability
+paths are unchanged; no native save, authoring or writer permissions are
+added. Cross-platform macOS/Windows actual GUI validation is still
+separate, as is the next same-Chart-database transaction identity and
+coordinated live recovery stage.
