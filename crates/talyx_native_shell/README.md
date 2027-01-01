@@ -1746,3 +1746,29 @@ workers remained stopped. No Chart code is duplicated, no pin changes, no user p
 live account, market source or production installer is accessed. Actual macOS/Windows
 packaging and GUI, native production editing/transaction recovery, business module migration
 and real licensed Market connections remain separate work.
+
+### Installed module attention and diagnostics (Stage 31)
+
+The native Home now includes the original Electron startup/manifest failure attention
+path. The existing bridge reads original `platform.modules.definitions` for readable
+definitions and supplements them with only the original `platform.modules.list`
+unreadable `source:folder` failure records in a separate collection. This does not
+create a definition, launcher, module ownership or contract from a failed manifest.
+A verified Host failure count opens the Installed attention filter; each row opens
+its exact ID detail with original source, version, current runtime state, diagnostic and
+PID when verified. All installed/search/back remain local navigation. Failure and
+unverified catalog state disallow new module preview launch (including scratch Add
+module). Original Host refresh remains read-only, and failed refresh removes the
+verified attention count and current PID; last catalog is explicitly unverified.
+This is a status/details slice, not module enable/disable/reload/log/update/install
+or full Community discovery parity.
+
+Run the isolated original Host actual Linux UI acceptance using a private Xvfb display:
+`TALYX_NATIVE_DISPOSABLE_ATTENTION=yes TALYX_NATIVE_GUI_BINARY=/path/to/default/release/talyx-native-shell python crates/talyx_native_shell/tests/live_native_module_attention.py NEW_OUTPUT_DIR`.
+The fixture uses the actual original official Chart manifest with its required Market absent
+(genuine Host dependency failure, no provider calls), one existing Echo test worker with
+a disposable launcher manifest, and one malformed installed manifest; real Host catalog
+entries differ from the definitions, native exact attention and detail are inspectable,
+failed launch is disabled, ready PID is actual, and Host shutdown retires current status.
+The test only reads actual Host workspace lists before/after. No user profile,
+unverified authorization, native module management writes or Chart logic changes.

@@ -710,6 +710,7 @@ pub struct Bridge {
 enum Query {
     Workspaces,
     Modules,
+    ModuleStates,
     Definition(String),
     Open,
     Load(String),
@@ -733,6 +734,7 @@ impl Query {
         match self {
             Self::Workspaces => ("platform.workspace.list", json!({})),
             Self::Modules => ("platform.modules.definitions", json!({})),
+            Self::ModuleStates => ("platform.modules.list", json!({})),
             Self::Definition(module) => ("platform.modules.definitions", json!({"module":module})),
             Self::Open => ("platform.workspace.list_open", json!({})),
             Self::Load(id) => ("platform.workspace.load", json!({"snapshotId":id})),
@@ -932,8 +934,10 @@ impl Bridge {
             boot_id: self.stamp.boot_id.clone(),
             workspaces: self.query(Query::Workspaces)?,
             modules: self.query(Query::Modules)?,
+            unreadable_modules: vec![],
             open: self.query(Query::Open)?,
         };
+        catalog.include_unreadable(self.query(Query::ModuleStates)?);
         catalog.normalize();
         Ok(catalog)
     }

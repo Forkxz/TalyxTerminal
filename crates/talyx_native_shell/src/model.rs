@@ -184,6 +184,25 @@ impl Module {
             .unwrap_or("blocks")
     }
 
+    /// Host reports unreadable manifests under the stable source:folder key,
+    /// with no definition or launcher. Do not invent a usable manifest.
+    pub fn unreadable(&self) -> bool {
+        self.state == "failed"
+            && self
+                .id
+                .strip_prefix(&format!("{}:", self.source))
+                .is_some_and(|folder| !folder.is_empty())
+            && self.manifest.panels.is_empty()
+    }
+
+    pub fn attention(&self) -> bool {
+        self.enabled && self.state == "failed"
+    }
+
+    pub fn can_launch_preview(&self) -> bool {
+        self.launcher() && !self.attention()
+    }
+
     pub fn launcher(&self) -> bool {
         self.launcher_type().is_some()
     }
@@ -217,15 +236,40 @@ pub struct Catalog {
     pub workspaces: SavedList,
     pub modules: Vec<Module>,
     #[serde(default)]
+    pub unreadable_modules: Vec<Module>,
+    #[serde(default)]
     pub open: Vec<OpenRecord>,
 }
 
 impl Catalog {
+    /// The original definitions route omits unreadable modules. Supplement
+    /// only Host's explicit source:folder failure records; do not replace
+    /// readable definitions or fabricate launch capabilities from list rows.
+    pub fn include_unreadable(&mut self, statuses: Vec<Module>) {
+        for row in statuses {
+            if row.unreadable()
+                && !self
+                    .modules
+                    .iter()
+                    .chain(&self.unreadable_modules)
+                    .any(|m| m.id == row.id)
+            {
+                self.unreadable_modules.push(row);
+            }
+        }
+    }
+
+    pub fn module_rows(&self) -> impl Iterator<Item = &Module> {
+        self.modules.iter().chain(&self.unreadable_modules)
+    }
+
     pub fn normalize(&mut self) {
         self.workspaces
             .saved
             .sort_by(|a, b| b.saved_at.cmp(&a.saved_at));
         self.modules
+            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.unreadable_modules
             .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     }
 }

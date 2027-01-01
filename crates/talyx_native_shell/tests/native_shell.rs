@@ -55,6 +55,12 @@ fn host_bridge_queries_existing_platform_actions_and_loads_snapshot() {
                 "platform.workspace.list_open",
                 json!([{"workspaceId":"w1","name":"Research","snapshotId":"s1","hasWindow":false,"unsaved":false}]),
             ),
+            (
+                "platform.modules.list",
+                json!([module(), {"id":"official:broken","name":"Broken",
+                "version":"","description":"","source":"official","enabled":true,"state":"failed",
+                "problem":"Unreadable manifest","pid":null}]),
+            ),
             ("platform.workspace.load", work),
         ] {
             let msg = ws.read().unwrap();
@@ -84,7 +90,21 @@ fn host_bridge_queries_existing_platform_actions_and_loads_snapshot() {
     let mut bridge = endpoint.connect().unwrap();
     let catalog = bridge.catalog().unwrap();
     assert_eq!(catalog.workspaces.saved[0].name, "Research");
-    assert!(catalog.modules[0].launcher());
+    assert!(
+        catalog
+            .modules
+            .iter()
+            .find(|m| m.id == "chart")
+            .unwrap()
+            .can_launch_preview()
+    );
+    assert!(catalog.modules.iter().all(|m| m.id != "official:broken"));
+    let broken = catalog
+        .unreadable_modules
+        .iter()
+        .find(|m| m.id == "official:broken")
+        .unwrap();
+    assert!(broken.unreadable() && broken.attention() && !broken.can_launch_preview());
     assert_eq!(catalog.open[0].workspace_id, "w1");
     let loaded = bridge.load("s1").unwrap();
     let workspace = NativeWorkspace::from_loaded(loaded).unwrap();

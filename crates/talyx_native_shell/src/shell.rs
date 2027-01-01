@@ -59,6 +59,8 @@ pub struct Shell {
     theme: Theme,
     settings: bool,
     query: String,
+    community_attention: bool,
+    community_detail: Option<String>,
     workspaces: Vec<NativeWorkspace>,
     active: Option<String>,
     serial: u64,
@@ -128,6 +130,8 @@ impl Shell {
             theme: Theme::Dark,
             settings: false,
             query: String::new(),
+            community_attention: false,
+            community_detail: None,
             workspaces: vec![],
             active: None,
             serial: 0,
@@ -438,6 +442,13 @@ impl Shell {
         }
     }
 
+    fn open_community(&mut self, attention: bool) {
+        self.screen = Screen::Community;
+        self.community_attention = attention;
+        self.community_detail = None;
+        self.query.clear();
+    }
+
     fn header(&mut self, ui: &mut egui::Ui, p: Palette) {
         ui.horizontal(|ui| {
             if let Some(logo) = &self.logo {
@@ -457,9 +468,25 @@ impl Shell {
                 (Screen::Community, "Community"),
             ] {
                 if ui.selectable_label(self.screen == screen, name).clicked() {
-                    self.screen = screen;
-                    self.query.clear();
+                    if screen == Screen::Community {
+                        self.open_community(false);
+                    } else {
+                        self.screen = screen;
+                        self.query.clear();
+                    }
                 }
+            }
+            let faults = self.catalog.module_rows().filter(|m| m.attention()).count();
+            if self.catalog_valid
+                && faults > 0
+                && ui
+                    .button(RichText::new(format!("Needs attention ({faults})")).color(p.danger))
+                    .on_hover_text(
+                        "Host module startup or manifest failures · open Installed modules",
+                    )
+                    .clicked()
+            {
+                self.open_community(true);
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Settings").clicked() {
@@ -716,7 +743,7 @@ impl Shell {
                 p.muted,
             );
             if community.clicked() {
-                self.screen = Screen::Community;
+                self.open_community(false);
             }
         });
     }
@@ -996,20 +1023,109 @@ impl Shell {
     fn community(&mut self, ui: &mut egui::Ui, p: Palette) {
         ui.add_space(15.0);
         ui.horizontal(|ui| {
-            ui.heading("Community");
+            ui.heading("Community · Installed");
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Search modules"));
+                if self.community_detail.is_none() {
+                    ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Search modules"));
+                }
             });
         });
-        ui.label(RichText::new("Installed · Host manifest and runtime state. Discover, install and module panels not migrated.").small().color(p.muted));
+        ui.label(RichText::new("Installed · Host manifest and runtime state. Discover, install and module management not migrated.").small().color(p.muted));
+        if !self.catalog_valid {
+            ui.colored_label(
+                p.danger,
+                "Host status unverified · last catalog is read-only",
+            );
+        }
+        if let Some(id) = self.community_detail.clone() {
+            if ui.button("‹ Back to installed modules").clicked()
+                || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                self.community_detail = None;
+                return;
+            }
+            if let Some(module) = self.catalog.module_rows().find(|m| m.id == id) {
+                ui.add_space(8.);
+                egui::Frame::new().fill(p.card).stroke(Stroke::new(1., p.edge))
+                    .corner_radius(10).inner_margin(18).show(ui, |ui| {
+                        ui.heading(&module.name);
+                        ui.label(RichText::new(&module.id).monospace().color(p.muted));
+                        ui.label(format!("Version: {}", if module.version.is_empty() {"Unavailable"} else {&module.version}));
+                        ui.label(format!("Source: {}", module.source));
+                        ui.label(format!("Runtime: {}", if !self.catalog_valid {"Unverified"} else if !module.enabled {"Disabled"} else {&module.state}));
+                        if module.unreadable() {
+                            ui.colored_label(p.danger, "Manifest unreadable · no launcher");
+                        }
+                        if self.catalog_valid && let Some(pid) = module.pid {
+                            ui.label(format!("Process: {pid}"));
+                        }
+                        if !module.description.is_empty() {
+                            ui.label(&module.description);
+                        }
+                        if let Some(problem) = &module.problem {
+                            ui.colored_label(if self.catalog_valid {p.danger} else {p.muted}, problem);
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Read-only diagnostic · original Host module lifecycle is unchanged.").small().color(p.muted));
+                    });
+            } else {
+                ui.colored_label(
+                    p.muted,
+                    "This exact module no longer appears in the Host catalog.",
+                );
+            }
+            return;
+        }
+        let faults = self.catalog.module_rows().filter(|m| m.attention()).count();
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.community_attention, false, "All installed");
+            ui.add_enabled_ui(self.catalog_valid, |ui| {
+                ui.selectable_value(
+                    &mut self.community_attention,
+                    true,
+                    if self.catalog_valid {
+                        format!("Needs attention ({faults})")
+                    } else {
+                        "Needs attention · unverified".into()
+                    },
+                );
+            });
+            if self.community_attention && !self.catalog_valid {
+                ui.label(
+                    RichText::new("Attention unavailable until Host verification")
+                        .small()
+                        .color(p.muted),
+                );
+            }
+        });
+        if self.community_attention && !self.catalog_valid {
+            return;
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
             let query = self.query.to_lowercase();
-            for module in self.catalog.modules.clone().iter().filter(|m| {
-                m.id != "platform"
-                    && format!("{} {}", m.name, m.id)
-                        .to_lowercase()
-                        .contains(&query)
-            }) {
+            let rows: Vec<_> = self
+                .catalog
+                .module_rows()
+                .filter(|m| {
+                    m.id != "platform"
+                        && (!self.community_attention || m.attention())
+                        && format!("{} {} {} {}", m.name, m.id, m.description, m.source)
+                            .to_lowercase()
+                            .contains(&query)
+                })
+                .cloned()
+                .collect();
+            if rows.is_empty() {
+                ui.label(
+                    RichText::new(if self.community_attention {
+                        "No verified module failures"
+                    } else {
+                        "No matching installed modules"
+                    })
+                    .color(p.muted),
+                );
+            }
+            for module in rows {
                 egui::Frame::new()
                     .fill(p.card)
                     .stroke(Stroke::new(1.0, p.edge))
@@ -1028,22 +1144,38 @@ impl Shell {
                             );
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new(format!("{}  v{}", module.name, module.version))
-                                        .strong(),
+                                    RichText::new(format!(
+                                        "{}  {}",
+                                        module.name,
+                                        if module.version.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!("v{}", module.version)
+                                        }
+                                    ))
+                                    .strong(),
                                 );
                                 ui.label(
                                     RichText::new(format!(
                                         "{} · {}",
                                         module.source,
-                                        if !module.enabled {
+                                        if !self.catalog_valid {
+                                            "Unverified"
+                                        } else if !module.enabled {
                                             "disabled"
+                                        } else if module.unreadable() {
+                                            "manifest unreadable"
                                         } else {
                                             &module.state
                                         }
                                     ))
                                     .small()
                                     .color(
-                                        if module.state == "ready" {
+                                        if !self.catalog_valid {
+                                            p.muted
+                                        } else if module.attention() {
+                                            p.danger
+                                        } else if module.state == "ready" {
                                             p.success
                                         } else {
                                             p.muted
@@ -1052,13 +1184,23 @@ impl Shell {
                                 );
                                 ui.label(&module.description);
                                 if let Some(problem) = &module.problem {
-                                    ui.colored_label(p.danger, problem);
+                                    ui.colored_label(
+                                        if self.catalog_valid {
+                                            p.danger
+                                        } else {
+                                            p.muted
+                                        },
+                                        problem.lines().next().unwrap_or(""),
+                                    );
                                 }
                             });
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Details").clicked() {
+                                    self.community_detail = Some(module.id.clone());
+                                }
                                 if ui
                                     .add_enabled(
-                                        module.launcher(),
+                                        self.catalog_valid && module.can_launch_preview(),
                                         egui::Button::new("Launch preview"),
                                     )
                                     .clicked()
@@ -1067,7 +1209,7 @@ impl Shell {
                                     self.serial += 1;
                                     if let Some(w) = self.workspaces.last_mut() {
                                         w.title = format!("{} workspace", module.name);
-                                        w.add_panel(format!("p-{}", self.serial), module);
+                                        w.add_panel(format!("p-{}", self.serial), &module);
                                     }
                                 }
                             });
@@ -1256,7 +1398,13 @@ impl Shell {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Add module:");
                 for module in self.catalog.modules.iter().filter(|m| m.launcher()) {
-                    if ui.button(&module.name).clicked() {
+                    if ui
+                        .add_enabled(
+                            self.catalog_valid && module.can_launch_preview(),
+                            egui::Button::new(&module.name),
+                        )
+                        .clicked()
+                    {
                         self.serial += 1;
                         w.add_panel(format!("p-{}", self.serial), module);
                     }
