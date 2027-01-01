@@ -357,3 +357,38 @@ class NativeCatalog:
             or len({row["name"] for row in result})!=len(result)):
             raise NativeCatalogUnavailable()
         return result
+
+    def zip_member(self,member,case):
+        result=self.request("zip-member",{"member":member,"case":case})
+        if not isinstance(result,dict):raise NativeCatalogUnavailable()
+        kind=result.get("kind")
+        if kind=="ok" and set(result)=={"kind","relative"} and isinstance(result["relative"],str):
+            return result
+        if kind in ("outside","invalid-name","empty-path","reserved","unsupported") and set(result)=={"kind"}:
+            return result
+        raise NativeCatalogUnavailable()
+
+    def zip_scan(self,count,max_files,entries):
+        result=self.request("zip-scan",{"count":count,"maxFiles":max_files,"entries":entries})
+        if result=={"kind":"too-many"} and count>max_files:return result
+        if (count>max_files or not isinstance(result,dict) or set(result)!={"kind","plans","declaredTotal"}
+            or result["kind"]!="scan" or not isinstance(result["plans"],list) or len(result["plans"])>count):
+            raise NativeCatalogUnavailable()
+        plans=result["plans"];terminal=False
+        for index,entry in enumerate(plans):
+            if terminal or not isinstance(entry,dict) or type(entry.get("index")) is not int or entry["index"]!=index:
+                raise NativeCatalogUnavailable()
+            kind=entry.get("kind")
+            if kind in ("ok","duplicate","case-collision"):
+                if set(entry)!={"index","kind","relative"} or not isinstance(entry["relative"],str):
+                    raise NativeCatalogUnavailable()
+            elif kind in ("skip","symlink","outside","invalid-name","empty-path","reserved","unsupported"):
+                if set(entry)!={"index","kind"}:raise NativeCatalogUnavailable()
+            else:raise NativeCatalogUnavailable()
+            terminal=kind not in ("ok","skip")
+        total=result["declaredTotal"]
+        if terminal:
+            if total is not None:raise NativeCatalogUnavailable()
+        elif len(plans)!=count or (total is not None and (type(total) is not int or total<0)):
+            raise NativeCatalogUnavailable()
+        return result

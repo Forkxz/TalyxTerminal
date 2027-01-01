@@ -530,7 +530,10 @@ class Catalog:
                                 ignore=shutil.ignore_patterns("__pycache__", "node_modules", ".git"))
             elif zipfile.is_zipfile(source):
                 from .module_packages import extract_safe_zip
-                extract_safe_zip(source, staging)
+                if self.native is None:
+                    extract_safe_zip(source, staging)
+                else:
+                    extract_safe_zip(source, staging, native=self.native)
             else:
                 raise ContractError("invalid_input", t("{source} is neither a folder nor a zip file", source=source))
             roots = [path for path in staging.iterdir() if (path / MANIFEST).exists()]

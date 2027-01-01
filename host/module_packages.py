@@ -144,12 +144,12 @@ def rmtree_with_retry(
     raise last_error
 
 
-def _validate_zip_member_path(member: str, destination: Path) -> Path:
-    _, target = validate_zip_member_path(member, destination, error_code="invalid_module")
+def _validate_zip_member_path(member: str, destination: Path, *, native: catalog_module.NativeCatalog | None = None) -> Path:
+    _, target = validate_zip_member_path(member, destination, error_code="invalid_module", native=native)
     return target
 
 
-def extract_safe_zip(archive_path: Path, destination: Path) -> None:
+def extract_safe_zip(archive_path: Path, destination: Path, *, native: catalog_module.NativeCatalog | None = None) -> None:
     """Validate and extract a module ZIP safely: size/count limits, no traversal, symlinks, reserved names or collisions."""
     try:
         compressed_size = archive_path.stat().st_size
@@ -171,6 +171,7 @@ def extract_safe_zip(archive_path: Path, destination: Path) -> None:
             max_files=MAX_ZIP_FILES,
             error_code="invalid_module",
             too_many_files_message=t("The archive contains too many files (maximum {limit})", limit=MAX_ZIP_FILES),
+            native=native,
         )
         declared_total = sum(max(0, info.file_size) for info, _, _ in validated if not info.is_dir())
         if declared_total > MAX_UNZIPPED_BYTES:
@@ -310,7 +311,10 @@ def stage_to_two_layer(
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "node_modules", ".git", ".venv", ".pytest_cache"),
             )
         elif source_path.is_file():
-            extract_safe_zip(source_path, unpack_dir)
+            if native is None:
+                extract_safe_zip(source_path, unpack_dir)
+            else:
+                extract_safe_zip(source_path, unpack_dir, native=native)
         else:
             raise ContractError("invalid_input", t("{source} is neither a folder nor a zip file", source=source_path))
         root = _locate_module_root(unpack_dir)

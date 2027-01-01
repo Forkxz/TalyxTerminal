@@ -18,6 +18,7 @@ from talyx_sdk.i18n import t
 from talyx_sdk.migration import SKIP_DIR_NAMES, is_symlink_or_junction
 
 from ..zip_safety import scan_zip_entries, validate_zip_member_path
+from ..native_catalog import NativeCatalog
 
 PROFILE_NAME = "talyx-profile.json"
 SCHEMA_VERSION = 1
@@ -139,7 +140,7 @@ def _archive_has_extras(profile: dict[str, Any]) -> bool:
     return False
 
 
-def inspect_and_stage_zip(archive_path: Path, stage_dir: Path) -> tuple[dict[str, Any], int]:
+def inspect_and_stage_zip(archive_path: Path, stage_dir: Path, *, native: NativeCatalog | None = None) -> tuple[dict[str, Any], int]:
     """Safely validate and unpack a configuration profile ZIP into ``stage_dir`` with full SHA-256 verification.
 
     Returns ``(profile_dict, total_extracted_bytes)``.
@@ -153,7 +154,9 @@ def inspect_and_stage_zip(archive_path: Path, stage_dir: Path) -> tuple[dict[str
 
     stage_dir.mkdir(parents=True, exist_ok=True)
     with zip_ctx as archive:
-        validated = scan_zip_entries(archive, stage_dir, max_files=MAX_ARCHIVE_FILES, error_code="invalid_input")
+        # Only central-directory metadata is selected. All profile/checksum
+        # contents and their own member-key validation remain Python.
+        validated = scan_zip_entries(archive, stage_dir, max_files=MAX_ARCHIVE_FILES, error_code="invalid_input", native=native)
         profile_info: zipfile.ZipInfo | None = next(
             (info for info, rel_posix, _ in validated if not info.is_dir() and rel_posix == PROFILE_NAME),
             None,

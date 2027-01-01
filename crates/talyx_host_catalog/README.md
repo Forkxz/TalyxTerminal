@@ -622,3 +622,128 @@ exceptions and five out-of-scope tests remain deselected. Seven
 original default AI metadata/schema/details/guide/summary tests
 also passed. No original tool-call/model/provider execution was
 added to these metadata acceptance tests.
+
+## Stage 60: defensive ordered ZIP central-directory safety planner
+
+Both explicit native catalog transports now execute the original ZIP
+archive lexical/inventory plan in Rust. The Python default remains
+unchanged. The new operations accept only original ZIP central-directory
+metadata: decoded `ZipInfo.filename`, external attributes, declared
+size and original `is_dir()`, plus exact count/limit. They never open
+a file, receive an archive/destination path or archive entry contents,
+resolve a filesystem target, extract, write, or grant a lifecycle
+permission. Existing manifest/contract validation after original
+package extraction is unchanged; configuration profile content,
+manifest checksum keys, secret-vault exclusion, schema/format checking
+and checksum verification remain original Python.
+
+Rust checks count before any entry; symlink mode before raw empty
+entry skip; slash/backslash normalization; drive/root/traversal,
+NUL/colon (including ADS), trailing-dot/space and reserved Windows
+stem rules; duplicate versus case-insensitive collision in original
+order. ASCII case rules are native. For **non-ASCII only**, trusted
+Python supplies its original exact, normalized-relative-scope
+`lower()` and uppercase stem transforms (not Rust Unicode tables or
+casefold), preserving contextual sigma, Kelvin sign, dotted I and
+other original Python/version-dependent semantics. Rust binds
+those facts to exact normalized components. Native output is the
+contiguous ordered prefix through the first lexical/collision error;
+duplicate/collision records retain the exact normalized relative path.
+Native declared total is the exact non-directory size sum, clamping
+negative metadata to zero and avoiding 64-bit overflow.
+
+**Defense in depth:** the native plan is required but is not the sole
+extraction admission authority. The original Python path validator and
+actual resolved containment are independently applied to each admitted
+relative entry, with identity bound to the original ZIP member. Python
+verifies symlink/skip/index, exact duplicate/collision kind, complete
+inventory and exact independently calculated declared total. The
+physical path check precedes that entry's collision error, and earlier
+physical failure precedes a later native error. A native rejection is
+not rerun through Python as a success path. An inconsistent or
+unavailable result refuses before extraction. Original Python
+compressed-size, actual declared/uncompressed resource caps, streamed
+byte checks, profile checksums, extraction and mutation/rollback
+remain the actual authority. This is not an assertion of a new
+complete ZIP extractor or new filesystem-race guarantees.
+
+The selected central-directory inventory is bounded at 50,000
+entries, one MiB/member and the existing 64 MiB message bound.
+Original count limits of 5,000 module entries and 50,000 config
+archive entries remain; over-limit count is sent without entries.
+Unsupported noncanonical metadata/Unicode scope/size inputs or
+oversized transport refuse rather than truncate or fall back. Actual
+module package staging, legacy direct Catalog.install and original
+configuration inspection/restaging use this path only with explicit
+native selection. Configuration archive manifest content and its
+member-key validation are deliberately still Python, no profile
+content sent to this helper. No config apply, external fetch, provider
+changes or actual user profile use.
+
+### Actual Stage 60 acceptance
+
+Locked Rust optimized 15/15 and Release passed, exact binary
+SHA256 `edad4fefe15c5cead70f7cab2cb574e636dae547a59b8509e4c7667232aaf77e`.
+
+Each real one-shot and persistent transport matched the original
+Python member/path oracle in two languages across 1,083 unique
+names (2,166 outcomes: 278 admitted, 1,886 original errors and two
+physical symlink-loop exceptions). Each matched 206 actual local ZIP
+inventories in both languages (412 outcomes: 72 admitted, 340
+original errors), including Unicode lower/upper, duplicate, case
+collision, symlink, earlier real containment failure versus later
+lexical/collision, and directory/empty semantics. Actual central
+directories of 5,000/5,001 and 50,000/50,001 entries matched original
+accept/refuse limits; exact synthetic ZIP64 size facts summed to
+36,893,488,147,419,103,230 bytes, not actual huge file content.
+Real small archives with lowered fixture-only compressed/declared
+size limits proved original Python refusal before extraction.
+Twelve intentionally forged selected response plans (false ok for
+reserved/trailing names, wrong relative/duplicate/case/symlink,
+false skip/size/index/omission/false collision/physical escape)
+all failed actual extraction; no file admitted. Actual original
+configuration scanner validated exact staged profile/bytes, refused
+tampered checksum, unsafe paths, a synthetic forbidden vault entry and
+unsafe file key in the original profile contents, and sent only
+central-directory metadata. Real legacy direct Catalog.install also rejected an unsafe
+fixture and admitted an exact legitimate generated fixture via
+the selected plan, without starting another worker.
+
+Real original Host, authenticated loopback window and disposable
+local installed worker in **all three modes**: 23 exact lifecycle
+diagnostics covering ten unsafe ZIP install and ten unsafe upgrade
+variants and three count/compressed/declared size refusals. Original
+old PID, package files, version and fixture note stayed unchanged
+on invalid upgrade; no escaped or leftover staging file. Legitimate
+Unicode and backslash-normalized package files installed; actual
+same module upgraded; an actual crashing new worker rolled back to
+1.1.0 with exact previous fixture note/files. Selected ZIP planner
+unavailability refused without fallback or stopping the old worker.
+Both selected modes recorded 53 genuine successful native scan
+requests, inspected to contain only central-directory facts and
+scoped case transforms, never archive content/path. Actual
+authenticated original configuration inspect rejected unsafe and
+checksum-tampered ZIPs, staged a valid disposable profile and
+original restaging reproduced exact files; no application to live
+configuration or provider access. All three modes' compared
+diagnostics and substantive outcomes were exact.
+
+```sh
+export PYTHONPATH="$PWD/sdk:$PWD"
+export TALYX_HOST_CATALOG_TEST_BINARY="$PWD/crates/talyx_host_catalog/target/release/talyx-host-catalog"
+python crates/talyx_host_catalog/tests/zip_plan_parity.py
+python crates/talyx_host_catalog/tests/live_zip_plan.py
+```
+
+All earlier private transport and actual AI metadata/MCP gates passed
+again. Both explicit native modes passed all six previous original
+catalog/manifest/dependency/route corpus and worker lifecycle fixtures
+(including the 1,044 manifest, 2,852 dependency and 4,396 route
+decisions), now through the selected ZIP staging path where applicable.
+The same 36 remaining original default route/window/lifecycle tests
+passed (seven previously documented/inapplicable cases deselected),
+plus ten original AI metadata and archive/profile-security tests.
+Existing default-only Stage57 exceptions are unchanged and documented.
+Only scanner/preview/restaging was exercised for migration; no
+configuration apply or actual user profile, Mac/Windows installer,
+external download or provider operation was tested.

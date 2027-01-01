@@ -545,7 +545,11 @@ class MigrationService:
         token = uuid4().hex
         stage_dir = self._platform_dir / f".migration-stage-{token}"
         try:
-            profile, unpacked_bytes = await asyncio.to_thread(inspect_and_stage_zip, archive_path, stage_dir)
+            native = getattr(self.host, "native_catalog", None)
+            if native is None:
+                profile, unpacked_bytes = await asyncio.to_thread(inspect_and_stage_zip, archive_path, stage_dir)
+            else:
+                profile, unpacked_bytes = await asyncio.to_thread(inspect_and_stage_zip, archive_path, stage_dir, native=native)
             archive_platform_ver = parse_format_version(profile.get("platformFormatVersion", upgrade.FIRST), "platform")
             current_platform_ver = self._platform_format_version()
             if archive_platform_ver > current_platform_ver:
@@ -668,9 +672,15 @@ class MigrationService:
             )
         fresh_stage = self._platform_dir / f".migration-stage-{uuid4().hex}"
         try:
-            fresh_profile, fresh_unpacked = await asyncio.to_thread(
-                inspect_and_stage_zip, staged.archive_path, fresh_stage
-            )
+            native = getattr(self.host, "native_catalog", None)
+            if native is None:
+                fresh_profile, fresh_unpacked = await asyncio.to_thread(
+                    inspect_and_stage_zip, staged.archive_path, fresh_stage
+                )
+            else:
+                fresh_profile, fresh_unpacked = await asyncio.to_thread(
+                    inspect_and_stage_zip, staged.archive_path, fresh_stage, native=native
+                )
             if fresh_profile != staged.profile:
                 raise ContractError(
                     "conflict",
