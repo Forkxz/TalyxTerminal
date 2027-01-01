@@ -82,7 +82,8 @@ async def actual(base,selected):
     official,user=setup(base);data=base/"data";port=free_port()
     cfg=HostConfig(data_dir=data,user_dir=user,official_root=official,port=port,
         ui_url=f"http://127.0.0.1:{port}/",secrets_store=MemorySecrets(),signal_port=0,
-        native_catalog_binary=BINARY if selected else None,native_catalog_sha256=SHA if selected else None)
+        native_catalog_binary=BINARY if selected else None,native_catalog_sha256=SHA if selected else None,
+        native_catalog_persistent=selected and os.environ.get('TALYX_HOST_CATALOG_TEST_PERSISTENT')=='1')
     lock=HostInstance(data);lock.acquire({"port":port,"fixture":"dependency-graph"})
     server=None;serving=None
     try:

@@ -39,8 +39,11 @@ def main() -> None:
                         help="explicit Linux read-only Rust catalog executable (absolute path)")
     parser.add_argument("--native-catalog-sha256", default=None,
                         help="exact SHA256 of the explicitly selected catalog executable")
+    parser.add_argument("--native-catalog-persistent", action="store_true",
+                        help="explicit private Host-lifetime native catalog transport on Linux")
     args = parser.parse_args()
-    if (args.native_catalog_binary is None) != (args.native_catalog_sha256 is None):
+    if ((args.native_catalog_binary is None) != (args.native_catalog_sha256 is None)
+            or (args.native_catalog_persistent and args.native_catalog_binary is None)):
         parser.error("native catalog requires both --native-catalog-binary and --native-catalog-sha256")
     raise_macos_nofile_limit()
     if args.dev:
@@ -67,7 +70,8 @@ def main() -> None:
         run(Host(HostConfig(data_dir=data, user_dir=user, port=args.port, ui_url=ui_url,
                              desktop=args.desktop, desktop_token=desktop_token, web_dist=web_dist,
                              native_catalog_binary=Path(args.native_catalog_binary) if args.native_catalog_binary else None,
-                             native_catalog_sha256=args.native_catalog_sha256)),
+                             native_catalog_sha256=args.native_catalog_sha256,
+                             native_catalog_persistent=args.native_catalog_persistent)),
             args.port, stop_on_stdin_close=args.desktop)
     finally:
         if app_mutex is not None:

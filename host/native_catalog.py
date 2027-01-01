@@ -7,6 +7,7 @@ or the two configured discovery roots; no worker code or credentials.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -16,12 +17,20 @@ import stat
 import subprocess
 import sys
 import logging
+import math
+import select
+import struct
+import threading
+import time
 
 from talyx_sdk.errors import ContractError
 
 MAX_MESSAGE=64*1024*1024
 MAX_BINARY=32*1024*1024
 MAX_MODULES=4096
+REQUEST_TIMEOUT=8.0
+FRAME_HEADER=struct.Struct(">QI")
+MAX_SEQUENCE=(1<<64)-1
 log=logging.getLogger("talyx.catalog.native")
 
 class NativeCatalogUnavailable(ContractError):
@@ -29,7 +38,7 @@ class NativeCatalogUnavailable(ContractError):
         super().__init__("unavailable","Selected native Host catalog unavailable; no Python fallback")
 
 class NativeCatalog:
-    def __init__(self,binary:Path,sha256:str):
+    def __init__(self,binary:Path,sha256:str,*,persistent:bool=False):
         # Local explicit launch configuration, not a remotely callable route.
         if sys.platform!="linux" or not isinstance(sha256,str) or not re.fullmatch(r"[0-9a-f]{64}",sha256):
             raise NativeCatalogUnavailable()
@@ -49,16 +58,23 @@ class NativeCatalog:
             raise NativeCatalogUnavailable() from exc
         self.binary=data
         self.digest=sha256
+        self.persistent=bool(persistent)
+        self._lock=threading.Lock()
+        self._child=None
+        self._closed=False
+        self._broken=False
+        self._sequence=0
 
     @classmethod
-    def configured(cls,binary,sha256):
-        if binary is None and sha256 is None:return None
+    def configured(cls,binary,sha256,*,persistent=False):
+        if binary is None and sha256 is None and not persistent:return None
         if binary is None or sha256 is None:raise NativeCatalogUnavailable()
-        return cls(binary,sha256)
+        return cls(binary,sha256,persistent=persistent)
 
-    def _run(self,raw):
-        # Execute exactly preflighted bytes of a trusted local binary,
-        # with no inherited secrets, module paths or broad descriptor set.
+    @contextmanager
+    def _sealed(self):
+        # Execute only these exact preflighted bytes. Only the executable
+        # descriptor is extra, and it is irrevocably sealed.
         import fcntl
         fd=None
         try:
@@ -71,12 +87,143 @@ class NativeCatalog:
             fcntl.fcntl(fd,getattr(fcntl,"F_ADD_SEALS",1033),seals)
             if fcntl.fcntl(fd,getattr(fcntl,"F_GET_SEALS",1034))&seals!=seals:
                 raise NativeCatalogUnavailable()
-            return subprocess.run([f"/proc/self/fd/{fd}"],input=raw,capture_output=True,pass_fds=(fd,),
-                                  cwd="/tmp",env={"LANG":"C.UTF-8"},timeout=8,check=False)
-        except (OSError,AttributeError,subprocess.TimeoutExpired) as exc:
+            yield fd
+        except (OSError,AttributeError) as exc:
             raise NativeCatalogUnavailable() from exc
         finally:
             if fd is not None:os.close(fd)
+
+    def _run(self,raw):
+        # Original one-shot transport.
+        try:
+            with self._sealed() as fd:
+                return subprocess.run([f"/proc/self/fd/{fd}"],input=raw,capture_output=True,pass_fds=(fd,),
+                                      cwd="/tmp",env={"LANG":"C.UTF-8"},timeout=REQUEST_TIMEOUT,check=False)
+        except (OSError,AttributeError,subprocess.TimeoutExpired) as exc:
+            raise NativeCatalogUnavailable() from exc
+
+    def _stop_locked(self):
+        child=self._child
+        if child is None:return
+        # Pure/read-only owned child: no transaction is lost.
+        try:
+            if child.poll() is None:child.kill()
+        except ProcessLookupError:pass
+        for stream in (child.stdin,child.stdout):
+            if stream is not None:
+                try:stream.close()
+                except OSError:pass
+        try:
+            child.wait(timeout=1)
+            self._child=None
+        except subprocess.TimeoutExpired:
+            # No reuse. Retain ownership for another cleanup attempt.
+            log.warning("Selected native catalog child did not exit after termination")
+
+    def _start_locked(self):
+        if self._closed or self._broken:raise NativeCatalogUnavailable()
+        if self._child is not None:
+            if self._child.poll() is not None:
+                self._broken=True;self._stop_locked()
+                raise NativeCatalogUnavailable()
+            return
+        try:
+            with self._sealed() as fd:
+                self._child=subprocess.Popen([f"/proc/self/fd/{fd}","--serve-private",str(os.getpid())],
+                    stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                    bufsize=0,close_fds=True,pass_fds=(fd,),cwd="/tmp",env={"LANG":"C.UTF-8"})
+            os.set_blocking(self._child.stdin.fileno(),False)
+            os.set_blocking(self._child.stdout.fileno(),False)
+        except (OSError,AttributeError,NativeCatalogUnavailable) as exc:
+            self._broken=True;self._stop_locked()
+            raise NativeCatalogUnavailable() from exc
+
+    def start(self):
+        # Host.start calls this from owning thread before worker requests.
+        # Direct pure test clients may open lazily.
+        if self.persistent:
+            with self._lock:self._start_locked()
+
+    def close(self):
+        if not self.persistent:return
+        # Stop accepting work. The active pipe poll notices closure within
+        # 100ms. No lock-free PID signaling or new request races.
+        self._closed=True
+        with self._lock:self._stop_locked()
+
+    def _wait_pipe(self,fd,mask,deadline):
+        poll=select.poll();poll.register(fd,mask)
+        while True:
+            remaining=deadline-time.monotonic()
+            if self._closed or remaining<=0:raise NativeCatalogUnavailable()
+            if poll.poll(max(1,math.ceil(min(remaining,.1)*1000))):return
+
+    def _write(self,fd,data,deadline):
+        view=memoryview(data)
+        while view:
+            self._wait_pipe(fd,select.POLLOUT,deadline)
+            try:written=os.write(fd,view)
+            except (BlockingIOError,InterruptedError):continue
+            if written<=0:raise NativeCatalogUnavailable()
+            view=view[written:]
+
+    def _read(self,fd,length,deadline):
+        data=bytearray()
+        while len(data)<length:
+            self._wait_pipe(fd,select.POLLIN,deadline)
+            try:chunk=os.read(fd,min(length-len(data),128*1024))
+            except (BlockingIOError,InterruptedError):continue
+            if not chunk:raise NativeCatalogUnavailable()
+            data.extend(chunk)
+        return data
+
+    @staticmethod
+    def _unique_object(pairs):
+        value={}
+        for key,item in pairs:
+            if key in value:raise ValueError("Duplicate native response key")
+            value[key]=item
+        return value
+
+    @staticmethod
+    def _bad_constant(_):
+        raise ValueError("Invalid native response constant")
+
+    def _persistent_exchange(self,raw):
+        deadline=time.monotonic()+REQUEST_TIMEOUT
+        if self._closed or not self._lock.acquire(timeout=REQUEST_TIMEOUT):
+            raise NativeCatalogUnavailable()
+        try:
+            reject=False
+            try:
+                self._start_locked()
+                if self._sequence>=MAX_SEQUENCE or self._closed:raise NativeCatalogUnavailable()
+                self._sequence+=1;sequence=self._sequence
+                outfd=self._child.stdin.fileno();infd=self._child.stdout.fileno()
+                self._write(outfd,FRAME_HEADER.pack(sequence,len(raw)),deadline)
+                self._write(outfd,raw,deadline)
+                reply_sequence,length=FRAME_HEADER.unpack(self._read(infd,FRAME_HEADER.size,deadline))
+                if reply_sequence!=sequence or not 0<length<=MAX_MESSAGE:raise NativeCatalogUnavailable()
+                response=json.loads(self._read(infd,length,deadline),
+                    object_pairs_hook=self._unique_object,parse_constant=self._bad_constant)
+                if (not isinstance(response,dict) or type(response.get("version")) is not int
+                    or response["version"]!=1 or response.get("requestSha256")!=hashlib.sha256(raw).hexdigest()
+                    or time.monotonic()>deadline or self._closed):raise NativeCatalogUnavailable()
+                keys=set(response)
+                if keys=={"version","requestSha256","rejected"} and response["rejected"] is True:
+                    reject=True
+                elif keys!={"version","requestSha256","result"}:raise NativeCatalogUnavailable()
+                if self._child.poll() is not None:raise NativeCatalogUnavailable()
+            except (OSError,ValueError,OverflowError,UnicodeError,RecursionError,struct.error,NativeCatalogUnavailable) as exc:
+                # Wire/identity/deadline/child failure is terminal for this
+                # Host lifetime. No implicit respawn or alternate backend.
+                self._broken=True;self._stop_locked()
+                raise NativeCatalogUnavailable() from exc
+            # Bound rejection is an operation refusal, not wire corruption.
+            if reject:raise NativeCatalogUnavailable()
+            return response
+        finally:
+            self._lock.release()
 
     def request(self,operation,payload):
         try:
@@ -85,10 +232,13 @@ class NativeCatalog:
             raw=json.dumps({"version":1,"operation":operation,"payload":payload},
                            ensure_ascii=True,separators=(",",":"),allow_nan=False).encode("ascii")
             if not 0<len(raw)<=MAX_MESSAGE:raise NativeCatalogUnavailable()
-            result=self._run(raw)
-            if result.returncode or not 0<len(result.stdout)<=MAX_MESSAGE:
-                raise NativeCatalogUnavailable()
-            response=json.loads(result.stdout)
+            if self.persistent:
+                response=self._persistent_exchange(raw)
+            else:
+                result=self._run(raw)
+                if result.returncode or not 0<len(result.stdout)<=MAX_MESSAGE:
+                    raise NativeCatalogUnavailable()
+                response=json.loads(result.stdout)
         except (ValueError,OverflowError,UnicodeError,RecursionError) as exc:
             raise NativeCatalogUnavailable() from exc
         if (not isinstance(response,dict) or set(response)!={"version","requestSha256","result"}

@@ -611,34 +611,127 @@ fn evaluate(request: Request) -> Result<Value> {
         _ => Err("Unsupported catalog operation"),
     }
 }
-fn run() -> Result<()> {
-    if std::env::args_os().len() != 1 {
-        return Err("Catalog does not accept path or command arguments");
-    }
-    let mut raw = Vec::new();
-    io::stdin()
-        .take(MAX_MESSAGE + 1)
-        .read_to_end(&mut raw)
-        .map_err(|_| "Cannot read catalog request")?;
+fn evaluate_raw(raw: &[u8]) -> Result<Vec<u8>> {
     if raw.is_empty() || raw.len() as u64 > MAX_MESSAGE {
         return Err("Catalog request bound exceeded");
     }
-    if reserved_number_key(std::str::from_utf8(&raw).map_err(|_| "Invalid catalog UTF-8")?) {
+    if reserved_number_key(std::str::from_utf8(raw).map_err(|_| "Invalid catalog UTF-8")?) {
         return Err("Reserved JSON number key unsupported");
     }
-    let request = serde_json::from_slice::<Request>(&raw).map_err(|_| "Invalid catalog request")?;
+    let request = serde_json::from_slice::<Request>(raw).map_err(|_| "Invalid catalog request")?;
     let result = evaluate(request)?;
     let output = serde_json::to_vec(
-        &json!({"version":1,"requestSha256":format!("{:x}",Sha256::digest(&raw)),"result":result}),
+        &json!({"version":1,"requestSha256":format!("{:x}",Sha256::digest(raw)),"result":result}),
     )
     .map_err(|_| "Catalog response encoding")?;
-    if output.len() as u64 > MAX_MESSAGE {
+    if output.is_empty() || output.len() as u64 > MAX_MESSAGE {
         return Err("Catalog response bound exceeded");
     }
-    io::stdout()
-        .lock()
-        .write_all(&output)
-        .map_err(|_| "Catalog response write")
+    Ok(output)
+}
+// One-shot preserves exit-on-rejection. Private server returns a digest-
+// bound generic operation rejection, but corruption is terminal.
+fn private_frames(mut input: impl Read, mut output: impl Write) -> Result<()> {
+    let mut sequence = 1u64;
+    loop {
+        let mut header = [0u8; 12];
+        // Clean EOF at frame boundary, partial EOF is not a message.
+        let first = loop {
+            match input.read(&mut header[..1]) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err("Private catalog header read"),
+            }
+        };
+        if first == 0 {
+            return Ok(());
+        }
+        input
+            .read_exact(&mut header[1..])
+            .map_err(|_| "Truncated private catalog header")?;
+        let received = u64::from_be_bytes(header[..8].try_into().unwrap());
+        let size = u32::from_be_bytes(header[8..].try_into().unwrap()) as u64;
+        if received != sequence || size == 0 || size > MAX_MESSAGE {
+            return Err("Invalid private catalog sequence or bound");
+        }
+        let mut raw = vec![0u8; size as usize];
+        input
+            .read_exact(&mut raw)
+            .map_err(|_| "Truncated private catalog body")?;
+        let response = match evaluate_raw(&raw) {
+            Ok(reply) => reply,
+            Err(_) => serde_json::to_vec(&json!({"version":1,"requestSha256":format!("{:x}",Sha256::digest(&raw)),"rejected":true}))
+                .map_err(|_| "Private catalog rejection encoding")?,
+        };
+        let len = u32::try_from(response.len()).map_err(|_| "Private catalog response bound")?;
+        if len == 0 || u64::from(len) > MAX_MESSAGE {
+            return Err("Private catalog response bound");
+        }
+        output
+            .write_all(&sequence.to_be_bytes())
+            .and_then(|_| output.write_all(&len.to_be_bytes()))
+            .and_then(|_| output.write_all(&response))
+            .and_then(|_| output.flush())
+            .map_err(|_| "Private catalog response write")?;
+        sequence = sequence
+            .checked_add(1)
+            .ok_or("Private catalog sequence exhausted")?;
+    }
+}
+#[cfg(target_os = "linux")]
+fn private_parent(parent: i32) -> Result<()> {
+    if parent <= 1 {
+        return Err("Invalid private catalog parent");
+    }
+    // Kernel SIGKILL when actual creating parent disappears, even if busy.
+    // Check exact PPID on both sides of prctl to close setup race.
+    // SAFETY: getppid/prctl take only scalar arguments.
+    unsafe {
+        if libc::getppid() != parent
+            || libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) != 0
+            || libc::getppid() != parent
+        {
+            return Err("Private catalog parent identity unavailable");
+        }
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn private_parent(_parent: i32) -> Result<()> {
+    Err("Private catalog transport requires Linux")
+}
+fn run() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().collect();
+    match args.len() {
+        1 => {
+            let mut raw = Vec::new();
+            io::stdin()
+                .take(MAX_MESSAGE + 1)
+                .read_to_end(&mut raw)
+                .map_err(|_| "Cannot read catalog request")?;
+            let response = evaluate_raw(&raw)?;
+            io::stdout()
+                .lock()
+                .write_all(&response)
+                .map_err(|_| "Catalog response write")
+        }
+        3 if args[1] == "--serve-private" => {
+            let parent = args[2]
+                .to_str()
+                .ok_or("Invalid private catalog parent")?
+                .parse::<i32>()
+                .map_err(|_| "Invalid private catalog parent")?;
+            private_parent(parent)?;
+            private_frames(io::stdin().lock(), io::stdout().lock())
+        }
+        _ => Err("Catalog does not accept path or command arguments"),
+    }
 }
 fn main() -> std::process::ExitCode {
     match run() {
@@ -832,6 +925,60 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn private_frames_sequence_hash_and_operation_refusal() {
+        fn frame(seq: u64, raw: &[u8]) -> Vec<u8> {
+            let mut out = seq.to_be_bytes().to_vec();
+            out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+            out.extend_from_slice(raw);
+            out
+        }
+        let valid = br#"{"version":1,"operation":"route-selection","payload":{"capability":"x.a","kind":"call","declarations":null}}"#;
+        let invalid = br#"{"version":1,"operation":"unrecognized","payload":{}}"#;
+        let mut requests = frame(1, valid);
+        requests.extend_from_slice(&frame(2, invalid));
+        requests.extend_from_slice(&frame(3, valid));
+        let mut replies = Vec::new();
+        private_frames(&requests[..], &mut replies).unwrap();
+        let mut cursor = io::Cursor::new(replies);
+        for (seq, raw, rejected) in [
+            (1, valid.as_slice(), false),
+            (2, invalid.as_slice(), true),
+            (3, valid.as_slice(), false),
+        ] {
+            let mut header = [0u8; 12];
+            cursor.read_exact(&mut header).unwrap();
+            assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), seq);
+            let mut body = vec![0; u32::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+            cursor.read_exact(&mut body).unwrap();
+            let result: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                result["requestSha256"],
+                format!("{:x}", Sha256::digest(raw))
+            );
+            if rejected {
+                assert_eq!(result["rejected"], true);
+            } else {
+                assert_eq!(result["result"]["kind"], "missing-module");
+            }
+        }
+        assert_eq!(cursor.position() as usize, cursor.get_ref().len());
+        for bytes in [
+            frame(2, valid),
+            frame(1, valid)[..9].to_vec(),
+            frame(1, valid)[..20].to_vec(),
+            {
+                let mut head = 1u64.to_be_bytes().to_vec();
+                head.extend_from_slice(&((MAX_MESSAGE + 1) as u32).to_be_bytes());
+                head
+            },
+        ] {
+            let mut reply = Vec::new();
+            assert!(private_frames(&bytes[..], &mut reply).is_err());
+            assert!(reply.is_empty());
+        }
+    }
+
     #[test]
     fn route_selection_exact_precedence_and_namespace() {
         let select = |cap: &str, kind: RouteKind, owner: Option<&str>| {

@@ -85,15 +85,16 @@ async def catalog_probe(input: Empty, call: Call) -> dict[str, Any]:
     return official,user
 
 @asynccontextmanager
-async def actual_host(base,official,user,selected):
+async def actual_host(base,official,user,selected,*,persistent=None):
+    if persistent is None:persistent=selected and os.environ.get('TALYX_HOST_CATALOG_TEST_PERSISTENT')=='1'
     mode="rust" if selected else "python";data=base/mode;port=free_port()
     conf=HostConfig(data_dir=data,user_dir=user,official_root=official,
                     port=port,ui_url=f"http://127.0.0.1:{port}/",
                     secrets_store=MemorySecrets(),only={"echo","consumer"},signal_port=0,
                     native_catalog_binary=BINARY if selected else None,
-                    native_catalog_sha256=SHA if selected else None)
+                    native_catalog_sha256=SHA if selected else None,native_catalog_persistent=persistent)
     lock=HostInstance(data);lock.acquire({"port":port,"fixture":"read-only-catalog-"+mode})
-    host=None;server=None;serving=None
+    host=None;server=None;serving=None;child=None
     try:
         host=Host(conf)
         operations=Counter()
@@ -108,10 +109,14 @@ async def actual_host(base,official,user,selected):
             if serving.done():serving.result()
             await asyncio.sleep(.02)
         p=Running(host,port);await p.ready("echo","consumer")
+        if persistent:
+            child=host.native_catalog._child
+            assert child is not None and child.poll() is None
         yield p,operations
     finally:
         if server is not None:server.should_exit=True
         if serving is not None:await serving
+        if child is not None:assert child.poll() is not None and host.native_catalog._child is None
         lock.close()
 
 def normalize(snapshot):
@@ -149,7 +154,7 @@ def verify_loaded_order(p):
         exact_ordered_value(item.contract,json.loads((item.directory/"public/contract.json").read_text(encoding="utf-8")))
 
 def direct_projection():
-    engine=NativeCatalog(BINARY,SHA)
+    engine=NativeCatalog(BINARY,SHA,persistent=os.environ.get('TALYX_HOST_CATALOG_TEST_PERSISTENT')=='1');__import__('atexit').register(engine.close)
     # Bounded genuine native process tests for every process state, Python
     # truthiness fallback of empty problem, and unstarted worker PID.
     def module(mid,process,env=None):
@@ -244,7 +249,7 @@ async def exercise(base,official,user,selected):
                 # Selected process refusal must produce unavailable, never
                 # a Python publication fallback. Inject transport failure
                 # only for this negative; actual normal path runs real Rust.
-                with patch.object(native,"_run",side_effect=NativeCatalogUnavailable()):
+                with patch.object(native,"_persistent_exchange" if native.persistent else "_run",side_effect=NativeCatalogUnavailable()):
                     try:await window.call("platform.modules.list",{})
                     except RuntimeError as exc:assert str(exc)=="unavailable"
                     else:raise AssertionError("Native failure silently used Python")

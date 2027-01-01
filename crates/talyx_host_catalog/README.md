@@ -372,3 +372,132 @@ fails contract generation with missing `pydantic` in its isolated
 fixture virtual environment. No default path was changed to mask them.
 The Stage 57 fixture specifically verifies the real stale-contract
 rejection and subsequent correct original generation/reload lifecycle.
+
+## Stage 58: bounded private persistent native catalog transport
+
+Linux only. The existing Python default and the explicitly selected
+one-shot sealed Rust process transport remain available unchanged in
+authority. A **separate** opt-in adds one owned persistent helper for
+the original Host lifetime:
+
+```sh
+# CLI syntax only; the ordinary CLI loads its configured official modules.
+# A disposable data path alone does not disable provider startup. The actual
+# isolated tests below use their own fixture root and explicit worker selection.
+python -m host --data-dir /absolute/disposable/data \
+  --user-dir /absolute/disposable/user \
+  --native-catalog-binary /absolute/talyx-host-catalog \
+  --native-catalog-sha256 EXACT_SHA256 --native-catalog-persistent
+```
+
+The CLI refuses the persistent flag without both executable and exact
+SHA before creating a profile. A selected Host still verifies the
+absolute no-symlink regular file and bounded exact SHA, executes its
+already-read bytes from a single sealed memfd, and keeps only private
+stdin/stdout pipes, the executable descriptor and a minimal LANG
+environment. A changed source executable after preflight is not
+reopened. No external listener, generic proxy, new action/dispatch
+authority, caller/body/credential transmission, live route/catalog
+cache, provider changes or production default switch.
+
+Private frame: big-endian sequence u64 followed by length u32,
+then the exact version-1 request (maximum 64 MiB). Sequence starts at
+one and strictly increases; the response repeats the sequence and
+includes the SHA256 of the exact request bytes. The Rust evaluator is
+the same read-only implementation as one-shot. An exact bound rejection
+returns an explicit rejected envelope, preserving operation-error
+semantics without reusing a result. Wrong sequence/length/digest,
+truncated frame, malformed/duplicate JSON envelope, pipe error, dead
+child or deadline failure is terminal for this selected Host lifetime:
+terminate/reap, no implicit respawn, fallback or replay. Existing
+result-specific and Host authorization/endpoint guards remain original.
+A single lock serializes requests, nonblocking partial reads/writes use
+an absolute eight-second transport deadline (including lock admission,
+frame write/read and final reply check), and closing the Host cancels
+the pipe wait promptly. This is bounded synchronous IPC, not an
+asynchronous scheduler or a guarantee against arbitrary CPU stalls.
+
+Original Host start and close own child cleanup, including early
+startup failure; exact Linux parent PID is checked on both sides of
+PDEATHSIG installation. The helper dies even when stopped and unable
+to handle ordinary EOF. No user profile, financial data source, Market
+provider or Chart changes; no Mac/Windows activation or installer.
+
+### Actual Stage 58 acceptance
+
+Exact locked Rust optimized 9/9 + Release passed; binary SHA256
+`3284dbd280ad87a3f16ee0cd1f50662a7a1a81257b1c598302a3b472f226f7eb`.
+
+Genuine sealed helper verified actual executable hash, immutable seals,
+actual parent PID and minimal environment, path replacement after
+preflight, real 256 KiB partial pipe I/O, 40 serialized concurrent
+requests on the same process and exact operation refusal followed by
+valid request. Actual Rust refuses foreign parent, wrong sequence,
+zero/oversize and truncated request header/body without response.
+Twelve intentionally corrupt disposable executable peers test wrong
+sequence/digest/duplicate key/envelope, oversize, truncated reply
+header/body, death, actual eight-second timeout (8.006s), shortened
+test-only partial-write deadline (0.257s), reply replay and foreign
+digest even with matching new sequence. No reuse after such failure.
+Actual stopped in-flight child closes/reaps; original Host.start
+failure after child starts also reaps. A real authenticated original
+Host/worker/window call with helper SIGKILL mid-flight receives two
+unavailable responses, no fallback/restart and original business worker
+unchanged. A distinct genuine original Host process was killed while
+its owned helper was SIGSTOPped: exact kernel SIGKILL of that child
+was observed and reaped by the isolated test subreaper, not merely EOF.
+Normal actual Host shutdown in persistent tests also reaps child.
+
+### Actual matched live workload, not a production SLA
+
+Two sequential sets in forward/reverse order, each genuine original
+Host and actual synthetic echo/consumer workers and authenticated
+window. Same original 5-page warm-up, 300 requests through the real
+two-hop worker path at 10,000 rows/page, concurrent worker ticks at
+20 ms and Host loop elapsed probe at nominal 5 ms. All six tests
+completed, selected modes each actually executed 301 route selections.
+One-shot and persistent used the same exact Stage58 Rust binary.
+
+Each latency cell below is **p50 / p95 / p99**, milliseconds.
+Throughput is completed pages/elapsed wall seconds.
+
+| Round | Transport | Pages/s | Page round trip | Tick latency | Loop probe elapsed |
+|---|---|---:|---:|---:|---:|
+| 1 | Python | 195.13 | 4.807 / 6.987 / 10.754 | 2.218 / 3.366 / 5.712 | 5.628 / 6.099 / 6.953 |
+| 1 | One-shot | 103.24 | 9.138 / 11.149 / 19.872 | 2.250 / 4.307 / 9.314 | 8.436 / 9.999 / 14.416 |
+| 1 | Persistent | 176.70 | 5.323 / 7.151 / 9.253 | 2.578 / 4.424 / 24.197 | 5.486 / 6.107 / 6.354 |
+| 2 | Persistent | 175.68 | 5.393 / 7.283 / 9.678 | 1.907 / 3.559 / 9.368 | 5.432 / 6.062 / 6.394 |
+| 2 | One-shot | 99.59 | 9.326 / 12.423 / 33.614 | 2.557 / 4.957 / 25.816 | 8.607 / 10.382 / 12.831 |
+| 2 | Python | 195.84 | 4.897 / 5.937 / 10.245 | 1.769 / 3.224 / 4.041 | 5.507 / 6.093 / 6.472 |
+
+Persistent improved pages/s by about 71% and 76% versus per-call
+sealed processes, but remained roughly 9–10% lower versus Python.
+Page and loop tail latency improved in these observed runs. Tick p99
+was variable and one persistent round (24.197 ms) exceeded the
+original timing test's 10 ms target. This is a substantial reduction
+of process-launch overhead, not a universal performance claim or
+full timing SLA; continue native mode explicitly opt-in.
+
+```sh
+export PYTHONPATH="$PWD/sdk:$PWD"
+export TALYX_HOST_CATALOG_TEST_BINARY="$PWD/crates/talyx_host_catalog/target/release/talyx-host-catalog"
+python crates/talyx_host_catalog/tests/private_transport.py
+python crates/talyx_host_catalog/tests/transport_benchmark.py
+# Run existing catalog/dependency/manifest/route acceptance fixtures
+# using TALYX_HOST_CATALOG_TEST_PERSISTENT=1 or 0 for explicit mode.
+```
+
+All six prior corpus/actual Host fixtures passed independently with
+both explicit native transports: 1,044 full manifest schema cases
+(the documented nine conservative refusals unchanged), 2,852
+dependency decisions and 4,396 route/authorization outcomes; original
+catalog notifications, startup/install/upgrade/rollback and real
+worker/extension/event/stream reload/restart acceptance remained exact.
+In the matched direct mixed route/authorization corpus, one-shot
+p50/p99 2.885/6.856 ms versus persistent 0.103/0.416 ms (includes
+Python pre-denials; not page round trip). The remaining 36 original
+default tests passed again, with the two exact inherited/environment
+exceptions already reproduced and documented at Stage57 excluded,
+and five deliberately out-of-scope tests deselected. Actual CLI
+persistent-only invocation returned exit 2 without creating either
+explicit disposable data/user directory.

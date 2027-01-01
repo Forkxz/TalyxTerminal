@@ -128,6 +128,7 @@ class HostConfig:
     signal_port: int | None = None                # None = signalWebhookPort setting (8752); 0 = ephemeral loopback; -1 = disabled
     native_catalog_binary: Path | None = None     # explicit local, read-only Rust catalog opt-in
     native_catalog_sha256: str | None = None
+    native_catalog_persistent: bool = False        # separate private Linux helper opt-in
 
 
 class PlatformEndpoint(Endpoint):
@@ -349,7 +350,8 @@ class Host:
         # workspace/worker startup. No recovery writes or cleanup here.
         from talyx_sdk.native_save_fence import require_clear
         require_clear(data, "Host")
-        self.native_catalog = NativeCatalog.configured(config.native_catalog_binary, config.native_catalog_sha256)
+        self.native_catalog = NativeCatalog.configured(config.native_catalog_binary, config.native_catalog_sha256,
+                                                       persistent=config.native_catalog_persistent)
         self._restart_requested = False
         self._restart_trigger = None
         self._closing = False
@@ -758,8 +760,18 @@ class Host:
     # ── starting and stopping ────────────────────────────────────────────
 
     async def start(self) -> None:
+        try:
+            await self._start_runtime()
+        except BaseException:
+            if self.native_catalog is not None:
+                self.native_catalog.close()
+            raise
+
+    async def _start_runtime(self) -> None:
         from talyx_sdk.native_save_fence import require_clear
         require_clear(self.config.data_dir, "Host")
+        if self.native_catalog is not None:
+            self.native_catalog.start()
         self.stall = stall.watch("host")
         await asyncio.to_thread(self.calls.sweep)
         await self.notifications.start()
@@ -826,6 +838,13 @@ class Host:
         await self.check_module_updates(silent=True)
 
     async def close(self) -> None:
+        try:
+            await self._close_runtime()
+        finally:
+            if self.native_catalog is not None:
+                self.native_catalog.close()
+
+    async def _close_runtime(self) -> None:
         self._closing = True
         memory.restore(getattr(self, "collector", None))
         for task in (self.update_checks, self.module_update_checks, self.updates.checking, self.updates.downloading):

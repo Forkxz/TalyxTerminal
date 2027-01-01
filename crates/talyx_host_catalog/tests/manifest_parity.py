@@ -111,7 +111,7 @@ def build_cases():
     return unique
 
 def main():
-    native=NativeCatalog(BINARY,SHA)
+    native=NativeCatalog(BINARY,SHA,persistent=os.environ.get('TALYX_HOST_CATALOG_TEST_PERSISTENT')=='1');__import__('atexit').register(native.close)
     schema=json.loads(MANIFEST_SCHEMA.read_text())
     py=Draft202012Validator(schema)
     counts={"valid":0,"invalid":0,"conservative":0,"diagnostics":0,"original":0,"contracts":0}

@@ -27,7 +27,7 @@ def capture(call,*args,**kw):
 def main():
     rng=random.Random(5505);counts={"check":0,"dependents":0,"missing":0,"cycle":0,"ok":0}
     with tempfile.TemporaryDirectory(prefix="talyx-native-dependency-oracle-") as name:
-        root=Path(name);engine=NativeCatalog(BINARY,SHA)
+        root=Path(name);engine=NativeCatalog(BINARY,SHA,persistent=os.environ.get('TALYX_HOST_CATALOG_TEST_PERSISTENT')=='1');__import__('atexit').register(engine.close)
         py=Catalog(root/"official",root/"installed",root/"py.json",root/"env")
         rs=Catalog(root/"official",root/"installed",root/"rs.json",root/"env",native=engine)
         def set_graph(graph,enabled):
