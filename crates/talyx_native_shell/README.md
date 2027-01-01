@@ -558,3 +558,76 @@ regressions and actual real GUI capture/close/reconnect. Do not touch the
 user's Mac or pay for a runner without authorization. CI compilation alone
 is not actual GUI acceptance. This platform checkpoint is not mixed with
 the current writer-preparation design.
+
+### Stage 12: offline cross-store durability experiment (no native writes)
+
+The original Electron window waits for mounted panel `prepareSave` (Chart
+`settleCharts` flushes pending opens/commits), captures state, calls Host
+`platform.workspace.save`, then runs each module's `onSaved`. Chart adopts
+captured chart IDs, checks revisions, writes saved revisions and removes omitted
+saved charts in one SQLite savepoint. Host persists the snapshot by atomic file
+replacement and keeps rollback metadata only in memory; a module failure invokes
+snapshot rollback, but successful module hooks are not undone. Chart WAL uses
+`synchronous=NORMAL`. Neither mechanism is a distributed durable commit.
+
+`host/native_journal.py` is a **pure format/decision model**, not a writer,
+startup recovery hook or authorization. V1 binds a unique transaction ID, actual
+workspace/snapshot scope, historical Host boot/PID/digest and presentation/module
+generation (never session or route secrets), and bounded exact before/after file
+bytes and complete existing Chart rows (document and saved document/revision).
+It validates the Host snapshot hash, complete Chart manifest and monotonically
+advanced existing revisions; unrelated/opaque snapshot fields cannot change.
+The checksum detects corruption, not malicious modification. Unknown schemas,
+scope, unflushed rows, deletion/adoption and unsupported panels are rejected.
+Terminal receipts are not reusable permits.
+
+The Linux-only `tests/live_native_durability.py` creates a **new temporary
+profile**, starts the real Host, official Chart worker and deterministic Market,
+obtains actual read-only owner/module receipts, and captures two states using
+ordinary Host and Chart APIs. After stopping both processes, independent copied
+profiles exercise an offline prototype (no production route or callable writes).
+A file lock excludes cooperating experiment processes; `BEGIN IMMEDIATE` and
+`PRAGMA synchronous=FULL` protect exact scoped SQLite row CAS; each journal/file
+replacement fsyncs data then the containing directory. Durable phases:
+
+| Durable record | Recovery decision |
+| --- | --- |
+| prepared (before both writes) | compensate recognized before/after images to exact before |
+| database (after SQLite commit) | same; file may already have advanced |
+| snapshot (after atomic snapshot replacement) | same, even if both stores show after |
+| committed (after verifying both after images) | retain exact after, never roll back |
+| aborted (after verifying both before images) | retain exact before |
+
+Any unrecognized value on either side refuses **all** recovery writes, even if
+the other matches; terminal mismatches also refuse. Compensation is idempotent.
+The test parent SIGKILLs actual writer child processes at seven commit boundaries
+including inside an uncommitted DB transaction, and four recovery boundaries;
+another cooperating process is excluded while a child holds its lock. Restarted
+real Host/workers read recovered snapshots and Chart revisions. A real ordinary
+Host rename and Chart edit after interruption remains unchanged when recovery
+refuses, including both one-store conflict cases and transaction replay. SQLite
+integrity and raw bytes/rows are checked. Run using an isolated dependency
+environment and original official worker:
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_durability.py
+```
+
+**What this does not prove:** the original ordinary Electron/Host/worker processes
+do not honor this laboratory lock. The prototype stops Host and worker before
+performing any experimental write and is deliberately confined to tests; it
+does not provide atomic visibility, durable ownership, actual native
+prepareSave/onSaved or a production writer. An ordinary operation that recreates
+an identical image is indistinguishable from the checkpoint without a durable
+transaction marker; exact bytes/revisions alone do not prove authorship.
+Cross-database/filesystem power-loss guarantees, actual Host/worker kill during
+a live save, module events/caches, sidecars, workspace metadata/presentation
+state, non-Chart modules, unknown overlays and external writers are not covered.
+Recovery must eventually run behind startup admission for both Host and Chart,
+with both stores agreeing on durable transaction identity/fencing and verified
+module flush, exact scope, ordinary priority policy, bounded retention and
+explicit confirmation. Only then test real process kills at each live boundary
+and enable actual native edits or overwrite. Current module write commits remain
+forbidden. The separate Mac Apple Silicon CPython 3.13 locked Host + actual
+native GUI acceptance remains future work; no user Mac, paid runner or
+cross-platform GUI result is implied.
