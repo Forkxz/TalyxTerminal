@@ -35,7 +35,13 @@ def main() -> None:
                              "this process's standard input")
     parser.add_argument("--hold-app-mutex", action="store_true",
                         help="hold the Windows installer AppMutex (TALYX.Desktop) while running")
+    parser.add_argument("--native-catalog-binary", default=None,
+                        help="explicit Linux read-only Rust catalog executable (absolute path)")
+    parser.add_argument("--native-catalog-sha256", default=None,
+                        help="exact SHA256 of the explicitly selected catalog executable")
     args = parser.parse_args()
+    if (args.native_catalog_binary is None) != (args.native_catalog_sha256 is None):
+        parser.error("native catalog requires both --native-catalog-binary and --native-catalog-sha256")
     raise_macos_nofile_limit()
     if args.dev:
         os.environ["TALYX_DEV"] = "1"
@@ -59,7 +65,9 @@ def main() -> None:
         if app_mutex is not None:
             app_mutex.acquire()
         run(Host(HostConfig(data_dir=data, user_dir=user, port=args.port, ui_url=ui_url,
-                             desktop=args.desktop, desktop_token=desktop_token, web_dist=web_dist)),
+                             desktop=args.desktop, desktop_token=desktop_token, web_dist=web_dist,
+                             native_catalog_binary=Path(args.native_catalog_binary) if args.native_catalog_binary else None,
+                             native_catalog_sha256=args.native_catalog_sha256)),
             args.port, stop_on_stdin_close=args.desktop)
     finally:
         if app_mutex is not None:

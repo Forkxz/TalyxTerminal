@@ -32,6 +32,7 @@ from . import catalog as catalog_module
 from . import module_lifecycle
 from .ai import AI, MCP
 from .catalog import Catalog, read_docs, read_guide
+from .native_catalog import NativeCatalog, NativeCatalogUnavailable
 from .community import CommunityService
 from .desktop_channel import DesktopChannel
 from .files import PLATFORM_LOCALES, finish_before_cancel, platform_locale_files
@@ -125,6 +126,8 @@ class HostConfig:
     desktop: bool = False                         # run for the desktop app: enable update checks and stdin exit
     web_dist: Path | None = None                  # compiled frontend directory served directly in non-dev mode
     signal_port: int | None = None                # None = signalWebhookPort setting (8752); 0 = ephemeral loopback; -1 = disabled
+    native_catalog_binary: Path | None = None     # explicit local, read-only Rust catalog opt-in
+    native_catalog_sha256: str | None = None
 
 
 class PlatformEndpoint(Endpoint):
@@ -346,6 +349,7 @@ class Host:
         # workspace/worker startup. No recovery writes or cleanup here.
         from talyx_sdk.native_save_fence import require_clear
         require_clear(data, "Host")
+        self.native_catalog = NativeCatalog.configured(config.native_catalog_binary, config.native_catalog_sha256)
         self._restart_requested = False
         self._restart_trigger = None
         self._closing = False
@@ -396,6 +400,7 @@ class Host:
             self.config.user_dir / INSTALLED_MODULES,
             data / "platform" / "modules.json",
             data / "platform" / "environments",
+            native=self.native_catalog,
         )
         self.staging = StagingStore(self.catalog.installed_root)
         self.module_sources = ModuleSourcesStore(data / "platform" / "module-sources.json")
@@ -969,11 +974,31 @@ class Host:
                 "source": item.source, "enabled": item.enabled, "state": state, "problem": problem,
                 "pid": process.endpoint.pid if process and process.endpoint else None}
 
+    def _native_catalog_facts(self) -> list[dict]:
+        """Original loaded catalog and current supervisor facts, not a second
+        module registry. Rust owns projection; Python retains all authority."""
+        facts=[]
+        for item in self.catalog.modules.values():
+            process=self.supervisor.processes.get(item.id)
+            facts.append({"id":item.id,"manifest":item.manifest,"contract":item.contract,
+                          "source":item.source,"enabled":item.enabled,"digest":item.digest,
+                          "environmentProblem":item.environment_problem,
+                          "process":None if process is None else {"state":process.state,
+                            "problem":process.problem,"pid":process.endpoint.pid if process.endpoint else None}})
+        return facts
+
     def modules_list(self) -> list[dict]:
+        if self.native_catalog is not None:
+            return self.native_catalog.projection("list",{"modules":self._native_catalog_facts(),
+                "skipped":[{"id":item.key,"name":item.name,"source":item.source,"problem":item.problem}
+                           for item in self.catalog.skipped.values()]})
         return ([self.module_state(item) for item in self.catalog.modules.values()]
                 + [item.state() for item in self.catalog.skipped.values()])
 
     def definitions(self) -> list[dict]:
+        if self.native_catalog is not None:
+            return self.native_catalog.projection("definitions",{"modules":self._native_catalog_facts(),
+                "platformContract":self.platform_contract,"platformLocales":PLATFORM_LOCALES})
         return [{**self.module_state(item), "manifest": item.manifest, "contract": item.contract,
                  "digest": item.digest, "assetBase": f"/api/modules/{item.id}/files/{item.digest}/"}
                 for item in self.catalog.modules.values()] + [
@@ -1206,8 +1231,16 @@ class Host:
                 continue
             for point in process.contract.get("extensionPoints", {}):
                 full = f"{process.module_id}.{point}"
+                try:
+                    implementation_list = self.catalog.implementations(full)
+                except NativeCatalogUnavailable:
+                    # No stale or Python alternative notification. The
+                    # catalog executor failure must not turn completed
+                    # lifecycle mutations into a misleading failed install.
+                    log.error("Native catalog unavailable; extension update not delivered")
+                    continue
                 process.endpoint.deliver({"t": "extensions_changed", "point": full},
-                                         wire.encode(self.catalog.implementations(full)))
+                                         wire.encode(implementation_list))
 
     def process_changed(self, process: ModuleProcess) -> None:
         """A module's state or its activities changed."""

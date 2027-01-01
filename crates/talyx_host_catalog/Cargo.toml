@@ -1,0 +1,12 @@
+[package]
+name = "talyx-host-catalog"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "TALYX Host read-only catalog discovery and publication core"
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.158", features = ["preserve_order", "arbitrary_precision"] }
+sha2 = "=0.10.9"

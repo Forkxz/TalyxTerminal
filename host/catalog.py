@@ -24,6 +24,7 @@ from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import read_dictionary, t
 
 from .files import write_json
+from .native_catalog import NativeCatalog, NativeCatalogUnavailable
 
 log = logging.getLogger("talyx.catalog")
 MANIFEST = "talyx.module.json"
@@ -123,9 +124,10 @@ class Installed:
         return self.manifest.get("requires", {})
 
 
-def read_manifest(directory: Path) -> dict:
+def read_manifest(directory: Path, *, native: NativeCatalog | None = None) -> dict:
     try:
-        manifest = json.loads((directory / MANIFEST).read_text(encoding="utf-8"))
+        text = (directory / MANIFEST).read_text(encoding="utf-8")
+        manifest = json.loads(text) if native is None else native.decode_json(text)
     except (OSError, ValueError) as exc:
         raise ContractError("invalid_module", t("{name}: the manifest cannot be read ({exc})", name=directory.name, exc=exc)) from exc
     if not isinstance(manifest, dict):
@@ -247,9 +249,11 @@ class UnreadableModule:
 
 
 class Catalog:
-    def __init__(self, official_root: Path, installed_root: Path, state_path: Path, environments_root: Path):
+    def __init__(self, official_root: Path, installed_root: Path, state_path: Path, environments_root: Path,
+                 *, native: NativeCatalog | None = None):
         self.official_root, self.installed_root = official_root, installed_root
         self.state_path, self.environments_root = state_path, environments_root
+        self.native = native
         self.modules: dict[str, Installed] = {}
         self.skipped: dict[str, UnreadableModule] = {}
         raw_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
@@ -290,10 +294,10 @@ class Catalog:
             else:
                 rmtree_with_retry(entry, ignore_errors=True)
 
-    def discover(self) -> None:
-        self.modules.clear()
-        self.skipped.clear()
-        cleared_official_disabled = False
+    def _candidates(self):
+        if self.native is not None:
+            yield from self.native.discover(self.official_root, self.installed_root)
+            return
         for source, root in (("official", self.official_root), ("installed", self.installed_root)):
             if not root.exists():
                 continue
@@ -301,18 +305,33 @@ class Catalog:
                 path for path in root.iterdir()
                 if path.is_dir() and not path.name.startswith(".") and (path / MANIFEST).exists()
             ):
-                manifest = None
-                try:
+                yield source, directory
+
+    def discover(self) -> None:
+        self.modules.clear()
+        self.skipped.clear()
+        cleared_official_disabled = False
+        for source, directory in self._candidates():
+            manifest = None
+            try:
+                if self.native is None:
                     manifest = read_manifest(directory)
                     item = self.load(directory, source, manifest=manifest)
-                    self.register(item)
-                    if source == "official" and item.id in self.disabled:
-                        self.disabled.discard(item.id)
-                        cleared_official_disabled = True
-                except ContractError as exc:
-                    failed = UnreadableModule(directory, source, manifest["name"] if manifest else directory.name,
-                                              exc.message)
-                    self.skipped[failed.key] = failed
+                else:
+                    manifest = read_manifest(directory, native=self.native)
+                    item = self.load(directory, source, manifest=manifest, native=self.native)
+                self.register(item)
+                if source == "official" and item.id in self.disabled:
+                    self.disabled.discard(item.id)
+                    cleared_official_disabled = True
+            except NativeCatalogUnavailable:
+                # An opted-in executor failure is not a malformed module;
+                # do not silently skip it or switch to Python.
+                raise
+            except ContractError as exc:
+                failed = UnreadableModule(directory, source, manifest["name"] if manifest else directory.name,
+                                          exc.message)
+                self.skipped[failed.key] = failed
         if cleared_official_disabled:
             self.save_state()
 
@@ -322,9 +341,10 @@ class Catalog:
         self.modules[item.id] = item
         self.skipped.pop(f"{item.source}:{item.directory.name}", None)
 
-    def load(self, directory: Path, source: str, *, manifest: dict | None = None) -> Installed:
+    def load(self, directory: Path, source: str, *, manifest: dict | None = None,
+             native: NativeCatalog | None = None) -> Installed:
         if manifest is None:
-            manifest = read_manifest(directory)
+            manifest = read_manifest(directory) if native is None else read_manifest(directory, native=native)
         manifest = dict(manifest)
         for preview_field in PREVIEW_FIELDS:
             declared_preview = manifest.get(preview_field)
@@ -338,7 +358,8 @@ class Catalog:
                   id=manifest["id"]),
             )
         try:
-            contract = json.loads((directory / "public" / "contract.json").read_text(encoding="utf-8"))
+            text = (directory / "public" / "contract.json").read_text(encoding="utf-8")
+            contract = json.loads(text) if native is None else native.decode_json(text)
         except (OSError, ValueError) as exc:
             raise ContractError("invalid_module", t("{id}: the contract cannot be read ({exc})", id=manifest['id'], exc=exc)) from exc
         if not isinstance(contract, dict):
@@ -440,6 +461,10 @@ class Catalog:
 
     def implementations(self, point: str) -> list[dict]:
         """``{moduleId, id, descriptor}`` of every enabled module's implementation of ``point``."""
+        if self.native is not None:
+            return self.native.projection("implementations", {
+                "point":point, "modules":[{"id":item.id,"enabled":item.enabled,
+                    "provides":item.manifest.get("provides",{})} for item in self.modules.values()]})
         return [{"moduleId": item.id, "id": entry["id"], "descriptor": entry["descriptor"]}
                 for item in self.modules.values() if item.enabled
                 for entry in item.manifest.get("provides", {}).get(point, [])]
