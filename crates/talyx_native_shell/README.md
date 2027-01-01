@@ -1,8 +1,16 @@
 # TALYX Native Shell (Rust / egui)
 
-This branch is the independent native **main UI** migration of TALYX 0.4.11, based on `4f0ef745`. It does not replace or modify the existing Electron application and does not depend on the Chart migration branch.
+This branch is the independent native **main UI** migration of TALYX 0.4.11, based on `4f0ef745`. It keeps the existing Electron execution path and installers intact, and consumes an exact pinned shared native Chart crate instead of duplicating Chart implementation.
+
+**First-round handoff:** see [HANDOFF.md](HANDOFF.md) for the current parity/acceptance matrix, verified commit and dependency pin, recommended disposable Linux developer preview, production save/transaction and platform gaps, and prioritized next integration milestones. The stage-by-stage notes below are historical implementation/acceptance records.
 
 ## Run
+
+For the safest connected preview on Linux, use the explicit disposable launcher
+described in [HANDOFF.md](HANDOFF.md#try-the-native-shell-safely). It starts
+only its own fresh original Host, no business workers or existing user profile.
+The older manual connected commands below are for an explicitly **disposable**
+development fixture only, not a production user data root.
 
 Requires Rust 1.95+, and a native desktop with supported OpenGL and windowing libraries. Linux additionally needs X11 or Wayland and the system graphics stack. From the repository root:
 
