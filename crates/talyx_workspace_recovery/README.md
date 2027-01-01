@@ -378,3 +378,79 @@ original actual release and startup refused the newer conflict. The
 controlled incoming FK's own row remained intact. The existing 168 Python
 contracts, 4,802 decision cases, prior file persistence/lock process kills,
 and locked default/optional Rust tests (5/5 each) passed.
+
+## Stage 53: original independent Chart ledger unlink
+
+The original separate terminal release authority and inherited
+HostInstance lock remain responsible for admission. After the exact
+terminal archive exists and same-Chart-DB receipt has been retired, the
+same explicitly opted-in Rust database executor may perform one fixed
+unlink of `modules/chart/native-save-fence.sqlite3` in the inherited
+private Chart directory. It verifies the exact owned single-linked inode,
+device, length and SHA256, retains the actual open ledger fd, checks the
+original one-table/one-row SQLite ledger in DELETE journal mode with the
+exact terminal marker, and refuses any WAL/SHM/journal sidecar. The actual
+original Chart DB is opened read-only with the exact ordered current/saved
+rows, edit receipt and absent same-DB receipt. It also independently
+verifies the full actual durable archive, journal intent, snapshot,
+decision and retained final Host marker as Stage52. No generic delete,
+caller-selected path, live worker, Chart business mutation, or Market
+provider change exists. The fixed `unlinkat` is followed by actual fsync
+on the inherited Chart directory and exact absence/raw/Host/archive
+verification. The namespace comparison is under the original cooperative
+profile lock, not arbitrary hostile same-UID file replacement protection.
+
+If a process dies after unlink but before directory fsync, the original
+controller can observe the absent ledger while the final Host marker
+remains. A fresh separately authorized release explicitly invokes a
+Rust absence-only verification and directory fsync, under the same
+archive/raw state and original lock. It never retries unlink, creates a
+ledger, or removes the Host marker. This ensures the different Host
+directory is not cleared ahead of chart-directory durability. The
+original Python final Host marker removal remains unchanged, as do
+all-clear replay acknowledgement and production/default Python behavior.
+
+The actual original terminal fixture exercises commit/abort disposition
+at each before-unlink, after-unlink and after-directory-fsync process kill
+boundary. The absent-prefix resumption itself is killed at fsync before
+another authorized release. It also verifies strict refusal of an
+existing same-DB receipt, foreign archive/marker, same-byte stale ledger
+inode, sidecars, premature absence-sync and stale old unlink. Tests use
+only disposable Linux profiles; process-kill durability and actual
+directory fsync are not hardware power-loss guarantees or Mac/Windows
+verification.
+
+Use Stage51/52 environment and:
+```sh
+python crates/talyx_native_shell/tests/live_native_release_ledger_faults.py
+```
+
+### Actual Stage 53 acceptance
+
+The new exact optimized DB binary SHA256 is
+`c2103f114434390f5fec426636fe9911c2a28a986aaec9e0bfc71c4c373fddc2`.
+All six actual original Host/Chart committed and aborted terminal cases
+passed process SIGKILL before unlink, after unlink, and after actual
+directory fsync. The original OS lock denied concurrent acquisition
+during each Rust hold; original CLI refused startup while the archive,
+raw current/saved rows, edit receipt, snapshot and Host guard stayed
+exact. Before-unlink kills retained the exact ledger; after-unlink and
+after-fsync kills left receipt/ledger absent and Host marker present.
+All four latter cases additionally killed a fresh Rust absence-only
+resume at directory fsync, preserving Host-only quarantine. A later
+explicit release completed the exact original ordered final Host removal.
+Original Host/Chart reopened all six cases; committed cases admitted
+a genuinely newer ordinary edit/save and previous release replay
+preserved it. Aborted cases retained dirty current and old saved state.
+
+The actual controlled negatives refused a still-present same-DB receipt,
+wrong archive SHA, canonical foreign ledger marker, same-byte different
+inode, original sidecar, premature absence-sync and stale old unlink
+with exact expected errors; original evidence and file contents were
+unchanged by refused Rust operations. The legitimate exact release then
+reopened the original Host and preserved a newer ordinary save. This is
+a scoped cooperative-lock and process-kill test; no real profile or
+production release was activated. The Stage52 four actual receipt DROP
+kill cases and exact negative regressions, 168 original Python contracts,
+4,802 recovery decision oracle, prior file/parent-lock process kills,
+and 5/5 default and 5/5 optional optimized Rust tests and Release passed.

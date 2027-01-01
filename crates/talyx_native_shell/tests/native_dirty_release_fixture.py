@@ -22,7 +22,7 @@ from host.native_dirty_save import (read_journal,raw_rows,edit_receipt,canonical
     sync_parent,require,DECISION)
 from native_recovery_rust_adapter import classify_fixture
 from native_recovery_persist_adapter import persist_fixture
-from native_recovery_db_adapter import check_db_fixture,retire_db_fixture
+from native_recovery_db_adapter import check_db_fixture,retire_db_fixture,retire_ledger_fixture
 from talyx_sdk.native_save_fence import (HOST_MARKER,CHART_LEDGER,CHART_DATABASE,
     CHART_RECEIPT_TABLE,_host_marker,_chart_marker,database_receipt,admission_state)
 from native_dirty_recovery_fixture import (private_disposable,stopped,evidence,optional,USED)
@@ -68,7 +68,7 @@ def terminal_decision(j):
     m=j.intent.marker(j.phase)
     return {"transaction":m.transaction,"intentHash":m.intent_hash,"decision":"commit" if j.phase=="committed" else "abort"}
 
-def release(root,token,hold=lambda _:None,db_fault=None):
+def release(root,token,hold=lambda _:None,db_fault=None,ledger_fault=None):
     root=private_disposable(root)
     lock=HostInstance(root);lock.acquire({"fixture":"native-dirty-release-offline"})
     try:
@@ -96,7 +96,7 @@ def release(root,token,hold=lambda _:None,db_fault=None):
                 require(admission_state(root)=="clear","Invalid clear profile")
                 return "already-released"
         rust_db=check_db_fixture(root,lock)
-        require(db_fault is None or rust_db,"Rust DB retirement fault requires explicit opt-in")
+        require((db_fault is None and ledger_fault is None) or rust_db,"Rust retirement fault requires explicit opt-in")
         if not archive_path.exists():
             e=evidence(root);expected_class="retain-commit" if j.phase=="committed" else "retain-abort"
             require(h==l==r==final and classify_fixture(*e)==expected_class,"All exact terminal receipts required")
@@ -126,7 +126,14 @@ def release(root,token,hold=lambda _:None,db_fault=None):
             p=root/CHART_LEDGER
             require(_chart_marker(p)==final and all(not p.with_name(p.name+x).exists() for x in ("-wal","-shm","-journal")),
                     "Independent terminal ledger changed or has sidecars")
-            p.unlink();sync_parent(p);hold("ledger")
+            if rust_db:retire_ledger_fixture(root,lock,i,e[5],final,archive,True,ledger_fault)
+            else:p.unlink();sync_parent(p)
+            hold("ledger")
+        elif rust_db:
+            # A killed prior unlink may be visible but not directory-durable.
+            # Confirm the original absent prefix and fsync in Rust before
+            # final Host marker removal (a different directory).
+            retire_ledger_fixture(root,lock,i,e[5],final,archive,False,ledger_fault)
         require(_host_marker(root/HOST_MARKER)==final and _chart_marker(root/CHART_LEDGER) is None
                 and database_receipt(root/CHART_DATABASE) is None and archive_path.read_bytes()==archive,
                 "Final Host marker release requires exact durable archive and absent other guards")

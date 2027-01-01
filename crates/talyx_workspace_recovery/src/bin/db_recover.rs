@@ -7,9 +7,13 @@ mod linux {
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
     use std::{
+        ffi::CString,
         fs,
         io::{self, Read, Write},
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
+        os::{
+            fd::AsRawFd,
+            unix::fs::{MetadataExt, OpenOptionsExt},
+        },
         path::Path,
         time::Duration,
     };
@@ -29,13 +33,37 @@ mod linux {
         FinalizeCommit,
         RetireCommit,
         RetireAbort,
+        UnlinkLedgerCommit,
+        UnlinkLedgerAbort,
+        SyncLedgerCommit,
+        SyncLedgerAbort,
     }
     impl Action {
         fn retirement(self) -> bool {
-            matches!(self, Self::RetireCommit | Self::RetireAbort)
+            matches!(
+                self,
+                Self::RetireCommit
+                    | Self::RetireAbort
+                    | Self::UnlinkLedgerCommit
+                    | Self::UnlinkLedgerAbort
+                    | Self::SyncLedgerCommit
+                    | Self::SyncLedgerAbort
+            )
+        }
+        fn ledger_unlink(self) -> bool {
+            matches!(self, Self::UnlinkLedgerCommit | Self::UnlinkLedgerAbort)
+        }
+        fn ledger_stage(self) -> bool {
+            self.ledger_unlink() || matches!(self, Self::SyncLedgerCommit | Self::SyncLedgerAbort)
         }
         fn committed(self) -> bool {
-            matches!(self, Self::FinalizeCommit | Self::RetireCommit)
+            matches!(
+                self,
+                Self::FinalizeCommit
+                    | Self::RetireCommit
+                    | Self::UnlinkLedgerCommit
+                    | Self::SyncLedgerCommit
+            )
         }
     }
     #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -43,6 +71,17 @@ mod linux {
     enum Hold {
         BeforeCommit,
         AfterCommit,
+        BeforeUnlink,
+        AfterUnlink,
+        AfterDirectorySync,
+    }
+    #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct LedgerImage {
+        dev: u64,
+        inode: u64,
+        length: u64,
+        sha256: String,
     }
     #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
     struct ChartRow(String, String, i64, String, i64, String);
@@ -61,6 +100,8 @@ mod linux {
         hold: Option<Hold>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         archive_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ledger_image: Option<LedgerImage>,
     }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -73,6 +114,10 @@ mod linux {
         #[serde(skip_serializing_if = "Option::is_none")]
         archive_sha256: Option<String>,
         sqlite_version: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retired_ledger: Option<LedgerImage>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ledger_absent: Option<bool>,
     }
     fn canonical<T: Serialize>(v: &T) -> Result<Vec<u8>> {
         let v = serde_json::to_value(v).map_err(|_| "Invalid request value")?;
@@ -101,6 +146,28 @@ mod linux {
             || (!r.action.retirement() && r.archive_sha256.is_some())
         {
             return Err("Exact terminal archive digest required only for retirement");
+        }
+        if r.action.ledger_unlink()
+            != r.ledger_image.as_ref().is_some_and(|v| {
+                v.inode != 0 && v.length > 0 && v.length <= 1024 * 1024 && lower_hex(&v.sha256, 64)
+            })
+            || (!r.action.ledger_unlink() && r.ledger_image.is_some())
+        {
+            return Err("Exact bounded ledger inode image required only for ledger unlink");
+        }
+        if r.hold.is_some_and(|h| {
+            if r.action.ledger_unlink() {
+                !matches!(
+                    h,
+                    Hold::BeforeUnlink | Hold::AfterUnlink | Hold::AfterDirectorySync
+                )
+            } else if r.action.ledger_stage() {
+                h != Hold::AfterDirectorySync
+            } else {
+                !matches!(h, Hold::BeforeCommit | Hold::AfterCommit)
+            }
+        }) {
+            return Err("Unsupported operation-specific fault hold");
         }
         let phase = if r.action.committed() {
             MarkerPhase::Committed
@@ -202,6 +269,7 @@ mod linux {
         }
         let pragma = match table {
             "charts" => "PRAGMA table_xinfo(charts)",
+            "native_save_fence" => "PRAGMA table_xinfo(native_save_fence)",
             "native_editor_fixture_receipts" => {
                 "PRAGMA table_xinfo(native_editor_fixture_receipts)"
             }
@@ -254,6 +322,7 @@ mod linux {
         }
         let fk = match table {
             "charts" => "PRAGMA foreign_key_list(charts)",
+            "native_save_fence" => "PRAGMA foreign_key_list(native_save_fence)",
             "native_editor_fixture_receipts" => {
                 "PRAGMA foreign_key_list(native_editor_fixture_receipts)"
             }
@@ -526,10 +595,12 @@ mod linux {
         if request == Some(phase) {
             println!(
                 "FIXTURE_RUST_DB_HOLD {}",
-                if phase == Hold::BeforeCommit {
-                    "before-commit"
-                } else {
-                    "after-commit"
+                match phase {
+                    Hold::BeforeCommit => "before-commit",
+                    Hold::AfterCommit => "after-commit",
+                    Hold::BeforeUnlink => "before-unlink",
+                    Hold::AfterUnlink => "after-unlink",
+                    Hold::AfterDirectorySync => "after-directory-sync",
                 }
             );
             io::stdout()
@@ -540,6 +611,198 @@ mod linux {
             }
         }
         Ok(())
+    }
+    const LEDGER: &str = "native-save-fence.sqlite3";
+    const LEDGER_MAX: u64 = 1024 * 1024;
+    fn absent_ledger_sidecars(directory: &Path) -> Result<()> {
+        for name in [
+            "native-save-fence.sqlite3-wal",
+            "native-save-fence.sqlite3-shm",
+            "native-save-fence.sqlite3-journal",
+        ] {
+            match fs::symlink_metadata(directory.join(name)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => return Err("Original ledger sidecar exists or is unverified"),
+            }
+        }
+        Ok(())
+    }
+    fn ledger_inode(path: &Path, expected: &LedgerImage) -> Result<fs::File> {
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|_| "Exact original ledger inode unavailable")?;
+        let st = f
+            .metadata()
+            .map_err(|_| "Original ledger metadata unavailable")?;
+        let identity = Some((expected.dev, expected.inode));
+        if !st.is_file()
+            || st.uid() != unsafe { libc::geteuid() }
+            || st.nlink() != 1
+            || Some((st.dev(), st.ino())) != identity
+            || st.len() != expected.length
+            || expected.length > LEDGER_MAX
+            || check_path(path, true)? != identity
+        {
+            return Err("Exact original ledger inode or size differs");
+        }
+        let mut bytes = Vec::new();
+        (&mut f)
+            .take(LEDGER_MAX + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "Cannot read exact ledger image")?;
+        if bytes.len() as u64 != expected.length
+            || sha256(&bytes) != expected.sha256
+            || check_path(path, true)? != identity
+        {
+            return Err("Exact original ledger image differs");
+        }
+        Ok(f)
+    }
+    fn verify_ledger_marker(path: &Path, expected: &str) -> Result<()> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|_| "Read exact original ledger")?;
+        conn.busy_timeout(Duration::from_millis(250))
+            .map_err(|_| "Ledger busy timeout")?;
+        conn.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;")
+            .map_err(|_| "Read-only ledger transaction")?;
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .map_err(|_| "Ledger journal mode")?;
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
+            .map_err(|_| "Ledger schema count")?;
+        if mode != "delete" || count != 1 {
+            return Err("Unexpected original standalone ledger schema or journal mode");
+        }
+        columns(&conn, "native_save_fence", RECEIPT)?;
+        let mut stmt = conn
+            .prepare("SELECT singleton,marker FROM native_save_fence LIMIT 2")
+            .map_err(|_| "Ledger marker read")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+            .map_err(|_| "Ledger marker read")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| "Ledger marker type")?;
+        if rows.as_slice() != [(1, expected.as_bytes().to_vec())] {
+            return Err("Exact single-scope terminal ledger marker differs");
+        }
+        MarkerBody::decode(&rows[0].1)?;
+        drop(stmt);
+        conn.execute_batch("COMMIT")
+            .map_err(|_| "Ledger read transaction end")?;
+        Ok(())
+    }
+    fn ledger_absent(directory: &Path) -> Result<()> {
+        match fs::symlink_metadata(directory.join(LEDGER)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => absent_ledger_sidecars(directory),
+            _ => Err("Exact original ledger absence unverified"),
+        }
+    }
+    fn unlink_ledger(
+        r: &Request,
+        marker: &MarkerBody,
+        operation: &str,
+        dir: &fs::File,
+        root: &Path,
+        path: &Path,
+        identity: Option<(u64, u64)>,
+    ) -> Result<Vec<ChartRow>> {
+        let directory = root.join("modules/chart");
+        let post = if r.action.committed() {
+            &r.after_rows
+        } else {
+            &r.before_rows
+        };
+        let expected = r.ledger_image.as_ref();
+        let ledger = directory.join(LEDGER);
+        // Retain exact validated fd until exit. The original cooperative
+        // profile lock excludes ordinary writers across all steps.
+        let _inode = if let Some(expected) = expected {
+            absent_ledger_sidecars(&directory)?;
+            let inode = ledger_inode(&ledger, expected)?;
+            verify_ledger_marker(&ledger, &r.terminal_marker)?;
+            absent_ledger_sidecars(&directory)?;
+            Some(inode)
+        } else {
+            ledger_absent(&directory)?;
+            None
+        };
+        let mut db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|_| "Read exact original Chart DB for ledger retirement")?;
+        if check_path(path, true)? != identity {
+            return Err("Original Chart DB inode changed");
+        }
+        db.busy_timeout(Duration::from_millis(250))
+            .map_err(|_| "Read-only DB busy timeout")?;
+        db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
+            .map_err(|_| "Set read-only ledger preflight")?;
+        let mode: String = db
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(|_| "Read original journal mode")?;
+        if mode != "wal" {
+            return Err("Expected original Chart WAL");
+        }
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|_| "Read-only exact Chart transaction")?;
+        columns(&tx, "charts", CHARTS)?;
+        columns(&tx, "native_editor_fixture_receipts", EDIT)?;
+        if rows(&tx, &marker.workspace)? != *post || receipt(&tx)?.is_some() {
+            return Err(
+                "Exact terminal rows and absent same-DB receipt required before ledger unlink",
+            );
+        }
+        check_edit(&tx, &marker.workspace, operation, &r.expected_edit_raw)?;
+        exact_archive(r, marker, root, post)?;
+        // Re-read exact bytes, inode and namespace after all reads and before
+        // the one fixed unlink under the still-held original profile lock.
+        if let Some(expected) = expected {
+            absent_ledger_sidecars(&directory)?;
+            let _recheck = ledger_inode(&ledger, expected)?;
+            hold(r.hold, Hold::BeforeUnlink)?;
+            let name = CString::new(LEDGER).map_err(|_| "Fixed ledger name")?;
+            if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                return Err("Exact original ledger unlink refused");
+            }
+            hold(r.hold, Hold::AfterUnlink)?;
+        } else {
+            // Original observed absent prefix may follow a kill before
+            // directory fsync. Never rewrite or repeat unlink; make the
+            // exact already-absent namespace durable before Host removal.
+            ledger_absent(&directory)?;
+        }
+        dir.sync_all()
+            .map_err(|_| "Original Chart directory fsync refused")?;
+        hold(r.hold, Hold::AfterDirectorySync)?;
+        ledger_absent(&directory)?;
+        if rows(&tx, &marker.workspace)? != *post
+            || receipt(&tx)?.is_some()
+            || check_path(path, true)? != identity
+        {
+            return Err("Ledger unlink changed original terminal Chart evidence");
+        }
+        check_edit(&tx, &marker.workspace, operation, &r.expected_edit_raw)?;
+        exact_archive(r, marker, root, post)?;
+        tx.commit().map_err(|_| "Read-only Chart transaction end")?;
+        if rows(&db, &marker.workspace)? != *post || receipt(&db)?.is_some() {
+            return Err("Ledger unlink post-readback differs");
+        }
+        check_edit(&db, &marker.workspace, operation, &r.expected_edit_raw)?;
+        ledger_absent(&directory)?;
+        exact_archive(r, marker, root, post)?;
+        Ok(post.clone())
     }
     fn execute(r: &Request) -> Result<Vec<ChartRow>> {
         let (marker, operation) = validate(r)?;
@@ -555,6 +818,9 @@ mod linux {
         let identity = check_path(&path, true)?;
         for sidecar in ["chart.db-wal", "chart.db-shm", "chart.db-journal"] {
             check_path(&directory.join(sidecar), false)?;
+        }
+        if r.action.ledger_stage() {
+            return unlink_ledger(r, &marker, &operation, &dir, &data_root, &path, identity);
         }
         let mut conn = Connection::open_with_flags(
             &path,
@@ -679,6 +945,8 @@ mod linux {
                 .then(|| sha256(request.terminal_marker.as_bytes())),
             archive_sha256: request.archive_sha256.clone(),
             sqlite_version: rusqlite::version().to_owned(),
+            retired_ledger: request.ledger_image.clone(),
+            ledger_absent: request.action.ledger_stage().then_some(true),
         };
         let output = serde_json::to_vec(&response).map_err(|_| "Encode exact response")?;
         io::stdout()
