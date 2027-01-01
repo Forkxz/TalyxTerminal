@@ -63,6 +63,7 @@ impl Member {
             || feed.partial
             || !feed.complete_window()
             || feed.closed().is_empty()
+            || (feed.replay && feed.forming().is_some())
         {
             return None;
         }
@@ -119,6 +120,17 @@ impl Member {
     pub fn chart_id(&self) -> &str {
         &self.chart_id
     }
+    pub(crate) fn replay_cutoff(&self) -> Option<i64> {
+        self.replay_cutoff
+    }
+}
+// A layout never has two scenes with the same chart ID or scene instance.
+pub(crate) fn unique_members(members: &[Member]) -> bool {
+    let mut instances = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    members
+        .iter()
+        .all(|m| instances.insert(m.instance) && ids.insert(m.chart_id.clone()))
 }
 
 /// A sample is produced by a physical pointer on the source widget, not by
@@ -158,32 +170,38 @@ pub struct LayoutCrosshair {
     source: Option<PointerSample>,
 }
 impl LayoutCrosshair {
-    pub fn configure(&mut self, enabled: bool, members: impl IntoIterator<Item = Member>) {
+    /// Returns true when the effective dispatch changed, allowing an embedding
+    /// to request just one follow-up repaint even when market data is idle.
+    pub fn configure(&mut self, enabled: bool, members: impl IntoIterator<Item = Member>) -> bool {
         let members: Vec<_> = members.into_iter().collect();
-        let mut instance_ids = BTreeSet::new();
-        let mut chart_ids = BTreeSet::new();
-        self.enabled = enabled
-            && members.len() >= 2
-            && members
-                .iter()
-                .all(|m| instance_ids.insert(m.instance) && chart_ids.insert(m.chart_id.clone()));
-        self.members = if self.enabled { members } else { Vec::new() };
+        let enabled = enabled && members.len() >= 2 && unique_members(&members);
+        let members = if enabled { members } else { Vec::new() };
+        let changed = self.enabled != enabled || self.members != members;
+        self.enabled = enabled;
+        self.members = members;
         if self
             .source
             .as_ref()
             .is_some_and(|s| !self.members.contains(&s.source))
         {
             self.source = None;
+            return true;
         }
+        changed
     }
-    pub fn publish_frame(&mut self, samples: impl IntoIterator<Item = PointerSample>) {
+    /// Returns true for a changed (including cleared) physical dispatch.
+    /// Request a follow-up repaint only when the result is true.
+    pub fn publish_frame(&mut self, samples: impl IntoIterator<Item = PointerSample>) -> bool {
         let mut samples = samples.into_iter();
         let sample = samples.next();
-        self.source = if self.enabled && samples.next().is_none() {
+        let next = if self.enabled && samples.next().is_none() {
             sample.filter(|s| self.members.contains(&s.source))
         } else {
             None
         };
+        let changed = next != self.source;
+        self.source = next;
+        changed
     }
     pub fn for_peer<'a>(&'a self, target: &'a Member) -> Option<PeerCrosshair<'a>> {
         let sample = self.source.as_ref()?;

@@ -538,6 +538,61 @@ impl ChartScene {
             crate::crosshair_sync::paint(&mut self.chart, None);
         }
     }
+    /// Capture the actual pre-paint local range, after applying any inbound
+    /// one-shot navigation, before the next user interaction.
+    pub fn navigation_baseline(
+        &self,
+        feed: &Feed,
+        available: bool,
+    ) -> Option<crate::layout_navigation::Baseline> {
+        Some(crate::layout_navigation::baseline(
+            self.crosshair_member(feed, available)?,
+            &self.chart,
+        ))
+    }
+    /// Observe the widget's actual physical interaction and events. Call
+    /// once on the final egui pass with the pre-frame baseline.
+    pub fn navigation_intent(
+        &self,
+        feed: &Feed,
+        available: bool,
+        before: &crate::layout_navigation::Baseline,
+        response: &eframe::egui::Response,
+        events: &[egui_charts::widget::ChartEvent],
+    ) -> Option<crate::layout_navigation::Intent> {
+        crate::layout_navigation::observe(
+            self.crosshair_member(feed, available)?,
+            &self.chart,
+            feed,
+            before,
+            response,
+            events,
+        )
+    }
+    /// Explicit UI button action; not a command from a chart delta.
+    pub fn latest_intent(
+        &self,
+        feed: &Feed,
+        available: bool,
+        button: &eframe::egui::Response,
+    ) -> Option<crate::layout_navigation::Intent> {
+        crate::layout_navigation::latest(self.crosshair_member(feed, available)?, button)
+    }
+    /// Apply a one-shot layout peer command locally; out-of-window demands
+    /// are explicit results, not backend calls or invented data.
+    pub fn apply_layout_navigation(
+        &mut self,
+        feed: &Feed,
+        available: bool,
+        peer: crate::layout_navigation::PeerNavigation,
+    ) -> crate::layout_navigation::Applied {
+        crate::layout_navigation::apply(
+            self.crosshair_member(feed, available),
+            &mut self.chart,
+            feed,
+            peer,
+        )
+    }
     pub fn show(&mut self, ui: &mut eframe::egui::Ui) -> eframe::egui::Response {
         self.chart.show(ui)
     }

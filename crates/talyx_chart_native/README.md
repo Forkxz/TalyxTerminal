@@ -1105,3 +1105,62 @@ TALYX_CROSSHAIR_CAPTURE_DIR="$PWD" LIBGL_ALWAYS_SOFTWARE=1 cargo test --release 
   --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml \
   --test crosshair_layout capture_native_crosshair_pair -- --ignored --nocapture
 ```
+
+## Shared date range, clicked time and latest-received navigation
+
+The local viewport dispatcher follows the original web layout's separate
+date-range and clicked-time toggles. An explicit **Latest received**
+button always moves the source and only fans out when either toggle is
+enabled. The same unique, current Chart scene membership used for the
+crosshair is reused here; layout-local intents are one-shot, receiver
+specific and consumed at most once, discarded after reset/detach/disable
+or a new final frame. The shared API performs no Host/Market calls.
+
+Take a `navigation_baseline` after applying any received intent and before
+the next widget frame. The native adapter compares its actual rendered
+UTC window before/after a physical plot wheel or drag gesture and accepts
+only the qualifying widget click event with no modifiers, drawing/tool,
+annotation/price-line hit or double click. This first native click path
+is for a received canonical plot time; time-axis gestures and the
+original web's full kinetic/backfill lifecycle are separate work.
+A programmatic range install, receiver update or data arrival alone is
+not a source intent. Route only the final egui pass, retaining its actual
+input events if an intermediate pass was discarded. Both crosshair
+configure/publish now return a changed-dispatch flag, and navigation
+publish reports pending one-shot work. The embedding can request one
+follow-up repaint on a change (including crosshair departure) rather
+than continuously repainting an idle layout.
+
+The original `clampSyncedDateRange` and `centeredRange` functions are
+ported with checked timestamps/arithmetic: identical observed time
+ranges can map to different bar counts on the two intervals; replay
+cutoff prevents a live source from syncing the receiver into future
+data, while the original bounded source replay right margin is only
+empty presentation space. Centering preserves the local logical width
+and bounded right margin. A center in an unobserved gap is withheld
+rather than snapped to an invented bar. Pending history (older/newer)
+or a detached latest window yields an explicit `HistoryRequired`
+result without changing raw data or asking a provider for it. The
+outer authorized transport can later handle that separately. Latest
+during replay means latest received closed bar, not the real market
+latest; untagged, incomplete, replay-forming or stale windows are
+ineligible.
+
+The literal original frontend reference evaluates 12 range/cutoff
+and 10 centering cases. Actual native two-widget tests deliver a real
+wheel event (different intervals), unmodified plot click, latest button,
+gate/retire a queued receiver on exact same-revision replacement,
+reject echo, verify the replay target clamp and unavailable history
+without any fetch, and exercise the changed-repaint flag on stationary
+crosshair and departure. Test-only coarse data combines the existing
+synthetic 1m fixture's rows; the production native client does no
+aggregation. An explicit actual EGL capture shows both local viewport
+positions, not live Shell subscriptions or a second observer.
+
+```sh
+node --experimental-transform-types crates/talyx_chart_native/tests/generate_layout_navigation_reference.mjs
+cargo test --release --locked --manifest-path crates/talyx_chart_native/Cargo.toml --test layout_navigation
+TALYX_NAVIGATION_CAPTURE="$PWD/layout-navigation.png" LIBGL_ALWAYS_SOFTWARE=1 cargo test --release --locked \
+  --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml \
+  --test layout_navigation capture_native_layout_date_range -- --ignored --nocapture
+```

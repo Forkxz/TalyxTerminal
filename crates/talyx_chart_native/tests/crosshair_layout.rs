@@ -3,78 +3,15 @@ use egui_charts::{model::LogicalRange, theme::Theme};
 use serde_json::{Value, json};
 use talyx_chart_native::{
     crosshair_sync::{LayoutCrosshair, Placement, PointerSample, PriceKey, bar_at},
-    feed::Feed,
-    scene::{ChartScene, FeedBatch, SceneUpdate},
-    wire::{self, Document, Frame, Message},
+    scene::{FeedBatch, SceneUpdate},
+    wire::Document,
 };
 
-const FIXTURE: &str = include_str!("fixtures/alert_chart_fixture.ndjson");
-fn rows() -> Vec<Value> {
-    FIXTURE
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect()
-}
+#[path = "support/layout_fixture.rs"]
+mod layout_fixture;
+use layout_fixture::{Pane, frame, make_coarse, rows, slice_bars};
 fn reference() -> Value {
     serde_json::from_str(include_str!("fixtures/crosshair_reference.json")).unwrap()
-}
-fn frame(v: Value) -> Frame {
-    let Message::Frame(f) = wire::parse(v.to_string().as_bytes()).unwrap() else {
-        panic!("not Chart frame");
-    };
-    f
-}
-fn slice_bars(mut row: Value, indices: &[usize]) -> Value {
-    for value in row.as_object_mut().unwrap().values_mut() {
-        if let Some(items) = value.as_array_mut() {
-            *items = indices.iter().map(|i| items[*i].clone()).collect();
-        }
-    }
-    row["op"] = json!("replace");
-    row["windowRows"] = json!(indices.len());
-    row
-}
-struct Pane {
-    feed: Feed,
-    scene: ChartScene,
-}
-impl Pane {
-    fn new(id: &str, basis: Option<&str>, subset: Option<&[usize]>) -> Self {
-        let mut f = Feed::default();
-        let mut s = ChartScene::new();
-        let mut data = rows();
-        data[0]["document"]["id"] = json!(id);
-        if let Some(basis) = basis {
-            data[0]["document"]["series"]["priceBasis"] = json!(basis);
-            data[0]["document"]["series"]["seriesId"] = json!(format!("fixture-{basis}"));
-        }
-        if let Some(indices) = subset {
-            data[1] = slice_bars(data[1].clone(), indices);
-            data.truncate(2);
-        }
-        let mut batch = FeedBatch::new(&f);
-        for value in data {
-            batch.apply(&mut f, frame(value)).unwrap();
-        }
-        assert_eq!(s.sync_batch(&f, batch), SceneUpdate::Rebuilt);
-        s.chart.set_visible_bars(45);
-        Self { feed: f, scene: s }
-    }
-    fn update(&mut self, value: Value) {
-        let mut batch = FeedBatch::new(&self.feed);
-        batch.apply(&mut self.feed, frame(value)).unwrap();
-        self.scene.sync_batch(&self.feed, batch);
-    }
-    fn point(&self, index: usize) -> egui::Pos2 {
-        let time = chrono::DateTime::from_timestamp_millis(self.feed.closed()[index].time).unwrap();
-        let x = self.scene.chart.time_to_x(time).unwrap();
-        let plot = self.scene.chart.get_rendered_price_rect();
-        assert!(
-            x >= plot.left() && x <= plot.right(),
-            "fixture bar not visible"
-        );
-        egui::pos2(x, plot.top() + plot.height() * 0.37)
-    }
 }
 struct Pair {
     left: Pane,
@@ -86,6 +23,7 @@ struct Painted {
     output: egui::FullOutput,
     placements: [Option<Placement>; 2],
     samples: Vec<PointerSample>,
+    repaint: bool,
 }
 impl Pair {
     fn new(basis: Option<&str>, subset: Option<&[usize]>) -> Self {
@@ -150,11 +88,15 @@ impl Pair {
                 });
             },
         );
-        self.layout.publish_frame(samples.clone());
+        let repaint = self.layout.publish_frame(samples.clone());
+        if repaint {
+            ctx.request_repaint();
+        }
         Painted {
             output,
             placements: [pa, pb],
             samples,
+            repaint,
         }
     }
 }
@@ -197,6 +139,10 @@ fn point_sample(pair: &mut Pair, ctx: &egui::Context, index: usize) -> PointerSa
     let point = pair.left.point(index);
     let painted = pair.render(ctx, vec![egui::Event::PointerMoved(point)]);
     assert_eq!(painted.samples.len(), 1, "only physical source may emit");
+    assert!(
+        painted.repaint,
+        "changed pointer needs one follow-up repaint"
+    );
     assert_eq!(
         painted.placements[1], None,
         "prior frame has no new pointer"
@@ -226,10 +172,17 @@ fn real_two_scene_pointer_exact_price_and_no_feedback_or_stale_source() {
         })
     );
     assert!(painted.output.shapes.len() > 100);
+    assert!(
+        !painted.repaint,
+        "stationary pointer must not force continuous repaint"
+    );
 
     // Pointer departure clears the next dispatch; no retained source.
-    pair.render(&ctx, vec![egui::Event::PointerGone]);
-    assert_eq!(pair.render(&ctx, vec![]).placements, [None, None]);
+    let gone = pair.render(&ctx, vec![egui::Event::PointerGone]);
+    assert!(gone.repaint, "disappearance needs one follow-up repaint");
+    let cleared = pair.render(&ctx, vec![]);
+    assert_eq!(cleared.placements, [None, None]);
+    assert!(!cleared.repaint);
 
     // A disabled layout may not project any pointer, even if it is over a chart.
     pair.enabled = false;
@@ -343,58 +296,7 @@ fn different_price_identity_outside_scale_gap_and_offscreen_withhold_only_correc
 fn same_price_scale_different_interval_resolves_target_containing_bar() {
     let ctx = egui::Context::default();
     let mut pair = Pair::new(None, None);
-    // A test-only coarse series derived from the *existing synthetic* 1m
-    // fixture rows, by combining groups of five exact contiguous rows.
-    // No aggregation runs in the production sync path.
-    let mut data = rows();
-    data[0]["document"]["id"] = json!("right");
-    data[0]["document"]["series"]["timeframe"] = json!("5m");
-    data[0]["document"]["series"]["seriesId"] = json!("fixture-coarse-5m");
-    let fine = data[1].clone();
-    let groups: Vec<_> = (0..160).step_by(5).collect();
-    let agg = |k: &str, first: usize| -> Value {
-        let vals = fine[k].as_array().unwrap();
-        let last = first + 4;
-        match k {
-            "time" | "open" => vals[first].clone(),
-            "closeTime" | "close" => vals[last].clone(),
-            "high" => json!(
-                vals[first..=last]
-                    .iter()
-                    .map(|v| v.as_f64().unwrap())
-                    .fold(f64::NEG_INFINITY, f64::max)
-            ),
-            "low" => json!(
-                vals[first..=last]
-                    .iter()
-                    .map(|v| v.as_f64().unwrap())
-                    .fold(f64::INFINITY, f64::min)
-            ),
-            "volume" => vals[first..=last]
-                .iter()
-                .map(Value::as_f64)
-                .collect::<Option<Vec<_>>>()
-                .map(|v| json!(v.iter().sum::<f64>()))
-                .unwrap_or(Value::Null),
-            _ => unreachable!(),
-        }
-    };
-    let mut coarse = fine.clone();
-    for k in [
-        "time",
-        "closeTime",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-    ] {
-        coarse[k] = Value::Array(groups.iter().map(|first| agg(k, *first)).collect());
-    }
-    coarse["windowRows"] = json!(groups.len());
-    pair.right.update(data[0].clone());
-    pair.right.update(coarse);
-    pair.right.scene.chart.set_visible_bars(30);
+    make_coarse(&mut pair.right);
     warm(&mut pair, &ctx);
     let sample = point_sample(&mut pair, &ctx, 146);
     let (target, bar) = bar_at(&pair.right.feed, sample.time()).unwrap();

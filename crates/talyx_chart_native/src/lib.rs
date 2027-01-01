@@ -43,3 +43,5 @@ pub mod dom_view;
 pub mod realized_profile;
 
 pub mod crosshair_sync;
+
+pub mod layout_navigation;
