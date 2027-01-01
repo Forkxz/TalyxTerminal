@@ -83,6 +83,8 @@ pub struct ChartScene {
     footprint: FootprintView,
     workspace_lines: AlertLineView,
     heatmaps: crate::heatmap_view::HeatmapView,
+    orderbook_cache: crate::orderbook_view::Cache,
+    liquidity: crate::orderbook_view::View,
 }
 impl Default for ChartScene {
     fn default() -> Self {
@@ -105,6 +107,8 @@ impl ChartScene {
             footprint: FootprintView::default(),
             workspace_lines: AlertLineView::default(),
             heatmaps: crate::heatmap_view::HeatmapView::default(),
+            orderbook_cache: Default::default(),
+            liquidity: Default::default(),
         }
     }
     /// Shell session invalidation can retire the entire widget. Standalone
@@ -129,6 +133,30 @@ impl ChartScene {
     }
     pub fn pending_outputs(&self) -> usize {
         self.external.pending_outputs + self.heatmaps.pending
+    }
+    pub fn orderbook(&self) -> &crate::orderbook_view::Cache {
+        &self.orderbook_cache
+    }
+    pub fn liquidity_active(&self) -> bool {
+        self.liquidity.active()
+    }
+    pub fn set_orderbook_cache(
+        &mut self,
+        feed: &Feed,
+        cache: crate::orderbook_view::Cache,
+    ) -> SceneUpdate {
+        if !cache.scope.as_ref().is_some_and(|s| s.matches(feed)) {
+            return SceneUpdate::Rejected;
+        }
+        self.orderbook_cache = cache;
+        self.liquidity.sync(
+            &mut self.chart,
+            feed,
+            &self.orderbook_cache,
+            &Theme::dark(),
+            true,
+        );
+        SceneUpdate::Rebuilt
     }
     pub fn estimated_heatmaps(&self) -> usize {
         self.heatmaps.count()
@@ -208,6 +236,14 @@ impl ChartScene {
         }
         if batch.reset {
             self.footprint_cache = FootprintCache::default();
+            self.orderbook_cache = Default::default();
+            self.liquidity.sync(
+                &mut self.chart,
+                feed,
+                &self.orderbook_cache,
+                &Theme::dark(),
+                false,
+            );
             // Retire the previous feed's owned indicator/plot/drawing handles
             // before a coalesced fresh replacement, even at equal revision.
             let empty = Feed::default();
@@ -247,6 +283,14 @@ impl ChartScene {
             && self.chart.update(SeriesId::MAIN, bar)
         {
             return SceneUpdate::Incremental;
+        }
+        if self
+            .orderbook_cache
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope.matches(feed))
+        {
+            self.orderbook_cache = Default::default();
         }
         if let Some(doc) = feed.document.as_ref() {
             let changed = self
@@ -326,6 +370,21 @@ impl ChartScene {
             feed,
             self.visual.is_none(),
             theme,
+        );
+        if self
+            .orderbook_cache
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope.matches(feed))
+        {
+            self.orderbook_cache = Default::default();
+        }
+        self.liquidity.sync(
+            &mut self.chart,
+            feed,
+            &self.orderbook_cache,
+            theme,
+            chart_stream_available,
         );
         self.heatmaps
             .sync(&mut self.chart, feed, theme, chart_stream_available);

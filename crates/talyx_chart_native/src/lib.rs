@@ -35,3 +35,5 @@ pub mod footprint_view;
 pub mod scene;
 
 pub mod heatmap_view;
+
+pub mod orderbook_view;

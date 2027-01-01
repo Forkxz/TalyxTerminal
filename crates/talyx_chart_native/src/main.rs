@@ -22,12 +22,15 @@ use talyx_chart_native::{
     workspace_alerts::{Alert, AlertPriceUpdate, WorkspaceAlerts},
 };
 
-const USAGE: &str = "talyx-chart-native --fixture <ndjson> | --headless-fixture <ndjson> | --footprint-fixture <chart.ndjson> <market.ndjson> | --headless-footprint-fixture <chart.ndjson> <market.ndjson> | --live <loopback-host-origin> <workspace-id> <chart-id>\nLive mode requires TALYX_WINDOW_SESSION in the environment; never put a session in argv.";
+const USAGE: &str = "talyx-chart-native --fixture <ndjson> | --headless-fixture <ndjson> | --footprint-fixture <chart.ndjson> <market.ndjson> | --headless-footprint-fixture <chart.ndjson> <market.ndjson> | --orderbook-fixture <chart.ndjson> <market.ndjson> | --headless-orderbook-fixture <chart.ndjson> <market.ndjson> | --live <loopback-host-origin> <workspace-id> <chart-id>\nLive mode requires TALYX_WINDOW_SESSION in the environment; never put a session in argv.";
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if let [flag, path, extra @ ..] = args.as_slice() {
         if (flag == "--headless-fixture" && extra.is_empty())
-            || (flag == "--headless-footprint-fixture" && extra.len() == 1)
+            || (matches!(
+                flag.as_str(),
+                "--headless-footprint-fixture" | "--headless-orderbook-fixture"
+            ) && extra.len() == 1)
         {
             let mut app = NativeChart::new(Source::Fixture(PathBuf::from(path)), true);
             let until = std::time::Instant::now() + Duration::from_secs(10);
@@ -46,6 +49,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.scene
                     .chart
                     .set_visible_bars((app.feed.closed().len() + 2).clamp(8, 30));
+            }
+            if flag == "--headless-orderbook-fixture" {
+                app.load_orderbook_fixture(std::path::Path::new(&extra[0]))?;
+                app.scene
+                    .chart
+                    .set_visible_bars((app.feed.closed().len() + 2).clamp(8, 80));
             }
             let context = egui::Context::default();
             let mut output = context.run_ui(
@@ -77,7 +86,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || theme == ["light"]
                 || theme == ["stored-editor"]
                 || (theme.len() == 2
-                    && matches!(theme[0].as_str(), "alerts" | "alert-editor" | "footprint")))
+                    && matches!(
+                        theme[0].as_str(),
+                        "alerts" | "alert-editor" | "footprint" | "orderbook"
+                    )))
         {
             let mut app = NativeChart::new(Source::Fixture(PathBuf::from(fixture)), true);
             app.use_dark = theme != ["light"];
@@ -143,6 +155,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .chart
                     .set_visible_bars((app.feed.closed().len() + 2).clamp(8, 30));
             }
+            if theme.len() == 2 && theme[0] == "orderbook" {
+                app.load_orderbook_fixture(std::path::Path::new(&theme[1]))?;
+                app.scene
+                    .chart
+                    .set_visible_bars((app.feed.closed().len() + 2).clamp(8, 80));
+            }
             if projection_view::mode(&app.feed, true).is_some()
                 || app.scene.estimated_heatmaps() > 0
             {
@@ -174,10 +192,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut controls = None;
     let mut workspace_source = None;
     let mut footprint_path = None;
+    let mut orderbook_path = None;
     let (source, fixture) = match args.as_slice() {
         [flag, path] if flag == "--fixture" => (Source::Fixture(PathBuf::from(path)), true),
         [flag, path, market] if flag == "--footprint-fixture" => {
             footprint_path = Some(PathBuf::from(market));
+            (Source::Fixture(PathBuf::from(path)), true)
+        }
+        [flag, path, market] if flag == "--orderbook-fixture" => {
+            orderbook_path = Some(PathBuf::from(market));
             (Source::Fixture(PathBuf::from(path)), true)
         }
         [flag, host, workspace, chart] if flag == "--live" => {
@@ -213,6 +236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut app = NativeChart::new(source, fixture);
             app.controls = controls;
             app.pending_footprint = footprint_path;
+            app.pending_orderbook = orderbook_path;
             if let Some(source) = workspace_source {
                 app.workspace_worker = Some(talyx_chart_native::transport::spawn(source));
                 app.workspace_visible = true;
@@ -320,6 +344,8 @@ struct NativeChart {
     workspace_worker: Option<Worker>,
     workspace: WorkspaceAlerts,
     pending_footprint: Option<PathBuf>,
+    pending_orderbook: Option<PathBuf>,
+    orderbook_error: Option<String>,
     footprint_error: Option<String>,
     workspace_transport: &'static str,
     workspace_error: bool,
@@ -358,6 +384,8 @@ impl NativeChart {
             workspace_worker: None,
             workspace: WorkspaceAlerts::default(),
             pending_footprint: None,
+            pending_orderbook: None,
+            orderbook_error: None,
             footprint_error: None,
             workspace_transport: "Workspace unavailable",
             workspace_error: false,
@@ -832,6 +860,20 @@ impl NativeChart {
         let cache = FootprintCache::from_fixture(doc, footprint_view::read_fixture(path)?)?;
         if self.scene.set_footprint_cache(&self.feed, cache) == SceneUpdate::Rejected {
             return Err(footprint_view::FootprintError);
+        }
+        Ok(())
+    }
+    fn load_orderbook_fixture(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<(), talyx_chart_native::orderbook_view::BookError> {
+        use talyx_chart_native::orderbook_view::{BookError, Cache, read_fixture};
+        if !self.fixture {
+            return Err(BookError);
+        }
+        let cache = Cache::from_fixture(&self.feed, read_fixture(path)?)?;
+        if self.scene.set_orderbook_cache(&self.feed, cache) == SceneUpdate::Rejected {
+            return Err(BookError);
         }
         Ok(())
     }
@@ -1493,6 +1535,18 @@ impl NativeChart {
                 Err(e) => self.footprint_error = Some(e.to_string()),
             }
         }
+        if self.fixture
+            && self.feed.loaded
+            && let Some(path) = self.pending_orderbook.take()
+        {
+            match self.load_orderbook_fixture(&path) {
+                Ok(()) => self
+                    .scene
+                    .chart
+                    .set_visible_bars((self.feed.closed().len() + 2).clamp(8, 80)),
+                Err(e) => self.orderbook_error = Some(e.to_string()),
+            }
+        }
         self.poll_control();
         self.reconcile_drawing_add();
         self.reconcile_stored_edit();
@@ -1585,6 +1639,13 @@ impl NativeChart {
                 }
                 }
             }
+            if self.feed.document.as_ref().is_some_and(talyx_chart_native::orderbook_view::requested){
+                if self.scene.liquidity_active(){
+                    let cache=self.scene.orderbook();
+                    ui.label(format!("OFFLINE Market order book · {} received minute snapshots · sizes (not executions)",cache.records.len()));
+                }else{ui.label("Order-book liquidity unavailable or hidden; live Market bridge not connected.");}
+            }
+            if let Some(e)=&self.orderbook_error{ui.colored_label(egui::Color32::LIGHT_RED,e);}
             if let Some(e)=&self.footprint_error { ui.colored_label(egui::Color32::LIGHT_RED,e); }
             for (id, error) in &self.feed.indicator_errors { ui.label(format!("Indicator {id}: {error}")); }
             if let Some(error) = &self.error { ui.colored_label(egui::Color32::LIGHT_RED, error); }

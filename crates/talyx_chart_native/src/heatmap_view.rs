@@ -170,7 +170,18 @@ pub fn heat_rgba(mode: ColorMode, l: &Level, p95: [f64; 3], dark: bool) -> Optio
 pub struct PaintColumn {
     pub x: f32,
     pub width: f32,
+    pub inferred_step: f64,
     pub levels: Vec<Level>,
+}
+fn inferred_step(c: &Column) -> f64 {
+    let mut prices = c.levels.iter().map(|l| l.price).collect::<Vec<_>>();
+    prices.sort_by(f64::total_cmp);
+    let min = prices
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|v| *v > 1e-12)
+        .fold(f64::INFINITY, f64::min);
+    if min.is_finite() { min } else { 0. }
 }
 /// Web display-only dense zoom: retain per-price peak per channel (not sum
 /// across timestamps, not new USD quantities). Input x is pane-local.
@@ -190,17 +201,22 @@ pub fn display_columns(visible: &[(&Column, f32)], spacing: f32, width: f32) -> 
             .map(|(c, x)| PaintColumn {
                 x: *x,
                 width: w,
+                inferred_step: inferred_step(c),
                 levels: c.levels.clone(),
             })
             .collect();
     }
     let bucket = (width / 360.).ceil().clamp(2., 4.);
-    let mut bins: BTreeMap<i32, BTreeMap<u64, Level>> = BTreeMap::new();
+    let mut bins: BTreeMap<i32, (f64, BTreeMap<u64, Level>)> = BTreeMap::new();
     for (c, x) in visible {
         if !x.is_finite() || x + bucket < 0. || x - bucket > width {
             continue;
         }
-        let slot = bins.entry((x / bucket).floor() as i32).or_default();
+        let (step, slot) = bins.entry((x / bucket).floor() as i32).or_default();
+        let d = inferred_step(c);
+        if d > 0. && (*step <= 0. || d < *step) {
+            *step = d;
+        }
         for l in &c.levels {
             let old = slot.entry(l.price.to_bits()).or_insert_with(|| l.clone());
             old.long_qty = old.long_qty.max(l.long_qty);
@@ -208,7 +224,8 @@ pub fn display_columns(visible: &[(&Column, f32)], spacing: f32, width: f32) -> 
         }
     }
     bins.into_iter()
-        .map(|(k, v)| PaintColumn {
+        .map(|(k, (step, v))| PaintColumn {
+            inferred_step: step,
             x: (k as f32 + 0.5) * bucket,
             width: bucket,
             levels: v.into_values().collect(),
@@ -229,67 +246,102 @@ impl Primitive for Renderer {
         if pass != PrimitivePass::Below || v.bars.is_empty() || self.range.is_empty() {
             return;
         }
-        let rect = v.mapping.rect;
-        let cols = &self.grid.columns[self.range.clone()];
-        let first = v.visible.start.min(v.bars.len() - 1);
-        let last = v
-            .visible
-            .end
-            .saturating_sub(1)
-            .min(v.bars.len() - 1)
-            .max(first);
-        let from = v.bars[first].time.timestamp_millis();
-        let to = v.bars[last].time.timestamp_millis();
-        let pad = (to.saturating_sub(from) as f64 * 0.15).max(120_000.) as i64;
-        let start = cols
-            .partition_point(|c| c.time < from.saturating_sub(pad))
-            .saturating_sub(1);
-        let end = cols
-            .partition_point(|c| c.time < to.saturating_add(pad))
-            .saturating_add(1)
-            .min(cols.len());
-        let visible = cols[start.min(end)..end]
-            .iter()
-            .filter_map(|c| {
-                let dt = chrono::DateTime::from_timestamp_millis(c.time)?;
-                let x = v.time_to_x(dt)? - rect.left();
-                x.is_finite().then_some((c, x))
-            })
-            .collect::<Vec<_>>();
-        let painter = p.with_clip_rect(rect);
-        for c in display_columns(&visible, v.mapping.bar_spacing.abs(), rect.width()) {
-            for l in &c.levels {
-                let y = v.mapping.price_to_y(l.price);
-                let next = v.mapping.price_to_y(l.price + self.grid.price_step);
-                if !y.is_finite() || !next.is_finite() {
-                    continue;
-                }
-                let h = (y - next).abs().max(2.5);
-                if y + h / 2. < rect.top() || y - h / 2. > rect.bottom() {
-                    continue;
-                }
-                if let Some([r, g, b, a]) = heat_rgba(self.grid.color_mode, l, self.p95, self.dark)
-                {
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(rect.left() + c.x - c.width / 2., y - h / 2.),
-                            eframe::egui::vec2(c.width + 0.5, h),
-                        ),
-                        0.,
-                        Color32::from_rgba_unmultiplied(r, g, b, a),
-                    );
-                }
-            }
-        }
-        // Expose estimated rather than actual liquidation truth. No order or alert.
-        painter.text(
-            rect.left_top() + eframe::egui::vec2(6., 34.),
-            Align2::LEFT_TOP,
-            "Estimated liquidation clusters · USD · backend model",
-            FontId::proportional(11.),
+        paint_grid(
+            p,
+            v,
+            &self.grid.columns[self.range.clone()],
+            self.grid.price_step,
+            self.grid.color_mode,
+            self.p95,
+            self.dark,
             self.text,
+            "Estimated liquidation clusters · USD · backend model",
         );
     }
+}
+/// Shared native heatmap painter. Single book levels use a single qty
+/// channel; dual estimated liquidation input keeps distinct channels.
+pub fn paint_grid(
+    p: &Painter,
+    v: &PrimitiveView<'_>,
+    cols: &[Column],
+    price_step: f64,
+    mode: ColorMode,
+    p95: [f64; 3],
+    dark: bool,
+    text: Color32,
+    label: &str,
+) {
+    if v.bars.is_empty() || cols.is_empty() {
+        return;
+    }
+    let rect = v.mapping.rect;
+    let first = v.visible.start.min(v.bars.len() - 1);
+    let last = v
+        .visible
+        .end
+        .saturating_sub(1)
+        .min(v.bars.len() - 1)
+        .max(first);
+    let from = v.bars[first].time.timestamp_millis();
+    let to = v.bars[last].time.timestamp_millis();
+    let pad = (to.saturating_sub(from) as f64 * 0.15).max(120_000.) as i64;
+    let start = cols
+        .partition_point(|c| c.time < from.saturating_sub(pad))
+        .saturating_sub(1);
+    let end = cols
+        .partition_point(|c| c.time < to.saturating_add(pad))
+        .saturating_add(1)
+        .min(cols.len());
+    let visible = cols[start.min(end)..end]
+        .iter()
+        .filter_map(|c| {
+            let dt = chrono::DateTime::from_timestamp_millis(c.time)?;
+            let x = v.time_to_x(dt)? - rect.left();
+            x.is_finite().then_some((c, x))
+        })
+        .collect::<Vec<_>>();
+    let painter = p.with_clip_rect(rect);
+    for c in display_columns(&visible, v.mapping.bar_spacing.abs(), rect.width()) {
+        for l in &c.levels {
+            let y = v.mapping.price_to_y(l.price);
+            let step = if price_step > 0. {
+                price_step
+            } else {
+                c.inferred_step
+            };
+            let next = v.mapping.price_to_y(l.price + step);
+            if !y.is_finite() || !next.is_finite() {
+                continue;
+            }
+            let h = if step > 0. {
+                (y - next).abs().max(2.5)
+            } else {
+                3.
+            };
+            if y + h / 2. < rect.top() || y - h / 2. > rect.bottom() {
+                continue;
+            }
+            if let Some([r, g, b, a]) = heat_rgba(mode, l, p95, dark) {
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(rect.left() + c.x - c.width / 2., y - h / 2.),
+                        eframe::egui::vec2(c.width + 0.5, h),
+                    ),
+                    0.,
+                    Color32::from_rgba_unmultiplied(r, g, b, a),
+                );
+            }
+        }
+    }
+    // Expose estimated rather than actual liquidation truth. No order or alert.
+    painter.text(
+        rect.left_top() + eframe::egui::vec2(48., 34.),
+        Align2::LEFT_TOP,
+        label,
+        FontId::proportional(11.),
+        text,
+    );
 }
 #[derive(Default)]
 pub struct HeatmapView {

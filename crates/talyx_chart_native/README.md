@@ -819,3 +819,66 @@ node --experimental-transform-types crates/talyx_chart_native/tests/generate_hea
 cargo run --locked --manifest-path crates/talyx_chart_native/Cargo.toml -- --headless-fixture crates/talyx_chart_native/tests/fixtures/liquidation_heatmap_bipolar_golden.ndjson
 cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- --capture-fixture crates/talyx_chart_native/tests/fixtures/liquidation_heatmap_bipolar_golden.ndjson liquidation-heatmap.png
 ```
+
+## Market order-book liquidity heatmap (read-only fixture)
+
+Distinct from the estimated liquidation model, this surface consumes
+received order-book quantities, not executed trades, not USD-equivalent
+liquidation model values. The fixture generator uses an isolated Market
+store and the original `write_order_book_snapshot` / `read_order_book`
+(0.5-price bid/ask-specific binning), actual public `Market.public.series`
+column page, actual AuxSession `build_replace` and crypto `book_row`,
+validated with the original public SeriesPage/SessionItem DTOs. Inputs
+are synthetic depth without network or credentials. Exact session receipt
+and status times are deterministic fixture metadata. 44 stored range
+snapshots, one session replacement, three raw updates, late historical
+overlap, and two missing minutes verify event versus bucket times and
+newer session-over-history precedence. Raw session sizes are not rebinned
+or represented as exchange executions. For compatibility the conservative
+native display groups session snapshots/updates by minute, retaining the
+exact source event nanoseconds and receipt metadata; the web controller
+also minute-buckets live updates (its initial snapshot may be unbucketed).
+
+The envelope is explicit scoped adapter metadata, not a new Market wire
+contract or authorization. Chart ID, instrument, current chart series,
+chart timeframe, sessionScope, historical/live eligibility, generation,
+and replay cutoff must match. The exact `order_book` 1m series ID is
+recomputed with the original vocabulary's SHA-256 sorted JSON identity;
+public page IDs must match it. Strict positive finite sizes/prices and
+bounded arrays, exact nanosecond strings, sorted/unique page times, exact
+historical minute bucket, valid session replace before updates, stale
+or wrong scopes and duplicate/invalid rows are checked transactionally.
+Limits: 8 MB fixture, max 2500 stored minute snapshots, 500 levels per
+side, 300000 total cells; malformed data cannot poison the cache. The
+latest observation is explicitly separated from history. A failed/recovering
+session retires the latest observation and requires an explicit fresh
+adapter generation; existing valid historical visualization is not
+labeled live. Replay cannot receive live data. Recorded minute timestamps
+do not specify the original intraminute observation time, so replay
+conservatively omits a not-yet-closed recorded minute even when the original
+web cutoff would allow its start timestamp. UI visibility changes retain
+the valid cache, removal/identity/timeframe/session/replay transition
+retire it, and transport reset retires the owned primitive. No live Market
+bridge is opened here.
+
+Both heatmap surfaces use one native painter / intensity ramp / logarithmic
+P95 and >=2px dense column aggregation. Book data passes through the
+single-quantity channel so dense pixel buckets retain **max** quantity
+at a price, never add across timestamps or sides. Original step override
+or inferred per-column minimum gap determines centered price band height;
+no book quantities are interpolated. The canonical chart bars and price
+scale remain unchanged. Original TS HeatmapPrimitive and buildHeatmapColumns
+provide direct single-channel P95, three geometry and 14 color references,
+including an explicit same-price peak (7, not 2+7). Actual native paint
+tests verify scoped owner, visibility, reset, replay, late overlap and
+malformed data. The right-hand DOM ladder is a separate next step; it
+will query this same typed cache instead of another independent feed.
+Actual Market access remains pending a verified authorized read-only
+Host bridge.
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_orderbook_golden.py
+node --experimental-transform-types crates/talyx_chart_native/tests/generate_orderbook_render_reference.mjs
+cargo run --locked --manifest-path crates/talyx_chart_native/Cargo.toml -- --headless-orderbook-fixture crates/talyx_chart_native/tests/fixtures/orderbook_chart_fixture.ndjson crates/talyx_chart_native/tests/fixtures/orderbook_market_golden.ndjson
+cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- --capture-fixture crates/talyx_chart_native/tests/fixtures/orderbook_chart_fixture.ndjson orderbook.png orderbook crates/talyx_chart_native/tests/fixtures/orderbook_market_golden.ndjson
+```
