@@ -23,3 +23,5 @@ pub mod marker_view;
 pub mod ohlc_view;
 
 pub mod color_view;
+
+pub mod script_drawings;

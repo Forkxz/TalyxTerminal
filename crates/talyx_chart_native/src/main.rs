@@ -334,6 +334,9 @@ impl NativeChart {
         // A new forming time that replaces an unclosed provisional bar must replace the window.
         if updates_only
             && !self.external.colors.active()
+            && !self.feed.indicators.values().any(|data| {
+                data.script_drawings.snapshot.is_some() || data.script_drawings.missing_snapshot
+            })
             && !talyx_chart_native::color_view::has_colors(&self.feed)
             && was_loaded
             && self.feed.loaded

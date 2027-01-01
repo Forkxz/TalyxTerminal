@@ -17,6 +17,8 @@ pub enum WireError {
     Unordered,
     #[error("splice requires a valid start index")]
     InvalidSplice,
+    #[error("invalid or over-limit Pine script drawing data")]
+    InvalidScriptDrawing,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -220,6 +222,7 @@ pub struct IndicatorFrame {
     pub status_text: Option<String>,
     pub drawings: Option<Value>,
     pub drawing_changes: Option<Value>,
+    pub bar_index_offset: Option<i64>,
     pub profile_rows: Option<Value>,
     pub heatmap_grid: Option<Value>,
 }

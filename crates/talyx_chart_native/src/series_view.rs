@@ -5,6 +5,7 @@ use crate::{
     marker_view::{Anchor, MarkerView, is_marker},
     ohlc_view::{is_ohlc, plan as ohlc_plan},
     rich_view::{RichView, is_curve, plan as rich_plan},
+    script_drawings::{ScriptDrawingsView, ScriptTarget},
     series::{IndicatorData, RowData, plot_rows, plotted_value, stack_source},
 };
 use eframe::egui::Color32;
@@ -61,6 +62,7 @@ pub struct ExternalView {
     pub rich: RichView,
     pub markers: MarkerView,
     pub colors: ColorView,
+    pub scripts: ScriptDrawingsView,
 }
 impl ExternalView {
     pub fn pane(&self, name: &str) -> Option<PaneId> {
@@ -71,7 +73,11 @@ impl ExternalView {
         }
     }
     pub fn count(&self) -> usize {
-        self.series.len() + self.rich.count() + self.markers.output_count + self.colors.output_count
+        self.series.len()
+            + self.rich.count()
+            + self.markers.output_count
+            + self.colors.output_count
+            + self.scripts.count
     }
     pub fn sync(&mut self, chart: &mut Chart, feed: &Feed) {
         let mut desired = Vec::new();
@@ -519,6 +525,18 @@ impl ExternalView {
         }
         self.pending_outputs += self.rich.sync(chart, feed, rich, &self.panes, rich_scale);
         self.pending_outputs += self.colors.sync(chart, feed, color_plan, &self.panes);
+        self.pending_outputs += self.scripts.sync(chart, feed, |target| match target {
+            ScriptTarget::Main => Some(SeriesId::MAIN),
+            ScriptTarget::Local {
+                instance,
+                plot,
+                pane: _,
+            } => self
+                .series
+                .get(&Key::Indicator(instance.clone(), plot.clone()))
+                .map(|(id, _, _, _)| *id)
+                .or_else(|| self.rich.curve_series(instance, plot)),
+        });
         self.pending_outputs += self.markers.sync(chart, feed, |anchor| match anchor {
             Anchor::Main => Some(SeriesId::MAIN),
             Anchor::Local { instance, plot } => self

@@ -261,6 +261,11 @@ impl Feed {
         let old_empty = self.closed.is_empty() && self.forming.is_none();
         match frame.op {
             Operation::Replace => {
+                // Script bar_index drawings belong to the old aligned
+                // window until their own new worker replace arrives.
+                for data in self.indicators.values_mut() {
+                    data.script_drawings.reset();
+                }
                 self.closed = rows;
                 self.forming = None;
                 self.loaded = true;
@@ -311,6 +316,9 @@ impl Feed {
         let drop = self.closed.len().saturating_sub(MAX_BARS);
         if drop > 0 {
             self.closed.drain(..drop);
+            for data in self.indicators.values_mut() {
+                data.script_drawings.trim_left(drop);
+            }
             self.has_more_before = true;
         }
         self.prune_series();

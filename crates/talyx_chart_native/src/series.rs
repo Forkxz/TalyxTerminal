@@ -64,6 +64,7 @@ pub struct IndicatorData {
     pub rows: RowData,
     pub meta: Vec<Value>,
     pub presentation_revision: u64,
+    pub script_drawings: crate::script_drawings::DrawingState,
     pub dynamic_colors: BTreeSet<String>,
     pub color_rows: BTreeMap<String, BTreeMap<i64, Value>>,
     pub behind_chart: bool,
@@ -86,8 +87,23 @@ impl IndicatorData {
         {
             return Err(WireError::ColumnLength);
         }
+        // Validate staged drawing state before touching existing row values.
+        let next_drawings = if frame.op == RowOp::Replace
+            || frame.drawings.is_some()
+            || frame.drawing_changes.is_some()
+            || frame.bar_index_offset.is_some_and(|raw| {
+                raw.checked_add(self.script_drawings.bar_index_shift)
+                    .is_none_or(|shifted| shifted > self.script_drawings.bar_index_offset)
+            }) {
+            Some(self.script_drawings.next(&frame, allowed)?)
+        } else {
+            None
+        };
         self.rows
             .apply(frame.op, &frame.time, &frame.values, from, allowed)?;
+        if let Some(next) = next_drawings {
+            self.script_drawings = next;
+        }
         if frame.op == RowOp::Replace {
             self.dynamic_colors.clear();
             self.color_rows.clear();
@@ -125,14 +141,9 @@ impl IndicatorData {
         if rebuild {
             self.presentation_revision = self.presentation_revision.wrapping_add(1);
         }
-        self.rich_outputs_pending |= [
-            frame.drawings,
-            frame.drawing_changes,
-            frame.profile_rows,
-            frame.heatmap_grid,
-        ]
-        .into_iter()
-        .any(|value| value.is_some_and(|v| !v.is_null()));
+        self.rich_outputs_pending |= [frame.profile_rows, frame.heatmap_grid]
+            .into_iter()
+            .any(|value| value.is_some_and(|v| !v.is_null()));
         Ok(())
     }
     pub fn retain(&mut self, allowed: &BTreeSet<i64>) {

@@ -2775,3 +2775,246 @@ fn color_offsets_repaint_only_received_replay_and_forming_rows() {
     ); // source2 +1 released by actual target3
     assert!(f.bars().all(|b| b.time <= times[3]));
 }
+
+#[test]
+fn actual_pyne_drawing_snapshot_delta_and_read_only_rendering() {
+    use eframe::egui::{Color32, Shape};
+    use egui_charts::{
+        model::BarData,
+        widget::{Chart, SeriesId},
+    };
+    use talyx_chart_native::{
+        script_drawings::{Extend, ScriptShape, ScriptTarget, Style, plan},
+        series_view::ExternalView,
+    };
+    let fixture = include_str!("fixtures/pine_drawing_golden.ndjson");
+    let frames: Vec<Value> = fixture
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let mut f = Feed::default();
+    for v in &frames[..3] {
+        frame(&mut f, v.clone()).unwrap();
+    }
+    let times = f.bars().map(|b| b.time).collect::<Vec<_>>();
+    let state = &f.indicators["drawing"].script_drawings;
+    assert!(state.bar_index_valid);
+    assert_eq!((state.bar_index_offset, state.bar_index_shift), (0, 0));
+    let ids = |state: &talyx_chart_native::script_drawings::DrawingState, family: &str| {
+        state.snapshot.as_ref().unwrap()[family]
+            .iter()
+            .map(|v| v["id"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(state, "lines"), vec![1, 3, 4, 5]);
+    assert_eq!(ids(state, "boxes"), vec![2, 6]);
+    let (p, pending) = plan(&f);
+    assert_eq!(pending, 0);
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[0].target, ScriptTarget::Main);
+    assert!(p[0].behind); // actual worker's behindChart
+    assert_eq!(
+        p[1].target,
+        ScriptTarget::Local {
+            instance: "drawing".into(),
+            plot: "Local host".into(),
+            pane: "local".into()
+        }
+    );
+    assert!(!p[1].behind);
+    assert_eq!(p.iter().map(|g| g.shapes.len()).sum::<usize>(), 6);
+    assert!(matches!(&p[0].shapes[0], ScriptShape::Box { id: 6, .. }));
+    assert!(
+        matches!(&p[0].shapes[1],ScriptShape::Line{id:3,at,prices,style:Style::ArrowRight,..} if at[0].timestamp_millis()==times[133] && at[1].timestamp_millis()==times[144]+30000 && prices[1]>prices[0])
+    );
+    assert!(matches!(
+        &p[0].shapes[2],
+        ScriptShape::Line {
+            id: 4,
+            style: Style::Dotted,
+            extend: Extend::Right,
+            ..
+        }
+    ));
+    assert!(
+        matches!(&p[1].shapes[2],ScriptShape::Line{id:5,extend:Extend::Both,at,..} if at[0]==at[1])
+    );
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.pending_outputs, 0);
+    assert_eq!(view.scripts.count, 6);
+    assert_eq!(view.count(), 7); // one real local host, six read-only script objects
+    assert!(chart.drawings().drawings.is_empty());
+    for v in &frames[3..] {
+        frame(&mut f, v.clone()).unwrap();
+    }
+    chart.set_data(SeriesId::MAIN, f.bars().filter_map(render_bar).collect());
+    view.sync(&mut chart, &f);
+    let state = &f.indicators["drawing"].script_drawings;
+    assert_eq!(ids(state, "lines"), vec![1, 3, 4, 7]); // worker drops prior moving object
+    assert_eq!(ids(state, "boxes"), vec![2, 6]); // existing box remains in place
+    assert_eq!(
+        state.snapshot.as_ref().unwrap()["boxes"][1]["right"].as_f64(),
+        Some(158.)
+    );
+    assert_eq!(view.pending_outputs, 0);
+    assert!(chart.drawings().drawings.is_empty());
+    // Verify actual widget paint path, not just planned objects.
+    let ctx = eframe::egui::Context::default();
+    let mut output = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(1200., 900.),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            chart.show(ui);
+        },
+    );
+    fn painted(shape: &Shape, c: Color32) -> bool {
+        match shape {
+            Shape::LineSegment { stroke, .. } => stroke.color == c,
+            Shape::Rect(r) => r.fill == c || r.stroke.color == c,
+            Shape::Path(p) => p.fill == c,
+            Shape::Vec(v) => v.iter().any(|s| painted(s, c)),
+            _ => false,
+        }
+    }
+    for c in [
+        Color32::from_rgb(224, 64, 251),
+        Color32::from_rgba_unmultiplied(76, 175, 80, 0x38),
+        Color32::from_rgba_unmultiplied(8, 153, 129, 0x40),
+    ] {
+        assert!(
+            output.shapes.iter().any(|s| painted(&s.shape, c)),
+            "missing script geometry {c:?}"
+        );
+    }
+    output.textures_delta.clear();
+    // Malformed delta and accompanying numeric update must fail together.
+    let before = f.indicators["drawing"].script_drawings.clone();
+    let time = times[150];
+    let value = f.indicators["drawing"].rows.value("Local host", time);
+    assert!(frame(&mut f,json!({"type":"indicator","instanceId":"drawing","op":"append","time":[time],
+        "values":{"Local host":[9999.]},"drawingChanges":{"lines":{"set":[{"id":7},{"id":7}],"drop":[]}}})).is_err());
+    assert_eq!(f.indicators["drawing"].script_drawings, before);
+    assert_eq!(
+        f.indicators["drawing"].rows.value("Local host", time),
+        value
+    );
+    let mut d = frames[0].clone();
+    d["revision"] = json!(2);
+    d["document"]["indicators"][0]["visible"] = json!(false);
+    frame(&mut f, d).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.scripts.count, 0);
+    assert!(chart.drawings().drawings.is_empty());
+    f.await_replace();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.scripts.count, 0);
+}
+
+#[test]
+fn pine_drawing_index_shift_trim_missing_snapshot_and_unknown_future() {
+    use talyx_chart_native::script_drawings::{ScriptShape, plan};
+    let mut f = Feed::default();
+    let mut d = doc(1, "G", "candles");
+    d["document"]["indicators"] = json!([{"id":"i","paneId":"price","visible":true}]);
+    frame(&mut f, d).unwrap();
+    let times = [60_000, 120_000, 300_000, 360_000, 420_000];
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            times.iter().map(|t| bar(*t, 10.)).collect(),
+            json!({}),
+        ),
+    )
+    .unwrap();
+    let a = json!({"id":1,"x1":0.,"x2":1.,"y1":10.,"y2":11.,"xloc":"bar_index","color":"#FFFFFF","style":"solid","extend":"none","width":1});
+    let future = json!({"id":2,"x1":2.,"x2":10.,"y1":10.,"y2":10.,"xloc":"bar_index","color":"#FFFFFF","style":"solid","extend":"right","width":1});
+    frame(&mut f,json!({"type":"indicator","instanceId":"i","op":"replace","time":[360000,420000],"values":{},"barIndexOffset":0,"drawings":{"lines":[a.clone(),future]}})).unwrap();
+    let st = &f.indicators["i"].script_drawings;
+    assert_eq!((st.bar_index_shift, st.bar_index_offset), (-3, -3));
+    let (p, pending) = plan(&f);
+    assert_eq!(pending, 1);
+    assert!(
+        matches!(&p[0].shapes[0],ScriptShape::Line{at,..} if at[0].timestamp_millis()==360000&&at[1].timestamp_millis()==420000)
+    );
+    frame(&mut f,json!({"type":"indicator","instanceId":"i","op":"append","time":[420000],"values":{},"barIndexOffset":0})).unwrap();
+    assert_eq!(f.indicators["i"].script_drawings.bar_index_offset, -3);
+    // A new price replace clears old logical drawings before their worker arrives.
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            times.iter().map(|t| bar(*t, 10.)).collect(),
+            json!({}),
+        ),
+    )
+    .unwrap();
+    assert!(f.indicators["i"].script_drawings.snapshot.is_none());
+    frame(&mut f,json!({"type":"indicator","instanceId":"i","op":"append","time":[420000],"values":{},"drawingChanges":{"lines":{"set":[a],"drop":[]}}})).unwrap();
+    let (p, pending) = plan(&f);
+    assert!(p.is_empty());
+    assert_eq!(pending, 1);
+
+    // Exercise actual MAX_BARS retention and offset on a real Feed, not a
+    // manually adjusted drawing state.
+    let many = (1..=MAX_BARS)
+        .map(|i| bar(i as i64 * 60_000, 10.))
+        .collect();
+    frame(&mut f, bars("replace", many, json!({}))).unwrap();
+    let t = (MAX_BARS as i64) * 60_000;
+    let line = json!({"id":3,"x1":0.,"x2":2.,"y1":10.,"y2":11.,"xloc":"bar_index","color":"#FF0000","width":1});
+    frame(&mut f,json!({"type":"indicator","instanceId":"i","op":"replace","time":[60000],"values":{},"barIndexOffset":0,"drawings":{"lines":[line]}})).unwrap();
+    assert_eq!(f.indicators["i"].script_drawings.bar_index_offset, 0);
+    frame(
+        &mut f,
+        bars("append", vec![bar(t + 60_000, 11.)], json!({})),
+    )
+    .unwrap();
+    assert_eq!(f.closed().len(), MAX_BARS);
+    assert_eq!(f.indicators["i"].script_drawings.bar_index_offset, 1);
+    // This initial checkpoint does not invent an off-window time for the
+    // left-trimmed endpoint; it reports the shape pending.
+    let (p, pending) = plan(&f);
+    assert!(p.is_empty());
+    assert_eq!(pending, 1);
+}
+
+#[test]
+fn script_line_extensions_keep_directed_vertical_and_reversed_geometry() {
+    use eframe::egui::{Rect, pos2};
+    use talyx_chart_native::script_drawings::{Extend, extended_endpoints};
+    let rect = Rect::from_min_max(pos2(10., 20.), pos2(110., 120.));
+    let a = pos2(60., 70.);
+    let b = pos2(60., 90.);
+    assert_eq!(
+        extended_endpoints(a, b, Extend::Both, rect),
+        Some([pos2(60., 20.), pos2(60., 120.)])
+    );
+    assert_eq!(
+        extended_endpoints(b, a, Extend::Right, rect),
+        Some([b, pos2(60., 20.)])
+    );
+    assert_eq!(
+        extended_endpoints(a, b, Extend::Left, rect),
+        Some([pos2(60., 20.), b])
+    );
+    let a = pos2(90., 50.);
+    let b = pos2(50., 70.);
+    assert_eq!(
+        extended_endpoints(a, b, Extend::Right, rect),
+        Some([a, pos2(10., 90.)])
+    );
+    assert_eq!(
+        extended_endpoints(a, b, Extend::Left, rect),
+        Some([pos2(110., 40.), b])
+    );
+}
