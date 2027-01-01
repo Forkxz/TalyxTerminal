@@ -1475,3 +1475,58 @@ No production credential issuer, Market transport or Mac/Windows GUI
 acceptance is established by this lab. No chart/Market implementation and
 no independent chart test algorithm is copied; Shell owns fixture
 transport/observer lifecycle, shared Chart owns data reduction and DOM.
+
+### Stage 26: pin-only realized tick liquidation profile compatibility
+
+Shared Chart is pinned to the verified `76b210a2190f4f523dc48aed73775dcc338093e4`
+revision (cumulative Stage 28 profile and Stage 29 alert reconciliation).
+There is no duplicate Shell reducer, profile renderer, viewport math, estimated
+heatmap, alert write path, or production backend edit.
+
+The existing Shell backend emits actual realized tick `profileRows` but not
+`profileWindow`; the newer shared Chart scene **intentionally withholds**
+that untagged payload. The independent Chart backend at the pin emits the
+authoritative window, but cannot replace the Shell backend wholesale: it
+lacks Shell's protected native-preview route (actual Host WebSocket 4403).
+The positive **disposable source-composition compatibility fixture** extracts
+the official Shell Chart module from exact parent
+`5afbafaefb43be9a9b6b5a7d32a2cfa8ce72d368`, places the exact shared Chart
+profile implementation into that temporary module only, and uses a real
+three-way merge of wire metadata against the common main
+`4f0ef745dbf40682c6007dbd9a4f99c35f49404f`. Original Shell preview and
+native-save checks remain present. This is not a production backend merge or
+a claim that the full independent worker is a drop-in replacement.
+
+The actual original Host and worker receive a disposable platform Market
+contract test fixture with synthetic perpetual instrument, closed OHLC and
+real-schema tick-level liquidation input only. No fabricated profile frames,
+aggregated liquidation bars, estimated liquidation heatmap, source fetch,
+credentials, user workspace or live exchange data. Actual worker outputs
+are 60 canonical bars and 32 price bins. Only the compatible worker emits
+the exact last-50-closed-bar calculation interval and no replay cutoff;
+the older untagged worker must stay pending. The actual native eframe
+window fixture checks presence of both distinctive synthetic profile colors
+in the received-data right dock and their retirement when an ordinary
+Chart socket revokes the preview; older untagged input must not paint them.
+Chart SQLite rows and exact saved snapshot bytes remain unchanged; original
+Market warm OHLC retention is distinct from the derivative subscription,
+which must retire. Provenance records worker source SHA-256 hashes and exact
+revisions. No alert writing, user state persistence, native editor, live
+Market permission or Mac/Windows acceptance follows from this test.
+
+Reproduce using the exact Git objects (fetch the parent/common base and
+Chart pin if working from shallow clones) and an explicitly disposable
+profile under private Xvfb:
+
+```sh
+cargo build --release --locked --manifest-path crates/talyx_native_shell/Cargo.toml
+TALYX_NATIVE_DISPOSABLE_HOST=yes TALYX_NO_AUTO_LAUNCH=1 \
+ TALYX_NATIVE_GUI_BINARY="$PWD/crates/talyx_native_shell/target/release/talyx-native-shell" \
+ PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_realized_profile.py CHART_REFERENCE OUTPUT
+```
+
+The fixture supports `--metadata-only` to verify original worker transports
+and exact calculation-window contract without a native display. It does not
+rerun independent Chart algorithms. The production Shell branch stays on its
+original backend, so this is safe read-only integration/pin compatibility,
+not release of realized profile display for an untagged deployed worker.
