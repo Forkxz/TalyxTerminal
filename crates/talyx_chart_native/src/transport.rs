@@ -28,6 +28,8 @@ pub enum Event {
 pub enum Source {
     Fixture(PathBuf),
     Live(Url),
+    WorkspaceFixture(PathBuf),
+    WorkspaceLive(Url),
 }
 
 /// Only the existing loopback Host is allowed; never send a session to an external URL.
@@ -71,6 +73,36 @@ pub fn chart_url(
     Ok(address)
 }
 
+/// Exactly the same session and workspace authority as a Chart stream,
+/// but no chart id in the workspace stream's route.
+pub fn workspace_url(origin: &str, workspace: &str, session: &str) -> Result<Url, &'static str> {
+    let mut address = chart_url(origin, workspace, "workspace-route", session)?;
+    address
+        .path_segments_mut()
+        .map_err(|_| "Invalid Host path")?
+        .clear()
+        .extend(["m", "chart", "streams", "workspace"]);
+    Ok(address)
+}
+fn valid_workspace_route(url: &Url) -> bool {
+    if url.scheme() != "ws"
+        || url.path() != "/m/chart/streams/workspace"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let pairs = url.query_pairs().collect::<Vec<_>>();
+    pairs.len() == 2
+        && ["talyx-session", "talyx-workspace"].iter().all(|key| {
+            pairs
+                .iter()
+                .filter(|(k, v)| k == *key && !v.is_empty())
+                .count()
+                == 1
+        })
+}
 pub struct Worker {
     pub rx: Receiver<Event>,
     stop: Arc<AtomicBool>,
@@ -86,12 +118,15 @@ pub fn spawn(source: Source) -> Worker {
     let stop = Arc::new(AtomicBool::new(false));
     let cancelled = stop.clone();
     thread::spawn(move || match source {
-        Source::Fixture(path) => run_fixture(path, &tx, &cancelled),
-        Source::Live(url) => run_live(url, &tx, &cancelled),
+        Source::Fixture(path) => run_fixture(path, &tx, &cancelled, false),
+        Source::Live(url) => run_live(url, &tx, &cancelled, false),
+        Source::WorkspaceFixture(path) => run_fixture(path, &tx, &cancelled, true),
+        Source::WorkspaceLive(url) => run_live(url, &tx, &cancelled, true),
     });
     Worker { rx, stop }
 }
-fn run_fixture(path: PathBuf, tx: &SyncSender<Event>, stop: &AtomicBool) {
+fn run_fixture(path: PathBuf, tx: &SyncSender<Event>, stop: &AtomicBool, workspace: bool) {
+    let mut validator = workspace.then(crate::workspace_alerts::WorkspaceAlerts::default);
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(_) => {
@@ -113,7 +148,7 @@ fn run_fixture(path: PathBuf, tx: &SyncSender<Event>, stop: &AtomicBool) {
         if line.trim().is_empty() {
             continue;
         }
-        match send_frame(tx, line.as_bytes()) {
+        match send_frame(tx, line.as_bytes(), &mut validator) {
             FrameOutcome::Continue => {}
             _ => return,
         }
@@ -126,8 +161,27 @@ enum FrameOutcome {
     Reconnect,
     Stop,
 }
-fn send_frame(tx: &SyncSender<Event>, payload: &[u8]) -> FrameOutcome {
-    match wire::parse(payload) {
+fn send_frame(
+    tx: &SyncSender<Event>,
+    payload: &[u8],
+    validator: &mut Option<crate::workspace_alerts::WorkspaceAlerts>,
+) -> FrameOutcome {
+    let parsed = if validator.is_some() {
+        wire::parse_workspace(payload)
+    } else {
+        wire::parse(payload)
+    };
+    // The worker also validates ordered state before publishing. A delta
+    // before snapshot or rollback cannot leak a stale view into the UI.
+    let parsed = parsed.and_then(|message| {
+        if let (Some(state), Message::Workspace(frame)) = (validator.as_mut(), &message) {
+            state
+                .apply(frame.clone())
+                .map_err(|_| wire::WireError::InvalidWorkspace)?;
+        }
+        Ok(message)
+    });
+    match parsed {
         Ok(Message::End(error)) => {
             if let Some(problem) = error {
                 let code = problem
@@ -135,7 +189,11 @@ fn send_frame(tx: &SyncSender<Event>, payload: &[u8]) -> FrameOutcome {
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
                 if tx
-                    .send(Event::Error(format!("Chart stream ended ({code})")))
+                    .send(Event::Error(if validator.is_some() {
+                        "Workspace stream ended".into()
+                    } else {
+                        format!("Chart stream ended ({code})")
+                    }))
                     .is_err()
                 {
                     return FrameOutcome::Stop;
@@ -183,7 +241,11 @@ fn socket_addr(url: &Url) -> Option<SocketAddr> {
     };
     Some(SocketAddr::new(ip, url.port_or_known_default()?))
 }
-fn run_live(url: Url, tx: &SyncSender<Event>, stop: &AtomicBool) {
+fn run_live(url: Url, tx: &SyncSender<Event>, stop: &AtomicBool, workspace: bool) {
+    if workspace && !valid_workspace_route(&url) {
+        let _ = tx.send(Event::Error("Invalid private workspace route".into()));
+        return;
+    }
     let Some(addr) = socket_addr(&url) else {
         let _ = tx.send(Event::Error("Invalid private Host address".into()));
         return;
@@ -194,10 +256,25 @@ fn run_live(url: Url, tx: &SyncSender<Event>, stop: &AtomicBool) {
             return;
         }
         let mut terminal = false;
+        let mut validator = workspace.then(crate::workspace_alerts::WorkspaceAlerts::default);
         if let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            match client(url.as_str(), stream) {
+            let connection = if workspace {
+                use tungstenite::protocol::WebSocketConfig;
+                tungstenite::client::client_with_config(
+                    url.as_str(),
+                    stream,
+                    Some(
+                        WebSocketConfig::default()
+                            .max_message_size(Some(crate::workspace_alerts::MAX_WORKSPACE_BYTES))
+                            .max_frame_size(Some(crate::workspace_alerts::MAX_WORKSPACE_BYTES)),
+                    ),
+                )
+            } else {
+                client(url.as_str(), stream)
+            };
+            match connection {
                 Ok((mut ws, _)) => {
                     if tx.send(Event::Connected).is_err() {
                         return;
@@ -208,7 +285,7 @@ fn run_live(url: Url, tx: &SyncSender<Event>, stop: &AtomicBool) {
                             Ok(WsMessage::Binary(b)) => b.to_vec(),
                             Ok(WsMessage::Close(frame)) => {
                                 terminal = frame.is_some_and(|f| {
-                                    matches!(u16::from(f.code), 4400 | 4403 | 4404)
+                                    matches!(u16::from(f.code), 4400 | 4401 | 4403 | 4404)
                                 });
                                 if terminal {
                                     let _ = tx.send(Event::Error(
@@ -231,7 +308,7 @@ fn run_live(url: Url, tx: &SyncSender<Event>, stop: &AtomicBool) {
                             }
                             Err(_) => break,
                         };
-                        match send_frame(tx, &payload) {
+                        match send_frame(tx, &payload, &mut validator) {
                             FrameOutcome::Continue => delay = 500,
                             FrameOutcome::Finished | FrameOutcome::Stop => return,
                             FrameOutcome::Reconnect => break,

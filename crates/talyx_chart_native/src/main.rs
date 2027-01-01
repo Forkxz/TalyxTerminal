@@ -24,6 +24,7 @@ use talyx_chart_native::{
     series_view::ExternalView,
     transport::{Event, Source, Worker},
     wire::Message,
+    workspace_alerts::{AlertLineView, WorkspaceAlerts},
 };
 
 const USAGE: &str = "talyx-chart-native --fixture <ndjson> | --headless-fixture <ndjson> | --live <loopback-host-origin> <workspace-id> <chart-id>\nLive mode requires TALYX_WINDOW_SESSION in the environment; never put a session in argv.";
@@ -69,13 +70,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(target_os = "linux", feature = "headless-capture"))]
     if let [flag, fixture, out, theme @ ..] = args.as_slice() {
         if flag == "--capture-fixture"
-            && (theme.is_empty() || theme == ["light"] || theme == ["stored-editor"])
+            && (theme.is_empty()
+                || theme == ["light"]
+                || theme == ["stored-editor"]
+                || (theme.len() == 2 && theme[0] == "alerts"))
         {
             let mut app = NativeChart::new(Source::Fixture(PathBuf::from(fixture)), true);
             app.use_dark = theme != ["light"];
+            if theme.len() == 2 && theme[0] == "alerts" {
+                app.workspace_worker = Some(talyx_chart_native::transport::spawn(
+                    Source::WorkspaceFixture(PathBuf::from(&theme[1])),
+                ));
+                app.workspace_visible = true;
+            }
             let until = std::time::Instant::now() + Duration::from_secs(10);
-            while app.transport != "Fixture complete (offline)" {
+            while app.transport != "Fixture complete (offline)"
+                || (app.workspace_worker.is_some()
+                    && app.workspace_transport != "Workspace fixture complete (offline)")
+            {
                 app.drain();
+                app.drain_workspace();
+                if app.workspace_error {
+                    return Err("Workspace fixture rejected".into());
+                }
                 if let Some(err) = app.error {
                     return Err(err.into());
                 }
@@ -115,12 +132,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let mut controls = None;
+    let mut workspace_source = None;
     let (source, fixture) = match args.as_slice() {
         [flag, path] if flag == "--fixture" => (Source::Fixture(PathBuf::from(path)), true),
         [flag, host, workspace, chart] if flag == "--live" => {
             let session = std::env::var("TALYX_WINDOW_SESSION")
                 .map_err(|_| "TALYX_WINDOW_SESSION is required")?;
             controls = Some(Controls::new(host, workspace, chart, &session)?);
+            workspace_source = Some(Source::WorkspaceLive(
+                talyx_chart_native::transport::workspace_url(host, workspace, &session)?,
+            ));
             (
                 Source::Live(talyx_chart_native::transport::chart_url(
                     host, workspace, chart, &session,
@@ -146,6 +167,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(move |_| {
             let mut app = NativeChart::new(source, fixture);
             app.controls = controls;
+            if let Some(source) = workspace_source {
+                app.workspace_worker = Some(talyx_chart_native::transport::spawn(source));
+                app.workspace_visible = true;
+            }
             Ok(Box::new(app))
         }),
     )?;
@@ -199,6 +224,12 @@ impl StoredEditor {
 struct NativeChart {
     chart: Chart,
     worker: Worker,
+    workspace_worker: Option<Worker>,
+    workspace: WorkspaceAlerts,
+    workspace_lines: AlertLineView,
+    workspace_transport: &'static str,
+    workspace_error: bool,
+    workspace_visible: bool,
     feed: Feed,
     fixture: bool,
     transport: &'static str,
@@ -232,6 +263,12 @@ impl NativeChart {
         Self {
             chart,
             worker: talyx_chart_native::transport::spawn(source),
+            workspace_worker: None,
+            workspace: WorkspaceAlerts::default(),
+            workspace_lines: AlertLineView::default(),
+            workspace_transport: "Workspace unavailable",
+            workspace_error: false,
+            workspace_visible: false,
             feed: Feed::default(),
             fixture,
             transport: "Connecting",
@@ -257,6 +294,161 @@ impl NativeChart {
             pending_view: None,
             use_dark: true,
         }
+    }
+    fn drain_workspace(&mut self) {
+        let Some(worker) = self.workspace_worker.as_ref() else {
+            return;
+        };
+        for _ in 0..128 {
+            let event = match worker.rx.try_recv() {
+                Ok(event) => event,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if !(self.fixture
+                        && self.workspace_transport == "Workspace fixture complete (offline)")
+                        && self.workspace_transport != "Workspace stream ended"
+                        && !self.workspace_error
+                    {
+                        self.workspace.reset();
+                        self.workspace_transport = "Workspace unavailable";
+                    }
+                    break;
+                }
+            };
+            match event {
+                Event::Connecting => {
+                    self.workspace.reset();
+                    self.workspace_transport = "Workspace connecting";
+                    self.workspace_error = false;
+                }
+                Event::Connected => {
+                    self.workspace.reset();
+                    self.workspace_transport = "Awaiting workspace snapshot";
+                    self.workspace_error = false;
+                }
+                Event::Disconnected => {
+                    self.workspace.reset();
+                    self.workspace_transport = "Workspace disconnected; retrying";
+                }
+                Event::Error(_) => {
+                    self.workspace.reset();
+                    self.workspace_transport = "Workspace data rejected or access denied";
+                    self.workspace_error = true;
+                }
+                Event::Finished => {
+                    if self.fixture && self.workspace.ready {
+                        self.workspace_transport = "Workspace fixture complete (offline)"
+                    } else {
+                        self.workspace.reset();
+                        self.workspace_transport = "Workspace stream ended";
+                    }
+                }
+                Event::Data(message) => {
+                    if let Message::Workspace(frame) = *message {
+                        if self.workspace.apply(frame).is_err() {
+                            self.workspace.reset();
+                            self.workspace_error = true;
+                            self.workspace_transport = "Workspace data rejected";
+                        } else if self.workspace.ready {
+                            self.workspace_transport = if self.fixture {
+                                "Workspace fixture (offline)"
+                            } else {
+                                "Workspace live"
+                            };
+                        }
+                    } else {
+                        self.workspace.reset();
+                        self.workspace_error = true;
+                        self.workspace_transport = "Unexpected workspace frame";
+                    }
+                }
+            }
+        }
+    }
+    fn show_workspace_alerts(&mut self, ui: &mut egui::Ui) {
+        if !self.workspace_visible || self.workspace_worker.is_none() {
+            return;
+        }
+        egui::Panel::right("workspace-alerts")
+            .default_size(250.)
+            .show(ui, |ui| {
+                ui.heading("Alerts · read-only");
+                ui.label(self.workspace_transport);
+                if !self.workspace.ready {
+                    ui.label("No current workspace alert snapshot. No stale price levels shown.");
+                    return;
+                }
+                if let Some(h) = &self.workspace.health {
+                    ui.label(format!(
+                        "Pine: {} · Store: {}",
+                        h.pine.state, h.alert_store.state
+                    ));
+                    if let Some(reason) = &h.alert_store.reason {
+                        ui.colored_label(egui::Color32::LIGHT_RED, reason);
+                    }
+                }
+                ui.label(format!(
+                    "{} alerts · {} price levels on current chart",
+                    self.workspace.alerts.len(),
+                    self.workspace_lines.count()
+                ));
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for a in &self.workspace.alerts {
+                        ui.strong(
+                            a.name
+                                .as_deref()
+                                .filter(|v| !v.is_empty())
+                                .unwrap_or("Alert"),
+                        );
+                        ui.label(a.target.label());
+                        ui.label(format!(
+                            "{} · rev {} · {} fires",
+                            a.state.as_str(),
+                            a.revision,
+                            a.fire_count
+                        ));
+                        if a.outdated {
+                            ui.label("Indicator source changed");
+                        }
+                        for c in &a.conditions {
+                            let left = c
+                                .left
+                                .get("field")
+                                .or_else(|| c.left.get("kind"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("condition");
+                            let levels = [c.right.as_ref(), c.right2.as_ref()]
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|v| v.get("value").and_then(serde_json::Value::as_f64))
+                                .map(|n| format!("{n}"))
+                                .collect::<Vec<_>>();
+                            ui.label(format!("{left} {} {}", c.op, levels.join(" / ")));
+                        }
+                        if let Some(reason) = a
+                            .reason
+                            .as_ref()
+                            .and_then(|v| v.get("message"))
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            ui.label(reason);
+                        }
+                        ui.separator();
+                    }
+                    ui.label("Received this connection (not historical log)");
+                    for f in self.workspace.fired.iter().rev() {
+                        ui.label(format!(
+                            "{} · {}",
+                            f.symbol,
+                            chrono::DateTime::from_timestamp_millis(f.at)
+                                .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+                                .unwrap_or_else(|| "unknown time".into())
+                        ));
+                        ui.label(&f.message);
+                    }
+                });
+            });
     }
     fn drain(&mut self) {
         let mut dirty = false;
@@ -1009,6 +1201,7 @@ impl NativeChart {
 impl NativeChart {
     fn render_ui(&mut self, ui: &mut egui::Ui) {
         self.drain();
+        self.drain_workspace();
         self.poll_control();
         self.reconcile_drawing_add();
         self.reconcile_stored_edit();
@@ -1018,6 +1211,15 @@ impl NativeChart {
             Theme::light()
         };
         egui_charts::theme::apply_to_egui(ui.ctx(), &theme);
+        self.workspace_lines.sync(
+            &mut self.chart,
+            self.feed
+                .document
+                .as_ref()
+                .filter(|_| self.feed.loaded && (self.fixture || self.transport != "Stream ended")),
+            &self.workspace,
+            theme.ui.accent,
+        );
         ui.set_style(ui.ctx().global_style());
         egui::Panel::top("chart-controls").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1032,6 +1234,7 @@ impl NativeChart {
                 if self.feed.partial || (self.feed.loaded && !self.feed.complete_window()) { ui.label("LOADING HISTORY"); }
                 if self.feed.has_more_before { ui.label("Older history available"); }
                 ui.checkbox(&mut self.use_dark, "Dark");
+                if self.workspace_worker.is_some(){ui.checkbox(&mut self.workspace_visible,"Alerts");ui.label(self.workspace_transport);}
             });
             ui.horizontal_wrapped(|ui| {
                 if let Some(doc) = &self.feed.document {
@@ -1083,6 +1286,7 @@ impl NativeChart {
                 if let Some(message) = problem.get("message").and_then(|v| v.as_str()) { ui.label(message); }
             }
         });
+        self.show_workspace_alerts(ui);
         egui::CentralPanel::default().show(ui, |ui| {
             if !self.feed.loaded {
                 ui.label("Waiting for a complete initial price stream; no stale data are shown.");

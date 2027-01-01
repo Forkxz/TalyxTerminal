@@ -1,0 +1,287 @@
+use eframe::egui::Color32;
+use egui_charts::{
+    model::{BarData, LineStyle, PriceLine},
+    widget::{Chart, SeriesId},
+};
+use serde_json::{Value, json};
+use std::{net::TcpListener, thread, time::Duration};
+use talyx_chart_native::{
+    adapter::render_bar,
+    feed::Feed,
+    transport::{Event, Source, chart_url, spawn, workspace_url},
+    wire::{self, Message},
+    workspace_alerts::{AlertLineView, WorkspaceAlerts, lines_from_alerts},
+};
+fn frame(line: &str) -> talyx_chart_native::workspace_alerts::WorkspaceFrame {
+    match wire::parse_workspace(line.as_bytes()).unwrap() {
+        Message::Workspace(f) => f,
+        _ => panic!("wrong workspace message"),
+    }
+}
+fn fixture() -> Vec<&'static str> {
+    include_str!("fixtures/workspace_alerts_golden.ndjson")
+        .lines()
+        .collect()
+}
+fn chart_feed() -> Feed {
+    let mut f = Feed::default();
+    for l in include_str!("fixtures/alert_chart_fixture.ndjson").lines() {
+        if let Message::Frame(x) = wire::parse(l.as_bytes()).unwrap() {
+            f.apply(x).unwrap();
+        }
+    }
+    f
+}
+#[test]
+fn actual_workspace_snapshot_delta_and_exact_instrument_price_lines() {
+    let rows = fixture();
+    let feed = chart_feed();
+    let doc = feed.document.as_ref().unwrap();
+    let instrument = doc.instrument["instrumentId"].as_str().unwrap();
+    let mut state = WorkspaceAlerts::default();
+    assert!(state.apply(frame(rows[1])).is_err());
+    assert!(!state.ready);
+    state.apply(frame(rows[0])).unwrap();
+    assert!(state.ready);
+    let lines = lines_from_alerts(&state, instrument);
+    assert_eq!(
+        lines.iter().map(|l| l.price).collect::<Vec<_>>(),
+        vec![115., 118., 120., 121.]
+    );
+    let single = state
+        .alerts
+        .iter()
+        .find(|a| a.name.as_deref() == Some("Single threshold"))
+        .unwrap();
+    assert_eq!(lines[1].alert_id, single.id);
+    assert!(lines[1].single_value);
+    assert!(!lines[0].single_value && !lines[3].single_value);
+    assert!(lines_from_alerts(&state, "SYNTHETIC").is_empty()); // exact id, not symbol
+    let other = state
+        .alerts
+        .iter()
+        .find(|a| a.name.as_deref() == Some("Other instrument"))
+        .unwrap()
+        .target
+        .instrument_id()
+        .unwrap();
+    assert_eq!(lines_from_alerts(&state, other)[0].price, 120.);
+    let mut chart = Chart::new(BarData::from_bars(
+        feed.bars().filter_map(render_bar).collect(),
+    ));
+    let peer = chart
+        .add_price_line(SeriesId::MAIN, PriceLine::new(110., Color32::GREEN))
+        .unwrap();
+    let mut view = AlertLineView::default();
+    view.sync(&mut chart, Some(doc), &state, Color32::LIGHT_BLUE);
+    assert_eq!(view.count(), 4);
+    for (_, p) in chart
+        .price_lines(SeriesId::MAIN)
+        .filter(|(id, _)| *id != peer)
+    {
+        assert_eq!(p.color, Color32::from_rgb(255, 167, 38));
+        assert_eq!(p.width, 2.);
+        assert_eq!(p.style, LineStyle::Dotted);
+        assert!(p.axis_label);
+    }
+    let old_ids = chart
+        .price_lines(SeriesId::MAIN)
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    view.sync(&mut chart, Some(doc), &state, Color32::LIGHT_BLUE);
+    assert_eq!(
+        chart
+            .price_lines(SeriesId::MAIN)
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>(),
+        old_ids
+    );
+    for l in &rows[1..] {
+        state.apply(frame(l)).unwrap();
+    }
+    assert_eq!(
+        lines_from_alerts(&state, instrument)
+            .iter()
+            .map(|l| l.price)
+            .collect::<Vec<_>>(),
+        vec![115., 117.5, 120.5, 121.]
+    );
+    assert_eq!(
+        state
+            .alerts
+            .iter()
+            .find(|a| a.name.as_deref() == Some("Single threshold"))
+            .unwrap()
+            .revision,
+        2
+    );
+    assert!(
+        !state
+            .alerts
+            .iter()
+            .any(|a| a.name.as_deref() == Some("FOREIGN workspace"))
+    );
+    view.sync(&mut chart, Some(doc), &state, Color32::LIGHT_BLUE);
+    assert_eq!(view.count(), 4);
+    assert!(chart.price_line(peer).is_some());
+    assert!(chart.drawings().drawings.is_empty());
+    let mut wrong = doc.clone();
+    wrong.instrument["instrumentId"] = json!("unknown");
+    view.sync(&mut chart, Some(&wrong), &state, Color32::LIGHT_BLUE);
+    assert_eq!(view.count(), 0);
+    assert!(chart.price_line(peer).is_some());
+    view.sync(&mut chart, Some(doc), &state, Color32::LIGHT_BLUE);
+    let mut reconnect = WorkspaceAlerts::default();
+    reconnect
+        .apply(frame(include_str!(
+            "fixtures/workspace_alerts_reconnect.ndjson"
+        )))
+        .unwrap();
+    assert_eq!(state.alerts, reconnect.alerts);
+    state.reset();
+    view.sync(&mut chart, Some(doc), &state, Color32::LIGHT_BLUE);
+    assert_eq!(view.count(), 0);
+    assert_eq!(chart.price_lines(SeriesId::MAIN).count(), 1);
+}
+#[test]
+fn workspace_parser_bounds_and_received_firings_not_local_actions() {
+    let rows = fixture();
+    let initial: Value = serde_json::from_str(rows[0]).unwrap();
+    let mut duplicate = initial.clone();
+    duplicate["alerts"]
+        .as_array_mut()
+        .unwrap()
+        .push(initial["alerts"][0].clone());
+    assert!(wire::parse_workspace(duplicate.to_string().as_bytes()).is_err());
+    let mut malformed = initial.clone();
+    malformed["alerts"][0]["conditions"][0]["right"]["value"] = json!("bad");
+    assert!(wire::parse_workspace(malformed.to_string().as_bytes()).is_err());
+    let mut oversize = initial.clone();
+    oversize["alerts"][0]["reason"] = json!({"message":"x".repeat(40_000)});
+    assert!(wire::parse_workspace(oversize.to_string().as_bytes()).is_err());
+    let mut state = WorkspaceAlerts::default();
+    state.apply(frame(rows[0])).unwrap();
+    state.apply(frame(rows[1])).unwrap();
+    let before = state.clone();
+    let old = json!({"type":"alert","value":initial["alerts"][2].clone()});
+    assert!(state.apply(frame(&old.to_string())).is_err());
+    assert_eq!(state, before);
+    let event = json!({"type":"fired","event":{"id":"fi-test","alertId":initial["alerts"][0]["id"],"at":1700000120000i64,"barTime":1700000060000i64,"instrumentId":"fixture","symbol":"SYNTHETIC","message":"Synthetic supplemental firing observation, not evaluated here","delivered":{}}});
+    state.apply(frame(&event.to_string())).unwrap();
+    let mut delivered = event.clone();
+    delivered["event"]["delivered"] = json!({"toast":"sent"});
+    state.apply(frame(&delivered.to_string())).unwrap();
+    assert_eq!(state.fired.len(), 1);
+    assert_eq!(state.fired[0].delivered["toast"], "sent");
+    // Backend clear is observed without invoking any clear endpoint.
+    state
+        .apply(frame(r#"{"type":"fired_cleared","id":"fi-test"}"#))
+        .unwrap();
+    assert!(state.fired.is_empty());
+    let prior = state.clone();
+    assert!(
+        !state
+            .apply(frame(
+                r#"{"type":"panel_command","requestId":"x","command":{"kind":"read-only ignored"}}"#
+            ))
+            .unwrap()
+    );
+    assert_eq!(state, prior);
+    state.reset();
+    assert!(!state.ready && state.alerts.is_empty());
+    assert!(state.apply(frame(&event.to_string())).is_err());
+}
+#[test]
+fn workspace_transport_scope_reconnect_and_delta_without_snapshot() {
+    use tungstenite::{
+        Message as Ws, accept_hdr,
+        handshake::server::{Request, Response},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let url = workspace_url(&origin, "work space/1", "session?=x").unwrap();
+    assert_eq!(url.path(), "/m/chart/streams/workspace");
+    let query = url
+        .query_pairs()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(query["talyx-workspace"], "work space/1");
+    assert_eq!(query["talyx-session"], "session?=x");
+    assert!(workspace_url("https://example.org", "w", "s").is_err());
+    // Even a URL built by chart_url cannot be used as a workspace source.
+    let wrong = spawn(Source::WorkspaceLive(
+        chart_url(&origin, "w", "c", "s").unwrap(),
+    ));
+    assert!(matches!(
+        wrong.rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        Event::Error(_)
+    ));
+    let rows = fixture();
+    let reconnect = include_str!("fixtures/workspace_alerts_reconnect.ndjson").trim();
+    let srv = thread::spawn(move || {
+        for connection in 0..3 {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut ws = accept_hdr(tcp, |req: &Request, res: Response| {
+                assert_eq!(req.uri().path(), "/m/chart/streams/workspace");
+                let url = url::Url::parse(&format!("ws://127.0.0.1{}", req.uri())).unwrap();
+                let pairs = url
+                    .query_pairs()
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                assert_eq!(pairs["talyx-workspace"], "work space/1");
+                assert_eq!(pairs["talyx-session"], "session?=x");
+                Ok(res)
+            })
+            .unwrap();
+            match connection {
+                0 => {
+                    ws.send(Ws::Binary(rows[0].as_bytes().to_vec().into()))
+                        .unwrap();
+                    ws.send(Ws::Text(rows[1].into())).unwrap();
+                }
+                1 => {
+                    ws.send(Ws::Text(rows[2].into())).unwrap();
+                } // missing snapshot: reject and reconnect
+                _ => {
+                    ws.send(Ws::Text(reconnect.into())).unwrap();
+                    ws.send(Ws::Text(r#"{"end":null}"#.into())).unwrap();
+                }
+            }
+            drop(ws);
+        }
+    });
+    let worker = spawn(Source::WorkspaceLive(url));
+    let mut state = WorkspaceAlerts::default();
+    let mut connections = 0;
+    let mut errors = 0;
+    let mut snapshots = 0;
+    loop {
+        match worker.rx.recv_timeout(Duration::from_secs(15)).unwrap() {
+            Event::Connecting | Event::Disconnected => state.reset(),
+            Event::Connected => {
+                connections += 1;
+                state.reset();
+            }
+            Event::Error(_) => {
+                errors += 1;
+                state.reset();
+            }
+            Event::Finished => break,
+            Event::Data(m) => {
+                if let Message::Workspace(f) = *m {
+                    if matches!(
+                        f,
+                        talyx_chart_native::workspace_alerts::WorkspaceFrame::Snapshot { .. }
+                    ) {
+                        snapshots += 1;
+                    }
+                    state.apply(f).unwrap();
+                } else {
+                    panic!("cross-stream message")
+                }
+            }
+        }
+    }
+    srv.join().unwrap();
+    assert_eq!((connections, errors, snapshots), (3, 1, 2));
+    assert_eq!(state.alerts.len(), 7);
+}

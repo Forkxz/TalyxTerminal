@@ -17,6 +17,8 @@ pub enum WireError {
     Unordered,
     #[error("splice requires a valid start index")]
     InvalidSplice,
+    #[error("invalid or over-limit workspace alert data")]
+    InvalidWorkspace,
     #[error("invalid or over-limit Pine script drawing data")]
     InvalidScriptDrawing,
 }
@@ -292,6 +294,7 @@ pub enum Frame {
 #[derive(Debug, Clone)]
 pub enum Message {
     Frame(Frame),
+    Workspace(crate::workspace_alerts::WorkspaceFrame),
     End(Option<Value>),
 }
 pub fn parse(payload: &[u8]) -> Result<Message, WireError> {
@@ -303,4 +306,21 @@ pub fn parse(payload: &[u8]) -> Result<Message, WireError> {
         return Ok(Message::End((!end.is_null()).then(|| end.clone())));
     }
     Ok(Message::Frame(serde_json::from_value(value)?))
+}
+
+/// Parse the separately authorized workspace stream, not chart frames.
+pub fn parse_workspace(payload: &[u8]) -> Result<Message, WireError> {
+    if payload.len() > crate::workspace_alerts::MAX_WORKSPACE_BYTES {
+        return Err(WireError::InvalidWorkspace);
+    }
+    let value: Value = serde_json::from_slice(payload)?;
+    if let Some(end) = value
+        .get("end")
+        .filter(|_| value.as_object().is_some_and(|o| o.len() == 1))
+    {
+        return Ok(Message::End((!end.is_null()).then(|| end.clone())));
+    }
+    Ok(Message::Workspace(
+        crate::workspace_alerts::parse_frame(value).map_err(|_| WireError::InvalidWorkspace)?,
+    ))
 }
