@@ -63,6 +63,7 @@ impl RowData {
 pub struct IndicatorData {
     pub rows: RowData,
     pub meta: Vec<Value>,
+    pub presentation_revision: u64,
     pub dynamic_colors: BTreeSet<String>,
     pub color_rows: BTreeMap<String, BTreeMap<i64, Value>>,
     pub behind_chart: bool,
@@ -77,6 +78,7 @@ impl IndicatorData {
         from: Option<i64>,
         allowed: &BTreeSet<i64>,
     ) -> Result<(), WireError> {
+        let rebuild = frame.op == RowOp::Replace || frame.meta.is_some();
         if frame
             .colors
             .values()
@@ -119,6 +121,9 @@ impl IndicatorData {
         }
         if frame.status_text.is_some() {
             self.status_text = frame.status_text;
+        }
+        if rebuild {
+            self.presentation_revision = self.presentation_revision.wrapping_add(1);
         }
         self.rich_outputs_pending |= [
             frame.drawings,

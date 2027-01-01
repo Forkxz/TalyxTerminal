@@ -1,5 +1,6 @@
 //! Native presentation adapter for supported backend-computed line plots and comparisons.
 use crate::{
+    color_view::{ColorView, is_color},
     feed::Feed,
     marker_view::{Anchor, MarkerView, is_marker},
     ohlc_view::{is_ohlc, plan as ohlc_plan},
@@ -59,6 +60,7 @@ pub struct ExternalView {
     last_revision: Option<u64>,
     pub rich: RichView,
     pub markers: MarkerView,
+    pub colors: ColorView,
 }
 impl ExternalView {
     pub fn pane(&self, name: &str) -> Option<PaneId> {
@@ -69,7 +71,7 @@ impl ExternalView {
         }
     }
     pub fn count(&self) -> usize {
-        self.series.len() + self.rich.count() + self.markers.output_count
+        self.series.len() + self.rich.count() + self.markers.output_count + self.colors.output_count
     }
     pub fn sync(&mut self, chart: &mut Chart, feed: &Feed) {
         let mut desired = Vec::new();
@@ -137,6 +139,7 @@ impl ExternalView {
                     if matches!(str_at(meta, "kind"), Some("hline" | "fill"))
                         || is_curve(meta)
                         || is_marker(meta)
+                        || is_color(meta)
                     {
                         continue;
                     }
@@ -418,6 +421,7 @@ impl ExternalView {
             }
         }
         let (rich, rich_pending) = rich_plan(feed, &pane_order);
+        let color_plan = self.colors.plan(feed);
         self.pending_outputs = pending + rich_pending;
         let active = desired
             .iter()
@@ -439,6 +443,13 @@ impl ExternalView {
                 rich.iter()
                     .filter(|p| p.pane != "price")
                     .map(|p| p.pane.clone()),
+            )
+            .chain(
+                color_plan
+                    .backgrounds
+                    .keys()
+                    .filter(|name| name.as_str() != "price")
+                    .cloned(),
             )
             .collect::<BTreeSet<_>>();
         // Create stable native panes in document order, preserve them across indicator value updates.
@@ -507,6 +518,7 @@ impl ExternalView {
             }
         }
         self.pending_outputs += self.rich.sync(chart, feed, rich, &self.panes, rich_scale);
+        self.pending_outputs += self.colors.sync(chart, feed, color_plan, &self.panes);
         self.pending_outputs += self.markers.sync(chart, feed, |anchor| match anchor {
             Anchor::Main => Some(SeriesId::MAIN),
             Anchor::Local { instance, plot } => self

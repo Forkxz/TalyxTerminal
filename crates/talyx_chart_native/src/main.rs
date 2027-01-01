@@ -333,6 +333,8 @@ impl NativeChart {
         // A same-time forming tick may update one bar without copying 50,000 history rows.
         // A new forming time that replaces an unclosed provisional bar must replace the window.
         if updates_only
+            && !self.external.colors.active()
+            && !talyx_chart_native::color_view::has_colors(&self.feed)
             && was_loaded
             && self.feed.loaded
             && let Some(forming) = self.feed.forming()

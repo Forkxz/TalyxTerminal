@@ -2449,3 +2449,329 @@ fn ohlc_wire_offsets_and_missing_or_invalid_rows_never_invent_prices() {
     );
     assert!(p.pending); // malformed host row and still-unreceived future logical slot
 }
+
+#[test]
+fn actual_pyne_colors_keep_call_and_provider_order_and_background_panes() {
+    use eframe::egui::{Color32, Shape};
+    use egui_charts::{
+        model::{BarColors, BarData},
+        widget::{Chart, SeriesId},
+    };
+    use talyx_chart_native::{color_view::ColorView, series_view::ExternalView};
+    let fixture = include_str!("fixtures/pine_color_golden.ndjson");
+    let mut f = Feed::default();
+    for line in fixture.lines() {
+        frame(&mut f, serde_json::from_str(line).unwrap()).unwrap();
+    }
+    let times = f.bars().map(|b| b.time).collect::<Vec<_>>();
+    let mut cv = ColorView::default();
+    let p = cv.plan(&f);
+    let yellow = Color32::from_rgb(253, 216, 53);
+    let fuchsia = Color32::from_rgb(224, 64, 251);
+    let aqua = Color32::from_rgb(0, 188, 212);
+    let blue = Color32::from_rgba_unmultiplied(41, 98, 255, 0x38);
+    let orange = Color32::from_rgba_unmultiplied(255, 152, 0, 0x4d);
+    let teal = Color32::from_rgba_unmultiplied(8, 153, 129, 0x52);
+    let purple = Color32::from_rgba_unmultiplied(156, 39, 176, 0x59);
+    assert_eq!((p.bar_calls, p.bg_calls), (3, 4));
+    assert_eq!(p.bars[&times[0]], yellow);
+    assert_eq!(p.bars[&times[2]], fuchsia); // later call offset -1: source3
+    assert_eq!(p.bars[&times[3]], aqua); // local script colors main bars, offset +1
+    assert_eq!(p.bars[&times[13]], aqua); // second provider wins over base yellow
+    assert!(!p.bars.contains_key(&times[4]));
+    let bg = &p.backgrounds["price"];
+    assert_eq!(bg.len(), 2); // two alpha layers, not one overwritten color
+    assert_eq!(bg[0][&times[0]], blue);
+    // Original colorOf ignores show_last; actual output declares show_last=3.
+    assert_eq!(bg[0][&times[3]], orange); // later color at source2 + 1 wins blue
+    assert!(!bg[0].contains_key(&times[5]));
+    assert_eq!(bg[1][&times[8]], purple); // negative offset from source10
+    assert_eq!(p.backgrounds["local"][0][&times[1]], teal);
+    assert!(!p.backgrounds["local"][0].contains_key(&times[3]));
+    // A background-only subpane still exists without a fake numeric series.
+    let mut main = f.bars().filter_map(render_bar).collect::<Vec<_>>();
+    let mut other = BarColors::default();
+    other.color = Some(Color32::WHITE);
+    other.top_line = Some(Color32::LIGHT_BLUE);
+    main[0].colors = Some(Box::new(other.clone()));
+    let before = main.clone();
+    let mut chart = Chart::new(BarData::from_bars(main));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.pending_outputs, 0);
+    assert_eq!(view.count(), 7);
+    let local = view.pane("local").unwrap();
+    assert!(
+        chart
+            .series()
+            .all(|(id, _)| chart.series_pane(id) != Some(local))
+    );
+    let first = &chart.bars(SeriesId::MAIN)[0];
+    let c = first.colors.as_ref().unwrap();
+    assert_eq!(
+        (c.color, c.wick, c.border, c.top_line),
+        (Some(yellow), Some(yellow), Some(yellow), other.top_line)
+    );
+    // All actual prices, payload and times remain verbatim.
+    for (before, after) in before.iter().zip(chart.bars(SeriesId::MAIN)) {
+        assert_eq!(
+            (
+                before.time,
+                before.open,
+                before.high,
+                before.low,
+                before.close,
+                before.volume,
+                &before.payload
+            ),
+            (
+                after.time,
+                after.open,
+                after.high,
+                after.low,
+                after.close,
+                after.volume,
+                &after.payload
+            )
+        );
+    }
+    let ctx = eframe::egui::Context::default();
+    let mut output = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(1200., 800.),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            chart.show(ui);
+        },
+    );
+    fn painted(shape: &Shape, color: Color32) -> bool {
+        match shape {
+            Shape::Rect(r) => r.fill == color,
+            Shape::Vec(v) => v.iter().any(|s| painted(s, color)),
+            _ => false,
+        }
+    }
+    // All layers paint actual rectangle geometry, including the no-plot pane.
+    for color in [blue, orange, teal, purple] {
+        assert!(
+            output.shapes.iter().any(|s| painted(&s.shape, color)),
+            "missing background {color:?}"
+        );
+    }
+    output.textures_delta.clear();
+
+    // A partial row update does not re-register its provider, but a new
+    // presentation style does, matching the web's Map insertion order.
+    frame(&mut f,json!({"type":"indicator","instanceId":"base","op":"append","time":[times[13]],"values":{},"colors":{"barcolor#0":["#FDD835FF"]}})).unwrap();
+    view.sync(&mut chart, &f);
+    let read = |chart: &Chart, i: usize| {
+        chart.bars(SeriesId::MAIN)[i]
+            .colors
+            .as_ref()
+            .and_then(|c| c.color)
+    };
+    assert_eq!(read(&chart, 13), Some(aqua));
+    let mut d: Value = serde_json::from_str(fixture.lines().next().unwrap()).unwrap();
+    d["revision"] = json!(2);
+    d["document"]["indicators"][0]["styles"] =
+        json!({"barcolor#0":{"color":"#112233"},"bgcolor#1":{"color":"#AA0000"}});
+    frame(&mut f, d.clone()).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(read(&chart, 13), Some(Color32::from_rgb(17, 34, 51))); // base rebuilt after local, now wins
+    assert_eq!(read(&chart, 4), None); // an override cannot reveal script NA
+    let p = view.colors.plan(&f);
+    assert_eq!(
+        p.backgrounds["price"][1][&times[3]],
+        Color32::from_rgb(170, 0, 0)
+    );
+
+    // Update only a current row to NA, exposing earlier provider rather than
+    // retaining the adapter's previous color.
+    frame(&mut f,json!({"type":"indicator","instanceId":"base","op":"append","time":[times[13]],"values":{},"colors":{"barcolor#0":["na"]}})).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(read(&chart, 13), Some(aqua));
+
+    // Preserve a later external owner updating a color while our paint was
+    // mounted. Other channels restore only if they are still adapter-owned.
+    let mut incoming = chart.bars(SeriesId::MAIN).to_vec();
+    incoming[0].colors.as_mut().unwrap().color = Some(Color32::LIGHT_GREEN);
+    chart.set_data(SeriesId::MAIN, incoming);
+    d["revision"] = json!(3);
+    d["document"]["indicators"][0]["visible"] = json!(false);
+    d["document"]["indicators"][1]["visible"] = json!(false);
+    frame(&mut f, d).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.count(), 0);
+    assert!(view.pane("local").is_none());
+    let c = chart.bars(SeriesId::MAIN)[0].colors.as_ref().unwrap();
+    assert_eq!(
+        (c.color, c.wick, c.border, c.top_line),
+        (Some(Color32::LIGHT_GREEN), None, None, other.top_line)
+    );
+    assert_eq!(read(&chart, 13), None);
+    f.await_replace();
+    view.sync(&mut chart, &f);
+    assert!(!view.colors.active());
+    assert_eq!(read(&chart, 0), Some(Color32::LIGHT_GREEN));
+}
+
+#[test]
+fn pine_bar_colors_do_not_recolor_unsupported_or_reconnected_main_bars() {
+    use eframe::egui::Color32;
+    use egui_charts::{
+        ChartType,
+        model::{BarColors, BarData},
+        widget::{Chart, SeriesId},
+    };
+    use talyx_chart_native::series_view::ExternalView;
+    let fixture = include_str!("fixtures/pine_color_golden.ndjson");
+    let mut f = Feed::default();
+    for line in fixture.lines() {
+        frame(&mut f, serde_json::from_str(line).unwrap()).unwrap();
+    }
+    let times = f.bars().map(|b| b.time).collect::<Vec<_>>();
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    chart.set_chart_type(ChartType::HollowCandles);
+    view.sync(&mut chart, &f);
+    // Find a rising, colored actual bar; the hollow web mode uses clear
+    // body but preserves explicitly colored wick and border.
+    let rising = chart
+        .bars(SeriesId::MAIN)
+        .iter()
+        .find(|b| b.close >= b.open && b.colors.is_some())
+        .unwrap();
+    assert_eq!(
+        rising.colors.as_ref().unwrap().color,
+        Some(Color32::TRANSPARENT)
+    );
+    assert_eq!(
+        rising.colors.as_ref().unwrap().wick,
+        rising.colors.as_ref().unwrap().border
+    );
+    // Rebuild on ordinary supported type, then unsupported preview.
+    chart.set_chart_type(ChartType::Bars);
+    view.sync(&mut chart, &f);
+    assert_eq!(
+        chart.bars(SeriesId::MAIN)[0].colors.as_ref().unwrap().color,
+        Some(Color32::from_rgb(253, 216, 53))
+    );
+    chart.set_chart_type(ChartType::Line);
+    view.sync(&mut chart, &f);
+    assert_eq!(view.pending_outputs, 3);
+    assert!(
+        chart
+            .bars(SeriesId::MAIN)
+            .iter()
+            .all(|b| b.colors.is_none())
+    );
+    chart.set_chart_type(ChartType::Candles);
+    view.sync(&mut chart, &f);
+    // Existing forming data can be newly replaced by its canonical render
+    // bar; the adapter must repaint it from the underlying color source.
+    frame(
+        &mut f,
+        json!({"type":"update","replay":false,"bar":bar(times[159]+60000,120.)}),
+    )
+    .unwrap();
+    let latest = f.forming().unwrap();
+    chart.update(SeriesId::MAIN, render_bar(latest).unwrap());
+    view.sync(&mut chart, &f);
+    let mut canon = f.bars().filter_map(render_bar).collect::<Vec<_>>();
+    let mut own = BarColors::default();
+    own.color = Some(Color32::RED);
+    canon[0].colors = Some(Box::new(own.clone()));
+    chart.set_data(SeriesId::MAIN, canon);
+    view.sync(&mut chart, &f);
+    f.await_replace();
+    view.sync(&mut chart, &f);
+    assert_eq!(chart.bars(SeriesId::MAIN)[0].colors.as_deref(), Some(&own));
+    assert!(
+        chart.bars(SeriesId::MAIN)[1..]
+            .iter()
+            .all(|b| b.colors.is_none())
+    );
+}
+
+#[test]
+fn color_offsets_repaint_only_received_replay_and_forming_rows() {
+    use eframe::egui::Color32;
+    use egui_charts::{
+        model::BarData,
+        widget::{Chart, SeriesId},
+    };
+    use talyx_chart_native::series_view::ExternalView;
+    let fixture = include_str!("fixtures/pine_color_golden.ndjson");
+    let mut f = Feed::default();
+    for line in fixture.lines() {
+        frame(&mut f, serde_json::from_str(line).unwrap()).unwrap();
+    }
+    let times = f.bars().map(|b| b.time).collect::<Vec<_>>();
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    let fuchsia = Color32::from_rgb(224, 64, 251);
+    view.sync(&mut chart, &f);
+    assert_eq!(
+        chart.bars(SeriesId::MAIN)[2].colors.as_ref().unwrap().color,
+        Some(fuchsia)
+    );
+    // Enter replay, only three original source times are received. The
+    // negative offset at source3 can no longer paint target2.
+    frame(
+        &mut f,
+        json!({"type":"replay","active":true,"at":times[2],"end":false}),
+    )
+    .unwrap();
+    let mut short: Value = serde_json::from_str(fixture.lines().nth(1).unwrap()).unwrap();
+    short["replay"] = json!(true);
+    for key in [
+        "time",
+        "closeTime",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+    ] {
+        short[key].as_array_mut().unwrap().truncate(3);
+    }
+    frame(&mut f, short).unwrap();
+    chart.set_data(SeriesId::MAIN, f.bars().filter_map(render_bar).collect());
+    view.sync(&mut chart, &f);
+    assert_eq!(chart.bars(SeriesId::MAIN).len(), 3);
+    assert!(chart.bars(SeriesId::MAIN)[2].colors.is_none());
+    assert!(
+        !frame(
+            &mut f,
+            json!({"type":"update","replay":false,"bar":bar(times[3],100.)})
+        )
+        .unwrap()
+    );
+    // Now replay actually receives the next bar and the worker's row.
+    frame(
+        &mut f,
+        json!({"type":"update","replay":true,"bar":bar(times[3],102.)}),
+    )
+    .unwrap();
+    frame(&mut f,json!({"type":"indicator","instanceId":"base","op":"append","replay":true,"time":[times[3]],"values":{},"colors":{"barcolor#1":["#E040FBFF"]}})).unwrap();
+    chart.update(SeriesId::MAIN, render_bar(f.forming().unwrap()).unwrap());
+    view.sync(&mut chart, &f);
+    assert_eq!(chart.bars(SeriesId::MAIN).len(), 4);
+    assert_eq!(
+        chart.bars(SeriesId::MAIN)[2].colors.as_ref().unwrap().color,
+        Some(fuchsia)
+    );
+    assert_eq!(
+        chart.bars(SeriesId::MAIN)[3].colors.as_ref().unwrap().color,
+        Some(Color32::from_rgb(0, 188, 212))
+    ); // source2 +1 released by actual target3
+    assert!(f.bars().all(|b| b.time <= times[3]));
+}
