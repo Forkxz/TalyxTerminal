@@ -676,6 +676,35 @@
     "permission_denied",
     "conflict"
    ]
+  },
+  "projects.saved_metadata": {
+   "description": "Project only the exact saved Developer workbench reference and bounded document-reference count.\nNo global project registry lookup, file path, source, checkpoint, buffer or registration/availability assertion.",
+   "effects": [
+    "read"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/SavedProjectMetadataInput"
+   },
+   "output": {
+    "$ref": "#/$defs/SavedProjectMetadata"
+   },
+   "examples": [
+    {
+     "snapshotId": "saved",
+     "revision": "0000000000000000000000000000000000000000000000000000000000000000",
+     "panelId": "developer-panel"
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "invalid_target",
+    "conflict",
+    "unavailable"
+   ]
   }
  },
  "streams": {},
@@ -3845,6 +3874,94 @@
     "message"
    ],
    "title": "SaveResult",
+   "type": "object"
+  },
+  "SavedProjectMetadata": {
+   "additionalProperties": false,
+   "properties": {
+    "workspaceId": {
+     "title": "Workspaceid",
+     "type": "string"
+    },
+    "snapshotId": {
+     "title": "Snapshotid",
+     "type": "string"
+    },
+    "revision": {
+     "title": "Revision",
+     "type": "string"
+    },
+    "panelId": {
+     "title": "Panelid",
+     "type": "string"
+    },
+    "projectReference": {
+     "title": "Projectreference",
+     "type": "string"
+    },
+    "documentReferences": {
+     "maximum": 32,
+     "minimum": 0,
+     "title": "Documentreferences",
+     "type": "integer"
+    },
+    "activeDocumentIndex": {
+     "anyOf": [
+      {
+       "maximum": 31,
+       "minimum": 0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Activedocumentindex"
+    },
+    "referenceOnly": {
+     "const": true,
+     "default": true,
+     "title": "Referenceonly",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "workspaceId",
+    "snapshotId",
+    "revision",
+    "panelId",
+    "projectReference",
+    "documentReferences"
+   ],
+   "title": "SavedProjectMetadata",
+   "type": "object"
+  },
+  "SavedProjectMetadataInput": {
+   "additionalProperties": false,
+   "properties": {
+    "snapshotId": {
+     "pattern": "^[A-Za-z0-9_-]{1,128}$",
+     "title": "Snapshotid",
+     "type": "string"
+    },
+    "revision": {
+     "pattern": "^[0-9a-f]{64}$",
+     "title": "Revision",
+     "type": "string"
+    },
+    "panelId": {
+     "pattern": "^[A-Za-z0-9_-]{1,128}$",
+     "title": "Panelid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "snapshotId",
+    "revision",
+    "panelId"
+   ],
+   "title": "SavedProjectMetadataInput",
    "type": "object"
   },
   "Tree": {

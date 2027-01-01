@@ -271,6 +271,10 @@ output: RemovedProject
 input: RestoreRevisionInput
 output: RevisionSaveResult
 }
+"projects.saved_metadata": {
+input: SavedProjectMetadataInput
+output: SavedProjectMetadata
+}
 "event:document_changed": DocumentChanged
 "event:projects_changed": Empty
 "point:development_support": DevelopmentSupport
@@ -781,6 +785,21 @@ version: (string | null)
 message?: (string | null)
 historyWarning?: (string | null)
 }
+export interface SavedProjectMetadataInput {
+snapshotId: string
+revision: string
+panelId: string
+}
+export interface SavedProjectMetadata {
+workspaceId: string
+snapshotId: string
+revision: string
+panelId: string
+projectReference: string
+documentReferences: number
+activeDocumentIndex?: (number | null)
+referenceOnly?: true
+}
 export interface DocumentChanged {
 documentId: string
 version: number
@@ -844,7 +863,7 @@ watch?: boolean
 }
 
 export const MODULE = "developer";
-export const ACTIONS = ["documents.create", "documents.create_checkpoint", "documents.edit", "documents.list", "documents.open", "documents.read", "documents.read_checkpoint", "documents.read_source", "documents.read_versions", "documents.replace_files", "documents.resolve", "documents.restore_checkpoint", "documents.save", "entries.open", "help", "portal.read", "projects.create_module", "projects.file_history", "projects.instructions", "projects.list", "projects.module_status", "projects.open", "projects.package_module", "projects.read_tree", "projects.remove", "projects.restore_revision"] as const;
+export const ACTIONS = ["documents.create", "documents.create_checkpoint", "documents.edit", "documents.list", "documents.open", "documents.read", "documents.read_checkpoint", "documents.read_source", "documents.read_versions", "documents.replace_files", "documents.resolve", "documents.restore_checkpoint", "documents.save", "entries.open", "help", "portal.read", "projects.create_module", "projects.file_history", "projects.instructions", "projects.list", "projects.module_status", "projects.open", "projects.package_module", "projects.read_tree", "projects.remove", "projects.restore_revision", "projects.saved_metadata"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = [] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

@@ -259,6 +259,23 @@ class ListProjectsInput(Model):
     limit: int | None = Field(None, ge=1, le=200)
 
 
+class SavedProjectMetadataInput(Model):
+    snapshotId: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+    panelId: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
+
+
+class SavedProjectMetadata(Model):
+    workspaceId: str
+    snapshotId: str
+    revision: str
+    panelId: str
+    projectReference: str
+    documentReferences: int = Field(ge=0, le=32)
+    activeDocumentIndex: int | None = Field(None, ge=0, le=31)
+    referenceOnly: Literal[True] = True
+
+
 class ReadTreeInput(Model):
     projectId: str
     path: str = ""

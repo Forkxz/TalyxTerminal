@@ -260,6 +260,16 @@ async def list_projects(input: m.ListProjectsInput, call: Call) -> m.ProjectList
     return {"projects":items, "nextCursor":cursor}
 
 
+@module.action("projects.saved_metadata", effects=["read"], callers=["user"],
+               errors=["invalid_input", "invalid_target", "conflict", "unavailable"],
+               examples=[{"snapshotId": "saved", "revision": "0" * 64, "panelId": "developer-panel"}])
+async def saved_project_metadata(input: m.SavedProjectMetadataInput, call: Call) -> m.SavedProjectMetadata:
+    """Project only the exact saved Developer workbench reference and bounded document-reference count.
+    No global project registry lookup, file path, source, checkpoint, buffer or registration/availability assertion."""
+    from .saved_metadata import read_saved_metadata
+    return await read_saved_metadata(input, call)
+
+
 @module.action("projects.open", effects=["write"], errors=['invalid_input', 'source_unavailable'],
                examples=[{'directory': 'D:/work/strategy', 'name': 'Strategy'}])
 async def open_project(input: m.OpenProjectInput, call: Call) -> m.Project:

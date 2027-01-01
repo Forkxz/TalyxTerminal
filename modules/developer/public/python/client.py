@@ -117,3 +117,7 @@ class DeveloperClient:
     async def projects_restore_revision(self, input: dict, *, workspace: str | None = None) -> Any:
         """Write a saved revision to the file if its disk version still matches. Take expectedVersion from documents.read's Returns the result."""
         return await self.ctx.call("developer.projects.restore_revision", input, workspace=workspace)
+
+    async def projects_saved_metadata(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Project only the exact saved Developer workbench reference and bounded document-reference count. Returns the result."""
+        return await self.ctx.call("developer.projects.saved_metadata", input, workspace=workspace)

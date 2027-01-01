@@ -2393,3 +2393,66 @@ PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_ag
 # Original contract generation (uses existing locked web generator):
 PYTHONPATH="$PWD/sdk:$PWD" python scripts/contracts/generate.py --check agent
 ```
+
+### Stage 46: original Developer, saved-reference metadata only
+
+The original Developer project registry is global: `projects.list` enumerates
+every registered project, returns root URI/identity/name, and probes roots;
+`projects.open` does not bind a project to its calling workspace. A saved
+activeProjectId is therefore **not** authority to look up a project name,
+registration, availability or path. Even the original `workspace.folder`
+read may materialize a missing folder. None of those operations is used
+during this native metadata view.
+
+The new original static read-only, user-only
+`developer.projects.saved_metadata` takes only exact saved snapshot ID,
+full SHA-256 revision and panel ID. It checks the original Host's exact idle
+open workspace before loading the snapshot, validates the saved v6 single
+visible active Developer panel, strict editor reference state, and a bounded
+inventory of structurally matching saved file references. It reloads and
+rechecks the same revision and idle scope. It projects only saved project
+reference ID, count, active document reference index and explicit
+`referenceOnly: true` with exact scope identifiers. It never looks up the
+Developer project registry, tests registration/availability or returns file
+paths, names, URIs, source, checkpoint or editor buffers. Registered and
+unknown IDs have the same response shape and semantics, differing only by
+the reference already present in the authorized snapshot. Original project,
+document, debug and save actions are unchanged.
+
+The feature-only native `fixture-developer-preview`, explicit loopback Host,
+`--open-snapshot`, `--disposable-developer-preview` and
+`TALYX_NATIVE_DISPOSABLE_DEVELOPER=yes` reuse the shared single-module
+metadata presentation scope and fixed static read. Exact response scope,
+project reference, count/index and reference-only shape are checked
+against the authorized saved state; extra metadata or scope mismatch is
+refused. The native pane shows saved numbered document references and
+saved selected reference, not actual live/open document buffers, and
+labels registration and availability unverified. No editable project,
+file opening, document content, code execution, language/debug service
+or save participant is mounted. The default binary does not expose this
+flag, and all other disposable fixture modes are mutually exclusive.
+
+The actual disposable oracle registers an empty synthetic project through
+original `projects.open` during setup only; actual saved v6 file references
+are persisted through the original Host (no opened document buffer).
+Original copied/unknown registered-reference cases return reference-only
+metadata, wrong workspace/revision/panel/injected projectId/checkpoint
+are refused. A fixture-only Python audit hook proves each actual worker
+loaded the guard and records/blocks any project-file open or non-loopback
+network attempt. The oracle expects zero such attempts, only the fixed
+original Developer metadata request per native view, exact unchanged
+Developer stored rows/files, synthetic project files and all snapshot
+bytes, and fresh original Host/worker reopen without reseed. Pure source
+tests verify exact scope before load and changed revision refusal.
+This does not make Developer a coherent save participant: original
+`prepareSave` must actually save shown documents and checkpoint workbench,
+and original `onSaved`/leave lifecycle remain to be integrated.
+
+```bash
+cargo build --locked --release --manifest-path crates/talyx_native_shell/Cargo.toml \
+  --features fixture-developer-preview --bin talyx-native-shell
+TALYX_NATIVE_DISPOSABLE_DEVELOPER=yes TALYX_NO_AUTO_LAUNCH=1 \
+TALYX_NATIVE_SHELL_BINARY="$PWD/crates/talyx_native_shell/target/release/talyx-native-shell" \
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_developer_preview.py /tmp/native-developer
+PYTHONPATH="$PWD/sdk:$PWD" python scripts/contracts/generate.py --check developer
+```

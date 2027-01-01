@@ -113,6 +113,8 @@ pub struct Shell {
     quant_preview: Option<crate::fixture_quant_preview::QuantPreview>,
     #[cfg(feature = "fixture-agent-preview")]
     agent_preview: Option<crate::fixture_agent_preview::AgentPreview>,
+    #[cfg(feature = "fixture-developer-preview")]
+    developer_preview: Option<crate::fixture_developer_preview::DeveloperPreview>,
     preflight: Option<WorkspacePreflight>,
     inventory_review: Option<InventoryReview>,
     #[cfg(test)]
@@ -177,6 +179,14 @@ impl Shell {
         shell.agent_preview = Some(crate::fixture_agent_preview::AgentPreview::new(snapshot));
         shell
     }
+    #[cfg(feature = "fixture-developer-preview")]
+    pub fn live_open_developer_preview(endpoint: Endpoint, snapshot: String) -> Self {
+        let mut shell = Self::live_open(endpoint, snapshot.clone());
+        shell.developer_preview = Some(crate::fixture_developer_preview::DeveloperPreview::new(
+            snapshot,
+        ));
+        shell
+    }
     fn fixture_mode(&self) -> bool {
         #[cfg(feature = "fixture-native-editor")]
         let mixed = self.mixed_fixture.is_some() || self.market_preview.is_some();
@@ -190,7 +200,11 @@ impl Shell {
         let agent = self.agent_preview.is_some();
         #[cfg(not(feature = "fixture-agent-preview"))]
         let agent = false;
-        mixed || quant || agent
+        #[cfg(feature = "fixture-developer-preview")]
+        let developer = self.developer_preview.is_some();
+        #[cfg(not(feature = "fixture-developer-preview"))]
+        let developer = false;
+        mixed || quant || agent || developer
     }
     #[cfg(feature = "fixture-quant-preview")]
     fn quant_scope(&self) -> Option<SavedInfo> {
@@ -208,7 +222,19 @@ impl Shell {
             "agent.chat",
         )
     }
-    #[cfg(any(feature = "fixture-quant-preview", feature = "fixture-agent-preview"))]
+    #[cfg(feature = "fixture-developer-preview")]
+    fn developer_scope(&self) -> Option<SavedInfo> {
+        self.single_metadata_scope(
+            self.developer_preview.as_ref()?.snapshot(),
+            "module:developer",
+            "developer.main",
+        )
+    }
+    #[cfg(any(
+        feature = "fixture-quant-preview",
+        feature = "fixture-agent-preview",
+        feature = "fixture-developer-preview"
+    ))]
     fn single_metadata_scope(
         &self,
         snapshot: &str,
@@ -248,7 +274,11 @@ impl Shell {
         }
         Some(info.clone())
     }
-    #[cfg(any(feature = "fixture-quant-preview", feature = "fixture-agent-preview"))]
+    #[cfg(any(
+        feature = "fixture-quant-preview",
+        feature = "fixture-agent-preview",
+        feature = "fixture-developer-preview"
+    ))]
     fn metadata_claim(
         &self,
         scope: Option<SavedInfo>,
@@ -379,6 +409,8 @@ impl Shell {
             quant_preview: None,
             #[cfg(feature = "fixture-agent-preview")]
             agent_preview: None,
+            #[cfg(feature = "fixture-developer-preview")]
+            developer_preview: None,
             preflight: None,
             inventory_review: None,
             #[cfg(test)]
@@ -426,6 +458,14 @@ impl Shell {
         #[cfg(feature = "fixture-agent-preview")]
         if self
             .agent_preview
+            .as_ref()
+            .is_some_and(|p| p.snapshot() != info.snapshot_id)
+        {
+            return;
+        }
+        #[cfg(feature = "fixture-developer-preview")]
+        if self
+            .developer_preview
             .as_ref()
             .is_some_and(|p| p.snapshot() != info.snapshot_id)
         {
@@ -1672,6 +1712,10 @@ impl Shell {
         let agent_mode = self.agent_preview.is_some();
         #[cfg(not(feature = "fixture-agent-preview"))]
         let agent_mode = false;
+        #[cfg(feature = "fixture-developer-preview")]
+        let developer_mode = self.developer_preview.is_some();
+        #[cfg(not(feature = "fixture-developer-preview"))]
+        let developer_mode = false;
         #[cfg(feature = "fixture-native-editor")]
         let editor_mode = self.mixed_fixture.is_some();
         #[cfg(not(feature = "fixture-native-editor"))]
@@ -1755,6 +1799,8 @@ impl Shell {
                     "Explicit saved Quant preview · read-only"
                 } else if agent_mode {
                     "Explicit saved Agent metadata · read-only"
+                } else if developer_mode {
+                    "Explicit saved Developer reference · read-only"
                 } else if fixture_mode {
                     "Explicit restored mixed preview · read-only"
                 } else if w.saved {
@@ -2037,6 +2083,7 @@ Worker digest {}",proof.boot,proof.presentation,proof.module_generation,proof.wo
             }
             ui.label(RichText::new(if quant_mode {"Saved v6 Dock · exact Quant scope · read-only local selection"}
                 else if agent_mode {"Saved v6 Dock · exact Agent metadata scope · no conversation content"}
+                else if developer_mode {"Saved v6 Dock · exact Developer reference scope · no source access"}
                 else if fixture_mode {"Saved v6 Dock · exact Chart + Market fixture · local divider resize only"}
                 else {"Native layout preview · drag dividers to resize locally; saved workspace remains untouched."}).small().color(p.muted));
             if let Some(err) = &w.dock_error {
@@ -2249,6 +2296,24 @@ Worker digest {}",proof.boot,proof.presentation,proof.module_generation,proof.wo
                                 preview.ui(child);
                             } else {
                                 child.label("Unsupported Agent fixture panel");
+                            }
+                        },
+                    );
+                    continue; // no Chart registry/owner or mixed editor
+                }
+                #[cfg(feature = "fixture-developer-preview")]
+                if let Some(preview) = &mut self.developer_preview {
+                    let rect = content.shrink(12.);
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt((&w.id, &panel.id, "developer-read-only"))
+                            .max_rect(rect),
+                        |child| {
+                            child.set_clip_rect(rect);
+                            if panel.kind == "module:developer" {
+                                preview.ui(child);
+                            } else {
+                                child.label("Unsupported Developer fixture panel");
                             }
                         },
                     );
@@ -2608,6 +2673,19 @@ impl eframe::App for Shell {
             }
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
+        #[cfg(feature = "fixture-developer-preview")]
+        if self.developer_preview.is_some() {
+            let claim = self.metadata_claim(self.developer_scope(), "developer");
+            let preview = self.developer_preview.as_mut().unwrap();
+            if let Some((scope, boot, panel, module, endpoint)) =
+                claim.filter(|_| !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false)))
+            {
+                preview.present(endpoint, scope, boot, &panel, &module);
+            } else if preview.mounted() {
+                preview.retire();
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
         self.render(ui);
         #[cfg(feature = "fixture-quant-preview")]
         if self.quant_preview.is_some() {
@@ -2624,6 +2702,17 @@ impl eframe::App for Shell {
         if self.agent_preview.is_some() {
             let valid = self.agent_scope().is_some();
             let preview = self.agent_preview.as_mut().unwrap();
+            if !valid && preview.mounted() {
+                preview.retire();
+            }
+            self.registry.dispose_all();
+            self.native_owner = None;
+            return;
+        }
+        #[cfg(feature = "fixture-developer-preview")]
+        if self.developer_preview.is_some() {
+            let valid = self.developer_scope().is_some();
+            let preview = self.developer_preview.as_mut().unwrap();
             if !valid && preview.mounted() {
                 preview.retire();
             }
