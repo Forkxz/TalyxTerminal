@@ -92,6 +92,21 @@ def run_case(phase,expected,conflict=False):
             except ValueError:pass
             else:raise AssertionError("Wrong one-time token accepted")
             assert evidence(root)==before
+            if os.environ.get("TALYX_NATIVE_RECOVERY_ENGINE")=="rust" and phase=="after_database" and not conflict:
+                # Real pending saved-only receipt, real stopped Host/worker,
+                # correct one-time authority but wrong Rust executable SHA.
+                # Authority is consumed as before; no Python fallback or
+                # durable mutation/recovery is permitted.
+                key="TALYX_NATIVE_RECOVERY_BINARY_SHA256";original_sha=os.environ[key]
+                try:
+                    os.environ[key]="0"*64
+                    try:recovery(root,token)
+                    except ValueError:pass
+                    else:raise AssertionError("Wrong Rust digest recovered actual profile")
+                finally:os.environ[key]=original_sha
+                assert not (root/AUTH).exists() and evidence(root)==before and admission_state(root)==status
+                print("PASS actual pending recovery wrong Rust binary SHA refused; exact durable evidence unchanged",flush=True)
+                token=authorize(root,ready["host"],ready["worker"])
             assert recovery(root,token)==expected
             after=evidence(root);i=after[0].intent
             try:recovery(root,token)

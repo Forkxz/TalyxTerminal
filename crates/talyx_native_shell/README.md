@@ -2546,3 +2546,14 @@ occupied port untouched, identity deadline cleanup, headless catalog,
 normal WM close, actual Host SIGKILL cleanup, and invalid display cleanup.
 Its default catalog still starts no business worker. This does not
 change the original Electron or production native authority.
+
+### Stage 49 — real Rust recovery decision protocol
+
+See [talyx_workspace_recovery](../talyx_workspace_recovery/README.md).
+The actual explicitly disposable recovery/release executor now takes its
+recovery decision from the standalone Rust v1 codec/classifier, with the
+original Python lock, authorized raw comparisons, CAS, fsync, executor,
+startup gate, and ordinary/default Python mode unchanged. No Chart or
+Market implementation change and no new production authority. This is
+the first replacement of a concrete common workspace recovery protocol
+decision, separate from native rendering.

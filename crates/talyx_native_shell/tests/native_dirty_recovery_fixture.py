@@ -20,7 +20,7 @@ from host.instance import HostInstance
 from host.native_dirty_save import (read_journal,write_journal,read_rows,read_edit,
     raw_rows,edit_receipt,durable_bytes,durable_json,sync_parent,compare_rows,
     require,DECISION)
-from host.native_dirty_recovery import classify
+from native_recovery_rust_adapter import classify_fixture
 from talyx_sdk.native_save_fence import (HOST_MARKER, CHART_LEDGER, CHART_DATABASE,
     CHART_RECEIPT_TABLE,_host_marker,_chart_marker,database_receipt,admission_state)
 from native_editor_save_worker_fixture import ledger
@@ -98,7 +98,7 @@ def recovery(root,token):
         require(stopped(a["host"]) and stopped(a["worker"]),"Historical Host or Chart worker is still alive")
         e=evidence(root);j,h,l,r,s,rows,edit,d,p=e;i=j.intent
         os.replace(root/AUTH,root/USED);sync_parent(root/USED)
-        action=classify(*e)
+        action=classify_fixture(*e)
         if action=="conflict":return action
         commit=action in ("finalize-commit","retain-commit")
         phase="committed" if commit else "aborted"
