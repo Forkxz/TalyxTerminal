@@ -13,9 +13,12 @@ The dependency is intentionally pinned to the shared native Chart crate at
 `a20ea23664d81b8cd33c745c2048c8835a435104` (Chart stage 33), as declared
 in [Cargo.toml](Cargo.toml) and [Cargo.lock](Cargo.lock). It uses the single resolved
 egui-charts git revision `125bae96e92a5720a72c5bd3d6ee35f0c781bd62` and
-eframe 0.37.0. At handoff inspection the **independent** Chart branch was
-`17ac8a88fdf5eef9b26544f99aa0194833836cdb`; features introduced after
-the pinned Chart commit are **not** claimed to be present in Shell.
+eframe 0.37.0. At initial handoff inspection the **independent** Chart branch was
+`17ac8a88fdf5eef9b26544f99aa0194833836cdb`; it then independently published
+Chart stage 38 `22286317dd2c6fd3155a12ffbdc0a4dabcaa14d8`, tree
+`de5aea4de80cdcc2e6cfde0c5fd6f9667df92ccd` with 118 standalone Chart tests.
+Features introduced after the pinned Chart commit are **not** claimed to be
+present in Shell.
 A future dependency update is an explicit pin/integration checkpoint, not
 a merge of Chart implementation files. Verify the exact branch SHA, tree,
 Cargo graph, ABI/wire compatibility and genuine embedded fixtures before
@@ -112,6 +115,22 @@ packaging of the application/Host. Shell must consume Chart's public lifecycle
 and renderer APIs; it does not own Chart storage semantics or expose a general
 Market/Chart write path. The Python Host and original module contracts stay
 authoritative. No parallel database or synthesized workspace content.
+
+**Exact source-overlap review.** Independent comparison to common baseline
+`4f0ef745dbf40682c6007dbd9a4f99c35f49404f` at Chart stage 38
+`22286317dd2c6fd3155a12ffbdc0a4dabcaa14d8` (38 commits ahead, 150 changed files)
+and Shell implementation stage 33 `afe72dc4e8ef63eeeba1cceeef9177e6bb4f13cf`
+(34 commits ahead, 72 changed files) found **one common changed path**:
+`modules/chart/backend/wire.py`. The actual common-baseline diffs were
+disjoint hunks: Chart adds the generic indicator `profileWindow` extra key
+and `IndicatorItem` field (original lines 40/726); Shell adds
+`NativeSavedChart`/`NativeSaveCheck` models and the
+`/charts/native-save-check` route (original lines 146/580). This is not
+duplicated implementation. Preserve Chart's profile window and Shell's
+native-save check independently; integration must combine and test both
+hunks against the original Host/worker contract, never overwrite the entire
+shared wire file with either branch's version. The documented counts describe
+those implementation heads, not these subsequent docs-only commits.
 
 **Current integration lag is intentional.** Compare original pinned revision
 and newer standalone Chart, select an exact qualified target, verify one
