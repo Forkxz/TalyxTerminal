@@ -5,7 +5,7 @@
 //! commit/rollback across stores and verify a receipt independently.
 use crate::{
     controls::Action,
-    drawing_commit::{Draft, StoredDraft},
+    drawing_commit::{Draft, DrawingOutcome, DrawingReview, SentDrawing, StoredDraft},
     feed::Feed,
 };
 use egui_charts::widget::Chart;
@@ -138,46 +138,6 @@ impl PanelState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum Expectation {
-    Add(Draft),
-    Stored(StoredDraft),
-}
-impl Expectation {
-    fn action(&self) -> Action {
-        match self {
-            Self::Add(d) => Action::AddDrawing {
-                base_revision: d.base_revision,
-                record: d.record.clone(),
-            },
-            Self::Stored(d) => d.action(),
-        }
-    }
-    fn chart_id(&self) -> &str {
-        match self {
-            Self::Add(d) => &d.chart_id,
-            Self::Stored(d) => &d.chart_id,
-        }
-    }
-    fn revision(&self) -> u64 {
-        match self {
-            Self::Add(d) => d.base_revision,
-            Self::Stored(d) => d.base_revision,
-        }
-    }
-    fn group(&self) -> &str {
-        match self {
-            Self::Add(d) => &d.group,
-            Self::Stored(d) => &d.group,
-        }
-    }
-    fn confirmed(&self, feed: &Feed) -> bool {
-        match self {
-            Self::Add(d) => d.confirmed(feed),
-            Self::Stored(d) => d.confirmed(feed),
-        }
-    }
-}
 /// Immutable reviewed command, bound to one mounted panel, chart, stream
 /// generation and local operation sequence. Not a network authorization.
 #[derive(Debug, Clone, PartialEq)]
@@ -185,7 +145,7 @@ pub struct EditIntent {
     binding: PanelBinding,
     epoch: u64,
     sequence: u64,
-    expectation: Expectation,
+    expectation: DrawingReview,
 }
 impl EditIntent {
     pub fn chart_id(&self) -> &str {
@@ -201,8 +161,7 @@ impl EditIntent {
 #[derive(Debug, Clone, PartialEq)]
 enum EditPhase {
     Reviewed,
-    Sent,
-    Accepted { revision: u64, records: Value },
+    Sent(SentDrawing),
 }
 struct PendingEdit {
     intent: EditIntent,
@@ -470,20 +429,13 @@ impl ChartPanelParticipant {
                 {
                     slot.pending = None;
                 }
-                EditPhase::Accepted { revision, records } => {
-                    if rev == *revision
-                        && group == p.intent.expectation.group()
-                        && slot
-                            .observation
-                            .as_ref()
-                            .is_some_and(|o| &o.records == records)
-                        && p.intent.expectation.confirmed(feed)
-                    {
+                EditPhase::Sent(sent) => {
+                    let outcome = sent.reconcile(feed);
+                    if outcome == DrawingOutcome::Confirmed {
                         slot.pending = None;
-                        // The editor owns local geometry; it must explicitly
-                        // clear the exact reviewed draft, never all drafts.
-                    } else if rev >= *revision {
-                        slot.failure = Some("Authoritative edit record differs or advanced".into());
+                        // Only the owning editor may clear its local draft.
+                    } else if outcome.terminal() {
+                        slot.failure = Some(outcome.label());
                         slot.pending = None;
                     }
                 }
@@ -514,7 +466,7 @@ impl ChartPanelParticipant {
     }
     fn stage(
         &mut self,
-        expectation: Expectation,
+        expectation: DrawingReview,
         epoch: u64,
         feed: &Feed,
     ) -> Result<EditIntent, &'static str> {
@@ -558,7 +510,7 @@ impl ChartPanelParticipant {
         if !draft.matches_current(chart, feed) {
             return Err("Stale local drawing review");
         }
-        self.stage(Expectation::Add(draft), epoch, feed)
+        self.stage(DrawingReview::Add(draft), epoch, feed)
     }
     pub fn stage_stored(
         &mut self,
@@ -569,7 +521,7 @@ impl ChartPanelParticipant {
         if !draft.matches_current(feed) {
             return Err("Stale stored drawing review");
         }
-        self.stage(Expectation::Stored(draft), epoch, feed)
+        self.stage(DrawingReview::Stored(draft), epoch, feed)
     }
     /// Explicit confirmation before transport queueing. Revalidate exact
     /// current feed and local drawing geometry. Return one fixed typed action;
@@ -585,8 +537,8 @@ impl ChartPanelParticipant {
             return Err("Wrong panel generation or frozen capture");
         }
         let current = match &intent.expectation {
-            Expectation::Add(d) => chart.is_some_and(|c| d.matches_current(c, feed)),
-            Expectation::Stored(d) => d.matches_current(feed),
+            DrawingReview::Add(d) => chart.is_some_and(|c| d.matches_current(c, feed)),
+            DrawingReview::Stored(d) => d.matches_current(feed),
         };
         if !current {
             return Err("Review changed before confirmation");
@@ -605,7 +557,7 @@ impl ChartPanelParticipant {
             .as_mut()
             .filter(|p| &p.intent == intent && p.phase == EditPhase::Reviewed)
             .ok_or("Unmatched or already dispatched intent")?;
-        pending.phase = EditPhase::Sent;
+        pending.phase = EditPhase::Sent(SentDrawing::new(intent.expectation.clone()));
         Ok(intent.action())
     }
     pub fn cancel_review(&mut self, intent: &EditIntent) -> Result<(), &'static str> {
@@ -640,38 +592,23 @@ impl ChartPanelParticipant {
         let pending = slot
             .pending
             .as_mut()
-            .filter(|p| &p.intent == intent && p.phase == EditPhase::Sent)
-            .ok_or("Unmatched or repeated response")?;
-        let accepted = match (result, status) {
-            (Ok(v), Some(200..=299))
-                if v["chartId"].as_str() == Some(intent.chart_id())
-                    && v["document"]["id"].as_str() == Some(intent.chart_id())
-                    && revision(&v["revision"]) == intent.expectation.revision().checked_add(1)
-                    && v["drawingGroup"].as_str() == Some(intent.expectation.group())
-                    && v["syncedCharts"].as_array().is_some_and(Vec::is_empty) =>
-            {
-                let records = v["document"]["drawings"]
-                    .get(intent.expectation.group())
-                    .cloned()
-                    .unwrap_or_else(|| json!([]));
-                records.is_array().then(|| EditPhase::Accepted {
-                    revision: v["revision"].as_u64().unwrap(),
-                    records,
-                })
-            }
-            _ => None,
+            .filter(|p| &p.intent == intent)
+            .ok_or("Unmatched response")?;
+        let EditPhase::Sent(sent) = &mut pending.phase else {
+            return Err("Unmatched response");
         };
-        match accepted {
-            Some(next) => {
-                pending.phase = next;
-                Ok(())
-            }
-            None => {
-                slot.failure =
-                    Some("Edit response not confirmed; explicit recovery required".into());
-                slot.pending = None;
-                Err("Edit response unresolved")
-            }
+        if !sent.acknowledge(action, result, status) {
+            return Err("Unmatched or repeated response");
+        }
+        // Without current feed, only known terminal transport failures settle
+        // here. ACK success is deliberately insufficient; observe() follows.
+        let outcome = sent.reconcile(&Feed::default());
+        if outcome.terminal() {
+            slot.failure = Some(outcome.label());
+            slot.pending = None;
+            Err("Edit response unresolved")
+        } else {
+            Ok(())
         }
     }
     /// Status for original prepareSave-style gathering (wait for opens and

@@ -73,12 +73,15 @@ async def main():
                             process.kill();await process.wait()
                     after=rows()
                     assert after.keys()==before.keys() and after[b]==before[b]
-                    assert after[a][0]==3 and after[a][2:]==before[a][2:]
+                    assert after[a][0]==4 and after[a][2:]==before[a][2:]
                     old=json.loads(before[a][1]);new=json.loads(after[a][1])
                     group=initial["drawingGroup"]
                     old["drawings"][group][0]["points"]=[{"time":60002,"price":10.25},{"time":120030,"price":13.0}]
-                    assert old==new, "Chart changed more than exact reviewed anchors"
-                    print("PASS actual original Host durable exact Chart edit; peer and saved chart fields unchanged.")
+                    appended=new["drawings"][group].pop()
+                    assert appended["id"]=="native-shared-ack-fixture"
+                    assert appended["tool"]==record["tool"] and appended["points"]==record["points"]
+                    assert old==new, "Chart changed more than reviewed anchors and exact reviewed add"
+                    print("PASS actual original Host durable exact Chart edits; peer and saved chart fields unchanged.")
         finally:
             server.should_exit=True
             await serving

@@ -13,7 +13,10 @@ use std::{path::PathBuf, time::Duration};
 use talyx_chart_native::{
     alert_history::AlertHistory,
     controls::{Action, Controls},
-    drawing_commit::{Draft, StoredDraft, eligible, record, stored_candidates},
+    drawing_commit::{
+        Draft, DrawingOutcome, DrawingReview, SentDrawing, StoredDraft, eligible, record,
+        stored_candidates,
+    },
     feed::Feed,
     footprint_view::{self, FootprintCache},
     projection_view,
@@ -423,6 +426,7 @@ struct NativeChart {
     sent_stored: std::collections::BTreeSet<(String, String, String, u64)>,
     draft_selection: Option<usize>,
     reviewed_drawing: Option<(Draft, bool)>,
+    pending_drawing: Option<SentDrawing>,
     sent_drawings: std::collections::BTreeSet<usize>,
     control_status: Option<String>,
     last_reported_view: Option<Action>,
@@ -472,6 +476,7 @@ impl NativeChart {
             sent_stored: std::collections::BTreeSet::new(),
             draft_selection: None,
             reviewed_drawing: None,
+            pending_drawing: None,
             sent_drawings: std::collections::BTreeSet::new(),
             control_status: None,
             last_reported_view: None,
@@ -1646,6 +1651,23 @@ impl NativeChart {
             self.allow_alert_state = false;
             return;
         }
+        if matches!(
+            response.action,
+            Action::AddDrawing { .. }
+                | Action::UpdateDrawingAnchors { .. }
+                | Action::DeleteDrawing { .. }
+        ) {
+            if let Some(sent) = self.pending_drawing.as_mut() {
+                if sent.acknowledge(
+                    &response.action,
+                    response.result.as_ref().map_err(String::as_str),
+                    response.http_status,
+                ) {
+                    self.control_status = Some(sent.reconcile(&self.feed).label());
+                }
+            }
+            return;
+        }
         match response.result {
             Ok(result) => match response.action {
                 Action::Older { .. } | Action::Newer { .. } => {
@@ -1667,16 +1689,6 @@ impl NativeChart {
                     self.scene.chart.scroll_to_real_time(false);
                     self.control_status = Some("Host latest requested; waiting for stream.".into());
                 }
-                Action::AddDrawing { .. } => {
-                    if self.reviewed_drawing.is_some() {
-                        self.control_status=Some("Drawing commit accepted; waiting for the new document revision. Workspace save is separate.".into());
-                    }
-                }
-                Action::UpdateDrawingAnchors { .. } | Action::DeleteDrawing { .. } => {
-                    if self.reviewed_stored.is_some() {
-                        self.control_status = Some("Stored drawing command accepted; awaiting exact document change. Workspace save is separate.".into());
-                    }
-                }
                 Action::ReplayStart { .. } | Action::ReplayStep { .. } | Action::ReplayStop => {
                     if let Some(sent) = self.pending_replay.as_mut()
                         && sent.acknowledge(&response.action)
@@ -1690,11 +1702,6 @@ impl NativeChart {
                 _ => {}
             },
             Err(error) => {
-                if matches!(response.action, Action::AddDrawing { .. })
-                    && self.reviewed_drawing.is_none()
-                {
-                    return;
-                }
                 self.pending_replay = None;
                 self.control_status = Some(error);
                 // Do not repeat a failed command or continue sending viewport mutations automatically.
@@ -1705,28 +1712,37 @@ impl NativeChart {
             }
         }
     }
-    fn reconcile_drawing_add(&mut self) {
-        let confirmed = self
-            .reviewed_drawing
-            .as_ref()
-            .is_some_and(|(draft, sent)| *sent && draft.confirmed(&self.feed));
-        if !confirmed {
+    fn reconcile_drawing_edit(&mut self) {
+        let Some(sent) = self.pending_drawing.as_ref() else {
+            return;
+        };
+        let outcome = sent.reconcile(&self.feed);
+        if !outcome.terminal() {
             return;
         }
-        let (draft, _) = self.reviewed_drawing.take().expect("confirmed draft");
-        if record(&self.scene.chart, draft.local_id, &draft.record_id)
-            .is_ok_and(|r| r == draft.record)
-        {
-            self.scene
-                .chart
-                .drawings_mut()
-                .delete_drawing(draft.local_id);
+        let sent = self.pending_drawing.take().expect("pending drawing");
+        self.control_status = Some(outcome.label());
+        match sent.review() {
+            DrawingReview::Add(draft) => {
+                self.reviewed_drawing = None;
+                // Local geometry remains visible on an ambiguous/rejected
+                // result; exact HTTP AND authoritative stream are required.
+                if outcome == DrawingOutcome::Confirmed
+                    && record(&self.scene.chart, draft.local_id, &draft.record_id)
+                        .is_ok_and(|r| r == draft.record)
+                {
+                    self.scene
+                        .chart
+                        .drawings_mut()
+                        .delete_drawing(draft.local_id);
+                }
+                self.draft_selection = None;
+            }
+            DrawingReview::Stored(_) => {
+                self.reviewed_stored = None;
+                self.stored_editor = None;
+            }
         }
-        self.draft_selection = None;
-        self.control_status = Some(
-            "New drawing confirmed in the Chart document. Existing workspace save is separate."
-                .into(),
-        );
     }
     fn show_drawing_add(&mut self, ui: &mut egui::Ui) {
         if self.controls.is_none() {
@@ -1808,6 +1824,9 @@ impl NativeChart {
                     .clicked()
                 {
                     self.reviewed_drawing = None;
+                    self.pending_drawing = None;
+                    self.control_status =
+                        Some("Stopped tracking; drawing outcome unconfirmed. No retry.".into());
                 }
             } else {
                 ui.label(format!(
@@ -1832,11 +1851,10 @@ impl NativeChart {
                     cancel = ui.button("Cancel").clicked();
                 });
                 if do_send {
-                    let action = Action::AddDrawing {
-                        base_revision: draft.base_revision,
-                        record: draft.record.clone(),
-                    };
+                    let review = DrawingReview::Add(draft.clone());
+                    let action = review.action();
                     if self.controls.as_mut().is_some_and(|c| c.send(action)) {
+                        self.pending_drawing = Some(SentDrawing::new(review));
                         self.sent_drawings.insert(draft.local_id);
                         if let Some((_, sent)) = self.reviewed_drawing.as_mut() {
                             *sent = true;
@@ -1847,28 +1865,6 @@ impl NativeChart {
                 }
             }
         }
-    }
-    fn reconcile_stored_edit(&mut self) {
-        if !self
-            .reviewed_stored
-            .as_ref()
-            .is_some_and(|(draft, sent)| *sent && draft.confirmed(&self.feed))
-        {
-            return;
-        }
-        let (draft, _) = self
-            .reviewed_stored
-            .take()
-            .expect("confirmed stored review");
-        self.stored_editor = None;
-        self.control_status = Some(
-            if draft.points.is_some() {
-                "Stored drawing anchors confirmed in the Chart document. Other fields preserved."
-            } else {
-                "Stored drawing removal confirmed in the Chart document."
-            }
-            .into(),
-        );
     }
     fn show_stored_edit(&mut self, ui: &mut egui::Ui) {
         if self.controls.is_none() && !self.fixture_stored_preview {
@@ -1973,6 +1969,9 @@ impl NativeChart {
                     .clicked()
                 {
                     self.reviewed_stored = None;
+                    self.pending_drawing = None;
+                    self.control_status =
+                        Some("Stopped tracking; stored edit outcome unconfirmed. No retry.".into());
                     self.stored_editor = None;
                 }
             } else {
@@ -2019,6 +2018,8 @@ impl NativeChart {
                         .as_mut()
                         .is_some_and(|c| c.send(draft.action()))
                     {
+                        self.pending_drawing =
+                            Some(SentDrawing::new(DrawingReview::Stored(draft.clone())));
                         self.sent_stored.insert(key);
                         if let Some((_, sent)) = self.reviewed_stored.as_mut() {
                             *sent = true;
@@ -2233,8 +2234,7 @@ impl NativeChart {
         }
         self.poll_control();
         self.reconcile_replay_request();
-        self.reconcile_drawing_add();
-        self.reconcile_stored_edit();
+        self.reconcile_drawing_edit();
         self.reconcile_alert_edit();
         let theme = if self.use_dark {
             Theme::dark()
@@ -2421,5 +2421,74 @@ mod stored_editor_tests {
         app.reviewed_stored = Some((StoredDraft::review(&app.feed, &record, None).unwrap(), true));
         app.invalidate_drawing_reviews();
         assert!(app.reviewed_stored.is_some()); // sent review may still reconcile, never resend
+    }
+    #[test]
+    fn standalone_uses_common_drawing_ack_and_never_confirms_stream_only() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/demo.ndjson");
+        let mut app = NativeChart::new(Source::Fixture(fixture), true);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while app.transport != "Fixture complete (offline)" {
+            app.drain();
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let before = stored_candidates(&app.feed).into_iter().next().unwrap();
+        let draft = StoredDraft::review(&app.feed, &before, None).unwrap();
+        let action = draft.action();
+        let key = (
+            draft.chart_id.clone(),
+            draft.group.clone(),
+            draft.record_id.clone(),
+            draft.base_revision,
+        );
+        app.sent_stored.insert(key.clone());
+        app.reviewed_stored = Some((draft.clone(), true));
+        app.pending_drawing = Some(SentDrawing::new(DrawingReview::Stored(draft.clone())));
+        // Simulate the canonical fixture document arriving before HTTP; only
+        // the real Host integration test performs real HTTP/stream updates.
+        app.feed.revision = Some(draft.base_revision + 1);
+        app.feed.document.as_mut().unwrap().drawings[&draft.group]
+            .as_array_mut()
+            .unwrap()
+            .retain(|r| r["id"].as_str() != Some(&draft.record_id));
+        app.reconcile_drawing_edit();
+        assert!(app.reviewed_stored.is_some());
+        assert!(app.pending_drawing.is_some());
+        assert!(app.pending_drawing.as_mut().unwrap().acknowledge(
+            &action,
+            Err("lost response"),
+            Some(200)
+        ));
+        app.reconcile_drawing_edit();
+        assert!(app.reviewed_stored.is_none());
+        assert!(app.pending_drawing.is_none());
+        assert!(app.sent_stored.contains(&key));
+        assert!(app.control_status.as_deref().unwrap().contains("unknown"));
+        assert!(
+            !app.control_status
+                .as_deref()
+                .unwrap()
+                .contains("confirm drawing edit")
+        );
+
+        let response = serde_json::json!({"chartId":draft.chart_id,"revision":draft.base_revision+1,
+            "drawingGroup":draft.group,"document":{"id":draft.chart_id,"drawings":app.feed.document.as_ref().unwrap().drawings},"syncedCharts":[]});
+        // Separate reconciliation of a matching acknowledgement, not a retry.
+        app.reviewed_stored = Some((draft.clone(), true));
+        app.pending_drawing = Some(SentDrawing::new(DrawingReview::Stored(draft)));
+        assert!(app.pending_drawing.as_mut().unwrap().acknowledge(
+            &action,
+            Ok(&response),
+            Some(200)
+        ));
+        app.reconcile_drawing_edit();
+        assert!(app.reviewed_stored.is_none());
+        assert!(app.sent_stored.contains(&key));
+        assert!(
+            app.control_status
+                .as_deref()
+                .unwrap()
+                .contains("HTTP and authoritative")
+        );
     }
 }

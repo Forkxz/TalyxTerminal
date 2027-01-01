@@ -8,7 +8,9 @@ use std::{
 };
 use talyx_chart_native::{
     controls::{Controls, Response},
-    drawing_commit::{StoredDraft, stored_candidates},
+    drawing_commit::{
+        Draft, DrawingOutcome, DrawingReview, SentDrawing, StoredDraft, stored_candidates,
+    },
     feed::Feed,
     panel_participant::{ChartPanelParticipant, PanelBinding, PanelState, SaveOperation, Settle},
     transport::{Event, Source, Worker, chart_url, spawn},
@@ -134,5 +136,43 @@ fn actual_panel_participant_settles_original_two_chart_inventory() {
     assert_eq!(p.saved_state(), &state);
     println!(
         "PASS original Host real drawing commit, complete two-chart capture with opaque layout, cancel retains dirty and no save"
+    );
+    // Standalone uses the SAME public sent-drawing reconciler. Read the actual
+    // authoritative drawing first and deliberately postpone consuming HTTP.
+    let mut record: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/native_drawing.json")).unwrap();
+    record["id"] = json!("native-shared-ack-fixture");
+    let review = DrawingReview::Add(Draft {
+        local_id: 1,
+        chart_id: a.clone(),
+        group: fa.drawing_group.clone().unwrap(),
+        base_revision: 3,
+        record_id: "native-shared-ack-fixture".into(),
+        record,
+    });
+    let mut sent = SentDrawing::new(review.clone());
+    let action = review.action();
+    assert!(controls.send(action.clone()));
+    assert!(!controls.send(action.clone()));
+    read_until(&wa, &mut fa, |f| {
+        f.revision == Some(4) && f.presentation_current()
+    });
+    assert_eq!(sent.reconcile(&fa), DrawingOutcome::WaitingHttp);
+    let r = wait_reply(&mut controls);
+    assert_eq!(r.http_status, Some(200));
+    assert_eq!(r.action, action);
+    assert!(sent.acknowledge(
+        &r.action,
+        r.result.as_ref().map_err(String::as_str),
+        r.http_status
+    ));
+    assert_eq!(sent.reconcile(&fa), DrawingOutcome::Confirmed);
+    assert!(!sent.acknowledge(
+        &r.action,
+        r.result.as_ref().map_err(String::as_str),
+        r.http_status
+    ));
+    println!(
+        "PASS shared actual original Host drawing add; stream-before-HTTP consumption, exact canonical drawing and revision; no save"
     );
 }

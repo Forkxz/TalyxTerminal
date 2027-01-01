@@ -179,3 +179,63 @@ fn stale_generation_unknown_http_and_unobserved_chart_fail_closed() {
     assert!(q.capture(&prep).is_err());
     assert!(!q.dirty());
 }
+
+#[test]
+fn shared_drawing_ack_exact_record_confirmation_and_unknown_outcome() {
+    use talyx_chart_native::drawing_commit::{Draft, DrawingOutcome, DrawingReview, SentDrawing};
+    let before = original();
+    let a = make_feed("a", 2, before.clone());
+    let mut points = before["points"].clone();
+    points[0]["price"] = json!(42.0);
+    let edit = StoredDraft::review(&a, &before, Some(points.clone())).unwrap();
+    let review = DrawingReview::Stored(edit);
+    let action = review.action();
+    let mut changed = before.clone();
+    changed["points"] = points;
+    let next = make_feed("a", 3, changed.clone());
+    let ack = json!({"chartId":"a","revision":3,"drawingGroup":"golden","document":{"id":"a","drawings":{"golden":[changed]}},"syncedCharts":[]});
+    let mut sent = SentDrawing::new(review.clone());
+    assert_eq!(sent.reconcile(&next), DrawingOutcome::WaitingHttp);
+    assert!(!sent.acknowledge(&Action::JumpLatest, Ok(&ack), Some(200)));
+    assert!(sent.acknowledge(&action, Ok(&ack), Some(200)));
+    assert_eq!(sent.reconcile(&a), DrawingOutcome::AwaitingAuthoritative);
+    assert_eq!(sent.reconcile(&next), DrawingOutcome::Confirmed);
+    assert!(!sent.acknowledge(&action, Ok(&ack), Some(200)));
+    let mut lost = SentDrawing::new(review.clone());
+    assert!(lost.acknowledge(&action, Err("lost"), Some(200)));
+    assert_eq!(lost.reconcile(&next), DrawingOutcome::OutcomeUnknown);
+    let mut bad = SentDrawing::new(review.clone());
+    let mut wrong = ack.clone();
+    wrong["document"]["drawings"]["golden"][0]["points"][0]["price"] = json!(90.0);
+    assert!(bad.acknowledge(&action, Ok(&wrong), Some(200)));
+    assert_eq!(bad.reconcile(&next), DrawingOutcome::OutcomeUnknown);
+    let mut rejected = SentDrawing::new(review);
+    assert!(rejected.acknowledge(&action, Err("stale"), Some(409)));
+    assert_eq!(rejected.reconcile(&next), DrawingOutcome::Rejected(409));
+
+    let mut added = original();
+    added["id"] = json!("new-local");
+    let add = DrawingReview::Add(Draft {
+        local_id: 7,
+        chart_id: "a".into(),
+        group: "golden".into(),
+        base_revision: 2,
+        record_id: "new-local".into(),
+        record: added.clone(),
+    });
+    let mut canonical = added.clone();
+    canonical["name"] = json!(""); // original model may add defaults
+    let ack = json!({"chartId":"a","revision":3,"drawingGroup":"golden","document":{"id":"a","drawings":{"golden":[before,canonical]}},"syncedCharts":[]});
+    let mut valid = SentDrawing::new(add.clone());
+    assert!(valid.acknowledge(&add.action(), Ok(&ack), Some(200)));
+    let mut f = next.clone();
+    f.document.as_mut().unwrap().drawings["golden"] = ack["document"]["drawings"]["golden"].clone();
+    assert_eq!(valid.reconcile(&f), DrawingOutcome::Confirmed);
+    let mut wrong = ack.clone();
+    wrong["document"]["drawings"]["golden"][1]["points"][0]["price"] = json!(900.0);
+    let mut bad = SentDrawing::new(add.clone());
+    assert!(bad.acknowledge(&add.action(), Ok(&wrong), Some(200)));
+    assert_eq!(bad.reconcile(&f), DrawingOutcome::OutcomeUnknown);
+    f.revision = Some(4);
+    assert_eq!(valid.reconcile(&f), DrawingOutcome::RecordDiffers);
+}

@@ -1711,3 +1711,30 @@ for real document revision, captures complete panel revisions and opaque
 fields, then cancels the local capture. It checks unchanged peer/saved fields
 and does not call actual workspace Save. Unit tests separately exercise the
 receipt matching contract without claiming a real persistence transaction.
+
+### Shared drawing edit acknowledgement (standalone and mounted participant)
+
+`drawing_commit::DrawingReview` and `SentDrawing` now provide the same
+typed, transport-free acknowledgement/authoritative reconciliation state
+machine to both the standalone `NativeChart` and the mounted Chart panel
+participant. Only the embedding transport dispatches the reviewed fixed
+Chart command. HTTP success by itself is insufficient; exact chart ID,
+next revision, active drawing group, absent synced peers and the reviewed
+record must match the actual authoritative current document. Added records
+may carry original backend model defaults, but every explicit reviewed
+field must remain; stored-anchor updates preserve the other fields, and
+removal requires precisely the reviewed record to be absent in the confirmed
+source revision. Both HTTP-before-stream and stream-before-HTTP observation
+orders settle identically. A lost/malformed response, explicit backend
+rejection or advanced/different record is never reported as confirmed and
+never automatically retried. Standalone local geometry is removed only after
+confirmed addition and only if the local geometry still equals its review.
+A user may stop tracking an unresolved intent without clearing its dispatched
+record/revision ledger. The original Chart document edits and workspace save
+remain separate; no new Host authorization or production writer is introduced.
+
+The actual disposable Host participant fixture additionally exercises a real
+native drawing add via the shared reconciler, consuming the canonical stream
+before polling HTTP; prior two-chart capture/cancel remains verified. Unit
+cases check response order, stale/rejected/lost acknowledgement, wrong
+returned record, exact original default normalization, and advanced revision.
