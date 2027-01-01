@@ -1043,3 +1043,65 @@ Run with the project's Host/Chart/Pine worker dependencies installed:
 ```sh
 PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/verify_live_alert_reconciliation.py
 ```
+
+## Shared layout-local crosshair synchronization
+
+The original web binding synchronizes a pointer's time within a single
+Chart layout. Its price-key fields are instrument ID, price basis
+(default last), adjustment (default raw), adjustment anchor and import
+ID. The shared Rust `LayoutCrosshair`/ `ChartScene` API implements this
+as a typed, transport-free local presentation contract. A comparable scale
+receives the exact raw pointer price, not the target candle close; a
+different price key or price outside the receiver's actual pane receives
+the vertical guide only. Indicator/volume panes do not invent a price.
+A canonical receiver row is found by upper-bound time lookup and must
+contain the source instant in its [open, close) interval and have a
+visible centre in the actual rendered viewport. Gaps, future whitespace,
+out-of-view rows and unsupported price-based projections clear the cursor
+rather than using egui-charts' default nearest/whitespace synchronization.
+Time-based chart intervals can differ.
+
+One independent instance per layout receives explicit unique
+scene/document membership before every frame; this is not a global
+workspace bus. Callers provide a current attached scope only for ready,
+complete time-based Chart feeds. Membership carries the actual scene
+instance and canonical-data generation, and the series/price identity
+and replay cutoff. A coalesced replacement (even with the same numeric
+document revision) retires the old scope. A replay control preceding
+matching canonical rows or a rewind preceding replacement disables the
+scope; the actual row mode is tracked independently of replay control
+messages. This is a narrow guard for sync, not a change to Chart data
+reduction or general replay policy.
+
+The outer client applies a borrowed receiver-specific position before
+drawing each scene, captures physical pointer samples only after
+`ChartScene::show`, and publishes the **final** egui pass's samples
+after drawing (egui may discard intermediate sizing passes). Empty,
+ambiguous or nonmember samples clear the source; disabled/detached scopes
+discard stale samples. Receiver-set positions never generate new physical
+samples, and a leaving source clears the next frame. No optimistic data,
+HTTP actions, extra subscriptions, workspace navigation or writes.
+The native Shell may later route its known layout membership through
+these shared APIs; it must not duplicate the cursor logic. This stage
+demonstrates the contract in actual two-widget native fixture frames,
+not a production multi-subscription Shell or cross-workspace route.
+Date-range and clicked-time navigation remain separate future work.
+
+The reproducible original frontend reference executes literal
+`crosshairPriceKey`, `upperBound` and `showCrosshairAt`/ `visibleBars`
+on checked-in synthetic canonical rows, including a deliberate gap,
+exclusive close boundary, viewport, and price-key changes. Native
+egui pointer frames test exact matching price, different price identity,
+out-of-scale vertical-only, offscreen/gap withholding, disabled and
+retired membership, replay controls and a test-only five-minute series
+formed from the existing synthetic one-minute rows. An explicit EGL
+capture test paints two actual native widgets; screenshots are offline
+synthetic data, not actual live connections.
+
+```sh
+node --experimental-transform-types crates/talyx_chart_native/tests/generate_crosshair_reference.mjs
+cargo test --release --locked --manifest-path crates/talyx_chart_native/Cargo.toml --test crosshair_layout
+TALYX_CROSSHAIR_CAPTURE_DIR="$PWD" LIBGL_ALWAYS_SOFTWARE=1 cargo test --release --locked \
+  --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml \
+  --test crosshair_layout capture_native_crosshair_pair -- --ignored --nocapture
+```

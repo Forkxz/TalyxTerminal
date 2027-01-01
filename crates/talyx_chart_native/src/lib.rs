@@ -41,3 +41,5 @@ pub mod orderbook_view;
 pub mod dom_view;
 
 pub mod realized_profile;
+
+pub mod crosshair_sync;

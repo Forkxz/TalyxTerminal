@@ -27,6 +27,9 @@ pub struct Feed {
     pub status_since: Option<i64>,
     pub replay: bool,
     replay_known: bool,
+    // Canonical rows' actual mode is separate from replay control messages.
+    // Consumers requiring exact temporal scope must wait for matching rows.
+    bars_replay: Option<bool>,
     pub navigation: Option<crate::wire::Navigation>,
     pub replay_at: Option<i64>,
     pub replay_end: bool,
@@ -50,12 +53,26 @@ impl Feed {
         self.loaded && self.closed.len() + usize::from(self.forming.is_some()) >= self.expected_rows
     }
 
+    /// Ensure a mode change or rewind control has not exposed stale rows
+    /// to a scope-sensitive consumer before the matching replacement arrives.
+    pub fn crosshair_window_current(&self) -> bool {
+        self.loaded
+            && self.bars_replay == Some(self.replay)
+            && (!self.replay
+                || self
+                    .closed
+                    .last()
+                    .zip(self.replay_at)
+                    .is_none_or(|(last, at)| last.time <= at))
+    }
+
     /// A new subscription must not append to the old generation's window.
     pub fn await_replace(&mut self) {
         self.loaded = false;
         self.forming = None;
         self.revision = None;
         self.replay_known = false;
+        self.bars_replay = None;
         self.navigation = None;
         self.indicators.clear();
         self.comparisons.clear();
@@ -86,6 +103,7 @@ impl Feed {
         self.status_since = None;
         self.replay = false;
         self.replay_known = false;
+        self.bars_replay = None;
         self.navigation = None;
         self.replay_at = None;
         self.replay_end = false;
@@ -387,6 +405,11 @@ impl Feed {
                     self.partial = false;
                 }
             }
+        }
+        if frame.op == Operation::Replace {
+            self.bars_replay = Some(frame.replay);
+        } else if self.bars_replay != Some(frame.replay) {
+            self.bars_replay = None;
         }
         if !self.replay_known {
             self.replay = frame.replay;

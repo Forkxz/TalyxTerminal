@@ -87,6 +87,9 @@ pub struct ChartScene {
     orderbook_cache: crate::orderbook_view::Cache,
     liquidity: crate::orderbook_view::View,
     dom: crate::dom_view::DomView,
+    crosshair_instance: u64,
+    crosshair_generation: u64,
+    layout_crosshair: Option<crate::crosshair_sync::Placement>,
 }
 impl Default for ChartScene {
     fn default() -> Self {
@@ -113,6 +116,12 @@ impl ChartScene {
             orderbook_cache: Default::default(),
             liquidity: Default::default(),
             dom: Default::default(),
+            crosshair_instance: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
+            crosshair_generation: 0,
+            layout_crosshair: None,
         }
     }
     /// Shell session invalidation can retire the entire widget. Standalone
@@ -373,6 +382,8 @@ impl ChartScene {
         if !self.chart.set_data(SeriesId::MAIN, bars) {
             return SceneUpdate::Rejected;
         }
+        self.crosshair_generation = self.crosshair_generation.wrapping_add(1);
+        self.clear_layout_crosshair();
         self.external.sync(&mut self.chart, feed);
         self.heatmaps
             .sync(&mut self.chart, feed, &Theme::dark(), true);
@@ -392,6 +403,12 @@ impl ChartScene {
         workspace: Option<&WorkspaceAlerts>,
         chart_stream_available: bool,
     ) {
+        if self
+            .crosshair_member(feed, chart_stream_available)
+            .is_none()
+        {
+            self.clear_layout_crosshair();
+        }
         self.projection
             .sync(&mut self.chart, feed, self.visual.is_none(), theme);
         self.footprint.sync(
@@ -462,6 +479,64 @@ impl ChartScene {
                     && a.payload == e.payload
                     && (!special || a.colors == e.colors)
             })
+    }
+    /// Current membership for this scene; the outer layout must not include
+    /// an unavailable, detaching or unrelated scene.
+    pub fn crosshair_member(
+        &self,
+        feed: &Feed,
+        available: bool,
+    ) -> Option<crate::crosshair_sync::Member> {
+        let doc = feed.document.as_ref()?;
+        let last = self.last_document.as_ref()?;
+        if doc.id != last.id || !doc.same_series(last) || doc.series != last.series {
+            return None;
+        }
+        crate::crosshair_sync::Member::new(
+            self.crosshair_instance,
+            self.crosshair_generation,
+            feed,
+            available,
+        )
+    }
+    /// Capture one physical pointer observation after this scene's show().
+    pub fn crosshair_sample(
+        &self,
+        feed: &Feed,
+        response: &eframe::egui::Response,
+        available: bool,
+    ) -> Option<crate::crosshair_sync::PointerSample> {
+        crate::crosshair_sync::pointer_sample(
+            self.crosshair_member(feed, available)?,
+            &self.chart,
+            feed,
+            response,
+        )
+    }
+    /// Accept only a current receiver-specific borrowed dispatch before
+    /// painting each frame. Passing None clears an old external cursor.
+    pub fn apply_layout_crosshair(
+        &mut self,
+        feed: &Feed,
+        available: bool,
+        peer: Option<crate::crosshair_sync::PeerCrosshair<'_>>,
+    ) -> Option<crate::crosshair_sync::Placement> {
+        let requested =
+            self.crosshair_member(feed, available)
+                .zip(peer)
+                .and_then(|(member, peer)| {
+                    crate::crosshair_sync::placement(&member, &self.chart, feed, peer)
+                });
+        if requested != self.layout_crosshair {
+            crate::crosshair_sync::paint(&mut self.chart, requested);
+            self.layout_crosshair = requested;
+        }
+        requested
+    }
+    pub fn clear_layout_crosshair(&mut self) {
+        if self.layout_crosshair.take().is_some() {
+            crate::crosshair_sync::paint(&mut self.chart, None);
+        }
     }
     pub fn show(&mut self, ui: &mut eframe::egui::Ui) -> eframe::egui::Response {
         self.chart.show(ui)
