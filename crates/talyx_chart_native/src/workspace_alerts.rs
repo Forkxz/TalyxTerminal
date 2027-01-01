@@ -137,6 +137,7 @@ pub struct Fired {
     pub id: String,
     pub alert_id: String,
     pub alert_name: Option<String>,
+    pub timeframe: Option<String>,
     pub at: i64,
     pub bar_time: i64,
     pub instrument_id: String,
@@ -196,7 +197,7 @@ pub enum WorkspaceFrame {
     #[serde(other)]
     Ignored,
 }
-fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
 }
 fn valid_text(s: &str) -> bool {
@@ -261,13 +262,16 @@ impl Alert {
     }
 }
 impl Fired {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         valid_id(&self.id)
             && valid_id(&self.alert_id)
             && valid_id(&self.instrument_id)
             && valid_text(&self.symbol)
             && valid_text(&self.message)
             && self.alert_name.as_deref().is_none_or(valid_text)
+            && self.timeframe.as_deref().is_none_or(valid_text)
+            && self.at >= 0
+            && self.bar_time >= 0
             && self.value.is_none_or(f64::is_finite)
             && self.delivered.len() <= 16
             && self

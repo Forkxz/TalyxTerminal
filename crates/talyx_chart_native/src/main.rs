@@ -11,6 +11,7 @@ use egui_charts::{
 };
 use std::{path::PathBuf, time::Duration};
 use talyx_chart_native::{
+    alert_history::AlertHistory,
     controls::{Action, Controls},
     drawing_commit::{Draft, StoredDraft, eligible, record, stored_candidates},
     feed::Feed,
@@ -20,7 +21,7 @@ use talyx_chart_native::{
     scene::{ChartScene, FeedBatch, SceneUpdate},
     transport::{Event, Source, Worker},
     wire::Message,
-    workspace_alerts::{Alert, AlertPriceUpdate, SentAlertUpdate, WorkspaceAlerts},
+    workspace_alerts::{Alert, AlertPriceUpdate, SentAlertUpdate, WorkspaceAlerts, WorkspaceFrame},
 };
 
 const USAGE: &str = "talyx-chart-native --fixture <ndjson> | --headless-fixture <ndjson> | --footprint-fixture <chart.ndjson> <market.ndjson> | --headless-footprint-fixture <chart.ndjson> <market.ndjson> | --orderbook-fixture <chart.ndjson> <market.ndjson> | --dom-fixture <chart.ndjson> <market.ndjson> | --headless-dom-fixture <chart.ndjson> <market.ndjson> | --headless-orderbook-fixture <chart.ndjson> <market.ndjson> | --live <loopback-host-origin> <workspace-id> <chart-id>\nLive mode requires TALYX_WINDOW_SESSION in the environment; never put a session in argv.";
@@ -347,6 +348,11 @@ impl AlertEditor {
                 .any(|a| a == &self.original && a.threshold(doc, now).is_some())
     }
 }
+fn history_utc(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|t| t.format("%Y-%m-%d %H:%M:%S%.3f UTC").to_string())
+        .unwrap_or_else(|| "Unknown time".into())
+}
 struct PendingAlert {
     sent: SentAlertUpdate,
     sent_at: std::time::Instant,
@@ -363,6 +369,8 @@ struct NativeChart {
     workspace_transport: &'static str,
     workspace_error: bool,
     workspace_visible: bool,
+    history_visible: bool,
+    alert_history: AlertHistory,
     allow_alert_edit: bool,
     alert_editor: Option<AlertEditor>,
     pending_alert: Option<PendingAlert>,
@@ -404,6 +412,8 @@ impl NativeChart {
             workspace_transport: "Workspace unavailable",
             workspace_error: false,
             workspace_visible: false,
+            history_visible: false,
+            alert_history: AlertHistory::default(),
             allow_alert_edit: false,
             alert_editor: None,
             pending_alert: None,
@@ -483,6 +493,11 @@ impl NativeChart {
                 }
                 Event::Data(message) => {
                     if let Message::Workspace(frame) = *message {
+                        match &frame {
+                            WorkspaceFrame::FiredCleared { .. } => self.alert_history.retire(),
+                            WorkspaceFrame::Fired { event } => self.alert_history.live_event(event),
+                            _ => {}
+                        }
                         if self.workspace.apply(frame).is_err() {
                             self.workspace.reset();
                             self.workspace_error = true;
@@ -509,6 +524,159 @@ impl NativeChart {
                     Some("Review invalidated by workspace snapshot/connection change.".into());
             }
         }
+    }
+    fn history_readable(&self) -> bool {
+        !self.fixture
+            && self.controls.is_some()
+            && self.workspace.ready
+            && self.workspace_transport == "Workspace live"
+            && self.transport == "Receiving"
+            && self.error.is_none()
+            && self
+                .workspace
+                .health
+                .as_ref()
+                .is_some_and(|h| h.alert_store.state == "ok")
+    }
+    fn sync_history_scope(&mut self) {
+        let scope = self.history_readable().then_some(self.workspace.epoch);
+        self.alert_history.bind(scope);
+        // A deleted selection can still have historical events under All,
+        // but the current-alert filter must come from the verified snapshot.
+        if self
+            .alert_history
+            .filter()
+            .is_some_and(|id| !self.workspace.alerts.iter().any(|a| a.id == id))
+        {
+            self.alert_history.select(None);
+        }
+    }
+    fn request_history(&mut self, older: bool) {
+        if !self.history_readable() || self.controls.as_ref().is_none_or(|c| c.pending) {
+            return;
+        }
+        let Some(request) = self.alert_history.begin(older) else {
+            return;
+        };
+        if !self
+            .controls
+            .as_mut()
+            .is_some_and(|c| c.send(Action::ReadAlertLog(request.clone())))
+        {
+            self.alert_history.receive(&request, Err("Controls busy"));
+        }
+    }
+    fn show_alert_history(&mut self, ui: &mut egui::Ui) {
+        ui.label("Stored history · read-only");
+        ui.label("Separate from events received this connection.");
+        if !self.history_readable() {
+            ui.label("No verified live workspace history connection.");
+            return;
+        }
+        let label = |a: &Alert| {
+            let name = a
+                .name
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .unwrap_or("Alert");
+            format!("{name} · {}", a.target.label())
+        };
+        let mut filter = self.alert_history.filter().map(str::to_owned);
+        egui::ComboBox::from_id_salt("history-alert-filter")
+            .selected_text(
+                filter
+                    .as_deref()
+                    .and_then(|id| self.workspace.alerts.iter().find(|a| a.id == id))
+                    .map(label)
+                    .unwrap_or_else(|| "All historical alerts".into()),
+            )
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut filter, None, "All historical alerts");
+                for a in &self.workspace.alerts {
+                    ui.selectable_value(&mut filter, Some(a.id.clone()), label(a));
+                }
+            });
+        self.alert_history.select(filter);
+        let available =
+            !self.alert_history.pending() && self.controls.as_ref().is_some_and(|c| !c.pending);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(available, egui::Button::new("Refresh history"))
+                .clicked()
+            {
+                self.request_history(false);
+            }
+            if ui
+                .add_enabled(
+                    available && self.alert_history.has_older(),
+                    egui::Button::new("Load older"),
+                )
+                .clicked()
+            {
+                self.request_history(true);
+            }
+        });
+        if self.alert_history.pending() {
+            ui.label("Reading stored history…");
+        }
+        if let Some(error) = self.alert_history.error() {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+        if self.alert_history.refresh_hint() {
+            ui.label("Alert history may have changed; refresh to update.");
+        }
+        if !self.alert_history.loaded() {
+            return;
+        }
+        ui.label(format!(
+            "{} stored rows returned",
+            self.alert_history.events().len()
+        ));
+        if self.alert_history.capped() {
+            ui.label("Local history display limit reached; refresh or choose a filter.");
+        } else if self.alert_history.has_older() {
+            ui.label("Older page available.");
+        }
+        ui.label(
+            "Host pages use an exclusive timestamp cursor; ties at a page boundary may be omitted.",
+        );
+        if self.alert_history.events().is_empty() {
+            ui.label("No stored events were returned for this view.");
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("alert-history-log")
+            .show(ui, |ui| {
+                for event in self.alert_history.events() {
+                    ui.strong(
+                        event
+                            .alert_name
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Alert"),
+                    );
+                    ui.label(format!(
+                        "{} · {}",
+                        event.symbol,
+                        event
+                            .timeframe
+                            .as_deref()
+                            .unwrap_or("Timeframe unavailable")
+                    ));
+                    ui.label(format!("Triggered {}", history_utc(event.at)));
+                    ui.label(format!("Bar {}", history_utc(event.bar_time)));
+                    if let Some(value) = event.value {
+                        ui.label(format!("Value: {value}"));
+                    }
+                    ui.label(&event.message);
+                    if event.delivered.is_empty() {
+                        ui.label("No delivery status recorded");
+                    }
+                    for (channel, result) in &event.delivered {
+                        ui.label(format!("{channel}: {result}"));
+                    }
+                    ui.separator();
+                }
+            });
     }
     fn alerts_writable(&self) -> bool {
         !self.fixture
@@ -719,7 +887,9 @@ impl NativeChart {
         egui::Panel::right("workspace-alerts")
             .default_size(250.)
             .show(ui, |ui| {
-                ui.heading(if self.allow_alert_edit || self.alert_editor.is_some() {
+                ui.heading(if self.history_visible {
+                    "Alerts · stored history"
+                } else if self.allow_alert_edit || self.alert_editor.is_some() {
                     "Alerts · threshold review"
                 } else {
                     "Alerts · read-only"
@@ -737,6 +907,14 @@ impl NativeChart {
                     if let Some(reason) = &h.alert_store.reason {
                         ui.colored_label(egui::Color32::LIGHT_RED, reason);
                     }
+                }
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.history_visible, false, "Alerts");
+                    ui.selectable_value(&mut self.history_visible, true, "History");
+                });
+                if self.history_visible {
+                    self.show_alert_history(ui);
+                    return;
                 }
                 ui.label(format!(
                     "{} alerts · {} price levels on current chart",
@@ -810,6 +988,7 @@ impl NativeChart {
             };
             match event {
                 Event::Connecting => {
+                    self.alert_history.bind(None);
                     self.transport = "Connecting";
                     self.invalidate_replay_request();
                     self.invalidate_drawing_reviews();
@@ -817,10 +996,12 @@ impl NativeChart {
                     batch.mark_reset();
                 }
                 Event::Connected => {
+                    self.alert_history.bind(None);
                     self.transport = "Receiving";
                     self.error = None;
                 }
                 Event::Disconnected => {
+                    self.alert_history.bind(None);
                     self.transport = "Disconnected; retrying";
                     self.invalidate_replay_request();
                     self.invalidate_drawing_reviews();
@@ -828,6 +1009,7 @@ impl NativeChart {
                     batch.mark_reset();
                 }
                 Event::Finished => {
+                    self.alert_history.bind(None);
                     self.invalidate_replay_request();
                     self.invalidate_drawing_reviews();
                     self.transport = if self.fixture {
@@ -837,6 +1019,7 @@ impl NativeChart {
                     }
                 }
                 Event::Error(error) => {
+                    self.alert_history.bind(None);
                     self.error = Some(error);
                     self.transport = "Data error";
                     self.invalidate_replay_request();
@@ -849,6 +1032,7 @@ impl NativeChart {
                         match batch.apply(&mut self.feed, frame) {
                             Ok(_) => {}
                             Err(error) => {
+                                self.alert_history.bind(None);
                                 self.error = Some(error.to_string());
                                 self.invalidate_replay_request();
                                 self.invalidate_drawing_reviews();
@@ -861,6 +1045,7 @@ impl NativeChart {
             }
         }
         if self.scene.sync_batch(&self.feed, batch) == SceneUpdate::Rejected {
+            self.alert_history.bind(None);
             self.error = Some("Native widget rejected canonical bar presentation".into());
             self.invalidate_replay_request();
             self.invalidate_drawing_reviews();
@@ -1031,6 +1216,12 @@ impl NativeChart {
         let Some(response) = self.controls.as_mut().and_then(Controls::poll) else {
             return;
         };
+        if let Action::ReadAlertLog(request) = &response.action {
+            self.sync_history_scope();
+            self.alert_history
+                .receive(request, response.result.as_ref().map_err(String::as_str));
+            return;
+        }
         if let Action::UpdateAlertPrice(update) = &response.action {
             if let Some(p) = self.pending_alert.as_mut() {
                 p.sent.acknowledge(
@@ -1602,6 +1793,7 @@ impl NativeChart {
     fn render_ui(&mut self, ui: &mut egui::Ui) {
         self.drain();
         self.drain_workspace();
+        self.sync_history_scope();
         if self.fixture
             && self.feed.loaded
             && let Some(path) = self.pending_footprint.take()

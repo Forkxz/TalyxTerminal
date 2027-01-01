@@ -24,6 +24,7 @@ pub mod ohlc_view;
 
 pub mod color_view;
 
+pub mod alert_history;
 pub mod script_drawings;
 pub mod script_text;
 pub mod workspace_alerts;

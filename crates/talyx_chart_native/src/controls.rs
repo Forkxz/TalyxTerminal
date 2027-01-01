@@ -43,6 +43,7 @@ pub enum Action {
         points: Value,
     },
     UpdateAlertPrice(crate::workspace_alerts::AlertPriceUpdate),
+    ReadAlertLog(crate::alert_history::AlertLogRequest),
     DeleteDrawing {
         base_revision: u64,
         id: String,
@@ -52,6 +53,7 @@ impl Action {
     fn request(&self, chart: &str) -> (&'static str, Value) {
         match *self {
             Self::UpdateAlertPrice(ref update) => ("alerts/update", update.request()),
+            Self::ReadAlertLog(ref query) => ("alerts/log", query.request()),
             Self::Older { bars } => (
                 "charts/backfill",
                 json!({"chartId":chart,"bars":bars.clamp(1,50000),"direction":"backward"}),
@@ -215,9 +217,15 @@ fn post(
             Some(status),
         );
     }
-    let result = response
-        .body_mut()
-        .read_json()
-        .map_err(|_| "Chart Host returned an unreadable response".into());
+    let result = if route == "alerts/log" {
+        response
+            .body_mut()
+            .with_config()
+            .limit(crate::alert_history::MAX_HISTORY_RESPONSE_BYTES)
+            .read_json()
+    } else {
+        response.body_mut().read_json()
+    }
+    .map_err(|_| "Chart Host returned an unreadable response".into());
     (result, Some(status))
 }

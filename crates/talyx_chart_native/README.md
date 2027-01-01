@@ -1473,3 +1473,100 @@ claim is made for them. This is still linear canonical vector
 replacement, not constant time, a GPU comparison, or real market
 throughput. The source-backed mixed benchmark above is the same
 command used for both executable versions.
+
+## Read-only stored alert history
+
+The native Alerts rail has a separate **History** view of the original
+Chart private `/alerts/log` endpoint. It is deliberately distinct
+from the current connection's received `WorkspaceAlerts.fired` items.
+It never creates, edits, pauses, clears or deletes an alert/log, never
+evaluates alert conditions, and never sends a notification. The actual
+stored name/timeframe, symbol, trigger/bar UTC time, numeric value,
+message and per-channel delivery status are displayed as received
+from the backend; unavailable values are not invented. The All filter
+can include historical events for deleted alerts; specific filters
+are chosen from the current verified workspace alert snapshot.
+
+Reads are explicit **Refresh history** and **Load older** actions on
+the existing scoped loopback Controls route (no arbitrary route,
+redirect, proxy or separate provider credential). A request captures
+the exact workspace snapshot epoch, approved local filter, private
+serial ticket and exclusive before cursor. Only its exact current
+response can install rows; switching filter, disconnection, health
+failure, a new workspace snapshot or observed fired-cleared event
+retires even outstanding reads. A new current-stream firing merely
+marks a refresh hint; it is not appended to stored history. Reads
+remain independent of the opt-in chart write/edit controls. All
+pages are bounded (100 requested rows or remaining display capacity;
+1,000 maximum, two MB response cap), strict newest-first/non-increasing
+order, unique firing IDs, expected filter and exclusive before cutoff.
+The optional cursor must be the actual oldest returned timestamp of
+a full page and progress strictly older; a rejected page leaves the
+verified prefix unchanged. No automatic retry or unseen page is
+fabricated. Older pages use the original backend exclusive timestamp
+cursor: when equal timestamps straddle a page boundary, the original
+store may omit tied events. This native adapter does not pretend to
+provide a lossless ID-based cursor that the backend does not have.
+
+The acceptance harness seeds the **original** Store in a disposable
+Host profile with synthetic historical records and placeholder
+delivery statuses, invoking no alert evaluator or external
+notification. It exercises actual workspace-scoped private history
+reads, known filter/foreign filter, excluded cleared and foreign
+workspace items, exact name/timeframe enrichment and the original
+equal-timestamp cursor limitation. It compares raw persisted rows
+before/after. For the fixture the actual original Host oracle returns
+eight visible local stored events in one page, seven via the
+exclusive timestamp cursor at a tied boundary, four when filtering
+one alert, and zero for a foreign alert in the local workspace.
+Source-generated oracle-only verification is separate from native
+Controls/UI acceptance.
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_chart_native/tests/verify_live_alert_history.py --oracle-only
+cargo test --release --locked --manifest-path crates/talyx_chart_native/Cargo.toml --test alert_history
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_chart_native/tests/verify_live_alert_history.py
+```
+
+In the tested native Linux window, the actual original Chart worker
+provided the live **synthetic** fixture chart. Two physical XTEST
+clicks opened History and activated Refresh; four tight OCR readings
+of the real enabled button all returned `Refresh history`. The
+actual scoped Host request returned eight stored rows; the window
+displayed the recorded names, timeframe, UTC trigger and bar, value,
+message and seeded channel delivery statuses. There was exactly one
+GUI history request (limit 100); all six Rust native private-route
+pagination requests matched the independent original Host oracle.
+The isolated raw chart/object/firing records were byte-equivalent
+before/after (SHA256
+fee1328cebe7b4918e5b04f8c06538e74147456ad2ade3bb991bf49d99d81bc3
+for the recorded test snapshot). No notification was emitted; the
+fixture history channel statuses are synthetic existing records.
+The GUI screenshot is the actual 1280x760 eframe output, not a mock.
+
+A same-ID live delivery update is not treated as an extra historical
+event. The read-only state test starts with one stored firing, sees
+a status-only same-ID live event, displays a neutral refresh hint,
+and ends with one updated firing on an explicit read. The count says
+rows returned and the original tied-timestamp page-boundary warning
+remains visible even after the last page.
+
+To reproduce the actual GUI proof use an installed Xvfb, Xlib/Pillow,
+Tesseract and exact locked Release binary. The harness creates its
+own authenticated disposable TCP display (private random Xauthority,
+no existing display or user profile), captures actual pixels and
+validates the original read request:
+
+```sh
+cargo build --release --locked --manifest-path crates/talyx_chart_native/Cargo.toml
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_chart_native/tests/verify_live_alert_history.py --capture history.png --proof history.json
+```
+
+Final optimized locked regression: 116 ordinary Rust tests passed,
+release build passed; the actual native history route and GUI
+acceptance above passed, as did the five original isolated alert
+update/reconciliation HTTP/stream failure/order cases (one exact
+revision-guarded action each, no duplicate/firing). The prior
+performance benchmarks and separate replay live acceptance remain
+opt-in and were not rerun for this read-only feature. Screenshot
+SHA256 417c1c7fe4bb549f7f079d7ad22e3008513e64cf02923cca50d4aaad41a03eb8.
