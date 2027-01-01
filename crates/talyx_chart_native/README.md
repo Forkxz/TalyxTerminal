@@ -1,4 +1,6 @@
-# Talyx native Chart — milestones 1–7
+# Talyx native Chart — first-round milestones 1–38
+
+Start with the [first-round handoff and parity matrix](HANDOFF.md).
 
 This is the opt-in native Chart front end for the existing Talyx module. It is
 implemented in Rust (eframe/egui + egui-charts), not in a browser/webview.
