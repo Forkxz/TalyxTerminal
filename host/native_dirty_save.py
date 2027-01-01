@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, UTC
 import base64
 import hashlib
+import os
 from pathlib import Path
 import sqlite3
 from contextlib import closing
@@ -151,11 +152,32 @@ class DirtyJournal:
         require(result.encode()==raw,"Dirty save journal noncanonical")
         return result
 
+def sync_parent(path:Path):
+    # Linux/POSIX disposable fixture only. A fsynced temporary file before
+    # rename is not sufficient for durable namespace replacement.
+    if not hasattr(os,"O_DIRECTORY"):
+        raise JournalConflict("Native dirty-save directory sync unverified on this platform")
+    fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+def durable_bytes(path:Path,data:bytes):
+    require(path.parent.is_dir(),"Existing save destination directory required")
+    write_atomic(path,data,fsync=True)
+    sync_parent(path)
+
 def durable_json(path:Path,value):
-    write_atomic(path,canonical(value),fsync=True)
+    durable_bytes(path,canonical(value))
 
 def write_journal(root:Path,intent:DirtyIntent,phase:str):
-    write_atomic(root/JOURNAL,DirtyJournal(intent,phase).encode(),fsync=True)
+    durable_bytes(root/JOURNAL,DirtyJournal(intent,phase).encode())
 
 def read_journal(root:Path):
     return DirtyJournal.decode((root/JOURNAL).read_bytes())
+
+def compare_rows(db,expected,replacement):
+    for old,new in zip(expected,replacement,strict=True):
+        require(old[:4]==new[:4],"Not a saved-only row update")
+        changed=db.execute("UPDATE charts SET saved_revision=?,saved_document=? WHERE id=? AND workspace=? AND revision=? AND document=? AND saved_revision=? AND saved_document=?",
+                           (new[4],new[5],*old)).rowcount
+        require(changed==1,"Saved row CAS failed")

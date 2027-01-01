@@ -4,7 +4,7 @@ identical authenticated transport and shared chart participant.
 """
 from __future__ import annotations
 import asyncio
-from contextlib import closing,asynccontextmanager
+from contextlib import closing,asynccontextmanager,nullcontext
 import hashlib
 import json
 import os
@@ -41,9 +41,9 @@ def receipts(data,ws):
         return [json.loads(row[0]) for row in db.execute(f"SELECT receipt FROM {TABLE} WHERE workspace=?",(ws,))]
 
 @asynccontextmanager
-async def fixture(fault=None,multi=False,save=False,save_fault=None):
+async def fixture(fault=None,multi=False,save=False,save_fault=None,root=None,lock_profile=False):
     # All edits only in this fresh temporary profile, never a user workspace.
-    with tempfile.TemporaryDirectory(prefix="talyx-native-editor-fixture-") as name:
+    with (tempfile.TemporaryDirectory(prefix="talyx-native-editor-fixture-") if root is None else nullcontext(root)) as name:
         d=Path(name);authority=Authority(d);authority.save_fault=save_fault
         official=prepare(d/"modules",("market",))
         entry=official/"market/backend/entry.py";entry.write_text(market_source(entry.read_text(),ROOT,"text"))
@@ -67,7 +67,11 @@ async def fixture(fault=None,multi=False,save=False,save_fault=None):
         def wrapped(host):
             app=make_app(host);install(app,host,authority);return app
         harness.create_app=wrapped
+        instance=None
         try:
+            if lock_profile:
+                from host.instance import HostInstance
+                instance=HostInstance(d/"data");instance.acquire({"fixture":"native-dirty-recovery"})
             async with running(d,official_root=official,wait=("market","chart")) as p:
                 ws=await p.workspace("Disposable native editor")
                 c=await p.call("chart.write_chart",{"operation":{"op":"create","symbol":"okx:BTC/USDT","timeframe":"1m"}},workspace=ws)
@@ -97,7 +101,9 @@ async def fixture(fault=None,multi=False,save=False,save_fault=None):
                     approved["saveFixture"]=True
                 authority.approve(approved)
                 yield p,d,authority,approved,saved,before,record
-        finally:harness.create_app=make_app
+        finally:
+            harness.create_app=make_app
+            if instance is not None:instance.close()
 
 async def mount(p,authority,approved,saved):
     # Protocol-only fixture client, not native UI proof. Uses original Host

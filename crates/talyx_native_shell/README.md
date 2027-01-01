@@ -2073,3 +2073,51 @@ TALYX_NATIVE_DISPOSABLE_EDITOR=yes TALYX_NO_AUTO_LAUNCH=1 \
 TALYX_NATIVE_EDITOR_BINARY="$PWD/crates/talyx_native_shell/target/release/examples/native_editor_fixture" \
 PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_dirty_save_gui.py /tmp/native-dirty-save-ui
 ```
+
+### Explicit dirty-save recovery (disposable Linux checkpoint)
+
+The live coordinator fsyncs replacement data **and the destination parent
+directory** for its snapshot, immutable journal and decision markers. This
+specialized path requires an existing directory; ordinary unrelated writes
+are unchanged. The test observes actual regular-file then directory fsync;
+process SIGKILL evidence is not proof of power-loss recovery or Mac/Windows
+directory durability.
+
+The new conservative classifier requires the exact historical intent,
+independent Host and worker markers, same-Chart-DB receipt, old/new full
+snapshot bytes, current/saved raw rows and distinct prior actual edit
+receipt. It never infers authorship merely from matching images. The
+offline fixture is not an installed recovery route: a fresh mode-0700
+synthetic /tmp profile, a separate consumed-once authority bound to its
+exact transaction, historical Host/worker PID and creation times, and the
+original Host's exclusive OS profile lock are required. Old editor
+credentials are not accepted as recovery authority.
+
+* Prepared with old snapshot and absence of a save receipt: no-effect
+  abort, preserving dirty current and original saved columns.
+* Pending same-DB saved receipt with exact old snapshot: compensate only
+  the saved columns in a SQLite transaction, preserving current and
+  prior edit receipt; finish exact aborted receipt/markers.
+* Snapshot replaced but no durable commit decision (including a recorded
+  snapshot phase): **quarantine**, no recovery storage changes.
+* Durable committed journal, exact new snapshot and pending saved receipt:
+  finalize the same transaction receipt, without repeating the edit or
+  replacing the snapshot. Exact terminal retry is idempotent.
+* Conflicting raw image, scope, receipt or decision: quarantine without
+  altering the snapshot or chart rows.
+
+All terminal states remain fenced. The actual production Host CLI
+continues to refuse unresolved **and terminal** profiles. Explicit
+crash-safe terminal release, successful ordinary reopening of a reconciled
+profile, mixed-module writes and production native saves remain future
+checkpoints. No user profile, generic Host routes, automatic recovery
+or saved workspace authorization is enabled. A synthetic changed raw
+snapshot after stopped processes is a conflict test, not proof of ordinary
+admission while quarantined.
+
+Run the actual original Host/official worker process-boundary oracle
+(separate child Host, actual OS profile lock, genuine SIGKILL, no GUI changes):
+```bash
+TALYX_NATIVE_DISPOSABLE_EDITOR=yes TALYX_NO_AUTO_LAUNCH=1 \
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_dirty_recovery_fixture.py
+```

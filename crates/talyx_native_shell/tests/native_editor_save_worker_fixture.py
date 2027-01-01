@@ -11,7 +11,7 @@ import sqlite3
 import time
 
 from host.native_dirty_save import (CHECKPOINT,DECISION,read_journal,raw_rows,edit_receipt,
-                                    durable_json,require)
+                                    durable_json,require,compare_rows)
 from talyx_sdk.native_save_fence import (HOST_MARKER,CHART_LEDGER,CHART_RECEIPT_TABLE,
                                         _host_marker,_chart_marker,database_receipt)
 from talyx_sdk.atomic import write_atomic
@@ -38,12 +38,6 @@ def pending_marker(marker):
     from dataclasses import replace
     return replace(marker,phase="pending")
 
-def compare_rows(db,expected,replacement):
-    for old,new in zip(expected,replacement,strict=True):
-        require(old[:4]==new[:4],"Not a saved-only row update")
-        changed=db.execute("UPDATE charts SET saved_revision=?,saved_document=? WHERE id=? AND workspace=? AND revision=? AND document=? AND saved_revision=? AND saved_document=?",
-                           (new[4],new[5],*old)).rowcount
-        require(changed==1,"Saved row CAS failed")
 
 def execute(app,identity,binding,message):
     import json
