@@ -1,6 +1,7 @@
-//! Read-only workspace alert stream, independent of the per-chart stream.
-//! The backend alone evaluates alerts and delivers notifications. Native UI
-//! never sends writes, fires alerts, or executes workspace panel commands.
+//! Workspace alert stream, independent of the per-chart stream.
+//! The backend alone evaluates alerts and delivers notifications. Explicit
+//! single-threshold updates preserve the complete backend spec and revision;
+//! this stream never fires alerts or executes workspace panel commands.
 use crate::{series_view::parse_color, wire::Document};
 use eframe::egui::Color32;
 use egui_charts::{
@@ -93,7 +94,7 @@ pub struct AlertCondition {
 }
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Alert {
+pub struct AlertFields {
     pub id: String,
     pub revision: u64,
     pub state: AlertStatus,
@@ -109,6 +110,26 @@ pub struct Alert {
     pub reason: Option<Value>,
     pub source: Option<Value>,
     pub expires_at: Option<i64>,
+}
+/// Retain the complete wire record, including channels and condition fields
+/// that the read-only panel does not render. Never reconstruct a partial spec.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alert {
+    fields: AlertFields,
+    raw: Value,
+}
+impl std::ops::Deref for Alert {
+    type Target = AlertFields;
+    fn deref(&self) -> &AlertFields {
+        &self.fields
+    }
+}
+impl<'de> Deserialize<'de> for Alert {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = Value::deserialize(d)?;
+        let fields = serde_json::from_value(raw.clone()).map_err(serde::de::Error::custom)?;
+        Ok(Self { fields, raw })
+    }
 }
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -294,6 +315,7 @@ pub fn parse_frame(value: Value) -> Result<WorkspaceFrame, WorkspaceError> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorkspaceAlerts {
     pub ready: bool,
+    pub epoch: u64, // invalidates reviews on every replacement snapshot or reset
     pub alerts: Vec<Alert>, // preserve snapshot / insertion order, including equal prices
     pub health: Option<Health>,
     pub defaults: Option<Defaults>,
@@ -301,7 +323,10 @@ pub struct WorkspaceAlerts {
 }
 impl WorkspaceAlerts {
     pub fn reset(&mut self) {
-        *self = Self::default()
+        *self = Self {
+            epoch: self.epoch.wrapping_add(1),
+            ..Self::default()
+        }
     }
     pub fn apply(&mut self, f: WorkspaceFrame) -> Result<bool, WorkspaceError> {
         if !self.ready && !matches!(f, WorkspaceFrame::Snapshot { .. }) {
@@ -315,6 +340,7 @@ impl WorkspaceAlerts {
             } => {
                 *self = Self {
                     ready: true,
+                    epoch: self.epoch.wrapping_add(1),
                     alerts,
                     health: Some(health),
                     defaults: Some(alert_defaults),
@@ -377,6 +403,218 @@ impl WorkspaceAlerts {
         }
     }
 }
+const SPEC_FIELDS: [&str; 7] = [
+    "target",
+    "conditions",
+    "frequency",
+    "expiresAt",
+    "message",
+    "name",
+    "channels",
+];
+const RECORD_FIELDS: [&str; 10] = [
+    "id",
+    "revision",
+    "state",
+    "reason",
+    "source",
+    "outdated",
+    "createdAt",
+    "updatedAt",
+    "lastFiredAt",
+    "fireCount",
+];
+impl Alert {
+    fn spec(&self) -> Option<Value> {
+        let map = self.raw.as_object()?;
+        // Fail closed if a future backend adds fields we cannot classify.
+        if map.keys().any(|key| {
+            !SPEC_FIELDS.contains(&key.as_str()) && !RECORD_FIELDS.contains(&key.as_str())
+        }) {
+            return None;
+        }
+        let spec = SPEC_FIELDS
+            .into_iter()
+            .map(|k| Some((k.to_owned(), map.get(k)?.clone())))
+            .collect::<Option<serde_json::Map<String, Value>>>()?;
+        let channels = spec.get("channels")?.as_object()?;
+        if ["toast", "sound", "mobile"]
+            .iter()
+            .any(|k| !channels.get(*k).is_some_and(Value::is_boolean))
+            || channels.keys().any(|k| {
+                ![
+                    "toast",
+                    "sound",
+                    "mobile",
+                    "soundId",
+                    "soundDuration",
+                    "soundVolume",
+                ]
+                .contains(&k.as_str())
+            })
+        {
+            return None;
+        }
+        Some(Value::Object(spec))
+    }
+    pub fn channel_summary(&self) -> String {
+        let Some(channels) = self.raw.get("channels").and_then(Value::as_object) else {
+            return "unknown".into();
+        };
+        let enabled = ["toast", "sound", "mobile"]
+            .into_iter()
+            .filter(|k| channels.get(*k).and_then(Value::as_bool) == Some(true))
+            .collect::<Vec<_>>();
+        if enabled.is_empty() {
+            "none".into()
+        } else {
+            enabled.join(", ")
+        }
+    }
+    pub fn threshold(&self, doc: &Document, now: i64) -> Option<f64> {
+        if self.state != AlertStatus::Active
+            || self.outdated
+            || self.reason.is_some()
+            || self.source.is_some()
+            || self.expires_at.is_some_and(|t| t <= now)
+            || self.revision == u64::MAX
+        {
+            return None;
+        }
+        let AlertTarget::Series {
+            instrument,
+            series,
+            chart_id,
+        } = &self.target
+        else {
+            return None;
+        };
+        if instrument.get("instrumentId") != doc.instrument.get("instrumentId")
+            || self.target.instrument_id().is_none()
+            || series != &doc.series
+            || chart_id.as_ref().is_some_and(|id| id != &doc.id)
+        {
+            return None;
+        }
+        // Strict subset of the web drag: only one plain comparison, no
+        // channel, volume, drawing, indicator or moving/compound condition.
+        if self.conditions.len() != 1 {
+            return None;
+        }
+        let c = &self.conditions[0];
+        if !price_field(&c.left)
+            || !matches!(
+                c.op.as_str(),
+                "greater" | "less" | "crossing" | "crossing_up" | "crossing_down"
+            )
+            || c.right2.is_some()
+        {
+            return None;
+        }
+        let spec = self.spec()?;
+        let condition = spec.get("conditions")?.get(0)?.as_object()?;
+        if condition
+            .keys()
+            .any(|k| !["left", "op", "right", "right2", "amount", "bars"].contains(&k.as_str()))
+            || condition.get("amount").is_some_and(|v| !v.is_null())
+            || condition.get("bars").is_some_and(|v| !v.is_null())
+        {
+            return None;
+        }
+        let right = c.right.as_ref()?;
+        if right.as_object()?.len() != 2 || c.left.as_object()?.len() != 2 {
+            return None;
+        }
+        value(right)
+    }
+}
+/// Immutable confirmed payload. The constructor copies the existing full spec;
+/// callers cannot fabricate an arbitrary POST body via the typed Control action.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlertPriceUpdate {
+    before: Alert,
+    spec: Value,
+    epoch: u64,
+    chart_id: String,
+    instrument_id: String,
+    new_price: f64,
+}
+impl AlertPriceUpdate {
+    pub fn review(
+        state: &WorkspaceAlerts,
+        doc: &Document,
+        alert_id: &str,
+        price: f64,
+        now: i64,
+    ) -> Option<Self> {
+        if !state.ready
+            || !price.is_finite()
+            || !state
+                .health
+                .as_ref()
+                .is_some_and(|h| h.alert_store.state == "ok")
+        {
+            return None;
+        }
+        let a = state.alerts.iter().find(|a| a.id == alert_id)?;
+        if a.threshold(doc, now)? == price {
+            return None;
+        }
+        let mut spec = a.spec()?;
+        *spec.pointer_mut("/conditions/0/right/value")? = serde_json::json!(price);
+        Some(Self {
+            before: a.clone(),
+            spec,
+            epoch: state.epoch,
+            chart_id: doc.id.clone(),
+            instrument_id: a.target.instrument_id()?.to_owned(),
+            new_price: price,
+        })
+    }
+    pub fn alert_id(&self) -> &str {
+        &self.before.id
+    }
+    pub fn revision(&self) -> u64 {
+        self.before.revision
+    }
+    pub fn price(&self) -> f64 {
+        self.new_price
+    }
+    pub fn same_epoch(&self, state: &WorkspaceAlerts) -> bool {
+        state.ready && state.epoch == self.epoch
+    }
+    pub fn matches_current(&self, state: &WorkspaceAlerts, doc: &Document, now: i64) -> bool {
+        self.same_epoch(state)
+            && self.chart_id == doc.id
+            && doc.instrument.get("instrumentId").and_then(Value::as_str)
+                == Some(&self.instrument_id)
+            && state
+                .health
+                .as_ref()
+                .is_some_and(|h| h.alert_store.state == "ok")
+            && state
+                .alerts
+                .iter()
+                .any(|a| a == &self.before && a.threshold(doc, now).is_some())
+    }
+    pub fn request(&self) -> Value {
+        serde_json::json!({"alertId":self.before.id,"revision":self.before.revision,"spec":self.spec})
+    }
+    pub fn matches_record(&self, a: &Alert) -> bool {
+        a.valid()
+            && a.id == self.before.id
+            && a.revision == self.before.revision + 1
+            && a.state == AlertStatus::Active
+            && a.spec().as_ref() == Some(&self.spec)
+    }
+    pub fn matches_response(&self, v: Value) -> bool {
+        serde_json::from_value::<Alert>(v).is_ok_and(|a| self.matches_record(&a))
+    }
+    pub fn confirmed_on_stream(&self, state: &WorkspaceAlerts) -> bool {
+        self.same_epoch(state) && state.alerts.iter().any(|a| self.matches_record(a))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlertLine {
     pub alert_id: String,

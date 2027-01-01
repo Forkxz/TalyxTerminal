@@ -24,7 +24,7 @@ use talyx_chart_native::{
     series_view::ExternalView,
     transport::{Event, Source, Worker},
     wire::Message,
-    workspace_alerts::{AlertLineView, WorkspaceAlerts},
+    workspace_alerts::{Alert, AlertLineView, AlertPriceUpdate, WorkspaceAlerts},
 };
 
 const USAGE: &str = "talyx-chart-native --fixture <ndjson> | --headless-fixture <ndjson> | --live <loopback-host-origin> <workspace-id> <chart-id>\nLive mode requires TALYX_WINDOW_SESSION in the environment; never put a session in argv.";
@@ -73,11 +73,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             && (theme.is_empty()
                 || theme == ["light"]
                 || theme == ["stored-editor"]
-                || (theme.len() == 2 && theme[0] == "alerts"))
+                || (theme.len() == 2 && matches!(theme[0].as_str(), "alerts" | "alert-editor")))
         {
             let mut app = NativeChart::new(Source::Fixture(PathBuf::from(fixture)), true);
             app.use_dark = theme != ["light"];
-            if theme.len() == 2 && theme[0] == "alerts" {
+            if theme.len() == 2 && matches!(theme[0].as_str(), "alerts" | "alert-editor") {
                 app.workspace_worker = Some(talyx_chart_native::transport::spawn(
                     Source::WorkspaceFixture(PathBuf::from(&theme[1])),
                 ));
@@ -109,6 +109,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.stored_editor = StoredEditor::new(&app.feed, candidate);
                 app.enable_stored_edit = true;
                 app.fixture_stored_preview = true; // no HTTP client exists; actions disabled
+            }
+            if theme.len() == 2 && theme[0] == "alert-editor" {
+                let doc = app
+                    .feed
+                    .document
+                    .as_ref()
+                    .ok_or("Fixture has no chart document")?;
+                let now = chrono::Utc::now().timestamp_millis();
+                let mut editor = app
+                    .workspace
+                    .alerts
+                    .iter()
+                    .find_map(|a| AlertEditor::new(&app.workspace, doc, a, now))
+                    .ok_or("Fixture has no editable alert")?;
+                let price = editor
+                    .original
+                    .threshold(doc, now)
+                    .ok_or("Fixture threshold not found")?
+                    + 1.;
+                editor.text = price.to_string();
+                editor.review =
+                    AlertPriceUpdate::review(&app.workspace, doc, &editor.original.id, price, now);
+                app.alert_editor = Some(editor);
             }
             let (width, height) = (1440, 900);
             let ctx = egui::Context::default();
@@ -221,6 +244,53 @@ impl StoredEditor {
         ))
     }
 }
+struct AlertEditor {
+    original: Alert,
+    epoch: u64,
+    chart_id: String,
+    text: String,
+    review: Option<AlertPriceUpdate>,
+}
+impl AlertEditor {
+    fn new(
+        state: &WorkspaceAlerts,
+        doc: &talyx_chart_native::wire::Document,
+        a: &Alert,
+        now: i64,
+    ) -> Option<Self> {
+        let price = a.threshold(doc, now)?;
+        Some(Self {
+            original: a.clone(),
+            epoch: state.epoch,
+            chart_id: doc.id.clone(),
+            text: price.to_string(),
+            review: None,
+        })
+    }
+    fn current(
+        &self,
+        state: &WorkspaceAlerts,
+        doc: &talyx_chart_native::wire::Document,
+        now: i64,
+    ) -> bool {
+        state.ready
+            && state.epoch == self.epoch
+            && self.chart_id == doc.id
+            && state
+                .health
+                .as_ref()
+                .is_some_and(|h| h.alert_store.state == "ok")
+            && state
+                .alerts
+                .iter()
+                .any(|a| a == &self.original && a.threshold(doc, now).is_some())
+    }
+}
+struct PendingAlert {
+    update: AlertPriceUpdate,
+    acked: bool,
+    sent_at: std::time::Instant,
+}
 struct NativeChart {
     chart: Chart,
     worker: Worker,
@@ -230,6 +300,11 @@ struct NativeChart {
     workspace_transport: &'static str,
     workspace_error: bool,
     workspace_visible: bool,
+    allow_alert_edit: bool,
+    alert_editor: Option<AlertEditor>,
+    pending_alert: Option<PendingAlert>,
+    sent_alerts: std::collections::BTreeSet<(String, u64)>,
+    alert_status: Option<String>,
     feed: Feed,
     fixture: bool,
     transport: &'static str,
@@ -269,6 +344,11 @@ impl NativeChart {
             workspace_transport: "Workspace unavailable",
             workspace_error: false,
             workspace_visible: false,
+            allow_alert_edit: false,
+            alert_editor: None,
+            pending_alert: None,
+            sent_alerts: std::collections::BTreeSet::new(),
+            alert_status: None,
             feed: Feed::default(),
             fixture,
             transport: "Connecting",
@@ -299,6 +379,7 @@ impl NativeChart {
         let Some(worker) = self.workspace_worker.as_ref() else {
             return;
         };
+        let old_epoch = self.workspace.epoch;
         for _ in 0..128 {
             let event = match worker.rx.try_recv() {
                 Ok(event) => event,
@@ -364,6 +445,214 @@ impl NativeChart {
                 }
             }
         }
+        if !self.fixture && old_epoch != self.workspace.epoch {
+            self.allow_alert_edit = false;
+            if self.alert_editor.take().is_some() {
+                self.alert_status =
+                    Some("Review invalidated by workspace snapshot/connection change.".into());
+            }
+        }
+    }
+    fn alerts_writable(&self) -> bool {
+        !self.fixture
+            && self.controls.is_some()
+            && self.workspace.ready
+            && self.workspace_transport == "Workspace live"
+            && self.transport == "Receiving"
+            && self.feed.loaded
+            && !self.feed.partial
+            && self.feed.complete_window()
+            && !self.feed.replay
+            && self.error.is_none()
+            && self
+                .workspace
+                .health
+                .as_ref()
+                .is_some_and(|h| h.alert_store.state == "ok")
+    }
+    fn reconcile_alert_edit(&mut self) {
+        let now = chrono::Utc::now().timestamp_millis();
+        if !self.fixture
+            && (!self.alerts_writable()
+                || self.alert_editor.as_ref().is_some_and(|e| {
+                    !self
+                        .feed
+                        .document
+                        .as_ref()
+                        .is_some_and(|d| e.current(&self.workspace, d, now))
+                }))
+        {
+            if self.alert_editor.take().is_some() {
+                self.alert_status =
+                    Some("Review invalidated: current alert, scope or connection changed.".into());
+            }
+            self.allow_alert_edit = false;
+        }
+        let Some(p) = self.pending_alert.as_ref() else {
+            return;
+        };
+        if p.acked && p.update.confirmed_on_stream(&self.workspace) {
+            self.pending_alert = None;
+            self.alert_status = Some("Confirmed exact updated alert on workspace stream.".into());
+            self.allow_alert_edit = false;
+        } else if !p.update.same_epoch(&self.workspace)
+            || p.sent_at.elapsed() > Duration::from_secs(65)
+            || self
+                .workspace
+                .alerts
+                .iter()
+                .any(|a| a.id == p.update.alert_id() && a.revision > p.update.revision() + 1)
+        {
+            self.pending_alert = None;
+            self.allow_alert_edit = false;
+            self.alert_status=Some("Update outcome not confirmed on this stream; check current alert. No automatic retry.".into());
+        }
+    }
+    fn show_alert_editor(&mut self, ui: &mut egui::Ui) {
+        if self.controls.is_none() && self.alert_editor.is_none() {
+            return;
+        }
+        let writable =
+            self.alerts_writable() && self.pending_alert.is_none() && !self.controls_busy();
+        if !self.fixture {
+            ui.add_enabled(
+                writable,
+                egui::Checkbox::new(&mut self.allow_alert_edit, "Allow explicit threshold edit"),
+            );
+            if !self.allow_alert_edit {
+                self.alert_editor = None;
+            }
+        }
+        if let Some(status) = &self.alert_status {
+            ui.label(status);
+        }
+        if self.pending_alert.is_some() {
+            ui.label("Awaiting HTTP result and matching workspace update…");
+        }
+        let Some(doc) = self.feed.document.as_ref() else {
+            return;
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        if self.allow_alert_edit && self.alert_editor.is_none() {
+            let mut chosen = None;
+            egui::ScrollArea::vertical()
+                .id_salt("eligible-alert-edits")
+                .max_height(120.)
+                .show(ui, |ui| {
+                    for a in &self.workspace.alerts {
+                        if let Some(price) = a.threshold(doc, now) {
+                            let key = (a.id.clone(), a.revision);
+                            if ui
+                                .add_enabled(
+                                    writable && !self.sent_alerts.contains(&key),
+                                    egui::Button::new(format!(
+                                        "Edit {} · {price}",
+                                        a.name.as_deref().unwrap_or(&a.id)
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                chosen = AlertEditor::new(&self.workspace, doc, a, now);
+                            }
+                        }
+                    }
+                });
+            self.alert_editor = chosen;
+        }
+        let Some(e) = self.alert_editor.as_mut() else {
+            return;
+        };
+        ui.separator();
+        ui.strong(format!(
+            "Review {}",
+            e.original.name.as_deref().unwrap_or(&e.original.id)
+        ));
+        ui.label(format!(
+            "{} · revision {}",
+            e.original.target.label(),
+            e.original.revision
+        ));
+        ui.small(&e.original.id);
+        ui.label(format!(
+            "Current threshold: {}",
+            e.original.threshold(doc, now).unwrap_or(f64::NAN)
+        ));
+        if let Some(c) = e.original.conditions.first() {
+            ui.label(format!(
+                "{} · {}",
+                c.left
+                    .get("field")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("price"),
+                c.op
+            ));
+        }
+        ui.label(format!(
+            "{} · channels: {}",
+            e.original.frequency,
+            e.original.channel_summary()
+        ));
+        if ui.text_edit_singleline(&mut e.text).changed() {
+            e.review = None;
+        }
+        if ui
+            .add_enabled(
+                e.current(&self.workspace, doc, now),
+                egui::Button::new("Review threshold change"),
+            )
+            .clicked()
+        {
+            e.review = e.text.trim().parse::<f64>().ok().and_then(|v| {
+                AlertPriceUpdate::review(&self.workspace, doc, &e.original.id, v, now)
+            });
+        }
+        let mut confirm = None;
+        if let Some(review) = &e.review {
+            ui.label(format!(
+                "New threshold: {} · all other settings retained",
+                review.price()
+            ));
+            ui.label(
+                "Backend restarts alert evaluation; existing notification settings are preserved.",
+            );
+            if self.fixture {
+                ui.label("Offline preview only; no Host controls.");
+            }
+            let key = (review.alert_id().to_owned(), review.revision());
+            if ui
+                .add_enabled(
+                    writable
+                        && self.allow_alert_edit
+                        && !self.sent_alerts.contains(&key)
+                        && review.matches_current(&self.workspace, doc, now),
+                    egui::Button::new("Confirm update"),
+                )
+                .clicked()
+            {
+                confirm = Some((review.clone(), key));
+            }
+        }
+        let cancel = ui.button("Cancel").clicked();
+        if cancel {
+            self.alert_editor = None;
+        }
+        if let Some((update, key)) = confirm
+            && self
+                .controls
+                .as_mut()
+                .is_some_and(|c| c.send(Action::UpdateAlertPrice(update.clone())))
+        {
+            self.sent_alerts.insert(key);
+            self.pending_alert = Some(PendingAlert {
+                update,
+                acked: false,
+                sent_at: std::time::Instant::now(),
+            });
+            self.alert_editor = None;
+            self.allow_alert_edit = false;
+            self.alert_status =
+                Some("Sent explicit revision-guarded update; awaiting backend.".into());
+        }
     }
     fn show_workspace_alerts(&mut self, ui: &mut egui::Ui) {
         if !self.workspace_visible || self.workspace_worker.is_none() {
@@ -372,7 +661,11 @@ impl NativeChart {
         egui::Panel::right("workspace-alerts")
             .default_size(250.)
             .show(ui, |ui| {
-                ui.heading("Alerts · read-only");
+                ui.heading(if self.allow_alert_edit || self.alert_editor.is_some() {
+                    "Alerts · threshold review"
+                } else {
+                    "Alerts · read-only"
+                });
                 ui.label(self.workspace_transport);
                 if !self.workspace.ready {
                     ui.label("No current workspace alert snapshot. No stale price levels shown.");
@@ -393,6 +686,7 @@ impl NativeChart {
                     self.workspace_lines.count()
                 ));
                 ui.separator();
+                self.show_alert_editor(ui);
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for a in &self.workspace.alerts {
                         ui.strong(
@@ -642,6 +936,10 @@ impl NativeChart {
     fn invalidate_drawing_reviews(&mut self) {
         self.enable_drawing_add = false;
         self.enable_stored_edit = false;
+        self.allow_alert_edit = false;
+        if self.alert_editor.take().is_some() {
+            self.alert_status = Some("Review invalidated by chart connection change.".into());
+        }
         self.stored_editor = None;
         if self
             .reviewed_drawing
@@ -675,6 +973,29 @@ impl NativeChart {
         let Some(response) = self.controls.as_mut().and_then(Controls::poll) else {
             return;
         };
+        if let Action::UpdateAlertPrice(update) = &response.action {
+            if let Some(p) = self.pending_alert.as_mut().filter(|p| &p.update == update) {
+                match response.result {
+                    Ok(result) if update.matches_response(result.clone()) => {
+                        p.acked = true;
+                        self.alert_status =
+                            Some("HTTP accepted exact new alert; awaiting matching stream.".into());
+                    }
+                    Ok(_) => {
+                        self.pending_alert = None;
+                        self.alert_status = Some(
+                            "Unexpected alert response; outcome unconfirmed. No retry.".into(),
+                        );
+                    }
+                    Err(error) => {
+                        self.pending_alert = None;
+                        self.alert_status = Some(error);
+                    }
+                }
+            }
+            self.allow_alert_edit = false;
+            return;
+        }
         match response.result {
             Ok(result) => match response.action {
                 Action::Older { .. } | Action::Newer { .. } => {
@@ -1205,6 +1526,7 @@ impl NativeChart {
         self.poll_control();
         self.reconcile_drawing_add();
         self.reconcile_stored_edit();
+        self.reconcile_alert_edit();
         let theme = if self.use_dark {
             Theme::dark()
         } else {
@@ -1213,10 +1535,11 @@ impl NativeChart {
         egui_charts::theme::apply_to_egui(ui.ctx(), &theme);
         self.workspace_lines.sync(
             &mut self.chart,
-            self.feed
-                .document
-                .as_ref()
-                .filter(|_| self.feed.loaded && (self.fixture || self.transport != "Stream ended")),
+            self.feed.document.as_ref().filter(|_| {
+                self.feed.loaded
+                    && !self.feed.replay
+                    && (self.fixture || self.transport != "Stream ended")
+            }),
             &self.workspace,
             theme.ui.accent,
         );

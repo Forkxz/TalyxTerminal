@@ -415,7 +415,7 @@ cargo run --locked --features headless-capture --manifest-path crates/talyx_char
   --capture-fixture crates/talyx_chart_native/tests/fixtures/pine_text_golden.ndjson script-text.png
 ```
 
-## Read-only workspace alerts
+## Workspace alerts and explicit single-threshold updates
 
 In live mode the native Chart connects independently to the original private
 `/m/chart/streams/workspace` route using the same validated loopback Host,
@@ -429,8 +429,9 @@ metadata without always incrementing revision. A lower revision is rejected.
 Health, defaults, alert state, removal, and received firing/delivery/clear
 events are represented; the latter are scoped to this connection, not the
 historical log. Unknown/unhandled workspace families are ignored, not
-executed. No alert is evaluated, fired, sounded, created, edited, paused or
-deleted by this adapter.
+executed. No alert is evaluated, fired, sounded, created, paused or
+deleted by this adapter. The optional editor described below only changes an
+existing threshold through the original backend.
 
 The native level plan follows the original `engine/alertLines.ts`: active
 series targets only, exact instrument ID, price left operand excluding volume,
@@ -439,7 +440,8 @@ later single-value alert over a multi-value alert as the web does). Level
 geometry uses native main-series price lines and an axis tag, including
 document alertLine colour/width/style; unspecified values use native theme
 accent, 1 point, dashed. The title and tag are native approximations of the
-web's custom axis labels, no settings button or price drag. Only this
+web's custom axis labels, no settings button or price drag. The explicit
+threshold editor is in the alert side panel. Replay hides live alert lines. Only this
 adapter's own PriceLineId handles are removed or restyled; other native
 price lines and the editable drawing manager are not touched. Unavailable
 or ended chart/workspace streams do not show stale price levels.
@@ -447,8 +449,9 @@ or ended chart/workspace streams do not show stale price levels.
 The actual disposable ChartApp private workspace route generated
 `tests/fixtures/workspace_alerts_golden.ndjson` and the distinct
 `workspace_alerts_reconnect.ndjson`: a seven-record scoped snapshot, actual
-revision-2 price edit, removal, new alert and pause delta; an independent
-workspace has a separate record and cannot mutate the first workspace,
+revision-2 full-spec price edit, removal, new alert and pause delta; the actual
+HTTP update rejects a stale revision (409) and a foreign workspace (404).
+An independent workspace has a separate record and cannot mutate the first workspace,
 and a true fresh connection returns the final state. Fixture notifications
 are disabled and no user workspace is accessed. The Rust transport tests
 a loopback Host-shaped WebSocket path/query, disconnection, missing-snapshot
@@ -462,6 +465,47 @@ orange dotted style. The screenshot is an offline chart/alert fixture.
 PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_workspace_alert_golden.py
 cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- \
   --capture-fixture crates/talyx_chart_native/tests/fixtures/alert_chart_fixture.ndjson alerts.png alerts crates/talyx_chart_native/tests/fixtures/workspace_alerts_golden.ndjson
+```
+
+The existing backend `Alerts.update` checks the revision before its async
+validation and again before committing the new revision in the original
+Store transaction, scoped to the current workspace. Native edits are off
+by default. With an active chart and healthy current workspace snapshot,
+the user may enable explicit threshold editing, select an eligible alert,
+enter a finite new threshold, review, and separately confirm. The eligible
+subset is intentionally narrower than the web drag: a single active
+plain price comparison (greater/less/crossing/up/down), exact instrument
+and series, compatible originating chart ID, no volume, indicator,
+drawing, compound, channel, expired, outdated or failed-source condition.
+The complete original AlertSpec retains target, conditions, frequency,
+expiration, message, name and all notification channels, changing only
+the selected right-hand numeric value. The backend restarts watching
+and resets its fired-bar deduplication on update; existing notification
+settings continue to apply. The view never synthesizes a firing.
+
+The review binds the complete original alert record, exact chart/series,
+revision and current workspace snapshot generation. Every reset/snapshot,
+observed record change (including same-revision firing metadata), chart
+connection change, replay, unavailable or unhealthy state invalidates
+unsent reviews. A typed fixed-route HTTP action sends only
+`/m/chart/alerts/update`, with the same private loopback scope, no
+redirect and no automatic retry. An in-flight request cannot be
+retracted after confirmation; the original backend revision check
+protects against concurrent spec/state revisions. Same-revision
+repeating firing metadata may still change in the backend while a
+request is in flight (backend update preserves that metadata).
+A successful HTTP response alone is insufficient: the native panel
+requires exact ID, next revision and full spec in the response and
+observed current stream in the same epoch. If disconnected, superseded,
+rejected or ambiguous, show unconfirmed/error and never optimistically
+change the line or retry. A fresh user selection is required for a new
+revision. No generic alert creation, deletion, dragging, pause/resume,
+log clearing, user workspace automation or notification transmission is
+added. The capture below is actual native GUI paint of a disposable
+fixture with a review open and confirmation disabled.
+```sh
+cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- \
+  --capture-fixture crates/talyx_chart_native/tests/fixtures/alert_chart_fixture.ndjson alert-editor.png alert-editor crates/talyx_chart_native/tests/fixtures/workspace_alerts_golden.ndjson
 ```
 
 A physical native GUI integration on macOS/Windows, a production Chart/Market Host session with live market data, and actual visual parity remain to be verified. The fixed HTTP routes are exercised against a disposable loopback test server; the six projection goldens are generated by the actual Python backend source. The headless test uses the widget's real paint path, not a claim

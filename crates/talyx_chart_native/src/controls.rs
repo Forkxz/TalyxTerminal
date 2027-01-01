@@ -1,5 +1,6 @@
 //! Explicit opt-in controls for the existing Chart document/window. Only fixed loopback
-//! Chart navigation/replay routes are permitted; plus a strictly scoped revision-guarded single-drawing mutations. Never orders or workspace save.
+//! Chart navigation/replay, scoped drawing mutations and a typed single-price
+//! alert update with a complete revision-guarded spec. Never orders or workspace save.
 use crate::transport::chart_url;
 use serde_json::{Value, json};
 use std::{
@@ -41,6 +42,7 @@ pub enum Action {
         id: String,
         points: Value,
     },
+    UpdateAlertPrice(crate::workspace_alerts::AlertPriceUpdate),
     DeleteDrawing {
         base_revision: u64,
         id: String,
@@ -49,6 +51,7 @@ pub enum Action {
 impl Action {
     fn request(&self, chart: &str) -> (&'static str, Value) {
         match *self {
+            Self::UpdateAlertPrice(ref update) => ("alerts/update", update.request()),
             Self::Older { bars } => (
                 "charts/backfill",
                 json!({"chartId":chart,"bars":bars.clamp(1,50000),"direction":"backward"}),

@@ -240,3 +240,82 @@ fn stored_edits_are_single_anchor_patch_and_delete_with_no_retry() {
     }
     server.join().unwrap();
 }
+
+#[test]
+fn alert_price_is_one_fixed_scoped_full_spec_post_no_retry_on_conflict() {
+    use serde_json::{Value, json};
+    use talyx_chart_native::{
+        wire::{self, Message},
+        workspace_alerts::{AlertPriceUpdate, WorkspaceAlerts},
+    };
+    let row = include_str!("fixtures/workspace_alerts_golden.ndjson")
+        .lines()
+        .next()
+        .unwrap();
+    let raw: Value = serde_json::from_str(row).unwrap();
+    let id = raw["alerts"][2]["id"].as_str().unwrap();
+    let mut state = WorkspaceAlerts::default();
+    let Message::Workspace(frame) = wire::parse_workspace(row.as_bytes()).unwrap() else {
+        panic!("workspace")
+    };
+    state.apply(frame).unwrap();
+    let chart = include_str!("fixtures/alert_chart_fixture.ndjson")
+        .lines()
+        .next()
+        .unwrap();
+    // The first actual chart document is serialized directly into the wire record.
+    let chart_raw: Value = serde_json::from_str(chart).unwrap();
+    let doc = serde_json::from_value(chart_raw["document"].clone()).unwrap();
+    let update = AlertPriceUpdate::review(&state, &doc, id, 117.5, 1700000000000).unwrap();
+    let body = update.request();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(&mut tcp);
+        let mut heads = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            heads.push_str(&line);
+        }
+        assert!(heads.starts_with("POST /m/chart/alerts/update HTTP/1.1\r\n"));
+        let heads = heads.to_lowercase();
+        assert!(heads.contains("x-talyx-workspace: ws-1"));
+        assert!(heads.contains("x-talyx-session: session-1"));
+        let len = heads
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("content-length: ")
+                    .and_then(|n| n.trim().parse::<usize>().ok())
+            })
+            .unwrap();
+        let mut actual = vec![0; len];
+        reader.read_exact(&mut actual).unwrap();
+        let actual: Value = serde_json::from_slice(&actual).unwrap();
+        assert_eq!(actual, body);
+        assert_eq!(actual["spec"]["channels"]["toast"], json!(false));
+        write!(tcp,"HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        assert!(listener.accept().is_err());
+    });
+    let mut controls =
+        Controls::new(&format!("http://{addr}"), "ws-1", "chart-1", "session-1").unwrap();
+    assert!(controls.send(Action::UpdateAlertPrice(update.clone())));
+    assert!(!controls.send(Action::UpdateAlertPrice(update)));
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(response) = controls.poll() {
+            assert!(response.result.unwrap_err().contains("409"));
+            break;
+        }
+        assert!(std::time::Instant::now() < until);
+        thread::sleep(Duration::from_millis(5));
+    }
+    server.join().unwrap();
+}

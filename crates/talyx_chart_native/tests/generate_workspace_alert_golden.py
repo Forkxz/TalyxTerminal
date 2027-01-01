@@ -3,6 +3,7 @@ notifications or user workspace.  The test client simulates Host's authenticated
 workspace header; the native Host route is independently exercised in Rust.
 """
 import json
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -73,11 +74,27 @@ with TemporaryDirectory(prefix="talyx-workspace-alert-golden-") as temp:
                     if f["type"]==kind and (f.get("id") or f.get("value",{}).get("id"))==id:
                         return f
                 raise AssertionError(f"Missing real workspace {kind} {id}")
+            # Exact native threshold-update contract: send the full existing
+            # specification, with only one price replaced. No channels enabled.
+            fields=("target","conditions","frequency","expiresAt","message","name","channels")
+            next_spec={k:deepcopy(single[k]) for k in fields}
+            next_spec["conditions"][0]["right"]["value"]=117.5
+            update={"alertId":single["id"],"revision":single["revision"],"spec":next_spec}
+            r=client.post("/m/chart/alerts/update",headers=foreign,json=update)
+            assert r.status_code==404
             with patch("modules.chart.backend.alerting.now_ms",return_value=now+60_000):
-                changed=post("alerts/update",{"alertId":single["id"],"revision":single["revision"],
-                                             "spec":spec("Single threshold",117.5)})
+                changed=post("alerts/update",update)
             assert changed["revision"]==2
+            assert {k:changed[k] for k in fields}==next_spec
             frames.append(receive("alert",single["id"]))
+            assert {k:frames[-1]["value"][k] for k in fields}==next_spec
+            # A stale full spec must not overwrite an ordinary winner.
+            stale=deepcopy(update)
+            stale["spec"]["conditions"][0]["right"]["value"]=122.0
+            stale["spec"]["channels"]["soundVolume"]=50  # rejected before any mutation
+            r=client.post("/m/chart/alerts/update",headers=headers,json=stale)
+            assert r.status_code==409,(r.status_code,r.text)
+
             post("alerts/delete",{"alertId":removed["id"]})
             frames.append(receive("alert_removed",removed["id"]))
             new=create(spec("New threshold",120.5))
@@ -95,7 +112,9 @@ with TemporaryDirectory(prefix="talyx-workspace-alert-golden-") as temp:
             reconnect=wire.decode(socket.receive_bytes())
             assert reconnect["type"]=="snapshot" and len(reconnect["alerts"])==7
             assert removed["id"] not in {a["id"] for a in reconnect["alerts"]}
-            assert [a for a in reconnect["alerts"] if a["id"]==single["id"]][0]["revision"]==2
+            current=[a for a in reconnect["alerts"] if a["id"]==single["id"]][0]
+            assert current["revision"]==2
+            assert {k:current[k] for k in fields}==next_spec
             assert other["id"] not in {a["id"] for a in reconnect["alerts"]}
         client.portal.call(app.close)
     encode=lambda x:json.dumps(x,allow_nan=False,separators=(",",":"))+"\n"
@@ -109,4 +128,4 @@ with TemporaryDirectory(prefix="talyx-workspace-alert-golden-") as temp:
     doc["document"]["panes"]=[{"id":"price","height":1.0}]
     doc["document"]["display"]["alertLine"]={"color":"#FFA726","width":2,"style":"dotted"}
     (DEST/"alert_chart_fixture.ndjson").write_text("".join(encode(x) for x in [doc,original[1],original[3]]))
-    print("Actual ChartApp workspace snapshots/deltas: scoped seven records, edit rev2, delete, create, pause; fresh reconnect and other workspace verified.")
+    print("Actual ChartApp workspace snapshots/deltas: scoped seven records, exact full-spec edit rev2, stale 409 and cross-workspace 404, delete, create, pause; fresh reconnect and other workspace verified.")

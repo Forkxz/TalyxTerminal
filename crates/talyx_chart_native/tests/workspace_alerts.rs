@@ -285,3 +285,125 @@ fn workspace_transport_scope_reconnect_and_delta_without_snapshot() {
     assert_eq!((connections, errors, snapshots), (3, 1, 2));
     assert_eq!(state.alerts.len(), 7);
 }
+
+#[test]
+fn guarded_alert_review_copies_full_actual_spec_and_only_confirms_exact_delta() {
+    use talyx_chart_native::workspace_alerts::AlertPriceUpdate;
+    let rows = fixture();
+    let feed = chart_feed();
+    let doc = feed.document.as_ref().unwrap();
+    let mut state = WorkspaceAlerts::default();
+    state.apply(frame(rows[0])).unwrap();
+    let source: Value = serde_json::from_str(rows[0]).unwrap();
+    let raw = &source["alerts"][2];
+    let id = raw["id"].as_str().unwrap();
+    let mut expected = serde_json::Map::new();
+    for field in [
+        "target",
+        "conditions",
+        "frequency",
+        "expiresAt",
+        "message",
+        "name",
+        "channels",
+    ] {
+        expected.insert(field.into(), raw[field].clone());
+    }
+    let mut expected = Value::Object(expected);
+    expected["conditions"][0]["right"]["value"] = json!(117.5);
+    let next = AlertPriceUpdate::review(&state, doc, id, 117.5, 1700000000000).unwrap();
+    assert_eq!(
+        next.request(),
+        json!({"alertId":id,"revision":1,"spec":expected})
+    );
+    assert!(next.matches_current(&state, doc, 1700000000000));
+    assert!(!next.confirmed_on_stream(&state));
+    let result: Value = serde_json::from_str(rows[1]).unwrap();
+    assert!(next.matches_response(result["value"].clone()));
+    for (path, bad) in [
+        ("/revision", json!(9)),
+        ("/id", json!("foreign")),
+        ("/channels/toast", json!(true)),
+        ("/conditions/0/right/value", json!(115.)),
+        ("/state", json!("paused")),
+    ] {
+        let mut wrong = result["value"].clone();
+        *wrong.pointer_mut(path).unwrap() = bad;
+        assert!(!next.matches_response(wrong));
+    }
+    state.apply(frame(rows[1])).unwrap();
+    assert!(!next.matches_current(&state, doc, 1700000000000));
+    assert!(next.confirmed_on_stream(&state));
+    state
+        .apply(frame(include_str!(
+            "fixtures/workspace_alerts_reconnect.ndjson"
+        )))
+        .unwrap();
+    assert!(!next.confirmed_on_stream(&state)); // even identical new record isn't proof in new epoch
+}
+#[test]
+fn guard_refuses_nonplain_wrong_scope_stale_same_revision_unhealthy_and_expired() {
+    use talyx_chart_native::workspace_alerts::AlertPriceUpdate;
+    let rows = fixture();
+    let feed = chart_feed();
+    let doc = feed.document.as_ref().unwrap();
+    let source: Value = serde_json::from_str(rows[0]).unwrap();
+    let mut state = WorkspaceAlerts::default();
+    state.apply(frame(rows[0])).unwrap();
+    let id = source["alerts"][2]["id"].as_str().unwrap();
+    let now = 1700000000000;
+    let draft = AlertPriceUpdate::review(&state, doc, id, 117.5, now).unwrap();
+    for i in [0, 1, 3, 4, 5] {
+        assert!(
+            AlertPriceUpdate::review(
+                &state,
+                doc,
+                source["alerts"][i]["id"].as_str().unwrap(),
+                117.5,
+                now
+            )
+            .is_none()
+        );
+    }
+    assert!(AlertPriceUpdate::review(&state, doc, id, f64::INFINITY, now).is_none());
+    assert!(AlertPriceUpdate::review(&state, doc, id, 118., now).is_none());
+    let mut wrong = doc.clone();
+    wrong.series["seriesId"] = json!("wrong");
+    assert!(AlertPriceUpdate::review(&state, &wrong, id, 117.5, now).is_none());
+    let mut wrong = doc.clone();
+    wrong.id = "new-chart".into();
+    assert!(!draft.matches_current(&state, &wrong, now));
+    for (path, bad) in [
+        (
+            "/source",
+            json!({"code":"recovering","message":"recovering"}),
+        ),
+        ("/outdated", json!(true)),
+        ("/expiresAt", json!(now - 1)),
+        ("/target/chartId", json!("other-chart")),
+        ("/conditions/0/amount", json!(2)),
+        ("/channels", json!({"toast":false})),
+    ] {
+        let mut altered = source.clone();
+        *altered["alerts"][2].pointer_mut(path).unwrap() = bad;
+        let mut s = WorkspaceAlerts::default();
+        s.apply(frame(&altered.to_string())).unwrap();
+        assert!(
+            AlertPriceUpdate::review(&s, doc, id, 117.5, now).is_none(),
+            "{path}"
+        );
+    }
+    // Repeated alert firing may change the same revision's metadata. It
+    // invalidates the displayed review, rather than pretending no change.
+    let mut firing = source["alerts"][2].clone();
+    firing["fireCount"] = json!(1);
+    state
+        .apply(frame(&json!({"type":"alert","value":firing}).to_string()))
+        .unwrap();
+    assert!(!draft.matches_current(&state, doc, now));
+    state.apply(frame(r#"{"type":"health","pine":{"state":"ok"},"alertStore":{"state":"failing","reason":"failed"}}"#)).unwrap();
+    assert!(AlertPriceUpdate::review(&state, doc, id, 117.5, now).is_none());
+    state.reset();
+    state.apply(frame(rows[0])).unwrap();
+    assert!(!draft.matches_current(&state, doc, now));
+}
