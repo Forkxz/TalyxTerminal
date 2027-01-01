@@ -18,6 +18,16 @@ struct Peer {
     feed: Feed,
     scene: ChartScene,
 }
+/// Shell-only departure policy. Mutation outcomes are borrowed from the
+/// shared participant; this never grants a save or changes persisted state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepartureState {
+    Clean,
+    Dirty,
+    Waiting,
+    Unknown,
+}
+
 pub struct EditorWorkspace {
     launch: Option<Launch>,
     worker: Option<EditorWorker>,
@@ -35,6 +45,8 @@ pub struct EditorWorkspace {
     prepared: Option<PreparedPanel>,
     save_dispatched: bool,
     save_terminal: bool,
+    verified_saved: bool,
+    saved_market_state: Option<serde_json::Value>,
     save_status: Option<String>,
     mixed: bool,
     market: Option<MarketReady>,
@@ -128,6 +140,7 @@ impl EditorWorkspace {
                         self.retire("Incomplete actual Market participant".into());
                         return;
                     }
+                    self.saved_market_state = ready.market.as_ref().map(|m| m.state.clone());
                     self.market = ready.market;
                     self.participant = Some(p);
                     self.authorized = true;
@@ -218,6 +231,7 @@ impl EditorWorkspace {
                     }
                     println!("FIXTURE_SAVE_RESULT {}", report);
                     self.save_terminal = true;
+                    self.verified_saved = committed;
                     self.save_dispatched = false;
                     self.prepared = None;
                     self.save_status = Some(if committed {
@@ -389,11 +403,65 @@ impl EditorWorkspace {
             prepared: None,
             save_dispatched: false,
             save_terminal: false,
+            verified_saved: false,
+            saved_market_state: None,
             save_status: None,
             mixed,
             market: None,
             prepared_market: None,
             market_terminal: None,
+        }
+    }
+    /// Classify current exact participant/receipt before a voluntary close.
+    /// A disconnected attempt is not silently treated as clean.
+    pub fn departure_state(&self) -> DepartureState {
+        if self.verified_saved || self.launch.is_some() {
+            return DepartureState::Clean;
+        }
+        if self.save_dispatched {
+            return if self.worker.is_some() && self.authorized {
+                DepartureState::Waiting
+            } else {
+                DepartureState::Unknown
+            };
+        }
+        if self.save_terminal {
+            // An exact abort receipt retains dirty current rows; it is not onSaved.
+            return DepartureState::Dirty;
+        }
+        let Some(p) = &self.participant else {
+            // No mounted participant or edit dispatch was possible yet.
+            return DepartureState::Clean;
+        };
+        let Ok(view) = p.editor_view(&self.chart, 1, &self.feed) else {
+            return DepartureState::Unknown;
+        };
+        if view.pending.as_ref().is_some_and(|pending| pending.sent) {
+            return if self.worker.is_some() && self.authorized {
+                DepartureState::Waiting
+            } else {
+                DepartureState::Unknown
+            };
+        }
+        if view.completed.is_some_and(|done| {
+            matches!(
+                done.outcome,
+                DrawingOutcome::OutcomeUnknown | DrawingOutcome::RecordDiffers
+            )
+        }) {
+            return DepartureState::Unknown;
+        }
+        if !self.authorized || !view.current {
+            // No claim that the retired/missing document equals saved.
+            return DepartureState::Unknown;
+        }
+        if self.prepared.is_some()
+            || p.dirty()
+            || self.market.as_ref().map(|m| &m.state) != self.saved_market_state.as_ref()
+        {
+            DepartureState::Dirty
+        } else {
+            DepartureState::Clean
         }
     }
     pub fn busy_save(&self) -> bool {

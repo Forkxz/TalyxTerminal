@@ -2472,3 +2472,77 @@ per-mode scopes are verified by the actual launcher acceptance oracle:
 inside a dedicated Linux X11/Xvfb display. The historical
 `live_native_preview_launcher.py` tests the default catalog path.
 No production package or macOS/Windows GUI acceptance is implied.
+
+### Stage 48 — voluntary native workspace departure barrier (disposable editor)
+
+The authenticated mixed-workspace main Dock now gates voluntary WM close,
+header navigation and native workspace-tab close using the actual shared
+Chart participant view and exact terminal save receipt. This is Shell
+lifecycle policy, not a second edit ledger or Market implementation.
+A live dispatched edit/save blocks departure while awaiting the result;
+an exact aborted or dirty capture requires an explicit leave-without-save
+decision. Unknown/retired scope requires a different explicit acknowledgement.
+Stay returns to the current workspace without replaying, saving, discarding,
+releasing a journal or changing provider state. A complete verified save
+or unstarted editor can close cleanly. Deliberate departure retires the
+one-time editor authority; it cannot remount by navigating back. Ordinary
+Host priority and real revocation still win; the local dialog cannot
+hold an ordinary owner or revive a revoked lease. No Market worker/source,
+data provider, Chart algorithm, default production writer or original
+Electron save semantics are changed.
+
+Leaving dirty current data is **not** rollback: an original worker may
+already contain an edit whose saved columns/snapshot have not advanced.
+Leaving after unknown save is **not** safe recovery: existing durable
+quarantine markers and saved/current bytes remain authoritative. A forced
+process kill, loss of transport, minimize, external ordinary owner, machine
+crash or unsupported installed platform is not solved by a voluntary GUI
+confirmation. This checkpoint keeps the default writer disabled.
+
+Restored original-worker protocol also exposed a fixture timing race that
+the existing reopen test already accounts for: the actual Chart history
+read can extend original Market's synthetic source pointer `spans`
+(fetched coverage, not additional records) after the initial bars arrive.
+The mixed-save test now retains the exact before/after pointer JSON and
+checks only that one scope-derived OHLC pointer's bounded, monotonic
+`have` coverage expansion. It requires identical revision, Part names
+and hashes, row count, bytes, data identity, and every other persisted
+file/SQLite row. The actual commit/abort fixtures demonstrated expanded
+coverage with the same eight immutable bars; no filtering of database or
+part changes and no Market implementation change.
+
+Actual Linux/Xvfb main entry acceptance (not a standalone renderer):
+ten separate disposable original-Host/worker windows passed: clean WM
+close; three prepared-dirty WM/Home/tab departure requests (Stay kept
+the same prepared capture, explicit Leave retained exact dirty current
+rows and old snapshot, no save); pending real Chart saved-column receipt
+with held Host replacement (second WM close and actual disabled Leave
+click could not leave; Stay and resume produced an exact verified commit);
+normal commit; exact abort retained dirty current and required explicit
+departure; actual Chart worker SIGKILL during saved-only transaction
+left the pending fence, no false verified receipt, and explicit unknown
+departure; ordinary owner revocation while the dirty departure dialog was
+visible; and native navigation retirement followed by ordinary stream.
+The editor's one-time authority did not survive departure. The prior
+actual crash-recovery/terminal-release fixture was also reopened twice
+through original Host/workers, including a fresh read-only Rust main
+Dock (restored both saved Chart rows, actual eight synthetic bars and
+original saved Market Watchlists navigation; no old editor ticket).
+The original local Chart history coverage and startup calendar-cache
+changes are separately checked; no business DB/immutable data changes.
+
+The product Rust code and test sources above were built and tested with
+the exact pinned Chart 693e876c, Rust 1.101.0, Linux/CPython 3.12 and native
+X11/Xvfb. No Mac/Windows GUI, real provider, existing user workspace,
+automatic recovery, production writer or installed package was used.
+
+Additional gates completed: 18/18 default and 24/24 combined-fixture
+locked optimized Rust tests (11 integration cases ignored in each
+configuration); warning-free feature and default Release; 168 original
+Python safety/contract tests; actual original mixed protocol 4/4
+(commit, abort, stale Market identity, foreign navigation state).
+Actual default developer launcher six-case regression also passed:
+occupied port untouched, identity deadline cleanup, headless catalog,
+normal WM close, actual Host SIGKILL cleanup, and invalid display cleanup.
+Its default catalog still starts no business worker. This does not
+change the original Electron or production native authority.

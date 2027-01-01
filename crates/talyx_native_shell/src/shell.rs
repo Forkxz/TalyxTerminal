@@ -65,10 +65,19 @@ struct NameDialog {
 }
 
 #[cfg(feature = "fixture-native-editor")]
+#[derive(Clone, Copy)]
+enum DepartureTarget {
+    CloseWindow,
+    CloseTab,
+    Navigate(Screen, bool),
+}
+#[cfg(feature = "fixture-native-editor")]
 struct MixedFixture {
     snapshot: String,
     editor: crate::fixture_workspace::EditorWorkspace,
     mounted: Option<SavedInfo>,
+    departure: Option<DepartureTarget>,
+    departed: bool,
 }
 pub struct Shell {
     endpoint: Option<Endpoint>,
@@ -158,6 +167,8 @@ impl Shell {
             snapshot: launch.snapshot.clone(),
             editor: crate::fixture_workspace::EditorWorkspace::new(launch, true, true, true),
             mounted: None,
+            departure: None,
+            departed: false,
         });
         shell
     }
@@ -662,8 +673,15 @@ impl Shell {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
         let bounds = ui.available_rect_before_wrap();
         ui.painter().rect_filled(bounds, 0, p.bg);
+        #[cfg(feature = "fixture-native-editor")]
+        let departure_pending = self
+            .mixed_fixture
+            .as_ref()
+            .is_some_and(|f| f.departure.is_some());
+        #[cfg(not(feature = "fixture-native-editor"))]
+        let departure_pending = false;
         ui.add_enabled_ui(
-            self.name_dialog.is_none() && !self.loading_workspace,
+            self.name_dialog.is_none() && !self.loading_workspace && !departure_pending,
             |ui| {
                 self.header(ui, p);
                 ui.separator();
@@ -806,6 +824,122 @@ impl Shell {
         }
     }
 
+    #[cfg(feature = "fixture-native-editor")]
+    fn request_departure(&mut self, target: DepartureTarget, ctx: &egui::Context) -> bool {
+        use crate::fixture_workspace::DepartureState;
+        let Some(fixture) = self.mixed_fixture.as_mut() else {
+            return false;
+        };
+        if fixture.departed {
+            return false;
+        }
+        if fixture.departure.is_some() {
+            if matches!(target, DepartureTarget::CloseWindow) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            return true;
+        }
+        if fixture.editor.departure_state() == DepartureState::Clean {
+            fixture.departed = true;
+            fixture
+                .editor
+                .retire("Clean native workspace departure".into());
+            return false;
+        }
+        // First request wins; a second WM close cannot replace it.
+        fixture.departure = Some(target);
+        if matches!(target, DepartureTarget::CloseWindow) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        true
+    }
+    fn logo_home(&mut self, ctx: &egui::Context) {
+        #[cfg(feature = "fixture-native-editor")]
+        if self.request_departure(DepartureTarget::Navigate(Screen::Home, false), ctx) {
+            return;
+        }
+        #[cfg(not(feature = "fixture-native-editor"))]
+        let _ = ctx;
+        self.screen = Screen::Home; // Preserve original logo (not navigation-tab) behavior.
+    }
+    fn navigate(&mut self, screen: Screen, attention: bool, ctx: &egui::Context) {
+        #[cfg(feature = "fixture-native-editor")]
+        if screen != Screen::Workspace
+            && self.request_departure(DepartureTarget::Navigate(screen, attention), ctx)
+        {
+            return;
+        }
+        #[cfg(not(feature = "fixture-native-editor"))]
+        let _ = ctx;
+        if screen == Screen::Community {
+            self.open_community(attention);
+        } else {
+            self.screen = screen;
+            self.query.clear();
+        }
+    }
+    #[cfg(feature = "fixture-native-editor")]
+    fn show_departure(&mut self, ctx: &egui::Context) {
+        use crate::fixture_workspace::DepartureState;
+        let Some(fixture) = self.mixed_fixture.as_mut() else {
+            return;
+        };
+        let Some(target) = fixture.departure else {
+            return;
+        };
+        let state = fixture.editor.departure_state();
+        let mut stay = false;
+        let mut leave = false;
+        egui::Window::new("Leave workspace?")
+            .id(egui::Id::unique("native_editor_departure"))
+            .collapsible(false).resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(430.0).show(ctx, |ui| {
+                match state {
+                    DepartureState::Waiting => {
+                        ui.label("An edit or workspace save is awaiting the exact authoritative result. Keep the workspace open; no retry or rollback is issued.");
+                        ui.spinner();
+                    }
+                    DepartureState::Dirty => {
+                        ui.label("Workspace has unsaved changes. Return to the workspace to explicitly save. Leaving does not save, discard or roll back worker data; dirty current rows may remain while the saved snapshot stays unchanged.");
+                    }
+                    DepartureState::Unknown => {
+                        ui.label("Outcome unknown or current scope unverified. Leaving does not recover, retry, release a fence, or mark anything saved. Inspect the durable receipt before any recovery.");
+                    }
+                    DepartureState::Clean => {ui.label("No unresolved local workspace changes remain.");}
+                }
+                ui.horizontal(|ui| {
+                    stay = ui.button("Stay in workspace").clicked();
+                    leave = ui.add_enabled(state != DepartureState::Waiting,
+                        egui::Button::new(match state {
+                            DepartureState::Unknown => "Leave with unknown outcome",
+                            DepartureState::Dirty => "Leave without saving",
+                            _ => "Leave workspace",
+                        })).clicked();
+                });
+            });
+        if stay {
+            fixture.departure = None;
+        }
+        if leave {
+            fixture.departure = None;
+            fixture.departed = true;
+            fixture
+                .editor
+                .retire("Explicit native workspace departure; no save or rollback".into());
+            match target {
+                DepartureTarget::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                DepartureTarget::CloseTab => {
+                    let active = self.active.take();
+                    self.workspaces.retain(|w| Some(&w.id) != active.as_ref());
+                    self.screen = Screen::Home;
+                }
+                DepartureTarget::Navigate(screen, attention) => {
+                    self.navigate(screen, attention, ctx)
+                }
+            }
+        }
+    }
     fn open_community(&mut self, attention: bool) {
         self.screen = Screen::Community;
         self.community_attention = attention;
@@ -822,10 +956,10 @@ impl Shell {
                     .add(egui::Image::new((logo.id(), Vec2::splat(28.0))).sense(Sense::click()))
                     .clicked()
                 {
-                    self.screen = Screen::Home;
+                    self.logo_home(ui.ctx());
                 }
             } else if ui.button("TALYX").clicked() {
-                self.screen = Screen::Home;
+                self.logo_home(ui.ctx());
             }
             ui.add_space(8.0);
             for (screen, name) in [
@@ -834,12 +968,7 @@ impl Shell {
                 (Screen::Community, "Community"),
             ] {
                 if ui.selectable_label(self.screen == screen, name).clicked() {
-                    if screen == Screen::Community {
-                        self.open_community(false);
-                    } else {
-                        self.screen = screen;
-                        self.query.clear();
-                    }
+                    self.navigate(screen, false, ui.ctx());
                 }
             }
             let faults = self.catalog.module_rows().filter(|m| m.attention()).count();
@@ -852,7 +981,7 @@ impl Shell {
                     )
                     .clicked()
             {
-                self.open_community(true);
+                self.navigate(Screen::Community, true, ui.ctx());
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Settings").clicked() {
@@ -1745,6 +1874,10 @@ impl Shell {
                     remove = Some(w.id.clone());
                 }
             }
+            #[cfg(feature = "fixture-native-editor")]
+            if remove.is_some() && self.request_departure(DepartureTarget::CloseTab, ui.ctx()) {
+                remove = None;
+            }
             if let Some(id) = remove {
                 self.workspaces.retain(|w| w.id != id);
                 if self.active.as_ref() == Some(&id) {
@@ -1898,7 +2031,10 @@ impl Shell {
             });
             if let Some((info, label)) = next {
                 if ui
-                    .add_enabled(!self.loading_workspace, egui::Button::new(label))
+                    .add_enabled(
+                        !self.loading_workspace && !editor_mode,
+                        egui::Button::new(label),
+                    )
                     .clicked()
                 {
                     self.open_saved(&info);
@@ -2598,7 +2734,8 @@ impl eframe::App for Shell {
             let scope = self.mixed_scope();
             let minimized = ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
             let fixture = self.mixed_fixture.as_mut().unwrap();
-            if !minimized
+            if !fixture.departed
+                && !minimized
                 && scope.is_some()
                 && fixture
                     .mounted
@@ -2686,7 +2823,13 @@ impl eframe::App for Shell {
             }
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
+        #[cfg(feature = "fixture-native-editor")]
+        if ui.ctx().input(|i| i.viewport().close_requested()) {
+            self.request_departure(DepartureTarget::CloseWindow, ui.ctx());
+        }
         self.render(ui);
+        #[cfg(feature = "fixture-native-editor")]
+        self.show_departure(ui.ctx());
         #[cfg(feature = "fixture-quant-preview")]
         if self.quant_preview.is_some() {
             let valid = self.quant_scope().is_some();
