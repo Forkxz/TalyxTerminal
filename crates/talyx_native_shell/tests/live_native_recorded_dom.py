@@ -5,6 +5,10 @@ book, replay manipulation, trading or production route.
 """
 from __future__ import annotations
 import asyncio
+import csv
+import io
+import re
+import subprocess
 from contextlib import closing
 import hashlib
 import json
@@ -21,6 +25,111 @@ import websockets
 from live_native_market_history import running,ROOT,canonical
 from harness import route,window_state
 from live_native_chart_module import wait_for
+
+def ocr(image,box):
+    """Read actual rendered window pixels only, never Chart geometry/math.
+    Test-only Linux OCR magnification for small native monospace labels."""
+    from PIL import Image,ImageOps
+    x,y,r,b=box;scale=4
+    crop=ImageOps.invert(image.crop(box).convert("L").resize(((r-x)*scale,(b-y)*scale),Image.Resampling.LANCZOS))
+    payload=io.BytesIO();crop.save(payload,format="PNG")
+    result=subprocess.run(["tesseract","stdin","stdout","--psm","11","tsv"],input=payload.getvalue(),capture_output=True,check=True)
+    return [{ "text":v["text"],"x":x+int(v["left"])/scale,"y":y+int(v["top"])/scale,
+               "w":int(v["width"])/scale,"h":int(v["height"])/scale,"confidence":float(v["conf"])}
+            for v in csv.DictReader(result.stdout.decode().splitlines(),delimiter="\t") if v["text"].strip()]
+def word(words,label):
+    matches=[w for w in words if w["text"].lower()==label.lower()]
+    assert matches,(label,[w["text"] for w in words])
+    return max(matches,key=lambda w:w["confidence"])
+def actual_dom_labels(image):
+    words=ocr(image,(800,330,1180,760))
+    heading=word(words,"DOM");mid=word(words,"Mid");spread=word(words,"Spread")
+    assert mid["y"]+mid["h"]<spread["y"]+1,(mid,spread)
+    # Both separate visible labels, exact historical context and timestamp.
+    word(words,"Historical-only");word(words,"read-only");word(words,"Recorded");word(words,"UTC")
+    ts=[w for w in words if re.fullmatch(r"\d{4}-\d{2}-\d{2}",w["text"])]
+    assert ts,words
+    return {"heading":heading,"mid":mid,"spread":spread,"timestamp":ts[0],"words":words}
+async def precision_capture(conn,root,win,image,output):
+    from Xlib import X
+    from Xlib.ext import xtest
+    from PIL import Image,ImageChops
+    def capture():
+        geo=win.get_geometry();snap=win.get_image(0,0,geo.width,geo.height,X.ZPixmap,0xffffffff)
+        im=Image.frombytes("RGB",(geo.width,geo.height),snap.data,"raw","BGRX")
+        assert im.size==(1180,760)
+        return im
+    async def move(x,y):
+        point=root.translate_coords(win,round(x),round(y))
+        xtest.fake_input(conn,X.MotionNotify,x=point.x,y=point.y);conn.sync();await asyncio.sleep(.12)
+    initial=actual_dom_labels(image)
+    image.save(output/"TalyxShell-Stage29-DOM-default.png")
+    # Physical pointer on actual rail separator immediately left of the OCR
+    # heading (not a duplicate DOM layout formula), drag narrow by 60 px.
+    x=initial["heading"]["x"]-8
+    await move(x,400);xtest.fake_input(conn,X.ButtonPress,1);conn.sync();await asyncio.sleep(.15)
+    await move(x+60,400);await asyncio.sleep(.25)
+    xtest.fake_input(conn,X.ButtonRelease,1);conn.sync();await asyncio.sleep(.55)
+    narrow=capture()
+    n=actual_dom_labels(narrow)
+    assert n["heading"]["x"]-initial["heading"]["x"]>=35,(initial["heading"],n["heading"])
+    narrow.save(output/"TalyxShell-Stage29-DOM-narrow.png")
+    # Use actual visible Price header and first detected numeric row, not
+    # reimplemented shared cell geometry. Hover one price in the native rail.
+    header=word(n["words"],"Price")
+    candidates=[w for w in n["words"] if w["x"]>=n["heading"]["x"]-2
+        and w["x"]<header["x"]+90 and header["y"]+header["h"]<w["y"]<header["y"]+40
+        and re.match(r"\d",w["text"])]
+    first=min(candidates,key=lambda w:w["y"])
+    point=(header["x"]+27,first["y"]+first["h"]/2)
+    await move(*point);await asyncio.sleep(1.05)
+    hover=capture()
+    hover.save(output/"TalyxShell-Stage29-DOM-full-price-hover.png")
+    # Actual tooltip introduces new price text pixels and encloses a full
+    # high-precision value. Keep OCR evidence for the real visible tooltip,
+    # not synthetic geometry assertions from shared Chart algorithm tests.
+    hwords=ocr(hover,(800,410,1180,760))
+    beforewords=ocr(narrow,(800,410,1180,760))
+    changed=sum(pixel!=(0,0,0) for pixel in ImageChops.difference(narrow,hover).crop((800,410,1180,760)).getdata())
+    assert changed>100,changed
+    # The actual tooltip is a new text region. OCR wide sparse text can
+    # drop a decimal point on a small native glyph; cross-check a narrowly
+    # cropped single-line OCR of the NEW tooltip region against the visible
+    # existing source price (both observed pixels, no formatting calculation).
+    row_words=[w for w in n["words"] if abs(w["y"]-first["y"])<3 and
+        first["x"]-3<=w["x"]<first["x"]+105]
+    row_box=(round(min(w["x"] for w in row_words)-4),round(min(w["y"] for w in row_words)-5),
+             round(max(w["x"]+w["w"] for w in row_words)+5),round(max(w["y"]+w["h"] for w in row_words)+6))
+    new_words=[w for w in hwords if not any(v["text"]==w["text"] and abs(v["x"]-w["x"])<4 and abs(v["y"]-w["y"])<4 for v in beforewords)]
+    tooltip_words=[w for w in new_words if point[1]+10<w["y"]<point[1]+65 and
+        point[0]-40<w["x"]<point[0]+60 and len(re.sub(r"\D","",w["text"]))>=8]
+    assert tooltip_words,(new_words,point)
+    target=max(tooltip_words,key=lambda w:len(re.sub(r"\D","",w["text"])))
+    from PIL import ImageOps
+    box=(round(target["x"]-6),round(target["y"]-6),round(target["x"]+target["w"]+5),round(target["y"]+target["h"]+6))
+    def tight_numeric(image,box):
+        crop=image.crop(box).convert("L")
+        result=[]
+        for scale in (6,8):
+            for mode in (7,13):
+                pixels=ImageOps.autocontrast(ImageOps.invert(crop.resize((crop.width*scale,crop.height*scale),Image.Resampling.LANCZOS)))
+                stream=io.BytesIO();pixels.save(stream,format="PNG")
+                out=subprocess.run(["tesseract","stdin","stdout","--psm",str(mode),"-c","tessedit_char_whitelist=0123456789."],
+                    input=stream.getvalue(),capture_output=True,check=True).stdout.decode()
+                result.append(re.sub(r"\s+","",out))
+        return result
+    row_reads=tight_numeric(narrow,row_box)
+    tight=tight_numeric(hover,box)
+    full=sorted({v for v in row_reads if re.fullmatch(r"\d{2,3}\.\d{9,}",v)
+                and row_reads.count(v)>=2 and tight.count(v)>=2})
+    assert len(full)==1,(row_reads,tight,row_box,box)
+    evidence={"default":initial,"narrow":n,"hoverPoint":point,"hoverOCR":hwords,"unhoveredOCR":beforewords,
+              "newHoverOCR":new_words,"tooltipBox":box,"tightHoverOCR":tight,"sourceRowBox":row_box,"tightSourceRowOCR":row_reads,
+              "visibleFullPrecisionPriceLines":full,"actualHoverChangedPixels":changed}
+    (output/"precision-proof.json").write_text(json.dumps(evidence,indent=2)+"\n")
+    print("Actual native DOM default/narrow Mid/Spread separate, actual full price hover",{
+        "defaultMid":initial["mid"],"defaultSpread":initial["spread"],"narrowMid":n["mid"],"narrowSpread":n["spread"],
+        "railHeadingShift":n["heading"]["x"]-initial["heading"]["x"],"hoverPrice":full,"changedPixels":changed},flush=True)
 
 async def live_gui(p,gate,ws,saved,cid,rev,seed,d,mode,output):
     from Xlib import X,display,protocol
@@ -98,6 +207,11 @@ async def live_gui(p,gate,ws,saved,cid,rev,seed,d,mode,output):
                 assert image.size==(1180,760)
                 image.save(output/"TalyxShell-Stage25-recorded-DOM-native.png")
                 print("Actual native Canvas shared ChartScene/RecordedOnly DOM",shown,flush=True)
+                if os.environ.get("TALYX_RECORDED_DOM_PRECISION_CHECK")=="yes":
+                    await precision_capture(conn,root,win,image,output)
+                    assert p.host.workspaces.native_chart_previews[ws] is lease and lease.module_valid()
+                    assert grant.dispatched==1 and status()["cacheRecords"]==2 and status()["recordedVisible"]
+                    assert not status()["liveBook"]
             else:
                 await wait_for(lambda:grant.provider_returned.is_set() or proc.returncode is not None)
                 assert proc.returncode is None and grant.dispatched==1

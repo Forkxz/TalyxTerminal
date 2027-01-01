@@ -1633,3 +1633,55 @@ TALYX_NATIVE_DISPOSABLE_REPLAY_RECORDING=yes TALYX_NO_AUTO_LAUNCH=1 \
 Use private authenticated Xvfb. `--recording-only` verifies genuine worker
 frame order, observer ownership and actual teardown without a display.
 No independent Chart algorithm suite is copied or rerun by this fixture.
+
+### Stage 29: shared high-precision DOM packing at the embedded boundary
+
+Pin exact independently verified Chart Stage 33
+`a20ea23664d81b8cd33c745c2048c8835a435104`. Stage 25's real Shell
+recorded DOM originally exhibited overlapping Mid/Spread text at its
+naturally long precision. The shared Chart crate now owns independent
+clip/hit cells, adaptive stacked midpoint labels and full formatted hover
+tooltips. Shell does not reproduce that layout algorithm or change underlying
+order-book levels, formatting, provider schema or production source access.
+
+The existing isolated original Chart/Market workers, saved chart scope,
+one-use recorded read-only grant and exact original `read_series fill:none`
+response are unchanged. Optional `TALYX_RECORDED_DOM_PRECISION_CHECK=yes`
+adds actual native default rail and physical separator drag to narrow rail,
+plus pointer hover; real window screenshots and OCR of rendered pixels
+check the separate Mid and Spread labels, explicit Historical-only context,
+record timestamp and full precision price tooltip. Same actual observer
+lease, one grant dispatch and two recorded buckets throughout; ordinary
+priority (visible and late result revocation) and wrong-token refusal still
+clear all cached state. Exact raw saved snapshot / Chart rows and original
+Market book pointer/Parquet bytes remain unchanged. OCR is test-only Linux
+pixel evidence, not copied geometry or production logic.
+
+```sh
+cargo build --release --locked --manifest-path crates/talyx_native_shell/Cargo.toml \
+  --features fixture-recorded-market --example recorded_market_fixture
+TALYX_NATIVE_DISPOSABLE_MARKET=yes TALYX_RECORDED_DOM_PRECISION_CHECK=yes TALYX_NO_AUTO_LAUNCH=1 \
+ TALYX_RECORDED_FIXTURE_GUI="$PWD/crates/talyx_native_shell/target/release/examples/recorded_market_fixture" \
+ PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_recorded_dom.py OUTPUT
+```
+
+Requires private authenticated Linux Xvfb and Tesseract for this optional
+pixel/OCR check. No broker, order write, live book, second production observer,
+new Host route, user profile, or macOS/Windows acceptance.
+
+#### Remaining concrete release acceptance (source audit only)
+
+The native executable is still an explicit `--host`/offline preview.
+`desktop/src/backend.ts` handles the full Electron process bootstrap,
+Host-instance/PID and auth probe, ports, child lifetime, install mutex and
+desktop updates; `.github/workflows/release-installers.yml` builds the
+existing Electron shell with npm and Windows/macOS installer scripts.
+There is no native Cargo artifact in that release workflow. A safe next
+packaging milestone is a separate optional Linux developer-preview
+artifact/launcher with locked dependencies and explicit disposable Host
+startup readiness, failed-boot/lifetime/teardown checks, without reading
+user desktop credentials or changing the existing release installer. Real
+macOS Apple Silicon/locked CPython3.13 and Windows GUI acceptance, native
+module parity, existing-workspace save/flush/recovery and shared settings/
+community actions remain separate prerequisites; no packaged replacement
+is implied by this isolated fixture.
