@@ -402,6 +402,10 @@ impl NativeWorkspace {
         if self.saved {
             return false;
         }
+        self.resize_preview(path, index, delta)
+    }
+    /// A local divider adjustment only; saved workspaces remain immutable.
+    pub fn resize_preview(&mut self, path: &[usize], index: usize, delta: f32) -> bool {
         let Some(mut grid) = self.grid() else {
             return false;
         };

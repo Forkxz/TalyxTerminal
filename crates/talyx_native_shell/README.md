@@ -1265,3 +1265,37 @@ bytes and scoped Chart SQLite rows match the original. This tests the
 Shell integration boundary, not shared Chart algorithms. An optional
 single native fixture capture uses the existing integration harness
 with exact pinned input, not a separate implementation of Chart features.
+
+### Stage 22: scoped multi-panel saved workspace preview
+
+The original Host still admits exactly one native Chart observer per workspace.
+It does not provide a multiple-observer lease, and the native single-module
+save diagnostic is not a multi-panel flush grant. Shell therefore does not
+simulate simultaneous live charts or change Host ownership. It renders the
+real saved Dockview split, automatically inspects each supported Chart pane
+against its own version-1 Electron PanelState (captured IDs, active ID and
+revisions), and retains only its exact inventory. Unknown/duplicate/malformed
+multi-panel manifests are refused; missing or mismatched saved chart rows
+are explicitly unavailable. Old single-panel state without a version can
+still inspect legacy workspace inventory, clearly labelled unbound; that
+fallback is never used in a multi-Chart workspace.
+
+One live canvas can be opened at a time. Other panes remain visible and
+explain which pane has the live preview instead of sending another observer
+request; close the active preview before opening another. Each opening uses
+a new authenticated worker/scene, exact captured revision and actual Host
+lease, with original ordinary Electron precedence. Divider resizing and
+tab selection in a saved layout are local preview-only changes; no saved
+workspace replacement or module persistence is allowed. Chart's shared
+scene pin remains unchanged. Existing non-native module bodies still
+explicitly report unavailable/Pending Rust port.
+
+`live_native_multi_panel.py OUTPUT --gui` builds a fresh isolated real
+Host and official Chart worker, two saved Chart panels with distinct chart
+IDs, ordinary preview priority and synthetic Market bars. It verifies exact
+independent pane inventory, rejection of cross-pane chart IDs, one actual
+observer at a time, fresh authenticated handoff, ordinary-stream revocation,
+local-only divider resize, and exact unchanged scoped SQLite rows/snapshot
+bytes. Optional Xvfb GUI drives actual visible pane buttons/focus/divider
+and closes the real native window; not an Electron or Chart core algorithm
+parity claim.

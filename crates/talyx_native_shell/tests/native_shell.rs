@@ -400,7 +400,12 @@ fn registry_fences_disposed_mounts_and_preserves_opaque_state() {
     m.digest = "digest1".into();
     let mut registry = Registry::default();
     let key = registry
-        .bind(&workspace.panels[0], workspace.info.as_ref(), Some(&m))
+        .bind(
+            &workspace.panels[0],
+            &workspace.panels,
+            workspace.info.as_ref(),
+            Some(&m),
+        )
         .unwrap();
     let ticket = registry.inspect(&key).unwrap();
     let result = ModuleObservation {
@@ -417,7 +422,12 @@ fn registry_fences_disposed_mounts_and_preserves_opaque_state() {
     };
     registry.dispose_all();
     let remount = registry
-        .bind(&workspace.panels[0], workspace.info.as_ref(), Some(&m))
+        .bind(
+            &workspace.panels[0],
+            &workspace.panels,
+            workspace.info.as_ref(),
+            Some(&m),
+        )
         .unwrap();
     assert_eq!(key, remount);
     assert!(!registry.accept(ReadReply {
@@ -449,6 +459,7 @@ fn registry_fences_disposed_mounts_and_preserves_opaque_state() {
         registry
             .bind(
                 &workspace.panels[0],
+                &workspace.panels,
                 workspace.info.as_ref(),
                 Some(&installed)
             )
@@ -457,7 +468,12 @@ fn registry_fences_disposed_mounts_and_preserves_opaque_state() {
     workspace.panels[0].opaque_state["panelType"] = json!("market.main");
     assert!(
         registry
-            .bind(&workspace.panels[0], workspace.info.as_ref(), Some(&m))
+            .bind(
+                &workspace.panels[0],
+                &workspace.panels,
+                workspace.info.as_ref(),
+                Some(&m)
+            )
             .is_none()
     );
     assert!(!registry.can_overwrite_saved());
@@ -495,7 +511,12 @@ fn actual_host_module_lifecycle() {
     let m = catalog.modules.iter().find(|m| m.id == "chart").unwrap();
     let mut registry = Registry::default();
     let key = registry
-        .bind(&workspace.panels[0], Some(&info), Some(m))
+        .bind(
+            &workspace.panels[0],
+            &workspace.panels,
+            Some(&info),
+            Some(m),
+        )
         .unwrap();
     let ticket = registry.inspect(&key).unwrap();
     let mut session = ModuleSession::new(endpoint.clone());
@@ -609,7 +630,12 @@ fn actual_native_chart_canvas_stream() {
     let module = catalog.modules.iter().find(|m| m.id == "chart").unwrap();
     let mut registry = Registry::default();
     let key = registry
-        .bind(&workspace.panels[0], Some(&info), Some(module))
+        .bind(
+            &workspace.panels[0],
+            &workspace.panels,
+            Some(&info),
+            Some(module),
+        )
         .unwrap();
     let ticket = registry.inspect(&key).unwrap();
     let mut session = ModuleSession::new(endpoint.clone());
@@ -622,6 +648,7 @@ fn actual_native_chart_canvas_stream() {
     let request = CanvasRequest {
         scope: info.clone(),
         chart_id: chart_id.clone(),
+        expected_revision: None,
         boot_id: observation.stamp.boot_id.clone(),
         pid: module.pid.unwrap(),
         digest: module.digest.clone(),
@@ -1142,6 +1169,7 @@ fn actual_native_save_lifecycle() {
     let request = CanvasRequest {
         scope: current_info.clone(),
         chart_id: chart.clone(),
+        expected_revision: None,
         boot_id: bridge.stamp().boot_id.clone(),
         pid: chart_module.pid.unwrap(),
         digest: chart_module.digest.clone(),
@@ -1249,6 +1277,7 @@ fn actual_embedded_chart_pin() {
     let request = CanvasRequest {
         scope: original.info.clone(),
         chart_id: chart.clone(),
+        expected_revision: None,
         boot_id: bridge.stamp().boot_id.clone(),
         pid: module.pid.unwrap(),
         digest: module.digest.clone(),
@@ -1305,4 +1334,230 @@ fn actual_embedded_chart_pin() {
             .save_request("Refused existing save")
             .is_err()
     );
+}
+
+#[test]
+fn saved_panel_scope_is_disjoint_and_revision_bound() {
+    use talyx_native_shell::{
+        bridge::{HostStamp, ModuleObservation},
+        registry::{PanelScope, ReadReply, Registry, Status},
+    };
+    let mut v = layout();
+    v["workspace"]["panels"][0]["state"] = json!({"panelType":"chart.main","state":{"version":1,"layout":{"charts":["c1"],"active":"c1"},"revisions":{"c1":3},"opaque":{"preserve":1}}});
+    v["workspace"]["panels"][1]["kind"] = json!("module:chart");
+    v["workspace"]["panels"][1]["state"] = json!({"panelType":"chart.main","state":{"version":1,"layout":{"charts":["c2"],"active":"c2"},"revisions":{"c2":7}}});
+    let mut w = NativeWorkspace::from_loaded(serde_json::from_value(v).unwrap()).unwrap();
+    let mut m = module();
+    m.pid = Some(111);
+    m.digest = "fixture".into();
+    let mut r = Registry::default();
+    let endpoint = Endpoint::new("ws://127.0.0.1:1/ws/bridge", "http://127.0.0.1:1").unwrap();
+    let observed = ModuleObservation {
+        stamp: HostStamp {
+            session_id: "session".into(),
+            boot_id: "boot".into(),
+        },
+        module: m.clone(),
+        data: json!({"view":"list","charts":[
+            {"chartId":"c1","symbol":"A","timeframe":"1m","chartType":"candles","revision":3,"saved":true},
+            {"chartId":"c2","symbol":"B","timeframe":"1m","chartType":"line","revision":8,"saved":true},
+            {"chartId":"outsider","symbol":"X","timeframe":"1m","chartType":"line","revision":1,"saved":true}
+        ]}),
+        other_window: false,
+        unsaved: false,
+        reconnected: false,
+        host_restarted: false,
+    };
+    let keys: Vec<_> = w
+        .panels
+        .iter()
+        .map(|p| r.bind(p, &w.panels, w.info.as_ref(), Some(&m)).unwrap())
+        .collect();
+    for (i, key) in keys.iter().enumerate() {
+        let ticket = r.inspect(key).unwrap();
+        assert!(r.accept(ReadReply {
+            ticket,
+            result: Ok(observed.clone())
+        }));
+        let instance = r.get(key).unwrap();
+        let scope = &instance.panel_scope;
+        let Status::Read(result) = &instance.status else {
+            panic!("scope read missing")
+        };
+        assert_eq!(result.charts.len(), 1);
+        assert_eq!(result.charts[0].chart_id, format!("c{}", i + 1));
+        assert_eq!(scope.can_open(&result.charts[0]), i == 0);
+        assert!(r.start_canvas(key, "outsider", endpoint.clone()).is_err());
+    }
+    assert!(r.start_canvas(&keys[0], "c2", endpoint.clone()).is_err());
+    assert!(
+        r.start_canvas(&keys[1], "c2", endpoint.clone()).is_err(),
+        "stale captured revision must be refused"
+    );
+    let original = w.panels[0].opaque_state.clone();
+    w.panels[1].opaque_state["state"]["layout"] = json!({"charts":["c1"],"active":"c1"});
+    w.panels[1].opaque_state["state"]["revisions"] = json!({"c1":3});
+    for p in &w.panels {
+        let key = r.bind(p, &w.panels, w.info.as_ref(), Some(&m)).unwrap();
+        assert!(matches!(
+            r.get(&key).unwrap().panel_scope,
+            PanelScope::Unavailable(_)
+        ));
+        assert!(r.inspect(&key).is_none());
+    }
+    w.panels[1].opaque_state["state"] = json!({"old":true});
+    for p in &w.panels {
+        let key = r.bind(p, &w.panels, w.info.as_ref(), Some(&m)).unwrap();
+        assert!(matches!(
+            r.get(&key).unwrap().panel_scope,
+            PanelScope::Unavailable(_)
+        ));
+    }
+    assert_eq!(w.panels[0].opaque_state, original);
+    assert!(w.save_request("No overwrite").is_err());
+}
+
+#[test]
+#[ignore = "Only run through live_native_multi_panel.py using disposable original Host"]
+fn actual_native_multi_panel_scope() {
+    use std::time::{Duration, Instant};
+    use talyx_native_shell::{
+        bridge::ModuleSession,
+        registry::{ReadReply, Registry, Status},
+    };
+    assert_eq!(
+        std::env::var("TALYX_NATIVE_DISPOSABLE_HOST").unwrap(),
+        "yes"
+    );
+    let endpoint = Endpoint::new(
+        &std::env::var("TALYX_NATIVE_TEST_HOST").unwrap(),
+        &std::env::var("TALYX_NATIVE_TEST_ORIGIN").unwrap(),
+    )
+    .unwrap();
+    let marker =
+        std::path::PathBuf::from(std::env::var("TALYX_NATIVE_TEST_CANVAS_MARKERS").unwrap());
+    let snapshot = std::env::var("TALYX_NATIVE_TEST_SAVE_SNAPSHOT").unwrap();
+    let ids = [
+        std::env::var("TALYX_MULTI_CHART_A").unwrap(),
+        std::env::var("TALYX_MULTI_CHART_B").unwrap(),
+    ];
+    let mut b = endpoint.connect().unwrap();
+    let original = b.open_saved(&snapshot).unwrap();
+    let mut w = NativeWorkspace::from_loaded(original.clone()).unwrap();
+    let module = b
+        .catalog()
+        .unwrap()
+        .modules
+        .into_iter()
+        .find(|m| m.id == "chart")
+        .unwrap();
+    let mut r = Registry::default();
+    let keys: Vec<_> = w
+        .panels
+        .iter()
+        .map(|panel| {
+            r.bind(panel, &w.panels, w.info.as_ref(), Some(&module))
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(keys.len(), 2);
+    let mut session = ModuleSession::new(endpoint.clone());
+    for (i, key) in keys.iter().enumerate() {
+        let t = r.inspect(key).unwrap();
+        let o = session.observe(&t.read).unwrap();
+        assert_eq!(o.data["charts"].as_array().unwrap().len(), 2);
+        assert!(r.accept(ReadReply {
+            ticket: t,
+            result: Ok(o)
+        }));
+        let instance = r.get(key).unwrap();
+        let Status::Read(inv) = &instance.status else {
+            panic!("missing scoped inventory")
+        };
+        assert_eq!(inv.charts.len(), 1);
+        assert_eq!(inv.charts[0].chart_id, ids[i]);
+        assert!(instance.panel_scope.can_open(&inv.charts[0]));
+        assert!(r.start_canvas(key, &ids[1 - i], endpoint.clone()).is_err());
+    }
+    let old = w.grid().unwrap().groups()[0].rect[2];
+    assert!(!w.resize(&[], 0, 0.1));
+    assert!(w.resize_preview(&[], 0, 0.1));
+    assert!(w.grid().unwrap().groups()[0].rect[2] > old);
+    w.select_panel(&keys[1].panel);
+    assert_eq!(w.selected.as_deref(), Some(keys[1].panel.as_str()));
+    assert!(w.save_request("Refused").is_err());
+    drop(session);
+    drop(b);
+    for i in 0..2 {
+        r.start_canvas(&keys[i], &ids[i], endpoint.clone()).unwrap();
+        assert_eq!(r.other_canvas(&keys[1 - i]), Some(&keys[i]));
+        assert!(
+            r.start_canvas(&keys[1 - i], &ids[1 - i], endpoint.clone())
+                .is_err()
+        );
+        let c = r.canvas(&keys[i]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            c.drain();
+            assert!(c.error.is_none(), "{:?}", c.error);
+            if c.loaded() && c.closed_bars() > 0 && c.main_series_matches_feed() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(c.document_id(), Some(ids[i].as_str()));
+        assert_eq!(c.document_revision(), c.request.expected_revision);
+        println!(
+            "Native panel {} exact chart {} rev {:?}, {} bars",
+            keys[i].panel,
+            ids[i],
+            c.document_revision(),
+            c.closed_bars()
+        );
+        if i == 0 {
+            std::fs::write(marker.join("first-loaded"), b"ready").unwrap();
+            while !marker.join("close-first").exists() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r.close_canvas(&keys[i]);
+            std::fs::write(marker.join("first-closed"), b"ready").unwrap();
+            let until = Instant::now() + Duration::from_secs(15);
+            while !marker.join("released").exists() {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        } else {
+            std::fs::write(marker.join("second-loaded"), b"ready").unwrap();
+            let until = Instant::now() + Duration::from_secs(20);
+            loop {
+                c.drain();
+                if c.error.is_some() {
+                    break;
+                }
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                !c.loaded()
+                    && c.closed_bars() == 0
+                    && c.stored_drawings() == 0
+                    && c.backend_plots() == 0
+            );
+            r.dispose_all();
+        }
+    }
+    let mut b = endpoint.connect().unwrap();
+    let after = b.load(&snapshot).unwrap();
+    assert_eq!(after.info, original.info);
+    assert_eq!(after.workspace.layout, original.workspace.layout);
+    for (p, q) in after
+        .workspace
+        .panels
+        .iter()
+        .zip(original.workspace.panels.iter())
+    {
+        assert_eq!(p.opaque_state, q.opaque_state);
+    }
 }

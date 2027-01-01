@@ -29,6 +29,7 @@ use talyx_chart_native::{
 pub struct CanvasRequest {
     pub scope: SavedInfo,
     pub chart_id: String,
+    pub expected_revision: Option<u64>,
     pub boot_id: String,
     pub pid: u32,
     pub digest: String,
@@ -55,10 +56,17 @@ impl CanvasRequest {
         }
         if !observation.data["charts"].as_array().is_some_and(|rows| {
             rows.iter().any(|r| {
-                r["chartId"].as_str() == Some(self.chart_id.as_str()) && r["saved"] == true
+                r["chartId"].as_str() == Some(self.chart_id.as_str())
+                    && r["saved"] == true
+                    && self
+                        .expected_revision
+                        .is_none_or(|rev| r["revision"].as_u64() == Some(rev))
             })
         }) {
-            return Err("Selected saved chart is no longer available in this workspace".into());
+            return Err(
+                "Selected saved chart identity/revision is no longer available in this workspace"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -178,10 +186,18 @@ fn run(
                     }
                 }
                 Ok(Event::Data(message)) => {
-                    if let Message::Frame(Frame::Document { document, .. }) = message.as_ref() {
-                        if document.id != request.chart_id {
-                            let _ = tx
-                                .send(CanvasEvent::Failed("Stream chart identity mismatch".into()));
+                    if let Message::Frame(Frame::Document {
+                        document, revision, ..
+                    }) = message.as_ref()
+                    {
+                        if document.id != request.chart_id
+                            || request
+                                .expected_revision
+                                .is_some_and(|expected| expected != *revision)
+                        {
+                            let _ = tx.send(CanvasEvent::Failed(
+                                "Stream chart identity/revision mismatch".into(),
+                            ));
                             return;
                         }
                     }

@@ -9,7 +9,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::mpsc,
     thread,
 };
@@ -48,6 +48,111 @@ impl Adapter {
     }
 }
 
+/// Read-only projection of the actual Electron Chart PanelState v1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelScope {
+    Bound {
+        revisions: BTreeMap<String, u64>,
+        active: String,
+    },
+    LegacySingle,
+    Unavailable(String),
+}
+impl PanelScope {
+    fn parse(panel: &PanelInfo) -> Option<Self> {
+        let envelope = &panel.opaque_state;
+        let state = &envelope["state"];
+        if state["version"].as_u64() != Some(1)
+            || ["linkageVersion", "stateVersion"]
+                .iter()
+                .any(|key| envelope.get(*key).is_some_and(|v| v.as_u64() != Some(1)))
+        {
+            return None;
+        }
+        let charts = state["layout"]["charts"].as_array()?;
+        let revisions = state["revisions"].as_object()?;
+        if charts.is_empty() || charts.len() > 8 || charts.len() != revisions.len() {
+            return None;
+        }
+        let mut exact = BTreeMap::new();
+        for chart in charts {
+            let id = chart.as_str().filter(|id| {
+                (1..=160).contains(&id.len())
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })?;
+            let rev = revisions.get(id)?.as_u64().filter(|r| *r < (1 << 53))?;
+            if exact.insert(id.to_owned(), rev).is_some() {
+                return None;
+            }
+        }
+        let active = state["layout"]["active"].as_str()?;
+        if !exact.contains_key(active) {
+            return None;
+        }
+        Some(Self::Bound {
+            revisions: exact,
+            active: active.to_owned(),
+        })
+    }
+    fn for_panel(panel: &PanelInfo, panels: &[PanelInfo]) -> Self {
+        let chart_panels: Vec<_> = panels
+            .iter()
+            .filter(|p| p.module() == "chart" && p.panel_type() == Some("chart.main"))
+            .collect();
+        let invalid = || {
+            Self::Unavailable(
+                "Saved Chart panel scope is unavailable or ambiguous; no live canvas".into(),
+            )
+        };
+        if !chart_panels.iter().any(|p| p.id == panel.id) {
+            return invalid();
+        }
+        if chart_panels.len() == 1 && panel.opaque_state["state"].get("version").is_none() {
+            // Existing old/single-panel snapshots may still inspect workspace inventory.
+            // Never use this fallback in a workspace with multiple Chart panel declarations.
+            if panels.iter().filter(|p| p.module() == "chart").count() == 1 {
+                return Self::LegacySingle;
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut own = None;
+        for other in &chart_panels {
+            let Some(parsed @ Self::Bound { .. }) = Self::parse(other) else {
+                return invalid();
+            };
+            if let Self::Bound { revisions, .. } = &parsed {
+                if revisions.keys().any(|id| !seen.insert(id.clone())) || seen.len() > 8 {
+                    return invalid();
+                }
+            }
+            if other.id == panel.id {
+                own = Some(parsed);
+            }
+        }
+        // Unknown Chart panel types cannot be treated as evidence of disjoint scope.
+        if panels.iter().filter(|p| p.module() == "chart").count() != chart_panels.len() {
+            return invalid();
+        }
+        own.unwrap_or_else(invalid)
+    }
+    pub fn expected_revision(&self, id: &str) -> Option<u64> {
+        match self {
+            Self::Bound { revisions, .. } => revisions.get(id).copied(),
+            _ => None,
+        }
+    }
+    pub fn can_open(&self, row: &ChartRow) -> bool {
+        row.saved
+            && match self {
+                Self::Bound { .. } => self.expected_revision(&row.chart_id) == Some(row.revision),
+                Self::LegacySingle => true,
+                Self::Unavailable(_) => false,
+            }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChartRow {
@@ -66,12 +171,21 @@ pub struct ChartInventory {
     pub observed_at: chrono::DateTime<chrono::Local>,
 }
 impl ChartInventory {
-    fn parse(mut observation: ModuleObservation) -> Result<Self, String> {
+    fn parse(mut observation: ModuleObservation, scope: &PanelScope) -> Result<Self, String> {
         if observation.data["view"] != "list" {
             return Err("Unexpected Chart inventory response".into());
         }
-        let rows: Vec<ChartRow> = serde_json::from_value(observation.data["charts"].take())
+        let mut rows: Vec<ChartRow> = serde_json::from_value(observation.data["charts"].take())
             .map_err(|e| format!("Invalid Chart inventory: {e}"))?;
+        if let PanelScope::Bound { revisions, active } = scope {
+            // Only the IDs declared by this exact saved panel, active first.
+            rows.retain(|row| revisions.contains_key(&row.chart_id));
+            let mut seen = HashSet::new();
+            if rows.iter().any(|row| !seen.insert(&row.chart_id)) {
+                return Err("Duplicate Chart inventory identity".into());
+            }
+            rows.sort_by_key(|row| (row.chart_id != *active, row.chart_id.clone()));
+        }
         let total = rows.len();
         // Do not retain unrelated module state or unbounded output in the UI.
         observation.data = Value::Null;
@@ -96,6 +210,7 @@ pub struct Instance {
     pub adapter: Adapter,
     pub mount: u64,
     pub status: Status,
+    pub panel_scope: PanelScope,
     scope: SavedInfo,
     request: u64,
     pid: Option<u32>,
@@ -127,6 +242,7 @@ impl Registry {
     pub fn bind(
         &mut self,
         panel: &PanelInfo,
+        panels: &[PanelInfo],
         scope: Option<&SavedInfo>,
         module: Option<&Module>,
     ) -> Option<PanelKey> {
@@ -137,12 +253,15 @@ impl Registry {
             workspace: scope.workspace_id.clone(),
             panel: panel.id.clone(),
         };
-        let available = module.enabled
+        let panel_scope = PanelScope::for_panel(panel, panels);
+        let available = !matches!(&panel_scope, PanelScope::Unavailable(_))
+            && module.enabled
             && module.state == "ready"
             && module.pid.is_some()
             && !module.digest.is_empty();
         let replace = self.mounts.get(&key).is_none_or(|i| {
             i.adapter != adapter
+                || i.panel_scope != panel_scope
                 || i.scope.snapshot_id != scope.snapshot_id
                 || i.scope.revision != scope.revision
                 || i.pid != module.pid
@@ -152,11 +271,9 @@ impl Registry {
         if replace {
             self.canvases.remove(&key);
             self.serial += 1;
-            let status = if module.enabled
-                && module.state == "ready"
-                && module.pid.is_some()
-                && !module.digest.is_empty()
-            {
+            let status = if let PanelScope::Unavailable(reason) = &panel_scope {
+                Status::Failed(reason.clone())
+            } else if available {
                 Status::Ready
             } else {
                 Status::Failed(format!("Chart module is {}", module.state))
@@ -167,6 +284,7 @@ impl Registry {
                     adapter,
                     mount: self.serial,
                     status,
+                    panel_scope,
                     scope: scope.clone(),
                     request: 0,
                     pid: module.pid,
@@ -225,7 +343,7 @@ impl Registry {
                 )
             }
             Ok(o) => match i.adapter {
-                Adapter::ChartInventory => match ChartInventory::parse(o) {
+                Adapter::ChartInventory => match ChartInventory::parse(o, &i.panel_scope) {
                     Ok(rows) => Status::Read(rows),
                     Err(e) => Status::Failed(e),
                 },
@@ -240,11 +358,10 @@ impl Registry {
         chart_id: &str,
         endpoint: Endpoint,
     ) -> Result<(), String> {
-        if self
-            .canvases
-            .keys()
-            .any(|other| other.workspace == key.workspace && other != key)
-        {
+        if self.canvases.contains_key(key) {
+            return Err("Close this native canvas before opening another chart".into());
+        }
+        if self.other_canvas(key).is_some() {
             return Err("Close the other native canvas in this workspace first".into());
         }
         let i = self.mounts.get(key).ok_or("Adapter is no longer mounted")?;
@@ -254,16 +371,15 @@ impl Registry {
         if result.observation.other_window || result.observation.unsaved {
             return Err("Another window is active; chart stream refused".into());
         }
-        if !result
+        let row = result
             .charts
             .iter()
-            .any(|r| r.chart_id == chart_id && r.saved)
-        {
-            return Err("Choose a saved chart from this workspace".into());
-        }
+            .find(|r| r.chart_id == chart_id && i.panel_scope.can_open(r))
+            .ok_or("Choose a saved chart at the verified panel revision")?;
         let request = CanvasRequest {
             scope: i.scope.clone(),
             chart_id: chart_id.into(),
+            expected_revision: Some(row.revision),
             boot_id: result.observation.stamp.boot_id.clone(),
             pid: result
                 .observation
@@ -275,6 +391,11 @@ impl Registry {
         self.canvases
             .insert(key.clone(), Canvas::new(endpoint, request));
         Ok(())
+    }
+    pub fn other_canvas(&self, key: &PanelKey) -> Option<&PanelKey> {
+        self.canvases
+            .keys()
+            .find(|other| other.workspace == key.workspace && *other != key)
     }
     pub fn canvas(&mut self, key: &PanelKey) -> Option<&mut Canvas> {
         self.canvases.get_mut(key)

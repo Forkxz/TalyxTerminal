@@ -4,7 +4,7 @@ use crate::{
     bridge::{self, Endpoint, Reply},
     dock::{Axis, DropZone},
     model::{Catalog, LayoutMode, NativeWorkspace, SavedInfo, Summary, Tile, validate_name},
-    registry::{ReadWorker, Registry, Status as ModuleStatus},
+    registry::{PanelScope, ReadWorker, Registry, Status as ModuleStatus},
     theme::{Palette, Theme},
 };
 use chrono::{Local, Offset, Utc};
@@ -1030,7 +1030,7 @@ impl Shell {
             }
         });
         if w.saved {
-            ui.label(RichText::new("Native layout preview only; existing module UIs and workspace state remain untouched.").small().color(p.muted));
+            ui.label(RichText::new("Native layout preview · drag dividers to resize locally; saved workspace remains untouched.").small().color(p.muted));
             if let Some(err) = &w.dock_error {
                 ui.label(
                     RichText::new(format!("Grid preview unavailable: {err}"))
@@ -1205,9 +1205,18 @@ impl Shell {
             let content = Rect::from_min_max(bar.left_bottom(), r.max);
             if let Some(panel) = w.panels.iter().find(|p| p.id == g.active) {
                 let module = self.catalog.modules.iter().find(|m| m.id == panel.module());
-                if let Some(key) = self.registry.bind(panel, w.info.as_ref(), module) {
+                if let Some(key) = self
+                    .registry
+                    .bind(panel, &w.panels, w.info.as_ref(), module)
+                {
                     visible_instances.insert(key.clone());
                     let mut request = false;
+                    let other = self.registry.other_canvas(&key).map(|k| k.panel.clone());
+                    let other_name = other
+                        .as_ref()
+                        .and_then(|id| w.panels.iter().find(|p| &p.id == id))
+                        .map(|p| p.label().to_owned());
+
                     let mut open_canvas = None;
                     let mut close_canvas = false;
                     let rect = content.shrink(12.);
@@ -1219,27 +1228,49 @@ impl Shell {
                                 canvas.ui(child);
                             }else{
                                 child.label(RichText::new("Chart backend · read-only adapter").strong().color(p.text));
+                                if let Some(name) = &other_name {
+                                    child.label(RichText::new(format!("Live preview is in {name}. Close it before opening this panel.")).small().color(p.ember_text));
+                                }
                                 if let Some(instance)=self.registry.get(&key){
                                     if child.add_enabled(self.worker.is_some()&&self.registry.can_inspect(&key),egui::Button::new("Inspect Chart workspace")).clicked(){request=true;}
                                     match &instance.status{
-                                        ModuleStatus::Ready=>{child.label(RichText::new("Read current chart inventory from the official Host process.").small().color(p.muted));}
+                                        ModuleStatus::Ready=>{
+                                            child.label(RichText::new("Read current chart inventory from the official Host process.").small().color(p.muted));
+                                            if w.panels.len() > 1 && matches!(&instance.panel_scope,PanelScope::Bound { .. }) && self.worker.is_some() {request=true;}
+                                        }
                                         ModuleStatus::Loading=>{child.spinner();child.label("Verifying Host workspace and module…");}
                                         ModuleStatus::Failed(err)=>{child.colored_label(p.ember_text,err);}
                                         ModuleStatus::Read(result)=>{
+                                            match &instance.panel_scope {
+                                                PanelScope::Bound { revisions, .. } => {
+                                                    if w.panels.len() > 1 {
+                                                        child.label(RichText::new(format!("{} / {} saved panel charts", result.total, revisions.len())).small().color(p.muted));
+                                                    }
+                                                    for id in revisions.keys().filter(|id| !result.charts.iter().any(|r| &r.chart_id==*id)) {
+                                                        child.label(RichText::new(format!("Chart {id} unavailable")).small().color(p.ember_text));
+                                                    }
+                                                }
+                                                PanelScope::LegacySingle => {child.label(RichText::new("Legacy single panel · unbound workspace inventory").small().color(p.muted));}
+                                                PanelScope::Unavailable(_) => {}
+                                            }
                                             child.label(RichText::new(format!("{} charts · process {} · read {}",result.total,result.observation.module.pid.unwrap_or_default(),result.observed_at.format("%H:%M:%S"))).small().color(p.muted));
                                             let blocked=result.observation.other_window||result.observation.unsaved;
                                             if result.observation.other_window {child.label(RichText::new("Another window is open; current backend inventory only. Native canvas disabled to avoid disrupting its active flow.").small().color(p.ember_text));}
                                             if result.observation.unsaved {child.label(RichText::new("Host reports unsaved changes; no write performed.").small().color(p.ember_text));}
                                             if result.observation.reconnected {child.label(RichText::new("Host bridge reconnected; read verified again.").small().color(p.muted));}
                                             egui::ScrollArea::vertical().id_salt("native-chart-inventory").max_height((rect.height()-145.).max(10.)).show(child,|child|{
-                                                if result.total==0{child.label("No charts in this workspace.");}
+                                                if result.total==0{child.label(if matches!(&instance.panel_scope,PanelScope::Bound { .. }){"No matching charts in this saved panel."}else{"No charts in this workspace."});}
                                                 for row in &result.charts{
                                                     child.separator();
                                                     child.horizontal_wrapped(|child|{
-                                                        child.label(RichText::new(format!("{} · {} · {}",row.symbol,row.timeframe,row.chart_type)).strong());
-                                                        if child.add_enabled(!blocked&&row.saved&&self.endpoint.is_some(),egui::Button::new("Open native canvas")).clicked(){open_canvas=Some(row.chart_id.clone());}
+                                                        let active = matches!(&instance.panel_scope, PanelScope::Bound { active, .. } if active == &row.chart_id);
+                                                        child.label(RichText::new(format!("{} · {} · {}{}",row.symbol,row.timeframe,row.chart_type,if active && w.panels.len()>1{" · active"}else{""})).strong());
+                                                        if child.add_enabled(!blocked&&other.is_none()&&instance.panel_scope.can_open(row)&&self.endpoint.is_some(),egui::Button::new("Open native canvas")).clicked(){open_canvas=Some(row.chart_id.clone());}
                                                     });
                                                     child.label(RichText::new(format!("{} · rev {} · {}",row.chart_id,row.revision,if row.saved{"saved"}else{"unsaved"})).small().color(p.muted));
+                                                    if let Some(expected) = instance.panel_scope.expected_revision(&row.chart_id).filter(|rev| *rev != row.revision) {
+                                                        child.label(RichText::new(format!("Saved panel revision {expected} required; refresh/reopen workspace")).small().color(p.ember_text));
+                                                    }
                                                 }
                                                 if result.total>result.charts.len(){child.label(format!("Showing first {} charts",result.charts.len()));}
                                             });
@@ -1335,7 +1366,7 @@ impl Shell {
                 }
             }
         }
-        if !w.saved {
+        {
             for divider in grid.dividers() {
                 let r = normalized_rect(body, divider.rect).expand(4.);
                 let resp = ui.interact(
@@ -1361,11 +1392,11 @@ impl Shell {
                         delta.y / body.height()
                     };
                     if divider.extent > 0. {
-                        w.resize(&divider.path, divider.index, change / divider.extent);
+                        w.resize_preview(&divider.path, divider.index, change / divider.extent);
                     }
                 }
             }
-            if released {
+            if released && !w.saved {
                 if let Some((wid, panel)) = self.dragged_tab.take() {
                     if wid == w.id {
                         if let Some((target, zone)) = drop_target {
