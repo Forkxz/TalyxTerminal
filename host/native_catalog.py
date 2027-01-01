@@ -420,3 +420,19 @@ class NativeCatalog:
                 or not isinstance(result["problems"],list) or any(not isinstance(v,str) for v in result["problems"])):
             raise NativeCatalogUnavailable()
         return result["problems"]
+
+    def compare_package_versions(self,candidate,existing):
+        if not isinstance(candidate,str) or not isinstance(existing,str):
+            raise NativeCatalogUnavailable()
+        # Preserve Python strip/lstrip precisely, including Unicode spaces and
+        # multiple v/V prefixes; only normalized version facts go over IPC.
+        result=self.request("compare-package-versions",{
+            "candidate":candidate.strip().lstrip("vV"),
+            "existing":existing.strip().lstrip("vV")})
+        if (isinstance(result,dict) and set(result)=={"kind","order"} and result["kind"]=="ok"
+                and type(result["order"]) is int and result["order"] in (-1,0,1)):
+            return result
+        if (isinstance(result,dict) and set(result)=={"kind","operand"} and result["kind"]=="invalid"
+                and result["operand"] in ("candidate","existing")):
+            return result
+        raise NativeCatalogUnavailable()

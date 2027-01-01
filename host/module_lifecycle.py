@@ -40,6 +40,7 @@ from .module_packages import (
     stage_to_two_layer,
 )
 from .secrets import redact_text
+from .native_catalog import NativeCatalog, NativeCatalogUnavailable
 from .supervisor import wait_process_ready
 from .updates import current_version
 
@@ -438,7 +439,8 @@ async def _stage_from_source(host: Host, source: str, *, allow_remote: bool) -> 
     return pkg
 
 
-def _validate_manifest_basics(host: Host, manifest: dict[str, Any], directory: Path) -> None:
+def _validate_manifest_basics(host: Host, manifest: dict[str, Any], directory: Path, *,
+                              native: NativeCatalog | None = None) -> None:
     if not manifest.get("entries", {}).get("backend"):
         raise ContractError(
             "invalid_module",
@@ -447,7 +449,7 @@ def _validate_manifest_basics(host: Host, manifest: dict[str, Any], directory: P
         )
     min_ver = manifest.get("minPlatformVersion")
     current_ver = current_version()
-    if min_ver and not platform_version_satisfies(min_ver, current_ver):
+    if min_ver and not platform_version_satisfies(min_ver, current_ver, native=native):
         raise ContractError(
             "invalid_module",
             t("{name} requires TALYX {required} or newer (this version is {current}).",
@@ -463,6 +465,7 @@ async def inspect_source(host: Host, source: str) -> dict[str, Any]:
     """Inspect a local folder/ZIP or GitHub repo/release/tag and stage it safely for confirmation."""
     pkg = await _stage_from_source(host, source, allow_remote=True)
     host.staging.put(pkg)
+    native = host.catalog.native if pkg.source_record.sourceType == "local" else None
     manifest = pkg.manifest
     module_id = manifest["id"]
     version = manifest["version"]
@@ -480,7 +483,12 @@ async def inspect_source(host: Host, source: str) -> dict[str, Any]:
         warnings.append(t("{module_id} comes with TALYX and cannot be replaced by an external package.", module_id=module_id))
     min_ver = manifest.get("minPlatformVersion")
     current_ver = current_version()
-    if min_ver and not platform_version_satisfies(min_ver, current_ver):
+    try:
+        version_compatible = not min_ver or platform_version_satisfies(min_ver, current_ver, native=native)
+    except NativeCatalogUnavailable:
+        await finish_before_cancel(asyncio.to_thread(host.staging.discard, pkg.token))
+        raise
+    if not version_compatible:
         compatible = False
         warnings.append(
             t("{name} requires TALYX {required} or newer (this version is {current}).",
@@ -503,7 +511,11 @@ async def inspect_source(host: Host, source: str) -> dict[str, Any]:
     if existing is None:
         action = "install"
     else:
-        cmp = compare_versions(version, existing.manifest["version"])
+        try:
+            cmp = compare_versions(version, existing.manifest["version"], native=native)
+        except NativeCatalogUnavailable:
+            await finish_before_cancel(asyncio.to_thread(host.staging.discard, pkg.token))
+            raise
         action = "upgrade" if cmp > 0 else "downgrade" if cmp < 0 else "same"
         if action == "downgrade":
             warnings.append(
@@ -583,7 +595,7 @@ async def install_module(
                         raise ContractError("conflict", t("{id} is already installed; uninstall it first", id=module_id))
                     if module_id != source_path.name:
                         raise ContractError("invalid_module", t("The folder of module {id} must be named {id}", id=module_id))
-                    _validate_manifest_basics(host, manifest, source_path)
+                    _validate_manifest_basics(host, manifest, source_path, native=host.catalog.native)
                     host.catalog.check_dependencies(module_id, manifest.get("requires", {}), require_enabled=True)
                     reqs = list(manifest.get("python", {}).get("requirements") or [])
                     if not (source_path / "public" / "contract.json").is_file():
@@ -616,7 +628,8 @@ async def install_module(
                     if existing.source == "official":
                         raise ContractError("permission_denied", t("{module_id} comes with TALYX and cannot be replaced by an external package.", module_id=module_id))
                     raise ContractError("conflict", t("{id} is already installed; uninstall it first", id=module_id))
-                _validate_manifest_basics(host, pkg.manifest, pkg.module_dir)
+                _validate_manifest_basics(host, pkg.manifest, pkg.module_dir,
+                                          native=host.catalog.native if pkg.source_record.sourceType == "local" else None)
                 host.catalog.check_dependencies(module_id, pkg.manifest.get("requires", {}), require_enabled=True)
                 reqs = list(pkg.manifest.get("python", {}).get("requirements") or [])
                 if not (pkg.module_dir / "public" / "contract.json").is_file():
@@ -680,12 +693,13 @@ async def upgrade_module(
                     raise ContractError("permission_denied", t("{module_id} comes with TALYX and cannot be replaced by an external package.", module_id=module_id))
                 old_version = existing.manifest["version"]
                 new_version = pkg.manifest["version"]
-                if compare_versions(new_version, old_version) < 0 and not allow_downgrade:
+                if compare_versions(new_version, old_version, native=host.catalog.native if pkg.source_record.sourceType == "local" else None) < 0 and not allow_downgrade:
                     raise ContractError(
                         "conflict",
                         t("Version {new} is older than installed {old}; confirm downgrade to proceed.", new=new_version, old=old_version),
                     )
-                _validate_manifest_basics(host, pkg.manifest, pkg.module_dir)
+                _validate_manifest_basics(host, pkg.manifest, pkg.module_dir,
+                                          native=host.catalog.native if pkg.source_record.sourceType == "local" else None)
                 host.catalog.check_dependencies(module_id, pkg.manifest.get("requires", {}), require_enabled=existing.enabled)
 
                 # Step 1: Prepare new version-addressed venv and contract BEFORE stopping the running old module.

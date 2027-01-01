@@ -28,6 +28,7 @@ from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 
 from . import catalog as catalog_module
+from .native_catalog import NativeCatalogUnavailable
 from .zip_safety import WINDOWS_RESERVED_NAMES as WINDOWS_RESERVED_NAMES
 from .zip_safety import scan_zip_entries, validate_zip_member_path
 
@@ -62,9 +63,27 @@ def parse_semver(raw: str) -> Version:
         raise ContractError("invalid_input", t("Invalid semantic version: {version}", version=raw)) from exc
 
 
-def compare_versions(candidate: str, existing: str) -> int:
-    a, b = parse_semver(candidate), parse_semver(existing)
-    return -1 if a < b else 1 if a > b else 0
+def compare_versions(candidate: str, existing: str, *, native: catalog_module.NativeCatalog | None = None) -> int:
+    if native is None:
+        a, b = parse_semver(candidate), parse_semver(existing)
+        return -1 if a < b else 1 if a > b else 0
+    result = native.compare_package_versions(candidate, existing)
+    # Independently verify the native result before it can influence the
+    # original package plan/admission. Original Python localized error is
+    # retained when both reject the same operand; never fallback to success.
+    operand = "candidate"
+    try:
+        a = parse_semver(candidate)
+        operand = "existing"
+        b = parse_semver(existing)
+    except ContractError:
+        if result == {"kind": "invalid", "operand": operand}:
+            raise
+        raise NativeCatalogUnavailable() from None
+    expected = -1 if a < b else 1 if a > b else 0
+    if result != {"kind": "ok", "order": expected}:
+        raise NativeCatalogUnavailable()
+    return result["order"]
 
 
 def is_strict_semver_tag(tag: str) -> bool:
@@ -81,11 +100,16 @@ def tag_to_version(tag: str) -> str | None:
         return None
 
 
-def platform_version_satisfies(min_platform_version: str | None, current_platform_version: str) -> bool:
+def platform_version_satisfies(min_platform_version: str | None, current_platform_version: str, *,
+                               native: catalog_module.NativeCatalog | None = None) -> bool:
     if not min_platform_version:
         return True
     try:
-        return parse_semver(current_platform_version) >= parse_semver(min_platform_version)
+        if native is None:
+            return parse_semver(current_platform_version) >= parse_semver(min_platform_version)
+        return compare_versions(current_platform_version, min_platform_version, native=native) >= 0
+    except NativeCatalogUnavailable:
+        raise
     except ContractError:
         return False
 

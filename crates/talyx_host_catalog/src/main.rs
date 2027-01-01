@@ -1,5 +1,6 @@
 //! Read-only Host catalog boundary. Never runs module code or authorizes actions.
 mod ai_projection;
+mod package_version;
 mod ready;
 mod zip_plan;
 use serde::{Deserialize, Serialize};
@@ -616,6 +617,7 @@ fn evaluate(request: Request) -> Result<Value> {
         "zip-member" => Ok(zip_plan::member(input(request.payload)?)),
         "zip-scan" => zip_plan::scan(input(request.payload)?),
         "check-ready" => Ok(ready::check(input(request.payload)?)),
+        "compare-package-versions" => Ok(package_version::compare(input(request.payload)?)),
         _ => Err("Unsupported catalog operation"),
     }
 }

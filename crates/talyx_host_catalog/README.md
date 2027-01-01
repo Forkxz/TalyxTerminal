@@ -803,3 +803,63 @@ Linux local preview only; no Mac/Windows activation verification, no
 default switch, no production data, no new mutation or execution
 authority. Original Market compatibility/provider sources and standalone
 Chart remain unchanged.
+
+### Stage 62 — Local module package version planning (native opt-in)
+
+Local package inspection, install minimum-platform eligibility and
+upgrade/downgrade comparison now use a pinned standard Rust
+`semver = 1.0.28` comparator. Host passes only two normalized
+version strings; Python retains its exact whitespace stripping and
+leading v/V removal. Rust parses both in original operand order and
+uses SemVer precedence (not total Rust ordering; build metadata is
+ignored). The original Python comparison independently verifies each
+native result before it may influence the package plan or admission.
+Both-invalid at the same operand retains the localized original error,
+and the original minimum-version invalid-input result is incompatible.
+Unavailability, malformed reply, disagreement and unsupported
+Python-valid input refuse without fallback or an admitted downgrade.
+The native domain is narrower than Python's arbitrary-size integer
+core components and Unicode decimal cores; no successful native
+fallback is provided for them. Python can also normalize Unicode
+digits/leading zeros in strict remote tag names; those tag helpers and
+remote release/update/index/download paths remain original Python,
+not this migration. The original schema, fresh-install behavior
+(no extra SemVer gate if no minimum/comparison), permission checks,
+module lock, actual local file/worker operations, downgrade
+confirmation, saved data and rollback remain Host-owned. A failed
+native preview discards only its own staged package.
+
+Locked Rust optimized tests: 18/18. Independent exact Python
+`semantic_version` oracle uses 49 boundary/valid/invalid versions,
+all ordered pairs, two languages, both compare and minimum operations:
+9,604 results per selected transport, including 1,682 exact successful
+comparisons, 2,184 exact invalid comparisons, 3,878 exact minimum
+results, and 936/924 conservatively unsupported compare/minimum cases
+(including mixed operands); no observed false acceptance. Original
+tag normalization tested unchanged. Forged order/invalid/shape and
+failed helper refusal tested; no native request for absent minimum.
+
+Actual original authenticated window, local packages and original SDK
+worker in all three modes: future and malformed minimum refused,
+minimum with equal build metadata admits install, same precedence
+build metadata, prerelease downgrade warning and unconfirmed refusal,
+invalid version and future minimum upgrades rejected before stopping
+the old worker, genuine upgrade, actual crashing worker rollback to
+1.1.0 with exact prior manifest and note, then explicitly confirmed
+downgrade to 1.0.0. Both selected modes additionally refuse a huge
+Python-valid core, forged same/higher result and unavailable helper;
+the old PID/files/note remain intact and failed preview stage removed.
+Each native mode observed 26 actual comparison requests containing
+only version strings. Compared local lifecycle diagnostics and
+substantive outcomes were exact; default-only huge core preview was
+permitted by original Python, never installed. No actual remote
+source, provider/backend Market/Chart worker, real user profile or
+Mac/Windows behavior was tested.
+
+```sh
+export PYTHONPATH="$PWD/sdk:$PWD"
+export TALYX_HOST_CATALOG_TEST_BINARY="$PWD/crates/talyx_host_catalog/target/release/talyx-host-catalog"
+TALYX_HOST_CATALOG_TEST_PERSISTENT=0 python crates/talyx_host_catalog/tests/version_parity.py
+TALYX_HOST_CATALOG_TEST_PERSISTENT=1 python crates/talyx_host_catalog/tests/version_parity.py
+python crates/talyx_host_catalog/tests/live_version.py
+```
