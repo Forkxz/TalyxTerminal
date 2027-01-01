@@ -429,9 +429,9 @@ metadata without always incrementing revision. A lower revision is rejected.
 Health, defaults, alert state, removal, and received firing/delivery/clear
 events are represented; the latter are scoped to this connection, not the
 historical log. Unknown/unhandled workspace families are ignored, not
-executed. No alert is evaluated, fired, sounded, created or deleted by this
-adapter. The explicit review controls described below change an existing
-threshold or pause/resume a single eligible alert through the original backend.
+executed. No alert is evaluated, fired, sounded or deleted by this adapter.
+The explicit review controls described below change an existing threshold,
+pause/resume or create a single eligible close-price alert through the original backend.
 
 The native level plan follows the original `engine/alertLines.ts`: active
 series targets only, exact instrument ID, price left operand excluding volume,
@@ -1616,3 +1616,34 @@ shows revision 1 active to paused and revision 2 paused to active, threshold
 resume deduplication warning. Exactly two private state requests are audited;
 the original durable record finishes at revision 3, all spec fields and
 unrelated alert/chart rows unchanged.
+
+### Explicit single close-price alert creation
+
+Native creation is deliberately limited to the current canonical OHLCV candle
+series. The original vocabulary identity hash must match exactly, with a
+normalized timeframe and no earliest adjustment anchor/import/reference
+substitution. The optional name, message, finite close threshold, comparison
+and original frequency enum are reviewed in a complete canonical spec; no
+expiration is added. All delivery channels default off, with an explicit
+desktop-toast choice only. Sound and mobile delivery remain off. The original
+Host evaluates the active alert and may fire it immediately; native code never
+evaluates or delivers notifications directly.
+
+Creation has no client-generated ID or idempotency key. Explicit confirmation
+dispatches once, sharing the pending controls slot with threshold edit, state
+changes and history. The before snapshot's IDs/revisions, epoch and exact
+chart/instrument/series are checked again before dispatch. A matching already
+existing spec or previously dispatched exact spec is blocked within the native
+session. Only an exact new ID from successful HTTP **and** a matching
+authoritative workspace record confirm creation. If HTTP is lost, matching new
+records are displayed as unattributed candidates, even when there is exactly
+one. If the workspace is unavailable the count is unavailable. No automatic
+retry. Stop-waiting leaves the dispatched spec blocked for the session. This
+is not cross-process exactly-once support; the original route provides no such
+contract. No real user record or notification is involved in acceptance.
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_chart_native/tests/verify_live_alert_reconciliation.py --create
+# optional real isolated GUI, Xvfb with prior CLI requirements
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_chart_native/tests/verify_live_alert_reconciliation.py --create --capture create.png --proof creation.json
+```

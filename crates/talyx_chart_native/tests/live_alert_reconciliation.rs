@@ -13,8 +13,8 @@ use talyx_chart_native::{
     transport::{Event, Source, Worker, chart_url, spawn, workspace_url},
     wire::Message,
     workspace_alerts::{
-        AlertMutation, AlertPriceUpdate, AlertReconciliation as R, AlertStateUpdate,
-        SentAlertUpdate, WorkspaceAlerts,
+        AlertCreate, AlertMutation, AlertPriceUpdate, AlertReconciliation as R, AlertStateUpdate,
+        CreateOutcome, NewPriceAlert, SentAlertCreate, SentAlertUpdate, WorkspaceAlerts,
     },
 };
 
@@ -110,6 +110,90 @@ fn actual_host_alert_ack_loss_and_snapshot_reconciliation() {
     });
     assert!(!state.alerts.iter().any(|a| a.id == foreign));
     assert!(state.fired.is_empty());
+    if let Ok(name) = std::env::var("TALYX_NATIVE_TEST_CREATE") {
+        let review = AlertCreate::review(
+            &state,
+            doc,
+            &NewPriceAlert {
+                threshold: 987654.25,
+                op: "greater".into(),
+                frequency: "once".into(),
+                name,
+                message: "Synthetic isolated create".into(),
+                toast: false,
+            },
+        )
+        .expect("actual create scope");
+        assert!(review.matches_current(&state, doc));
+        assert!(review.candidates(&state).is_empty());
+        let initial_epoch = state.epoch;
+        let stream_loss = matches!(mode.as_str(), "stream_loss" | "both_loss");
+        let ack_loss = matches!(mode.as_str(), "ack_loss" | "both_loss");
+        let count = if std::env::var("TALYX_NATIVE_TEST_COMPETE").as_deref() == Ok("yes") {
+            2
+        } else {
+            1
+        };
+        let mut sent = SentAlertCreate::new(review.clone());
+        if stream_loss {
+            drop(ws.take());
+            state.reset();
+        }
+        let mut controls = Controls::new(&origin, &workspace, &chart_id, &session).unwrap();
+        let action = Action::CreateAlert(review.clone());
+        assert!(controls.send(action.clone()));
+        assert!(!controls.send(action.clone()));
+        assert_eq!(sent.reconcile(&state), CreateOutcome::WaitingHttp);
+        if mode == "stream_first" {
+            read_workspace(ws.as_ref().unwrap(), &mut state, |s| {
+                review.candidates(s).len() == 1
+            });
+            assert_eq!(sent.reconcile(&state), CreateOutcome::WaitingHttp);
+            assert!(controls.poll().is_none());
+            std::fs::write(&gate, b"observed stream before HTTP").unwrap();
+        }
+        let resp = response(&mut controls);
+        assert_eq!(resp.action, action);
+        let id = if ack_loss {
+            assert!(resp.result.is_err());
+            None
+        } else {
+            assert_eq!(resp.http_status, Some(200));
+            Some(
+                resp.result.as_ref().unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        };
+        assert!(sent.acknowledge(
+            &review,
+            resp.result.as_ref().map_err(String::as_str),
+            resp.http_status
+        ));
+        assert!(!controls.pending);
+        if stream_loss {
+            ws = Some(spawn(Source::WorkspaceLive(wurl)));
+        }
+        read_workspace(ws.as_ref().unwrap(), &mut state, |s| {
+            review.candidates(s).len() == count
+        });
+        if stream_loss {
+            assert_ne!(state.epoch, initial_epoch);
+        }
+        assert!(state.fired.is_empty() && !state.alerts.iter().any(|a| a.id == foreign));
+        let expected = id
+            .map(CreateOutcome::Confirmed)
+            .unwrap_or(CreateOutcome::Unknown(Some(count)));
+        assert_eq!(sent.reconcile(&state), expected);
+        assert!(!review.matches_current(&state, doc));
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(controls.poll().is_none());
+        println!(
+            "native create {mode}: {expected:?}, {count} new candidate(s), one action, no fires"
+        );
+        return;
+    }
     let now = chrono::Utc::now().timestamp_millis();
     let transition = std::env::var("TALYX_NATIVE_TEST_STATE").ok();
     let revision = if transition.as_deref() == Some("active") {

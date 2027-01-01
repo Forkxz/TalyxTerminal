@@ -210,11 +210,20 @@ async def actual_gui(origin, workspace, chart, env, audit, target, drive=None):
                     image.save(debug)
                     print("Actual GUI recognition timeout",label,ws,debug,flush=True)
                 raise
-        async def click(w):
+        async def click(w, text=None):
             p=root.translate_coords(win,round(w["x"]+w["w"]/2),round(w["y"]+w["h"]/2))
             xtest.fake_input(conn,X.MotionNotify,x=p.x,y=p.y)
             xtest.fake_input(conn,X.ButtonPress,1); conn.sync(); await asyncio.sleep(.13)
             xtest.fake_input(conn,X.ButtonRelease,1); conn.sync(); await asyncio.sleep(.35)
+            if text is not None:
+                from Xlib import XK
+                assert text and all(c in "0123456789.-" for c in text)
+                for char in text:
+                    key=conn.keysym_to_keycode(XK.string_to_keysym({"-":"minus",".":"period"}.get(char,char)))
+                    assert key
+                    xtest.fake_input(conn,X.KeyPress,key); xtest.fake_input(conn,X.KeyRelease,key)
+                    conn.sync(); await asyncio.sleep(.06)
+                await asyncio.sleep(.3)
         if drive is not None:
             return await drive(capture, words, wait_word, click)
         history,_,_=await wait_word("History")

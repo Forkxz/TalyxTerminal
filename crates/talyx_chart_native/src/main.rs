@@ -22,8 +22,8 @@ use talyx_chart_native::{
     transport::{Event, Source, Worker},
     wire::Message,
     workspace_alerts::{
-        Alert, AlertMutation, AlertPriceUpdate, AlertStateUpdate, SentAlertUpdate, WorkspaceAlerts,
-        WorkspaceFrame,
+        Alert, AlertCreate, AlertMutation, AlertPriceUpdate, AlertStateUpdate, NewPriceAlert,
+        SentAlertCreate, SentAlertUpdate, WorkspaceAlerts, WorkspaceFrame,
     },
 };
 
@@ -360,6 +360,28 @@ struct PendingAlert {
     sent: SentAlertUpdate,
     sent_at: std::time::Instant,
 }
+struct CreateEditor {
+    price: String,
+    op: String,
+    frequency: String,
+    name: String,
+    message: String,
+    toast: bool,
+    review: Option<AlertCreate>,
+}
+impl Default for CreateEditor {
+    fn default() -> Self {
+        Self {
+            price: String::new(),
+            op: "greater".into(),
+            frequency: "once".into(),
+            name: String::new(),
+            message: String::new(),
+            toast: false,
+            review: None,
+        }
+    }
+}
 struct NativeChart {
     scene: ChartScene,
     worker: Worker,
@@ -379,6 +401,10 @@ struct NativeChart {
     allow_alert_state: bool,
     alert_state_review: Option<AlertStateUpdate>,
     pending_alert: Option<PendingAlert>,
+    allow_alert_create: bool,
+    create_editor: CreateEditor,
+    pending_create: Option<(SentAlertCreate, std::time::Instant)>,
+    sent_creates: std::collections::BTreeSet<String>,
     sent_alerts: std::collections::BTreeSet<(String, u64)>,
     alert_status: Option<String>,
     feed: Feed,
@@ -424,6 +450,10 @@ impl NativeChart {
             allow_alert_state: false,
             alert_state_review: None,
             pending_alert: None,
+            allow_alert_create: false,
+            create_editor: CreateEditor::default(),
+            pending_create: None,
+            sent_creates: std::collections::BTreeSet::new(),
             sent_alerts: std::collections::BTreeSet::new(),
             alert_status: None,
             feed: Feed::default(),
@@ -559,6 +589,7 @@ impl NativeChart {
     }
     fn request_history(&mut self, older: bool) {
         if self.pending_alert.is_some()
+            || self.pending_create.is_some()
             || !self.history_readable()
             || self.controls.as_ref().is_none_or(|c| c.pending)
         {
@@ -607,6 +638,7 @@ impl NativeChart {
             });
         self.alert_history.select(filter);
         let available = self.pending_alert.is_none()
+            && self.pending_create.is_none()
             && !self.alert_history.pending()
             && self.controls.as_ref().is_some_and(|c| !c.pending);
         ui.horizontal(|ui| {
@@ -708,9 +740,12 @@ impl NativeChart {
     fn invalidate_alert_review(&mut self, message: &str) {
         let price = self.alert_editor.take().is_some();
         let state = self.alert_state_review.take().is_some();
+        let create = self.allow_alert_create || self.create_editor.review.is_some();
+        self.create_editor = CreateEditor::default();
+        self.allow_alert_create = false;
         self.allow_alert_edit = false;
         self.allow_alert_state = false;
-        if price || state {
+        if price || state || create {
             self.alert_status = Some(message.into());
         }
     }
@@ -725,6 +760,13 @@ impl NativeChart {
                         .as_ref()
                         .is_some_and(|d| e.current(&self.workspace, d, now))
                 })
+                || self.create_editor.review.as_ref().is_some_and(|e| {
+                    !self
+                        .feed
+                        .document
+                        .as_ref()
+                        .is_some_and(|d| e.matches_current(&self.workspace, d))
+                })
                 || self.alert_state_review.as_ref().is_some_and(|e| {
                     !self
                         .feed
@@ -736,6 +778,13 @@ impl NativeChart {
             self.invalidate_alert_review(
                 "Review invalidated: current alert, scope or connection changed.",
             );
+        }
+        if let Some((sent, _)) = self.pending_create.as_ref() {
+            let result = sent.reconcile(&self.workspace);
+            self.alert_status = Some(result.label());
+            if result.terminal() {
+                self.pending_create = None;
+            }
         }
         let Some(p) = self.pending_alert.as_ref() else {
             return;
@@ -753,8 +802,10 @@ impl NativeChart {
         if self.controls.is_none() && self.alert_editor.is_none() {
             return;
         }
-        let writable =
-            self.alerts_writable() && self.pending_alert.is_none() && !self.controls_busy();
+        let writable = self.alerts_writable()
+            && self.pending_alert.is_none()
+            && self.pending_create.is_none()
+            && !self.controls_busy();
         if !self.fixture {
             if ui
                 .add_enabled(
@@ -769,6 +820,8 @@ impl NativeChart {
             {
                 self.allow_alert_state = false;
                 self.alert_state_review = None;
+                self.allow_alert_create = false;
+                self.create_editor = CreateEditor::default();
             }
             if !self.allow_alert_edit {
                 self.alert_editor = None;
@@ -783,9 +836,26 @@ impl NativeChart {
             {
                 self.allow_alert_edit = false;
                 self.alert_editor = None;
+                self.allow_alert_create = false;
+                self.create_editor = CreateEditor::default();
             }
             if !self.allow_alert_state {
                 self.alert_state_review = None;
+            }
+            if ui
+                .add_enabled(
+                    writable && self.sent_creates.len() < 256,
+                    egui::Checkbox::new(&mut self.allow_alert_create, "Allow new price alert"),
+                )
+                .changed()
+            {
+                self.create_editor = CreateEditor::default();
+                if self.allow_alert_create {
+                    self.allow_alert_state = false;
+                    self.allow_alert_edit = false;
+                    self.alert_state_review = None;
+                    self.alert_editor = None;
+                }
             }
         }
         if let Some(status) = &self.alert_status {
@@ -805,6 +875,25 @@ impl NativeChart {
             self.allow_alert_state = false;
             self.alert_status =
                 Some("Stopped waiting; original update outcome unconfirmed. No retry.".into());
+        }
+        if self
+            .pending_create
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(65))
+            && !self.controls_busy()
+            && ui
+                .button("Stop waiting (creation outcome unknown)")
+                .clicked()
+        {
+            self.pending_create = None;
+            self.alert_status = Some(
+                "Stopped waiting; exact dispatched spec remains blocked this session. No retry."
+                    .into(),
+            );
+        }
+        if self.allow_alert_create {
+            self.show_create_alert(ui, writable);
+            return;
         }
         let Some(doc) = self.feed.document.as_ref() else {
             return;
@@ -1050,6 +1139,141 @@ impl NativeChart {
             self.alert_state_review = None;
         }
     }
+    fn show_create_alert(&mut self, ui: &mut egui::Ui, writable: bool) {
+        let Some(doc) = self.feed.document.as_ref() else {
+            return;
+        };
+        let e = &mut self.create_editor;
+        ui.separator();
+        ui.strong(format!(
+            "New close-price alert: {} {}",
+            doc.symbol(),
+            doc.timeframe()
+        ));
+        if let Some(review) = e.review.as_ref() {
+            let spec = review.spec();
+            ui.label("Review exact new alert");
+            ui.label(format!("Chart: {}", doc.id));
+            ui.label(format!(
+                "Close {} {}",
+                spec["conditions"][0]["op"].as_str().unwrap_or(""),
+                spec["conditions"][0]["right"]["value"]
+            ));
+            ui.label(format!(
+                "Frequency: {} · no expiry",
+                spec["frequency"].as_str().unwrap_or("")
+            ));
+            ui.label(format!(
+                "Name: {}",
+                spec["name"].as_str().unwrap_or("(none)")
+            ));
+            ui.label(format!(
+                "Message: {}",
+                spec["message"].as_str().unwrap_or("")
+            ));
+            ui.label(if spec["channels"]["toast"] == true {
+                "Desktop toast explicitly enabled; sound/mobile off."
+            } else {
+                "Delivery channels off; evaluated by Host, stored in history."
+            });
+            ui.label("Creates an active alert. It may fire immediately. Host assigns ID; no automatic retry.");
+            let key = review.key();
+            if ui
+                .add_enabled(
+                    writable
+                        && review.matches_current(&self.workspace, doc)
+                        && !self.sent_creates.contains(&key)
+                        && self.sent_creates.len() < 256,
+                    egui::Button::new("Confirm create"),
+                )
+                .clicked()
+                && self
+                    .controls
+                    .as_mut()
+                    .is_some_and(|c| c.send(Action::CreateAlert(review.clone())))
+            {
+                self.sent_creates.insert(key);
+                self.pending_create = Some((
+                    SentAlertCreate::new(review.clone()),
+                    std::time::Instant::now(),
+                ));
+                self.alert_status = Some("Creation dispatched once; awaiting HTTP result.".into());
+                self.create_editor = CreateEditor::default();
+                self.allow_alert_create = false;
+            } else if ui.button("Cancel review").clicked() {
+                e.review = None;
+            }
+            return;
+        }
+        ui.label("Threshold");
+        ui.add(
+            egui::TextEdit::singleline(&mut e.price)
+                .hint_text("Enter close price")
+                .desired_width(180.),
+        );
+        egui::ComboBox::from_id_salt("create-alert-op")
+            .selected_text(&e.op)
+            .show_ui(ui, |ui| {
+                for v in [
+                    "greater",
+                    "less",
+                    "crossing",
+                    "crossing_up",
+                    "crossing_down",
+                ] {
+                    ui.selectable_value(&mut e.op, v.into(), v);
+                }
+            });
+        egui::ComboBox::from_id_salt("create-alert-frequency")
+            .selected_text(&e.frequency)
+            .show_ui(ui, |ui| {
+                for v in [
+                    "once",
+                    "once_per_bar",
+                    "once_per_bar_close",
+                    "once_per_minute",
+                ] {
+                    ui.selectable_value(&mut e.frequency, v.into(), v);
+                }
+            });
+        ui.label("Name (optional)");
+        ui.add(egui::TextEdit::singleline(&mut e.name).desired_width(180.));
+        ui.label("Message (optional)");
+        ui.add(egui::TextEdit::singleline(&mut e.message).desired_width(180.));
+        ui.checkbox(&mut e.toast, "Desktop toast (opt-in)");
+        ui.label("No expiration. Sound/mobile off. Host evaluates alerts.");
+        let draft = e
+            .price
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(|threshold| {
+                AlertCreate::review(
+                    &self.workspace,
+                    doc,
+                    &NewPriceAlert {
+                        threshold,
+                        op: e.op.clone(),
+                        frequency: e.frequency.clone(),
+                        name: e.name.clone(),
+                        message: e.message.clone(),
+                        toast: e.toast,
+                    },
+                )
+            })
+            .filter(|d| !self.sent_creates.contains(&d.key()));
+        if ui
+            .add_enabled(
+                writable && draft.is_some(),
+                egui::Button::new("Review new alert"),
+            )
+            .clicked()
+        {
+            e.review = draft;
+        } else if !e.price.is_empty() && draft.is_none() {
+            ui.label("Invalid scope/input or duplicate spec; creation blocked.");
+        }
+    }
     fn show_workspace_alerts(&mut self, ui: &mut egui::Ui) {
         if !self.workspace_visible || self.workspace_worker.is_none() {
             return;
@@ -1059,6 +1283,8 @@ impl NativeChart {
             .show(ui, |ui| {
                 ui.heading(if self.history_visible {
                     "Alerts · stored history"
+                } else if self.allow_alert_create {
+                    "Alerts · new price alert"
                 } else if self.allow_alert_state {
                     "Alerts · state review"
                 } else if self.allow_alert_edit || self.alert_editor.is_some() {
@@ -1390,6 +1616,17 @@ impl NativeChart {
             self.sync_history_scope();
             self.alert_history
                 .receive(request, response.result.as_ref().map_err(String::as_str));
+            return;
+        }
+        if let Action::CreateAlert(review) = &response.action {
+            if let Some((sent, _)) = self.pending_create.as_mut() {
+                sent.acknowledge(
+                    review,
+                    response.result.as_ref().map_err(String::as_str),
+                    response.http_status,
+                );
+            }
+            self.allow_alert_create = false;
             return;
         }
         let mutation = match &response.action {

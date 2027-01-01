@@ -1026,3 +1026,268 @@ impl AlertLineView {
         self.look = look;
     }
 }
+
+/// A new alert has no client-supplied ID or idempotency key. Unlike updates,
+/// even one newly observed identical record cannot prove this caller created it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlertCreate {
+    spec: Value,
+    epoch: u64,
+    before: BTreeSet<(String, u64)>,
+}
+/// Limit native creation to canonical live OHLCV series already presented by
+/// Chart. Verify the original vocabulary.identity.series_id material exactly;
+/// never invent a symbol, normalize a different timeframe or change adjustment.
+fn create_series_ok(doc: &Document) -> bool {
+    use sha2::{Digest, Sha256};
+    let Some(i) = doc.instrument["instrumentId"].as_str() else {
+        return false;
+    };
+    let s = &doc.series;
+    let Some(tf) = s["timeframe"].as_str() else {
+        return false;
+    };
+    let split = tf.find(|c: char| !c.is_ascii_digit()).unwrap_or(tf.len());
+    let (n, unit) = tf.split_at(split);
+    if doc.chart_type != "candles"
+        || !valid_id(&doc.id)
+        || !valid_id(i)
+        || i.trim() != i
+        || s["instrumentId"].as_str() != Some(i)
+        || s["identityVersion"].as_u64() != Some(1)
+        || s["capability"] != "ohlcv"
+        || n.starts_with('0')
+        || n.parse::<u32>().ok().is_none_or(|v| v == 0)
+        || !matches!(unit, "s" | "m" | "h" | "d" | "w" | "mo" | "y")
+        || !s["referenceKind"].is_null()
+        || !s["valueUnit"].is_null()
+        || !s["provider"].is_null()
+        || !s["key"].is_null()
+        || !s["importId"].is_null()
+        || s["priceBasis"]
+            .as_str()
+            .is_none_or(|v| v.is_empty() || v == "reference")
+        || s["sessionScope"].as_str().is_none_or(str::is_empty)
+        || s["adjustment"].as_str().is_none_or(str::is_empty)
+        || !(s["adjustmentAnchor"].is_null()
+            || (s["adjustmentAnchor"] == "latest"
+                && matches!(s["adjustment"].as_str(), Some("split" | "split_dividend"))))
+    {
+        return false;
+    }
+    let payload = BTreeMap::from([
+        ("version", serde_json::json!(1)),
+        ("instrumentId", serde_json::json!(i)),
+        ("capability", s["capability"].clone()),
+        ("timeframe", s["timeframe"].clone()),
+        ("priceBasis", s["priceBasis"].clone()),
+        ("sessionScope", s["sessionScope"].clone()),
+        ("adjustment", s["adjustment"].clone()),
+    ]);
+    let expected = format!(
+        "vs1_{:x}",
+        Sha256::digest(serde_json::to_vec(&payload).expect("fixed series identity JSON"))
+    );
+    s["seriesId"].as_str() == Some(expected.as_str())
+}
+fn creation_scope(state: &WorkspaceAlerts) -> bool {
+    state.ready
+        && state
+            .health
+            .as_ref()
+            .is_some_and(|h| h.alert_store.state == "ok")
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPriceAlert {
+    pub threshold: f64,
+    pub op: String,
+    pub frequency: String,
+    pub name: String,
+    pub message: String,
+    pub toast: bool,
+}
+impl AlertCreate {
+    pub fn review(state: &WorkspaceAlerts, doc: &Document, input: &NewPriceAlert) -> Option<Self> {
+        if !creation_scope(state)
+            || state.alerts.len() >= MAX_ALERTS
+            || !create_series_ok(doc)
+            || !input.threshold.is_finite()
+            || !matches!(
+                input.op.as_str(),
+                "greater" | "less" | "crossing" | "crossing_up" | "crossing_down"
+            )
+            || !matches!(
+                input.frequency.as_str(),
+                "once" | "once_per_bar" | "once_per_bar_close" | "once_per_minute"
+            )
+            || input.name.chars().count() > 64
+            || input.message.chars().count() > 2000
+            || input.name.len() > MAX_TEXT
+            || input.message.len() > MAX_TEXT
+            || input.name.chars().any(char::is_control)
+            || input.message.chars().any(|c| c.is_control() && c != '\n')
+        {
+            return None;
+        }
+        let name = (!input.name.trim().is_empty()).then_some(input.name.trim());
+        let spec = serde_json::json!({
+            "target":{"kind":"series","instrument":doc.instrument,"series":doc.series,"chartId":doc.id},
+            "conditions":[{"left":{"kind":"price","field":"close"},"op":input.op,
+                "right":{"kind":"value","value":if input.threshold == 0. { 0. } else { input.threshold }},"right2":null,"amount":null,"bars":null}],
+            "frequency":input.frequency,"name":name,"message":input.message,"expiresAt":null,
+            "channels":{"toast":input.toast,"sound":false,"mobile":false,
+                "soundId":null,"soundDuration":null,"soundVolume":null}
+        });
+        if state
+            .alerts
+            .iter()
+            .any(|a| a.spec().as_ref() == Some(&spec))
+        {
+            return None;
+        }
+        Some(Self {
+            spec,
+            epoch: state.epoch,
+            before: state
+                .alerts
+                .iter()
+                .map(|a| (a.id.clone(), a.revision))
+                .collect(),
+        })
+    }
+    pub fn matches_current(&self, state: &WorkspaceAlerts, doc: &Document) -> bool {
+        creation_scope(state)
+            && state.epoch == self.epoch
+            && state.alerts.len() < MAX_ALERTS
+            && self.spec["target"]["chartId"].as_str() == Some(doc.id.as_str())
+            && self.spec["target"]["instrument"] == doc.instrument
+            && self.spec["target"]["series"] == doc.series
+            && create_series_ok(doc)
+            && state
+                .alerts
+                .iter()
+                .map(|a| (a.id.clone(), a.revision))
+                .collect::<BTreeSet<_>>()
+                == self.before
+            && !state
+                .alerts
+                .iter()
+                .any(|a| a.spec().as_ref() == Some(&self.spec))
+    }
+    pub fn spec(&self) -> &Value {
+        &self.spec
+    }
+    pub fn request(&self) -> Value {
+        serde_json::json!({"spec":self.spec})
+    }
+    pub fn key(&self) -> String {
+        self.spec.to_string()
+    }
+    fn new_id(&self, id: &str) -> bool {
+        !self.before.iter().any(|(before, _)| before == id)
+    }
+    pub fn matches_record(&self, a: &Alert) -> bool {
+        a.valid() && self.new_id(&a.id) && a.revision == 1 && a.spec().as_ref() == Some(&self.spec)
+    }
+    pub fn candidates(&self, state: &WorkspaceAlerts) -> Vec<String> {
+        if !creation_scope(state) {
+            return Vec::new();
+        }
+        state
+            .alerts
+            .iter()
+            .filter(|a| self.matches_record(a))
+            .map(|a| a.id.clone())
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateOutcome {
+    WaitingHttp,
+    AwaitingRecord(String),
+    Unknown(Option<usize>),
+    Confirmed(String),
+    RecordDiffers(String),
+    Rejected(u16),
+}
+impl CreateOutcome {
+    pub fn terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Confirmed(_) | Self::RecordDiffers(_) | Self::Rejected(_)
+        )
+    }
+    pub fn label(&self) -> String {
+        match self {
+            Self::WaitingHttp => "Creation dispatched once; awaiting HTTP result.".into(),
+            Self::AwaitingRecord(id) => {
+                format!("HTTP returned new ID {id}; awaiting authoritative record.")
+            }
+            Self::Unknown(Some(n)) => format!(
+                "Creation outcome unknown; {n} matching new record(s) observed. Cannot attribute any to this request. No retry."
+            ),
+            Self::Unknown(None) => {
+                "Creation outcome unknown; no verified current workspace records. No retry.".into()
+            }
+            Self::Confirmed(id) => {
+                format!("HTTP and authoritative workspace confirm created alert {id}.")
+            }
+            Self::RecordDiffers(id) => {
+                format!("HTTP returned {id}, but current record differs or advanced. No retry.")
+            }
+            Self::Rejected(status) => {
+                format!("Chart Host rejected creation (HTTP {status}). No retry.")
+            }
+        }
+    }
+}
+#[derive(Debug)]
+pub struct SentAlertCreate {
+    review: AlertCreate,
+    ack: CreateOutcome,
+}
+impl SentAlertCreate {
+    pub fn new(review: AlertCreate) -> Self {
+        Self {
+            review,
+            ack: CreateOutcome::WaitingHttp,
+        }
+    }
+    pub fn acknowledge(
+        &mut self,
+        review: &AlertCreate,
+        response: Result<&Value, &str>,
+        status: Option<u16>,
+    ) -> bool {
+        if review != &self.review || self.ack != CreateOutcome::WaitingHttp {
+            return false;
+        }
+        self.ack = match (response, status) {
+            (Ok(v), Some(200..=299)) => serde_json::from_value::<Alert>(v.clone())
+                .ok()
+                .filter(|a| self.review.matches_record(a))
+                .map(|a| CreateOutcome::AwaitingRecord(a.id.to_owned()))
+                .unwrap_or(CreateOutcome::Unknown(None)),
+            (Err(_), Some(s @ (400 | 404 | 409 | 422))) => CreateOutcome::Rejected(s),
+            _ => CreateOutcome::Unknown(None),
+        };
+        true
+    }
+    pub fn reconcile(&self, state: &WorkspaceAlerts) -> CreateOutcome {
+        if !creation_scope(state) {
+            return self.ack.clone();
+        }
+        match &self.ack {
+            CreateOutcome::AwaitingRecord(id) => match state.alerts.iter().find(|a| &a.id == id) {
+                Some(a) if self.review.matches_record(a) => CreateOutcome::Confirmed(id.clone()),
+                Some(_) => CreateOutcome::RecordDiffers(id.clone()),
+                None => self.ack.clone(),
+            },
+            CreateOutcome::Unknown(_) => {
+                CreateOutcome::Unknown(Some(self.review.candidates(state).len()))
+            }
+            _ => self.ack.clone(),
+        }
+    }
+}

@@ -42,6 +42,7 @@ class DeliveryFault:
         self.mode = ""
         self.gate = None
         self.receipts = []
+        self.competitor = None
 
     async def __call__(self, scope, receive, send):
         if (scope["type"], scope.get("method"), scope.get("path")) != ("http", "POST", "/m/chart/" + self.route) or not self.mode:
@@ -70,14 +71,22 @@ class DeliveryFault:
             assert start["status"] == 200, response
             payload = json.loads(request)
             record = json.loads(response)
-            assert record["id"] == payload["alertId"]
-            assert record["revision"] == payload["revision"] + 1
+            if self.route == "alerts/create":
+                assert set(payload) == {"spec"} and record["revision"] == 1
+                assert record["id"].startswith("al-")
+            else:
+                assert record["id"] == payload["alertId"]
+                assert record["revision"] == payload["revision"] + 1
             if self.route == "alerts/state":
                 assert set(payload) == {"alertId", "revision", "state"}
                 assert record["state"] == payload["state"]
             else:
                 assert {k: record[k] for k in FIELDS} == payload["spec"]
             self.receipts.append((mode, payload, record))
+            if self.competitor is not None:
+                # Independent actual request after committed native creation,
+                # before native HTTP reply. Only the disposable fixture.
+                await self.competitor(payload, record)
             if mode == "stream_first":
                 async with asyncio.timeout(20):
                     while not self.gate.exists():
@@ -102,8 +111,8 @@ def db_state(db_path):
     return objects, charts, fired
 
 
-async def drive_state_gui(capture, words, wait_word, click, audit, workspace, created, target):
-    """Physical clicks on visible labels, only synthetic impossible trigger."""
+def visible_controls(capture, words, click, target):
+    """Physical clicks on actual visible labels in an isolated native window."""
     def group(labels, *parts):
         for item in labels:
             if item["text"].strip(".,:").lower() != parts[0].lower():
@@ -141,18 +150,19 @@ async def drive_state_gui(capture, words, wait_word, click, audit, workspace, cr
             x0=max(0,cols[0]-2); x1=min(band.width,cols[-1]+3)
             expected_chars=len(" ".join(parts))
             if not expected_chars*4 <= x1-x0 <= expected_chars*9: continue
-            crop=band.crop((x0,max(0,top-5),x1,min(band.height,bottom+5)))
-            reads=[]
-            for scale, invert in [(4,False),(4,True),(6,True),(6,False)]:
-                enlarged=ImageOps.autocontrast(ImageOps.invert(crop) if invert else crop).resize((crop.width*scale,crop.height*scale),Image.Resampling.LANCZOS)
-                stream=io.BytesIO(); enlarged.save(stream,format="PNG")
-                read=subprocess.run(["tesseract","stdin","stdout","--psm","7"],input=stream.getvalue(),capture_output=True,check=True).stdout.decode().strip().strip("|[]!").strip()
-                reads.append(read)
-                if len(reads)==1 and read.lower() != " ".join(parts).lower(): break
-                if sum(t.lower()==" ".join(parts).lower() for t in reads)>=2: break
-            if sum(t.lower()==" ".join(parts).lower() for t in reads)>=2:
-                print("Exact tight button OCR",reads,(left+x0,250+top,left+x1,250+bottom),flush=True)
-                return dict(x=left+x0,y=250+top,w=x1-x0,h=bottom-top)
+            for pad,inset in [(5,0),(2,3)]:
+                crop=band.crop((x0+inset,max(0,top-pad),x1-inset,min(band.height,bottom+pad)))
+                reads=[]
+                for scale, invert in [(4,False),(4,True),(6,True),(6,False)]:
+                    enlarged=ImageOps.autocontrast(ImageOps.invert(crop) if invert else crop).resize((crop.width*scale,crop.height*scale),Image.Resampling.LANCZOS)
+                    stream=io.BytesIO(); enlarged.save(stream,format="PNG")
+                    read=subprocess.run(["tesseract","stdin","stdout","--psm","7"],input=stream.getvalue(),capture_output=True,check=True).stdout.decode().strip().strip("|[]!").strip()
+                    reads.append(read)
+                    if len(reads)==1 and read.lower() != " ".join(parts).lower(): break
+                    if sum(t.lower()==" ".join(parts).lower() for t in reads)>=2: break
+                if sum(t.lower()==" ".join(parts).lower() for t in reads)>=2:
+                    print("Exact tight button OCR",reads,(left+x0,250+top,left+x1,250+bottom),flush=True)
+                    return dict(x=left+x0,y=250+top,w=x1-x0,h=bottom-top)
         return None
     async def button(*parts):
         img=None; labels=[]
@@ -161,7 +171,7 @@ async def drive_state_gui(capture, words, wait_word, click, audit, workspace, cr
                 while True:
                     img=capture(); labels=await asyncio.to_thread(words,img)
                     item=group(labels,*parts)
-                    if not item and parts[0] in ("Review","Confirm"):
+                    if not item and parts[0] in ("Review","Confirm","Enter"):
                         item=await asyncio.to_thread(tight_button,img,parts,labels)
                     if item: return item,img,labels
                     await asyncio.sleep(.2)
@@ -174,6 +184,11 @@ async def drive_state_gui(capture, words, wait_word, click, audit, workspace, cr
     async def click_prefix(*parts):
         btn,_,_=await button(*parts)
         await click(btn)
+    return button, click_prefix
+
+async def drive_state_gui(capture, words, wait_word, click, audit, workspace, created, target):
+    """Physical clicks on visible labels, only synthetic impossible trigger."""
+    button, click_prefix = visible_controls(capture,words,click,target)
     # Only exact button text in the right rail; no blind coordinates.
     start=len(audit.receipts)
     await click_prefix("Allow","pause")
@@ -204,7 +219,57 @@ async def drive_state_gui(capture, words, wait_word, click, audit, workspace, cr
             "pause_labels":pause_labels,"resume_labels":resume_labels,
             "requests": [r[1] for r in audit.receipts[start:]]}
 
-async def main(state_test=False, capture=None, proof=None, gui_only=False):
+async def drive_create_gui(capture, words, wait_word, click, audit, target):
+    button,click_prefix=visible_controls(capture,words,click,target)
+    start=len(audit.receipts)
+    await click_prefix("Allow","new","price","alert")
+    # The hint is dim and inside a wide outlined field, which sparse OCR
+    # intentionally skips. Anchor to the actual standalone Threshold label,
+    # then require exact tight OCR of the observed field before typing.
+    from PIL import Image, ImageOps
+    def field_read(img,box):
+        crop=img.crop(box).convert("L")
+        reads=[]
+        for invert in (False,True):
+            enlarged=ImageOps.autocontrast(ImageOps.invert(crop) if invert else crop).resize((crop.width*4,crop.height*4),Image.Resampling.LANCZOS)
+            b=io.BytesIO();enlarged.save(b,format="PNG")
+            reads.append(subprocess.run(["tesseract","stdin","stdout","--psm","7"],input=b.getvalue(),capture_output=True,check=True).stdout.decode().strip().strip("|[]!").strip())
+        return reads
+    async with asyncio.timeout(20):
+        while True:
+            img=capture(); labels=await asyncio.to_thread(words,img)
+            thresholds=[w for w in labels if w["text"].lower()=="threshold"]
+            if len(thresholds)>=2:
+                anchor=max(thresholds,key=lambda w:w["y"])
+                box=(round(anchor["x"]),round(anchor["y"]+15),round(anchor["x"]+180),round(anchor["y"]+37))
+                reads=await asyncio.to_thread(field_read,img,box)
+                if all(v.lower()=="enter close price" for v in reads): break
+            await asyncio.sleep(.2)
+    print("Exact input hint OCR",reads,box,flush=True)
+    await click(dict(x=box[0],y=box[1],w=box[2]-box[0],h=box[3]-box[1]),"987654.25")
+    async with asyncio.timeout(15):
+        while True:
+            img=capture(); reads=await asyncio.to_thread(field_read,img,box)
+            if any("987654.25"==v.rstrip("|").strip() for v in reads): break
+            await asyncio.sleep(.2)
+    print("Actual typed threshold OCR",reads,flush=True)
+    await click_prefix("Review","new","alert")
+    confirm,img,labels=await button("Confirm","create")
+    assert len(audit.receipts)==start
+    target.parent.mkdir(parents=True,exist_ok=True)
+    img.save(target)
+    await click(confirm)
+    async with asyncio.timeout(15):
+        while len(audit.receipts)==start: await asyncio.sleep(.1)
+    assert len(audit.receipts)==start+1
+    await button("HTTP","and","authoritative")
+    _,image,result_labels=await button("HTTP","and","authoritative")
+    result_path=target.with_name(target.stem+"-confirmed.png")
+    image.save(result_path)
+    return {"review_sha256":hashlib.sha256(target.read_bytes()).hexdigest(),"confirmed_sha256":hashlib.sha256(result_path.read_bytes()).hexdigest(),
+            "review_labels":labels,"confirmed_labels":result_labels,"request":audit.receipts[-1][1],"returned_id":audit.receipts[-1][2]["id"]}
+
+async def main(state_test=False, capture=None, proof=None, gui_only=False, create_test=False):
     with tempfile.TemporaryDirectory(prefix="talyx-chart-alert-reconcile-") as directory:
         root = Path(directory)
         official = prepare(root / "modules", ("market",))
@@ -214,7 +279,7 @@ async def main(state_test=False, capture=None, proof=None, gui_only=False):
         host = Host(HostConfig(data_dir=root/"data", user_dir=root/"user", port=port,
                                ui_url=origin, official_root=official, only={"market", "chart"},
                                signal_port=0, secrets_store=MemorySecrets()))
-        fault = DeliveryFault(create_app(host), "alerts/state" if state_test else "alerts/update")
+        fault = DeliveryFault(create_app(host), "alerts/create" if create_test else "alerts/state" if state_test else "alerts/update")
         server = uvicorn.Server(uvicorn.Config(fault, **server_options(port), access_log=False))
         serving = asyncio.create_task(server.serve())
         try:
@@ -247,6 +312,98 @@ async def main(state_test=False, capture=None, proof=None, gui_only=False):
                                 "frequency":"once_per_bar","channels":{"toast":False,"sound":False,"mobile":False}}
                     other = await post(foreign, "alerts/create", {"spec":spec("foreign untouched")})
                     db_path = root/"data/modules/chart/chart.db"
+                    if create_test:
+                        peer = await post(workspace,"alerts/create",{"spec":spec("untouched peer")})
+                        def objects():
+                            with closing(sqlite3.connect(db_path.as_uri()+"?mode=ro",uri=True)) as db:
+                                return {(kind,id):(ws,record) for kind,id,ws,record in db.execute("SELECT kind,id,workspace,record FROM objects")}
+                        for mode, compete in (() if gui_only else [*( (m,False) for m in MODES),("ack_loss",True)]):
+                            label="create-"+mode+("-compete" if compete else "")
+                            before, charts_before, fires = db_state(db_path)
+                            raw_before=objects()
+                            assert fires==0
+                            fault.mode=mode
+                            fault.gate=root/("gate-"+label)
+                            count=len(fault.receipts)
+                            unrelated=[]
+                            if compete:
+                                async def competitor(payload,record):
+                                    saved=fault.mode
+                                    fault.mode=""
+                                    try:
+                                        unrelated.append(await post(workspace,"alerts/create",payload))
+                                        assert unrelated[-1]["id"]!=record["id"]
+                                    finally:
+                                        fault.mode=saved
+                                fault.competitor=competitor
+                            env=dict(os.environ,TALYX_NATIVE_DISPOSABLE_HOST="yes",
+                                TALYX_NATIVE_TEST_ORIGIN=origin,TALYX_NATIVE_TEST_WORKSPACE=workspace,
+                                TALYX_NATIVE_TEST_CHART=chart["chartId"],TALYX_WINDOW_SESSION=session,
+                                TALYX_NATIVE_TEST_ALERT=peer["id"],TALYX_NATIVE_TEST_FOREIGN_ALERT=other["id"],
+                                TALYX_NATIVE_TEST_FAULT=mode,TALYX_NATIVE_TEST_GATE=str(fault.gate),
+                                TALYX_NATIVE_TEST_CREATE=label,TALYX_NATIVE_TEST_COMPETE="yes" if compete else "no")
+                            binary=os.environ.get("TALYX_NATIVE_RECONCILE_TEST_BINARY")
+                            command=[binary,"--ignored","--nocapture"] if binary else ["cargo","test","--release","--locked","-j1","--test","live_alert_reconciliation","--","--ignored","--nocapture"]
+                            process=await asyncio.create_subprocess_exec(*command,cwd=ROOT/"crates/talyx_chart_native",env=env)
+                            try: assert await asyncio.wait_for(process.wait(),600)==0
+                            finally:
+                                if process.returncode is None:
+                                    process.kill()
+                                    await process.wait()
+                            fault.mode=""
+                            fault.competitor=None
+                            assert len(fault.receipts)==count+1
+                            _,payload,record=fault.receipts[-1]
+                            assert payload["spec"]["name"]==label
+                            assert payload["spec"]["conditions"][0]["right"]["value"]==987654.25
+                            assert payload["spec"]["channels"]["toast"] is False and payload["spec"]["channels"]["sound"] is False and payload["spec"]["channels"]["mobile"] is False
+                            after,charts_after,fires=db_state(db_path)
+                            ids={record["id"],*(x["id"] for x in unrelated)}
+                            assert len(ids)==(2 if compete else 1)
+                            assert set(after)-set(before)==ids
+                            assert all(after[k]==v for k,v in before.items())
+                            raw_after=objects()
+                            assert all(raw_after[k]==v for k,v in raw_before.items())
+                            assert set(raw_after)-set(raw_before)=={(kind,id) for id in ids for kind in ("alert","alert_pins","alert_drawings")}
+                            for id in ids:
+                                durable=json.loads(after[id][1])["value"]
+                                assert after[id][0]==workspace and durable["revision"]==1
+                                assert {k:durable[k] for k in FIELDS}==payload["spec"]
+                                assert durable["fireCount"]==0
+                            assert charts_after==charts_before and fires==0
+                            print(f"verified original durable create {label}, one native request, {len(ids)} new IDs, peers/chart unchanged, zero firings",flush=True)
+                        if capture:
+                            from verify_live_alert_history import actual_gui
+                            gui_ws=await platform.workspace("disposable native GUI create")
+                            gui_chart=await post(gui_ws,"charts/create",{"timeframe":"1m"})
+                            before,charts_before,fires=db_state(db_path)
+                            raw_before=objects()
+                            assert fires==0
+                            fault.mode="http_first"
+                            env=dict(os.environ,TALYX_WINDOW_SESSION=session)
+                            async def driver(capture_fn,words,wait_word,click):
+                                return await drive_create_gui(capture_fn,words,wait_word,click,fault,capture)
+                            evidence=await actual_gui(origin,gui_ws,gui_chart["chartId"],env,fault,capture,drive=driver)
+                            fault.mode=""
+                            after,charts_after,fires=db_state(db_path)
+                            raw_after=objects()
+                            id=evidence["returned_id"]
+                            assert set(after)-set(before)=={id}
+                            assert all(after[k]==v for k,v in before.items())
+                            assert all(raw_after[k]==v for k,v in raw_before.items())
+                            assert set(raw_after)-set(raw_before)=={(kind,id) for kind in ("alert","alert_drawings","alert_pins")}
+                            record=json.loads(after[id][1])["value"]
+                            assert record["revision"]==1 and record["fireCount"]==0 and fires==0
+                            assert after[id][0]==gui_ws and charts_after==charts_before
+                            assert {k:record[k] for k in FIELDS}==evidence["request"]["spec"]
+                            assert record["conditions"][0]["right"]["value"]==987654.25 and not any(record["channels"][k] for k in ("toast","sound","mobile"))
+                            evidence.update({"actual_original_host":True,"native_gui":True,"fixture_only":True,"peer_and_chart_unchanged":True,"firings":fires})
+                            if proof:
+                                proof.parent.mkdir(parents=True,exist_ok=True)
+                                proof.write_text(json.dumps(evidence,indent=2)+"\n")
+                            print("PASS actual GUI explicit creation confirmed exact durable record, zero firings",flush=True)
+                        if not gui_only: print("PASS 5 original delivery modes and independent identical create competition.",flush=True)
+                        return
                     for mode in (() if gui_only else MODES):
                         created = await post(workspace, "alerts/create", {"spec":spec(mode)})
                         assert created["revision"] == 1
@@ -352,10 +509,12 @@ async def main(state_test=False, capture=None, proof=None, gui_only=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--state", action="store_true", help="test original state route in both directions instead of price")
+    parser.add_argument("--create", action="store_true", help="test original create route and competing identical record")
     parser.add_argument("--capture", type=Path)
     parser.add_argument("--proof", type=Path)
     parser.add_argument("--gui-only", action="store_true", help="repeat only isolated GUI acceptance")
     args=parser.parse_args()
-    if args.gui_only and not (args.state and args.capture):
+    if args.state and args.create: parser.error("choose --state or --create")
+    if args.gui_only and not ((args.state or args.create) and args.capture):
         parser.error("--gui-only requires --state and --capture")
-    asyncio.run(main(args.state,args.capture,args.proof,args.gui_only))
+    asyncio.run(main(args.state,args.capture,args.proof,args.gui_only,args.create))

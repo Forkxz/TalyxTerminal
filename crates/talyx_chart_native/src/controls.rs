@@ -43,6 +43,7 @@ pub enum Action {
         points: Value,
     },
     UpdateAlertPrice(crate::workspace_alerts::AlertPriceUpdate),
+    CreateAlert(crate::workspace_alerts::AlertCreate),
     SetAlertState(crate::workspace_alerts::AlertStateUpdate),
     ReadAlertLog(crate::alert_history::AlertLogRequest),
     DeleteDrawing {
@@ -54,6 +55,7 @@ impl Action {
     fn request(&self, chart: &str) -> (&'static str, Value) {
         match *self {
             Self::UpdateAlertPrice(ref update) => ("alerts/update", update.request()),
+            Self::CreateAlert(ref create) => ("alerts/create", create.request()),
             Self::SetAlertState(ref update) => ("alerts/state", update.request()),
             Self::ReadAlertLog(ref query) => ("alerts/log", query.request()),
             Self::Older { bars } => (

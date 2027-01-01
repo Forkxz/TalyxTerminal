@@ -620,3 +620,91 @@ fn explicit_state_review_preserves_spec_and_guards_both_transitions() {
     assert!(reject.acknowledge(&resume, Err("conflict"), Some(409)));
     assert_eq!(reject.reconcile(&resumed), R::Rejected(409));
 }
+
+#[test]
+fn creation_requires_exact_series_and_http_id_never_attributes_lost_ack_candidates() {
+    use talyx_chart_native::workspace_alerts::{
+        AlertCreate, CreateOutcome, NewPriceAlert, SentAlertCreate,
+    };
+    let feed = chart_feed();
+    let doc = feed.document.as_ref().unwrap();
+    let mut state = WorkspaceAlerts::default();
+    state.apply(frame(fixture()[0])).unwrap();
+    let input = NewPriceAlert {
+        threshold: 987654.25,
+        op: "greater".into(),
+        frequency: "once".into(),
+        name: "Synthetic".into(),
+        message: "isolated".into(),
+        toast: false,
+    };
+    let review = AlertCreate::review(&state, doc, &input).expect("canonical source fixture");
+    assert!(review.matches_current(&state, doc));
+    assert_eq!(review.spec()["channels"]["toast"], false);
+    assert_eq!(review.spec()["channels"]["mobile"], false);
+    assert_eq!(review.spec()["channels"]["sound"], false);
+    let mut wrong = doc.clone();
+    wrong.series["seriesId"] = json!("wrong");
+    assert!(AlertCreate::review(&state, &wrong, &input).is_none());
+    wrong = doc.clone();
+    wrong.series["adjustmentAnchor"] = json!("earliest");
+    assert!(AlertCreate::review(&state, &wrong, &input).is_none());
+    let mut bad = input.clone();
+    bad.threshold = f64::NAN;
+    assert!(AlertCreate::review(&state, doc, &bad).is_none());
+    bad = input.clone();
+    bad.op = "triggered".into();
+    assert!(AlertCreate::review(&state, doc, &bad).is_none());
+    let mut rec = review.spec().clone();
+    let obj = rec.as_object_mut().unwrap();
+    for (k, v) in [
+        ("id", json!("al-create-test")),
+        ("revision", json!(1)),
+        ("state", json!("active")),
+        ("createdAt", json!(1700000000000i64)),
+        ("updatedAt", json!(1700000000000i64)),
+        ("lastFiredAt", Value::Null),
+        ("fireCount", json!(0)),
+        ("outdated", json!(false)),
+        ("reason", Value::Null),
+        ("source", Value::Null),
+    ] {
+        obj.insert(k.into(), v);
+    }
+    let mut sent = SentAlertCreate::new(review.clone());
+    state
+        .apply(frame(&json!({"type":"alert","value":rec}).to_string()))
+        .unwrap();
+    assert_eq!(sent.reconcile(&state), CreateOutcome::WaitingHttp);
+    assert!(!review.matches_current(&state, doc));
+    assert!(AlertCreate::review(&state, doc, &input).is_none());
+    assert!(sent.acknowledge(&review, Err("lost body"), Some(200)));
+    assert_eq!(sent.reconcile(&state), CreateOutcome::Unknown(Some(1)));
+    let mut other = rec.clone();
+    other["id"] = json!("al-other-independent");
+    state
+        .apply(frame(&json!({"type":"alert","value":other}).to_string()))
+        .unwrap();
+    assert_eq!(sent.reconcile(&state), CreateOutcome::Unknown(Some(2)));
+    assert!(!sent.reconcile(&state).terminal());
+    let mut accepted = SentAlertCreate::new(review.clone());
+    assert!(accepted.acknowledge(&review, Ok(&rec), Some(200)));
+    assert_eq!(
+        accepted.reconcile(&state),
+        CreateOutcome::Confirmed("al-create-test".into())
+    );
+    rec["revision"] = json!(2);
+    state
+        .apply(frame(&json!({"type":"alert","value":rec}).to_string()))
+        .unwrap();
+    assert_eq!(
+        accepted.reconcile(&state),
+        CreateOutcome::RecordDiffers("al-create-test".into())
+    );
+    state.reset();
+    assert!(!review.matches_current(&state, doc));
+    assert!(matches!(
+        accepted.reconcile(&state),
+        CreateOutcome::AwaitingRecord(_)
+    ));
+}
