@@ -1649,3 +1649,65 @@ PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_chart_native/tests/verify_live_al
 # optional real isolated GUI, Xvfb with prior CLI requirements
 PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_chart_native/tests/verify_live_alert_reconciliation.py --create --capture create.png --proof creation.json
 ```
+
+## Second-round shared mounted Chart participant
+
+`panel_participant` is a transport-free Chart-owned API for Shell's future
+save coordinator, implementing the strict reusable portion of the original
+`modules/chart/frontend/module.tsx::panelStateOf/prepareSave` and
+`store.ts::settleCharts` contracts. It does **not** grant Host write access,
+implement actual multi-store persistence, adopt chart IDs, or call
+`/charts/save`. The original `/charts/save` can delete omitted chart IDs; a
+partial/hidden/copy/adoption inventory is deliberately not accepted by this
+first safe scope.
+
+- `PanelState::parse` accepts the exact inner version-1 Chart panel state,
+  validates unique complete ordered inventory/revisions/active chart and
+  preserves every opaque layout/top-level field. Fixed existing inventory
+  only. No saved-revision fallback for a missing live stream.
+- `ChartPanelParticipant` is bound to an authenticated caller-supplied
+  workspace/panel, Host boot, owner/presentation/module generations. New
+  stream epochs retire old authority. A stale, inconsistent or incomplete
+  document cannot be captured; dispatched unresolved edits remain blocked.
+- Stage existing shared `Draft` / `StoredDraft` drawing reviews, revalidate
+  them at explicit confirmation, emit one typed `Action` through
+  `confirm_dispatch`. The embedding owns actual authorization/transport.
+  `acknowledge` binds the exact action and HTTP response, and `observe`
+  settles only the matching canonical feed/document revision and drawing
+  records. An error or ambiguous action never auto retries. The UI owns
+  clearing any specific local draft, not the participant.
+- `settle` distinguishes Ready / Waiting (opens and dispatched commits) /
+  Blocked (unconfirmed local review, uncommitted geometry or unresolved
+  failure). `prepare_save` creates an operation/scope/revision-bound capture
+  with all live chart revisions. `capture` revalidates exact generation
+  and contents. Cancel invalidates the local token while preserving unsaved
+  state. `on_verified_saved` accepts only an exact matching independently
+  verified **coordinator-supplied** receipt, updating a local baseline; replay,
+  wrong scope, changed observation and wrong persisted state/digest fail.
+  This is not a durable transaction, a real module onSaved hook, a Host
+  authorization check, or claim of cross-store atomic rollback.
+
+After a transport response arrives, call `observe` on the authoritative
+current feed again (including stream-before-HTTP ordering). If the Host
+commit cannot be safely attributed, require independently verified recovery
+and a new mounted scope; do not clear sticky failures merely on reconnect.
+Shell continues to own the real authenticated writer, all module
+participants, transaction admission, durable journal, rollback and recovery.
+The current standalone chart window does not receive a complete mounted
+PanelState from Host and therefore does not fabricate one or invoke
+workspace saving; the shared contract is intended for the actual Shell
+adapter.
+
+Tests:
+```sh
+cargo test --release --locked --manifest-path crates/talyx_chart_native/Cargo.toml --test panel_participant
+# Disposable original Host + original official Chart and synthetic Market:
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_chart_native/tests/verify_live_panel_participant.py
+```
+
+The original Host fixture opens two actual charts, commits the exact shared
+stored drawing action through existing authenticated native Controls, waits
+for real document revision, captures complete panel revisions and opaque
+fields, then cancels the local capture. It checks unchanged peer/saved fields
+and does not call actual workspace Save. Unit tests separately exercise the
+receipt matching contract without claiming a real persistence transaction.

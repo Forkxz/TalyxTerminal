@@ -47,4 +47,5 @@ pub mod crosshair_sync;
 
 pub mod layout_navigation;
 
+pub mod panel_participant;
 pub mod replay_control;
