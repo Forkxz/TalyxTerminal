@@ -1583,3 +1583,53 @@ sequential authorization/worker teardown without a display. Synthetic
 recorded only; no user workspace or live exchange, and no macOS/Windows
 native GUI acceptance. Shell's existing read-only and durable write fences
 are unchanged.
+
+### Stage 28: shared replay presentation guard at the actual Shell boundary
+
+Shared Chart pin: `e3c389afab071fbc8b6ead094e3120f0df37883a` (verified
+Stage 32). Native preview **cannot own or restore replay**: the original
+official worker creates an independent `preview_flows` ChartFlow, while
+`flow()` and replay operations target only ordinary `flows`. Replay
+clock is ephemeral Flow state, not persisted ChartDocument state. The
+Host's native-preview WebSocket accepts no application messages and an
+ordinary stream revokes its lease. No new command/route/owner is enabled.
+
+Actual disposable Host/Chart worker proof: an ordinary stream revoked an
+existing authorized native preview, its active replay prevented admission
+of another native preview, and closing the ordinary flow while still in
+replay allowed a fresh native preview with full 160-bar live window and
+replay false. Exact saved snapshot and Chart SQLite rows unchanged.
+The authentic ordinary *test* session recorded original worker frames
+for ordinary initial, replay start and stop. Actual boundaries:
+initial Document/replay/bars/status/indicator; start bars replacement
+before replay clock/indicator; stop replay false before live bars/indicator
+replacement. No hand-authored replay or price frames. Original fixture
+synthetic data yielded 160 closed live bars and 61 closed replay bars.
+
+The explicit `fixture-replay-recording` eframe example accepts only a
+private bounded stopped recording; it uses the **actual Canvas drain and
+UI** through its offline channel, not a network worker or fake verified live
+lease. It never emits a Verified event, acquires a Host session, sends a replay
+command, or simulates a real user window. The fixture-local button advances a
+recorded frame group after all Host/worker processes have stopped. Chart
+owns the reducer, replay state/clock and all withholding/painting logic.
+Shell consults the shared scene pending/current state to withhold old
+toolbar/count/last-close diagnostics (and local view controls), while the
+shared scene hides every old price/overlay/drawing until matching state.
+Coherent replay/live groups can restore the appropriate received scene.
+Actual native rendering tests check both split pending states, replay and
+live coherence, and raw saved/recorded bytes. No ordinary replay command
+is added to the production native Shell, no second observer or live Market
+data, no user workspace, no Mac/Windows acceptance.
+
+```sh
+cargo build --release --locked --manifest-path crates/talyx_native_shell/Cargo.toml \
+  --features fixture-replay-recording --example replay_recording_fixture
+TALYX_NATIVE_DISPOSABLE_REPLAY_RECORDING=yes TALYX_NO_AUTO_LAUNCH=1 \
+ TALYX_REPLAY_FIXTURE_GUI="$PWD/crates/talyx_native_shell/target/release/examples/replay_recording_fixture" \
+ PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_replay_recording.py OUTPUT
+```
+
+Use private authenticated Xvfb. `--recording-only` verifies genuine worker
+frame order, observer ownership and actual teardown without a display.
+No independent Chart algorithm suite is copied or rerun by this fixture.

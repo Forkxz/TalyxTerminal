@@ -11,9 +11,11 @@ description = "Native egui implementation of the TALYX home and workspace shell"
 fixture-recorded-market = []
 # Explicit immutable two-scene layout lab; production one-observer unchanged.
 fixture-layout-link = []
+# Offline actual ordinary replay-frame lab; no native replay commands.
+fixture-replay-recording = []
 
 [dependencies]
-talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "a4991249b6628ad3d67c57a57487770af3a1c8eb", default-features = false }
+talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "e3c389afab071fbc8b6ead094e3120f0df37883a", default-features = false }
 egui-charts = { git = "https://github.com/userFRM/egui-charts.git", rev = "125bae96e92a5720a72c5bd3d6ee35f0c781bd62", default-features = false, features = ["widget", "studies", "drawings", "timezones"] }
 eframe = { version = "=0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -44,3 +46,8 @@ required-features = ["fixture-recorded-market"]
 name = "layout_link_fixture"
 path = "examples/layout_link_fixture.rs"
 required-features = ["fixture-layout-link"]
+
+[[example]]
+name = "replay_recording_fixture"
+path = "examples/replay_recording_fixture.rs"
+required-features = ["fixture-replay-recording"]

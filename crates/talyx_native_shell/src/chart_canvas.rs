@@ -438,14 +438,14 @@ impl Canvas {
         self.feed.revision
     }
     pub fn closed_bars(&self) -> usize {
-        if self.feed.loaded {
+        if self.feed.presentation_current() {
             self.feed.closed().len()
         } else {
             0
         }
     }
     pub fn last_close(&self) -> Option<f64> {
-        if self.feed.loaded {
+        if self.feed.presentation_current() {
             self.feed.bars().last().map(|b| b.close)
         } else {
             None
@@ -455,7 +455,19 @@ impl Canvas {
         self.feed.document.as_ref().map(|d| d.id.as_str())
     }
     pub fn loaded(&self) -> bool {
-        self.feed.loaded
+        self.feed.presentation_current()
+    }
+    pub fn presentation_pending(&self) -> bool {
+        self.scene.presentation_pending()
+    }
+    #[cfg(feature = "fixture-replay-recording")]
+    pub fn replay_recording_diagnostics(&self) -> serde_json::Value {
+        json!({"pending":self.presentation_pending(),"loaded":self.loaded(),
+            "replay":self.feed.replay,"revision":self.document_revision(),
+            "closedBars":self.closed_bars(),"lastClose":self.last_close(),
+            "renderedBars":self.scene.chart.bars(egui_charts::widget::SeriesId::MAIN).len(),
+            "backendOutputs":self.backend_plots(),"storedDrawings":self.stored_drawings(),
+            "canonical":self.main_series_matches_feed(),"error":self.error})
     }
     pub fn drain(&mut self) {
         let mut batch = FeedBatch::new(&self.feed);
@@ -575,86 +587,95 @@ impl Canvas {
                     doc.chart_type
                 ));
             }
-            ui.label(format!(
-                "{} closed bars · {} backend outputs · {} Pine objects · {} stored drawings",
-                self.closed_bars(),
-                self.backend_plots(),
-                self.script_objects(),
-                self.stored_drawings()
-            ));
+            if self.presentation_pending() {
+                ui.label("Replay/live transition pending");
+            } else {
+                ui.label(format!(
+                    "{} closed bars · {} backend outputs · {} Pine objects · {} stored drawings",
+                    self.closed_bars(),
+                    self.backend_plots(),
+                    self.script_objects(),
+                    self.stored_drawings()
+                ));
+            }
         });
         if let Some(error) = &self.error {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
             return;
         }
         if self.feed.loaded {
-            ui.horizontal_wrapped(|ui| {
-                if let Some(status) = &self.feed.status {
-                    ui.label(format!("Market: {status}"));
-                }
-                if self.feed.partial || !self.feed.complete_window() {
-                    ui.label("History loading");
-                }
-                if self.feed.replay {
-                    ui.label("Backend replay");
-                }
-                if let Some(minutes) = self.feed.delay_minutes {
-                    ui.label(format!("Delay: {minutes} min"));
-                }
-                if !self.feed.indicator_errors.is_empty() {
-                    ui.label(format!(
-                        "{} indicator errors",
-                        self.feed.indicator_errors.len()
-                    ));
-                }
-                if self.scene.pending_outputs() > 0 {
-                    ui.label(format!("{} pending outputs", self.scene.pending_outputs()));
-                }
-                if ui.button("Latest / 120").clicked() {
-                    self.scene.chart.set_visible_bars(120);
-                    self.scene.chart.scroll_to_real_time(false);
-                }
-                let mut visual = self.scene.visual();
-                egui::ComboBox::from_id_salt("embedded-chart-style")
-                    .selected_text(visual.map_or("Document style".into(), |t| format!("{t:?}")))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut visual, None, "Document style");
-                        for (label, kind) in [
-                            ("Candles", ChartType::Candles),
-                            ("OHLC", ChartType::Bars),
-                            ("Line", ChartType::Line),
-                            ("Area", ChartType::Area),
-                        ] {
-                            ui.selectable_value(&mut visual, Some(kind), label);
+            // Shared scene owns the replay/live coherence decision. The
+            // Shell must not advertise stale counts, or offer local view
+            // controls while that same scene withholds the previous rows.
+            if !self.presentation_pending() {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(status) = &self.feed.status {
+                        ui.label(format!("Market: {status}"));
+                    }
+                    if self.feed.partial || !self.feed.complete_window() {
+                        ui.label("History loading");
+                    }
+                    if self.feed.replay {
+                        ui.label("Backend replay");
+                    }
+                    if let Some(minutes) = self.feed.delay_minutes {
+                        ui.label(format!("Delay: {minutes} min"));
+                    }
+                    if !self.feed.indicator_errors.is_empty() {
+                        ui.label(format!(
+                            "{} indicator errors",
+                            self.feed.indicator_errors.len()
+                        ));
+                    }
+                    if self.scene.pending_outputs() > 0 {
+                        ui.label(format!("{} pending outputs", self.scene.pending_outputs()));
+                    }
+                    if ui.button("Latest / 120").clicked() {
+                        self.scene.chart.set_visible_bars(120);
+                        self.scene.chart.scroll_to_real_time(false);
+                    }
+                    let mut visual = self.scene.visual();
+                    egui::ComboBox::from_id_salt("embedded-chart-style")
+                        .selected_text(visual.map_or("Document style".into(), |t| format!("{t:?}")))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut visual, None, "Document style");
+                            for (label, kind) in [
+                                ("Candles", ChartType::Candles),
+                                ("OHLC", ChartType::Bars),
+                                ("Line", ChartType::Line),
+                                ("Area", ChartType::Area),
+                            ] {
+                                ui.selectable_value(&mut visual, Some(kind), label);
+                            }
+                        });
+                    if visual != self.scene.visual()
+                        && self.scene.set_visual(&self.feed, visual) == SceneUpdate::Rejected
+                    {
+                        self.reset();
+                        self.error = Some("Shared Chart scene rejected the local style".into());
+                        self.worker = None;
+                        return;
+                    }
+                    match self.scene.projection_mode(&self.feed) {
+                        Some(ProjectionMode::Kagi) => {
+                            ui.label("Backend Kagi geometry");
                         }
-                    });
-                if visual != self.scene.visual()
-                    && self.scene.set_visual(&self.feed, visual) == SceneUpdate::Rejected
-                {
-                    self.reset();
-                    self.error = Some("Shared Chart scene rejected the local style".into());
-                    self.worker = None;
-                    return;
-                }
-                match self.scene.projection_mode(&self.feed) {
-                    Some(ProjectionMode::Kagi) => {
-                        ui.label("Backend Kagi geometry");
+                        Some(ProjectionMode::PointFigure(Some(box_size))) => {
+                            ui.label(format!("Backend P&F · box {box_size}"));
+                        }
+                        Some(ProjectionMode::PointFigure(None)) => {
+                            ui.label("Waiting for backend P&F box size");
+                        }
+                        None => {}
                     }
-                    Some(ProjectionMode::PointFigure(Some(box_size))) => {
-                        ui.label(format!("Backend P&F · box {box_size}"));
-                    }
-                    Some(ProjectionMode::PointFigure(None)) => {
-                        ui.label("Waiting for backend P&F box size");
-                    }
-                    None => {}
-                }
-            });
+                });
+            }
             if self.error.is_some() {
                 return;
             }
             let theme = if dark { Theme::dark() } else { Theme::light() };
             #[cfg(feature = "fixture-recorded-market")]
-            if self.fixture.is_some() {
+            if self.fixture.is_some() && !self.presentation_pending() {
                 ui.label(
                     egui::RichText::new("DISPOSABLE FIXTURE · recorded order book only").small(),
                 );
@@ -680,6 +701,66 @@ impl Canvas {
             ui.label("Waiting for a fresh replacement window; no stale bars displayed.");
         }
         ui.ctx().request_repaint_after(Duration::from_millis(50));
+    }
+}
+
+/// Explicit stopped recording adapter for the disposable native replay lab.
+/// The channel reuses production Canvas::drain, but has no Endpoint, Host,
+/// network thread, or ability to send any command. No Verified event is
+/// issued: these are archived ordinary-flow frames, not a native live lease.
+#[cfg(feature = "fixture-replay-recording")]
+pub struct ReplayRecordingCanvas {
+    pub canvas: Canvas,
+    tx: SyncSender<CanvasEvent>,
+}
+#[cfg(feature = "fixture-replay-recording")]
+impl ReplayRecordingCanvas {
+    pub fn new(request: CanvasRequest) -> Result<Self, String> {
+        if std::env::var("TALYX_NATIVE_DISPOSABLE_REPLAY_RECORDING").as_deref() != Ok("yes")
+            || request.expected_revision.is_none()
+            || request.chart_id.is_empty()
+        {
+            return Err("Explicit exact stopped replay recording required".into());
+        }
+        let (tx, rx) = mpsc::sync_channel(128);
+        let worker = CanvasWorker {
+            rx,
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let mut canvas = Canvas::from_worker(
+            worker,
+            request,
+            #[cfg(feature = "fixture-recorded-market")]
+            None,
+        );
+        canvas.status = "DISPOSABLE · recorded ordinary flow · Host stopped".into();
+        Ok(Self { canvas, tx })
+    }
+    pub fn append_recorded(&self, frames: &[serde_json::Value]) -> Result<(), String> {
+        if frames.is_empty() || frames.len() > 32 {
+            return Err("Invalid bounded recording group".into());
+        }
+        for value in frames {
+            let message = talyx_chart_native::wire::parse(value.to_string().as_bytes())
+                .map_err(|e| format!("Recorded Chart frame rejected: {e}"))?;
+            let Message::Frame(frame) = &message else {
+                return Err("Only recorded Chart frames accepted".into());
+            };
+            if let Frame::Document {
+                document, revision, ..
+            } = frame
+            {
+                if document.id != self.canvas.request.chart_id
+                    || Some(*revision) != self.canvas.request.expected_revision
+                {
+                    return Err("Recorded document differs from saved Chart scope".into());
+                }
+            }
+            self.tx
+                .try_send(CanvasEvent::Data(Box::new(message)))
+                .map_err(|_| "Recorded fixture channel retired or full".to_owned())?;
+        }
+        Ok(())
     }
 }
 
