@@ -81,6 +81,16 @@ class NativeSocket:
         self.reason=None;self.reading=False;self.read_ready=asyncio.Event();self.drained=asyncio.Event();self.drained.set()
         self.read_registered=False;self.write_registered=False
         self.metrics={k:0 for k in ("chunks","read_bytes","frames","partial_reads","coalesced_frames","max_pending","encoded_frames","encoded_bytes","max_queued","max_allocated","read_waits","write_waits")}
+    def bind_registry_key(self,key):
+        self._check()
+        if hasattr(self,"registry_key"):self._fail("registry-rebind")
+        self.lib.talyx_socket_bind_generation.argtypes=[ctypes.c_void_p,ctypes.c_uint64]
+        self.lib.talyx_socket_bind_generation.restype=ctypes.c_int32
+        self.lib.talyx_socket_generation.argtypes=[ctypes.c_void_p]
+        self.lib.talyx_socket_generation.restype=ctypes.c_int32
+        self._status(self.lib.talyx_socket_bind_generation(self.handle,key))
+        if self.lib.talyx_socket_generation(self.handle)!=key:self._fail("registry-generation")
+        self.registry_key=key
     def _check(self):
         if asyncio.get_running_loop() is not self.loop or not self.handle:raise FrameUnavailable(self.reason or "closed")
     def _fail(self,reason):

@@ -205,3 +205,5 @@ mod streams;
 mod events;
 
 mod framing;
+
+mod registry;

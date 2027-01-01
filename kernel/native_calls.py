@@ -30,6 +30,7 @@ class NativeCalls:
     def __init__(self,lib):
         self.lib=lib
         self.owner_thread=threading.get_ident()
+        self.registry=None
         lib.talyx_calls_abi.argtypes=[];lib.talyx_calls_abi.restype=ctypes.c_uint32
         if lib.talyx_calls_abi()!=1:raise CallUnavailable()
         lib.talyx_calls_new.argtypes=[];lib.talyx_calls_new.restype=ctypes.c_void_p
@@ -85,6 +86,7 @@ class NativeCalls:
             self.uncertain(entry.host_id,entry.call)
 
     def _key(self,endpoint):
+        if self.registry is not None:return self.registry.key(endpoint)
         for r in self.records.values():
             if r.call.origin is endpoint:return r.origin
             if r.call.provider is endpoint:return r.provider
@@ -96,6 +98,12 @@ class NativeCalls:
 
     def add(self,host_id,call):
         self._thread()
+        if self.registry is not None:
+            from .native_registry import RegistryUnavailable
+            try:
+                self.registry.admit(call.origin)
+                self.registry.admit(call.provider,provider=True)
+            except RegistryUnavailable:return False
         if (self.poisoned or not self.handle or type(host_id) is not str or host_id in self.used_host_ids
                 or len(self.used_host_ids)>=_USED_LIMIT
                 or any(x is call.origin or x is call.provider for x in self.closing)):

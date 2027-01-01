@@ -28,6 +28,7 @@ class NativeEvents:
     def __init__(self,lib):
         self.lib=lib
         self.owner_thread=threading.get_ident()
+        self.registry=None
         lib.talyx_events_abi.argtypes=[];lib.talyx_events_abi.restype=ctypes.c_uint32
         if lib.talyx_events_abi()!=1:raise EventUnavailable()
         lib.talyx_events_new.argtypes=[];lib.talyx_events_new.restype=ctypes.c_void_p
@@ -90,6 +91,7 @@ class NativeEvents:
         for entry in active:self.uncertain(entry.host_id,entry.event)
 
     def _origin(self,origin):
+        if self.registry is not None:return self.registry.key(origin)
         return next((r.origin for r in self.records.values() if r.event.origin is origin),None) or next(self.tokens)
 
     def _subkey(self,origin,subscription):
@@ -101,6 +103,11 @@ class NativeEvents:
 
     def add(self,host_id,event):
         self._thread()
+        if self.registry is not None:
+            from .native_registry import RegistryUnavailable
+            try:
+                self.registry.admit(event.origin)
+            except RegistryUnavailable:return False
         if (self.poisoned or not self.handle or type(host_id) is not str or host_id in self.used_host_ids
                 or len(self.used_host_ids)>=_USED_LIMIT or host_id in self.mirror or not event.event or event.provider is not None):
             return False

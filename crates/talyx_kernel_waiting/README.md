@@ -239,3 +239,49 @@ pages in A/B/C/C/B/A (Python framing, Stage 71, Stage 72, all four native
 ledgers held constant). Measurements are fixture-local and descriptive;
 no speed guarantee. Original SDK, Market/providers, Chart, main and
 normal Host startup unchanged. No production qualification.
+
+### Stage 73: shared authenticated endpoint generation registry
+
+Explicit fixture-only `registry=True` requires the four native ledgers
+and Stage72 raw native socket. It is off by default, with no user/CLI path.
+One sealed Host-lifetime Rust Registry allocates bounded non-reused opaque
+keys (1024 logical module slots, 4096 live endpoints, 65536 lifetime
+allocations). Stable module slots represent the waiting provider across
+restart; current actual authenticated module endpoints have independent
+monotonic keys. Module endpoints register after original hello/receipt and
+socket adoption, before exposing the original endpoint. The exact key is
+bound once to the native socket and checked at the original frame boundary.
+Original authenticated window bridge registers after original Origin/token
+check; Host internal/platform objects are explicitly registered. Pending
+module origin can call original allowed capabilities while starting; only
+exact current ready module may be a provider. No module name, capability,
+credential, PID, route or payload enters registry ABI.
+
+The original Python object/slot mirror independently checks exact native
+allocation, phase/ready owner and retirement. All four ledgers share the
+same endpoint key instead of their prior independent per-ledger scans;
+waiting also shares stable logical module slot. Exact known retired keys
+remain usable for original terminal cleanup, never for new admissions.
+Unknown/stale keys do not allocate a new endpoint. On close original
+admission closes before the original terminal callback sequence; window
+retirement occurs before original desktop/workspace close callbacks.
+Old scope cannot become new provider, even on socket/fd reuse.
+A malformed shared registry operation fails closed for new admissions;
+previously admitted exact operations may complete or retire through their
+existing validated ledger (no reassign/retry). Registry failure is shared,
+but corruption in one independent ledger still does not poison others.
+Original waiting/call/stream/event ordering and per-domain cleanup remain.
+This is not atomic four-ledger retirement; individual domain transitions
+and callbacks are still in original order, so next phase must prove
+cross-domain callback reentrancy before combining. Python still owns
+authenticated endpoint objects, permissions, body/callback dispatch,
+routing resolution and original process policy. Linux in-process fixture
+only, no production or platform portability claim.
+
+`tests/live_registry.py` exercises actual original SDK and raw socket,
+authenticated multiple windows, pending→ready exact slot/current key,
+all four shared identities, true SDK kill/restart and stale frames,
+wrong shared status/ready responses (new admission rejected, previous
+admitted call completes once or queued call refused before dispatch),
+and reuses existing call/stream/event fixtures in the shared mode with
+their independent native ledger corruption tests.

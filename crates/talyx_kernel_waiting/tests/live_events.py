@@ -28,8 +28,8 @@ async def native_spoof(input:SpoofInput,call:Call)->Empty:
     CTX.process.send({"t":"event","cap":"echo.pinged"},wire.encode({"n":input.n}))
     return {}
 """
-def fixture(selected):
-    f=NativeWorkerFixture(BINARY,SHA,**({"waiting_binary":LIB,"waiting_digest":DIGEST,"inflight":True,"streams":True,"events":True} if selected else {}))
+def fixture(selected,registry=False):
+    f=NativeWorkerFixture(BINARY,SHA,**(({"waiting_binary":LIB,"waiting_digest":DIGEST,"inflight":True,"streams":True,"events":True} if selected else {}) | ({'native_socket':True,'registry':True,'inflight':True,'streams':True,'events':True} if registry else {})))
     setup(f);entry=f.official/"echo/backend/entry.py";entry.write_text(entry.read_text()+STREAM_EXTRA+EXTRA);write_contract(f.official/"echo")
     consumer=f.official/"consumer/backend/entry.py";consumer.write_text(consumer.read_text()+CONSUMER);write_contract(f.official/"consumer")
     return f,entry.parent
@@ -39,8 +39,8 @@ async def event_item(sock,client,n):
     head,body=await recv(sock);assert head=={"t":"item","sub":client} and body=={"n":n},(head,body)
 def events(p,cap="echo.pinged"):
     return [(h,s) for h,s in p.host.router.subscriptions.items() if s.event and s.capability==cap]
-async def actual_cases(selected):
-    f,base=fixture(selected);mode="native" if selected else "default"
+async def actual_cases(selected,registry=False):
+    f,base=fixture(selected,registry=registry);mode="native" if selected else "default"
     try:
         async with actual(f,selected) as p:
             q=p.host.router.native_events

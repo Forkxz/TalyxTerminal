@@ -499,9 +499,13 @@ class Host:
                              native_waiting=config.native_worker_fixture.create_waiting() if config.native_worker_fixture else None,
                              native_calls=config.native_worker_fixture.create_inflight() if config.native_worker_fixture else None,
                              native_streams=config.native_worker_fixture.create_streams() if config.native_worker_fixture else None,
-                             native_events=config.native_worker_fixture.create_events() if config.native_worker_fixture else None)
+                             native_events=config.native_worker_fixture.create_events() if config.native_worker_fixture else None,
+                             native_registry=config.native_worker_fixture.create_registry() if config.native_worker_fixture else None)
         self.platform = PlatformEndpoint(self)
         self.internal = InternalEndpoint(self)
+        if self.router.native_registry is not None:
+            self.router.native_registry.register(self.platform)
+            self.router.native_registry.register(self.internal)
         self.asked: dict[str, tuple[ModuleProcess, asyncio.Future]] = {}
         self.sessions: dict[str, Endpoint] = {}
         self.shell_sessions: list[str] = []

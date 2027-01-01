@@ -72,6 +72,7 @@ class NativeWaiting:
     def __init__(self,lib):
         self.lib=lib
         self.owner_thread=threading.get_ident()
+        self.registry=None
         self.handle=lib.talyx_waiting_new()
         if not self.handle:raise QueueUnavailable()
         self.records={}
@@ -126,8 +127,15 @@ class NativeWaiting:
         # These private scalar keys exist only while a pending ticket
         # references the underlying exact Python object/string.
         records=self.records.values()
-        provider=next((r.provider for r in records if r.item.module==item.module),None) or next(self.tokens)
-        origin=next((r.origin for r in records if r.item.origin is item.origin),None) or next(self.tokens)
+        if self.registry is not None:
+            from .native_registry import RegistryUnavailable
+            try:
+                provider=self.registry.slot(item.module)
+                origin=self.registry.admit(item.origin)
+            except RegistryUnavailable:return False
+        else:
+            provider=next((r.provider for r in records if r.item.module==item.module),None) or next(self.tokens)
+            origin=next((r.origin for r in records if r.item.origin is item.origin),None) or next(self.tokens)
         request=next((r.request for r in records if r.item.origin is item.origin and r.item.origin_id==item.origin_id),None) or next(self.tokens)
         ticket=next(self.tokens)
         kind=1 if item.kind=="call" else 2

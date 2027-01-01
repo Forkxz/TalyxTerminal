@@ -690,6 +690,12 @@ def create_app(host: Host) -> FastAPI:
         await socket.accept()
         session = "s_" + secrets.token_hex(8)
         window = WindowEndpoint(host, socket, session)
+        if host.router.native_registry is not None:
+            from kernel.native_registry import RegistryUnavailable
+            try:host.router.native_registry.register(window)
+            except RegistryUnavailable:
+                await socket.close(code=1013)
+                return
         host.sessions[session] = window
         writer = asyncio.create_task(window.pump())
         window.deliver({"t": "welcome", "session": session, "host": host.instance, "bootId": host.boot_id})
@@ -733,6 +739,7 @@ def create_app(host: Host) -> FastAPI:
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
+            if host.router.native_registry is not None:host.router.native_registry.retire(window)
             host.desktop_channel.endpoint_closed(window)
             host.sessions.pop(session, None)
             host.unregister_shell(session)

@@ -20,6 +20,7 @@ struct Socket {
     allocated: usize,
     pending: usize,
     poison: i32,
+    generation: u64,
 }
 impl Socket {
     fn fail(&mut self, code: i32) -> i32 {
@@ -131,6 +132,7 @@ pub unsafe extern "C" fn talyx_socket_adopt(fd: i32) -> *mut c_void {
         allocated: 0,
         pending: 0,
         poison: 0,
+        generation: 0,
     }))
     .cast()
 }
@@ -145,6 +147,21 @@ macro_rules! sock {
         }))
         .unwrap_or(BAD)
     }};
+}
+/// Bind the original registry's monotonic authenticated endpoint generation once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_socket_bind_generation(h: *mut c_void, g: u64) -> i32 {
+    sock!(h, s, {
+        if g == 0 || g > 65536 || s.generation != 0 || s.poison != 0 {
+            return BAD;
+        }
+        s.generation = g;
+        0
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_socket_generation(h: *mut c_void) -> i32 {
+    sock!(h, s, s.generation as i32)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn talyx_socket_recv(h: *mut c_void) -> i32 {
@@ -259,6 +276,7 @@ mod tests {
                 allocated: 0,
                 pending: 0,
                 poison: 0,
+                generation: 0,
             },
             peer,
         )

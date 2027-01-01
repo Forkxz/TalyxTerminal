@@ -401,7 +401,21 @@ class ModuleProcess:
     # ── the connection ───────────────────────────────────────────────────
 
     async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, pid: int, *, framing=None) -> None:
-        self.endpoint = endpoint = ModuleEndpoint(self, writer, pid, framing=framing)
+        endpoint = ModuleEndpoint(self, writer, pid, framing=framing)
+        registry=self.supervisor.router.native_registry
+        if registry is not None:
+            from kernel.native_registry import RegistryUnavailable
+            try:
+                if (self.native_launch is None or framing is None or framing is not self.native_launch.framing
+                        or not self.native_launch.admits(self,pid) or not framing.handle):
+                    raise RegistryUnavailable()
+                framing.bind_registry_key(registry.register(endpoint,self.module_id))
+            except (RegistryUnavailable,ConnectionError):
+                registry.retire(endpoint)
+                writer.close()
+                if self.native_launch is not None:self._refuse_native_hello(self.native_launch)
+                return
+        self.endpoint=endpoint
         if self.supervisor.on_connected is not None:
             try:self.supervisor.on_connected(self)
             except BaseException:
@@ -416,6 +430,9 @@ class ModuleProcess:
                 try:
                     envelope, body = await (framing.read_frame() if framing is not None else wire.read_frame(reader))
                 except (asyncio.IncompleteReadError, ConnectionError):
+                    return
+                if registry is not None and (self.endpoint is not endpoint or not registry.known(endpoint)
+                        or framing.registry_key!=registry.key(endpoint)):
                     return
                 kind = envelope.get("t")
                 try:
@@ -487,7 +504,14 @@ class ModuleProcess:
         self.ready_info = info
         self.state = "ready"
         self.ready_event.set()
-        self.supervisor.router.provider_ready(self.module_id, self.endpoint)
+        if self.supervisor.router.native_registry is None:
+            self.supervisor.router.provider_ready(self.module_id, self.endpoint)
+        else:
+            from kernel.native_registry import RegistryUnavailable
+            try:self.supervisor.router.provider_ready(self.module_id,self.endpoint)
+            except RegistryUnavailable:
+                self.ready_event.clear()
+                self._refuse_native_hello(self.native_launch)
         self.supervisor.changed(self)
 
 

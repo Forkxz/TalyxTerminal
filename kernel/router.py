@@ -92,7 +92,7 @@ class Route:
 
 class Router:
     def __init__(self, resolve: Callable[[str, dict, str], Route], authorize: Callable[[dict, str, str], None],
-                 record: Callable[[dict, str, bytes, str], Any] | None = None, *, native_waiting=None, native_calls=None, native_streams=None, native_events=None):
+                 record: Callable[[dict, str, bytes, str], Any] | None = None, *, native_waiting=None, native_calls=None, native_streams=None, native_events=None, native_registry=None):
         """``resolve(capability, caller, kind)`` finds where a call (``kind`` "call") or subscription ("sub") goes
         or raises ``ContractError``; ``authorize(caller, capability, kind)`` refuses what this caller may not do;
         ``record`` is told of calls whose caller is AI or code (the call log)."""
@@ -111,6 +111,11 @@ class Router:
         self.native_waiting = native_waiting
         self.waiting: list[_Waiting] = [] if native_waiting is None else native_waiting
         self.ready: dict[str, Endpoint] = {}
+        self.native_registry=native_registry
+        if native_registry is not None:
+            if any(ledger is None for ledger in (native_waiting,native_calls,native_streams,native_events)):
+                raise ValueError("Selected shared registry requires all four ledgers")
+            for ledger in (native_waiting,native_calls,native_streams,native_events):ledger.registry=native_registry
 
     def next_id(self) -> str:
         return f"{self.instance}-{next(self.ids)}"
@@ -118,6 +123,7 @@ class Router:
     # ── providers coming and going ───────────────────────────────────────
 
     def provider_ready(self, module: str, endpoint: Endpoint) -> None:
+        if self.native_registry is not None:self.native_registry.ready(module,endpoint)
         self.ready[module] = endpoint
         if self.native_waiting is not None:
             from .native_waiting import QueueUnavailable
@@ -175,6 +181,7 @@ class Router:
         return taken
 
     def endpoint_closed(self, endpoint: Endpoint, *, provider_error: ContractError | None = None) -> None:
+        if self.native_registry is not None:self.native_registry.retire(endpoint)
         self._unwait(endpoint)
         if self.native_calls is not None:
             self.native_calls.closing.append(endpoint)
@@ -236,6 +243,10 @@ class Router:
 
     def receive(self, endpoint: Endpoint, envelope: dict, body: bytes) -> None:
         kind = envelope["t"]
+        if self.native_registry is not None and not self.native_registry.known(endpoint):
+            from .native_registry import RegistryUnavailable
+            if kind in ("call","sub"):raise RegistryUnavailable()
+            return
         if kind == "call":
             self.call(endpoint, envelope, body)
         elif kind == "sub":
@@ -368,6 +379,7 @@ class Router:
 
     def answer(self, provider: Endpoint, envelope: dict, body: bytes) -> None:
         host_id = envelope["id"]
+        if self.native_registry is not None and not self.native_registry.known(provider):return
         if self.native_calls is not None:
             call=self.native_calls.reply(host_id,provider)
             if call is None:return
@@ -472,6 +484,7 @@ class Router:
             {"t": "error", "id": envelope.get("id", origin_id), "err": error.to_dict()}), origin, origin_id, "sub")
 
     def item(self, provider: Endpoint, envelope: dict, body: bytes) -> None:
+        if self.native_registry is not None and not self.native_registry.known(provider):return
         if self.native_streams is not None:
             subscription=self.native_streams.provider_frame(envelope["sub"],provider)
             if subscription is None:return
@@ -496,6 +509,7 @@ class Router:
         subscription.origin.deliver(forwarded, body)
 
     def end(self, provider: Endpoint, envelope: dict) -> None:
+        if self.native_registry is not None and not self.native_registry.known(provider):return
         if self.native_streams is not None:
             subscription=self.native_streams.provider_frame(envelope["sub"],provider,end=True)
             if subscription is not None:

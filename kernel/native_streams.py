@@ -28,6 +28,7 @@ class NativeStreams:
     def __init__(self,lib):
         self.lib=lib
         self.owner_thread=threading.get_ident()
+        self.registry=None
         lib.talyx_streams_abi.argtypes=[];lib.talyx_streams_abi.restype=ctypes.c_uint32
         if lib.talyx_streams_abi()!=1:raise StreamUnavailable()
         lib.talyx_streams_new.argtypes=[];lib.talyx_streams_new.restype=ctypes.c_void_p
@@ -87,6 +88,7 @@ class NativeStreams:
         for entry in active:self.uncertain(entry.host_id,entry.stream)
 
     def _key(self,endpoint):
+        if self.registry is not None:return self.registry.key(endpoint)
         for r in self.records.values():
             if r.stream.origin is endpoint:return r.origin
             if r.stream.provider is endpoint:return r.provider
@@ -98,6 +100,12 @@ class NativeStreams:
 
     def add(self,host_id,stream):
         self._thread()
+        if self.registry is not None:
+            from .native_registry import RegistryUnavailable
+            try:
+                self.registry.admit(stream.origin)
+                self.registry.admit(stream.provider,provider=True)
+            except RegistryUnavailable:return False
         if (self.poisoned or not self.handle or type(host_id) is not str or host_id in self.used_host_ids
                 or len(self.used_host_ids)>=_USED_LIMIT or host_id in self.mirror or stream.event
                 or stream.provider is None or any(x is stream.origin or x is stream.provider for x in self.closing)):
