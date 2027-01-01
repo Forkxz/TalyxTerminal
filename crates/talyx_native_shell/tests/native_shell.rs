@@ -952,3 +952,244 @@ fn actual_native_chart_module() {
             .is_err()
     );
 }
+
+#[test]
+#[ignore = "Run only through live_native_save_lifecycle.py or live_native_worker_receipt.py --rust-client against actual disposable Host"]
+fn actual_native_save_lifecycle() {
+    use std::{
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
+    use talyx_chart_native::wire::{Frame, Message, Operation};
+    use talyx_native_shell::{
+        chart_canvas::{CanvasEvent, CanvasRequest, CanvasWorker},
+        save_lifecycle::NativeSaveLifecycle,
+    };
+    assert_eq!(
+        std::env::var("TALYX_NATIVE_DISPOSABLE_HOST").unwrap(),
+        "yes"
+    );
+    let endpoint = Endpoint::new(
+        &std::env::var("TALYX_NATIVE_TEST_HOST").unwrap(),
+        &std::env::var("TALYX_NATIVE_TEST_ORIGIN").unwrap(),
+    )
+    .unwrap();
+    let snapshot = std::env::var("TALYX_NATIVE_TEST_SAVE_SNAPSHOT").unwrap();
+    let chart = std::env::var("TALYX_NATIVE_TEST_SAVE_CHART").unwrap();
+    let revision = std::env::var("TALYX_NATIVE_TEST_SAVE_REVISION")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let mode = std::env::var("TALYX_NATIVE_TEST_SAVE_MODE").unwrap();
+    let mut bridge = endpoint.connect().unwrap();
+    let original = bridge.open_saved(&snapshot).unwrap();
+    let info = original.info.clone();
+    let raw_state = original.workspace.panels[0].opaque_state.clone();
+    let mut stale = info.clone();
+    stale.revision = "0".repeat(64);
+    assert!(endpoint.native_window_owner(&stale).is_err());
+    fn owner(
+        endpoint: &Endpoint,
+        info: &talyx_native_shell::model::SavedInfo,
+    ) -> talyx_native_shell::bridge::NativeOwnerSession {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match endpoint.native_window_owner(info) {
+                Ok(v) => return v,
+                Err(e) if Instant::now() >= deadline => panic!("Fresh owner refused: {e}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+    let mut old = owner(&endpoint, &info);
+    let old_owner = old.generation().to_owned();
+    assert!(
+        endpoint
+            .claim_chart_module(&mut old, &info, "wrong-id", revision)
+            .is_err()
+    );
+    let mut module = endpoint
+        .claim_chart_module(&mut old, &info, &chart, revision)
+        .unwrap();
+    let old_module = module.generation().to_owned();
+    let mut lifecycle = NativeSaveLifecycle::new(&mut module).unwrap();
+    if mode == "extra" {
+        // The selected saved chart genuinely exists and module stream is
+        // ready, but the complete worker inventory includes an unsaved chart.
+        // Preparation must fail without treating omission as deletion.
+        assert!(lifecycle.prepare_save().is_err());
+        return;
+    }
+    let canceled = lifecycle.prepare_save().unwrap();
+    assert!(!canceled.write_authorized() && canceled.chart_revision() == revision);
+    lifecycle.cancel(&canceled).unwrap();
+    assert!(lifecycle.cancel(&canceled).is_err());
+    let ticket = lifecycle.prepare_save().unwrap();
+    assert!(lifecycle.capture_state(&canceled, true).is_err());
+    assert!(lifecycle.capture_state(&ticket, false).is_err());
+    let captured = lifecycle.capture_state(&ticket, true).unwrap();
+    assert_eq!(
+        captured.snapshot()["workspace"]["panels"][0]["state"],
+        raw_state
+    );
+    assert_eq!(captured.document()["revision"], revision);
+    assert!(!captured.write_authorized());
+    let receipt = lifecycle.acknowledge_read_only(&captured).unwrap();
+    assert!(!receipt.write_authorized() && receipt.different_verification_operation());
+    assert_eq!(receipt.verification_sequence(), receipt.read_sequence() + 2);
+    assert_eq!(receipt.capture().document(), captured.document());
+    assert!(lifecycle.acknowledge_read_only(&captured).is_err());
+    let original_doc = captured.document()["document"].clone();
+    let mut current_revision = revision;
+    let mut current_info = info.clone();
+    let mut current_doc = original_doc.clone();
+    if mode == "lifecycle" {
+        // Expired local preparation retires this exact generation, not a
+        // mutation or automatic reconnect. A newly claimed generation is distinct.
+        let expired = lifecycle.prepare_save().unwrap();
+        std::thread::sleep(Duration::from_millis(5150));
+        assert!(lifecycle.capture_state(&expired, true).is_err());
+        drop(lifecycle);
+        drop(module);
+        drop(old);
+        let mut later = owner(&endpoint, &info);
+        assert_ne!(later.generation(), old_owner);
+        let mut module = endpoint
+            .claim_chart_module(&mut later, &info, &chart, revision)
+            .unwrap();
+        assert_ne!(module.generation(), old_module);
+        let mut lifecycle = NativeSaveLifecycle::new(&mut module).unwrap();
+        let ticket = lifecycle.prepare_save().unwrap();
+        let markers = PathBuf::from(std::env::var("TALYX_NATIVE_TEST_SAVE_MARKERS").unwrap());
+        std::fs::write(markers.join("prepared"), b"ready").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !markers.join("ordinary-saved").exists() {
+            assert!(Instant::now() < deadline, "Ordinary save did not complete");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            lifecycle.capture_state(&ticket, true).is_err(),
+            "Revoked old capture survived ordinary save"
+        );
+        drop(lifecycle);
+        drop(module);
+        drop(later);
+        current_info = bridge.load(&snapshot).unwrap().info;
+        assert_ne!(current_info.revision, info.revision);
+        current_revision = revision + 1;
+        let mut fresh = owner(&endpoint, &current_info);
+        assert_ne!(fresh.generation(), old_owner);
+        let mut module = endpoint
+            .claim_chart_module(&mut fresh, &current_info, &chart, current_revision)
+            .unwrap();
+        assert_ne!(module.generation(), old_module);
+        let mut lifecycle = NativeSaveLifecycle::new(&mut module).unwrap();
+        let fresh_ticket = lifecycle.prepare_save().unwrap();
+        assert!(lifecycle.capture_state(&ticket, true).is_err());
+        let fresh_state = lifecycle.capture_state(&fresh_ticket, true).unwrap();
+        assert_eq!(fresh_state.chart_revision(), current_revision);
+        current_doc = fresh_state.document()["document"].clone();
+        assert_ne!(current_doc, original_doc);
+        assert_eq!(
+            fresh_state.snapshot()["workspace"]["panels"][0]["state"]["state"]["opaque"],
+            raw_state["state"]["opaque"]
+        );
+        assert!(
+            !lifecycle
+                .acknowledge_read_only(&fresh_state)
+                .unwrap()
+                .write_authorized()
+        );
+        drop(lifecycle);
+        drop(module);
+        drop(fresh);
+    } else {
+        assert_eq!(mode, "handoff");
+        drop(lifecycle);
+        drop(module);
+        drop(old);
+    }
+    // Genuine fresh Host-origin observer WebSocket via the actual CanvasWorker;
+    // no private worker secret, synthetic window registration or old owner.
+    // The fixture's ordinary Host has opened normally; startup quarantine was
+    // not bypassed. Give exact owner/flow cleanup a bounded opportunity.
+    std::thread::sleep(Duration::from_millis(350));
+    let mut bridge = endpoint.connect().unwrap();
+    let catalog = bridge.catalog().unwrap();
+    let chart_module = catalog.modules.iter().find(|m| m.id == "chart").unwrap();
+    let request = CanvasRequest {
+        scope: current_info.clone(),
+        chart_id: chart.clone(),
+        boot_id: bridge.stamp().boot_id.clone(),
+        pid: chart_module.pid.unwrap(),
+        digest: chart_module.digest.clone(),
+    };
+    let worker = CanvasWorker::start(endpoint.clone(), request);
+    let deadline = Instant::now() + Duration::from_secs(18);
+    let mut verified = false;
+    let mut document = false;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "Fresh Host Chart preview did not arrive"
+        );
+        match worker.rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(CanvasEvent::Verified) => verified = true,
+            Ok(CanvasEvent::Data(data)) => match data.as_ref() {
+                Message::Frame(Frame::Document {
+                    revision,
+                    document: doc,
+                    ..
+                }) => {
+                    assert!(verified);
+                    assert_eq!(*revision, current_revision);
+                    assert_eq!(doc.id, chart);
+                    assert_eq!(doc.drawings, current_doc["drawings"]);
+                    assert_eq!(doc.series, current_doc["series"]);
+                    document = true;
+                }
+                Message::Frame(Frame::Bars(bars))
+                    if matches!(bars.op, Operation::Replace) && !bars.columns.time.is_empty() =>
+                {
+                    assert!(document, "Bars arrived before exact fresh document");
+                    println!(
+                        "Actual Host-origin observer: chart {chart}, revision {current_revision}, {} bars",
+                        bars.columns.time.len()
+                    );
+                    break;
+                }
+                _ => {}
+            },
+            Ok(CanvasEvent::Failed(e)) => panic!("Real observer failed: {e}"),
+            Ok(CanvasEvent::Reset(_)) => {
+                verified = false;
+                document = false;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    if mode == "lifecycle" {
+        let markers = PathBuf::from(std::env::var("TALYX_NATIVE_TEST_SAVE_MARKERS").unwrap());
+        std::fs::write(markers.join("preview"), b"ready").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "Ordinary Chart reader did not revoke preview"
+            );
+            match worker.rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(CanvasEvent::Failed(_)) => break,
+                Ok(CanvasEvent::Reset(_)) => {}
+                Ok(CanvasEvent::Data(_)) | Ok(CanvasEvent::Verified) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(e) => panic!("Observer closed without explicit refusal: {e}"),
+            }
+        }
+    }
+    drop(worker);
+    let after = bridge.load(&snapshot).unwrap();
+    assert_eq!(after.info, current_info);
+    let workspace = NativeWorkspace::from_loaded(after).unwrap();
+    assert!(workspace.save_request("Blocked overwrite").is_err());
+}

@@ -418,7 +418,7 @@ def offline_compensation(root,intent):
     assert admission_state(data)=="clear"
 
 
-def verify_reopen(root,original_modules,intent,expected=None):
+def verify_reopen(root,original_modules,intent,expected=None,rust_client=False):
     data=root/"data"
     expected=expected or intent.before
     lock=HostInstance(data);lock.acquire({"port":0})
@@ -428,6 +428,27 @@ def verify_reopen(root,original_modules,intent,expected=None):
             assert saved==orjson.loads(expected.snapshot)
             rows=await p.call("chart.read_chart",{"view":"list"},workspace=intent.workspace)
             assert rows["charts"][0]["revision"]==expected.rows[0][2]
+            if rust_client:
+                # Genuine normal original Host startup after exact offline
+                # fixture-only terminal reconciliation/release. The native
+                # Rust client uses actual Host origin/session/module and
+                # dedicated external observer socket, never worker secret.
+                assert expected==intent.after and admission_state(data)=="clear"
+                env=dict(os.environ,TALYX_NATIVE_DISPOSABLE_HOST="yes",
+                    TALYX_NATIVE_TEST_HOST=f"ws://127.0.0.1:{p.port}/ws/bridge",
+                    TALYX_NATIVE_TEST_ORIGIN=f"http://127.0.0.1:{p.port}",
+                    TALYX_NATIVE_TEST_SAVE_SNAPSHOT=intent.snapshot_id,
+                    TALYX_NATIVE_TEST_SAVE_CHART=expected.rows[0][0],
+                    TALYX_NATIVE_TEST_SAVE_REVISION=str(expected.rows[0][2]),
+                    TALYX_NATIVE_TEST_SAVE_MODE="handoff")
+                child=await asyncio.create_subprocess_exec("cargo","test","--locked","--offline","--manifest-path",
+                    str(ROOT/"crates/talyx_native_shell/Cargo.toml"),"--test","native_shell","actual_native_save_lifecycle",
+                    "--","--ignored","--nocapture",env=env)
+                try:assert await asyncio.wait_for(child.wait(),90)==0
+                finally:
+                    if child.returncode is None:child.kill();await child.wait()
+                assert read_profile(data,intent)==expected and admission_state(data)=="clear"
+                print("Actual Rust lifecycle and fresh external Host observer verified after real dual-store terminal fixture release/reopen",flush=True)
             return process_identities(actual_worker_pids(p))
     try:
         created=asyncio.run(run())
@@ -722,7 +743,8 @@ def main():
                 refuse_cli(sub,"conflict" if committed else "pending")
                 if fault in ("publish-host-after-onsaved","publish-success","publish-bad-ack"):
                     offline_finalize_and_release(sub,intent,receipt)
-                    verify_reopen(sub,original,intent,expected=intent.after)
+                    verify_reopen(sub,original,intent,expected=intent.after,
+                                  rust_client=fault=="publish-success" and "--rust-client" in sys.argv)
                     assert read_profile(data,intent)==intent.after
                 if fault=="publish-success":
                     verify_newer_ordinary(sub,original,intent)

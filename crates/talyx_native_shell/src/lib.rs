@@ -8,3 +8,5 @@ pub mod dock;
 pub mod registry;
 
 pub mod chart_canvas;
+
+pub mod save_lifecycle;

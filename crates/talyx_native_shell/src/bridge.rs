@@ -240,6 +240,10 @@ impl Endpoint {
         Ok(NativeChartModule {
             ws,
             owner,
+            endpoint: self.clone(),
+            scope: info.clone(),
+            pid: module.pid.ok_or("Ready module PID missing")?,
+            digest: module.digest,
             generation,
             chart_id: chart_id.to_owned(),
             revision,
@@ -455,6 +459,10 @@ impl NativeChartIntent {
 pub struct NativeChartModule<'a> {
     ws: WebSocket<TcpStream>,
     owner: &'a mut NativeOwnerSession,
+    endpoint: Endpoint,
+    scope: SavedInfo,
+    pid: u32,
+    digest: String,
     generation: String,
     chart_id: String,
     revision: u64,
@@ -466,6 +474,82 @@ impl NativeChartModule<'_> {
     pub fn generation(&self) -> &str {
         &self.generation
     }
+
+    pub(crate) fn save_binding(&self) -> crate::save_lifecycle::Binding {
+        crate::save_lifecycle::Binding {
+            scope: self.scope.clone(),
+            stamp: self.owner._bridge.stamp.clone(),
+            presentation: self.owner.generation.clone(),
+            module: self.generation.clone(),
+            pid: self.pid,
+            digest: self.digest.clone(),
+            chart_id: self.chart_id.clone(),
+            chart_revision: self.revision,
+        }
+    }
+
+    pub(crate) fn save_position(&self) -> (u64, Option<&str>) {
+        (
+            self.sequence,
+            self.prepared.as_ref().map(|(id, _)| id.as_str()),
+        )
+    }
+
+    /// Exact Host snapshot JSON (including unknown state) for read-only
+    /// capture. Never serialize LoadedWorkspace, which drops opaque state.
+    pub(crate) fn capture_saved_snapshot(&mut self) -> Result<Value, String> {
+        if self.failed {
+            return Err("Module generation retired".into());
+        }
+        self.failed = true;
+        self.owner.check()?;
+        let bridge = &mut self.owner._bridge;
+        let before = bridge.verify_scope(&self.scope)?;
+        let module = bridge.module_record("chart")?.module;
+        if before.has_window
+            || before.unsaved == Some(true)
+            || module.pid != Some(self.pid)
+            || module.digest != self.digest
+        {
+            return Err("Saved scope or module identity changed".into());
+        }
+        let raw: Value = bridge.query(Query::Load(self.scope.snapshot_id.clone()))?;
+        let loaded: LoadedWorkspace =
+            serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+        loaded.validate()?;
+        if loaded.info != self.scope {
+            return Err("Saved snapshot scope changed".into());
+        }
+        // The real Host diagnostic checks the complete persisted inventory
+        // and live saved cache through /charts/native-save-check. Merely
+        // reading the selected module document could omit hidden unsaved rows.
+        let complete = self.endpoint.check_native_save(bridge, &self.scope)?;
+        if complete.charts.len() != 1
+            || complete.charts[0].chart_id != self.chart_id
+            || complete.charts[0].revision != self.revision
+            || complete.write_authorized
+        {
+            return Err("Complete actual Chart inventory changed".into());
+        }
+        let after = bridge.verify_scope(&self.scope)?;
+        let module = bridge.module_record("chart")?.module;
+        if after.has_window
+            || after.unsaved == Some(true)
+            || module.pid != Some(self.pid)
+            || module.digest != self.digest
+        {
+            return Err("Saved scope changed during capture".into());
+        }
+        self.owner.check()?;
+        self.failed = false;
+        Ok(raw)
+    }
+
+    pub(crate) fn retire(&mut self) {
+        self.failed = true;
+        let _ = self.ws.close(None);
+    }
+
     fn operation(
         &mut self,
         phase: &str,
@@ -491,24 +575,9 @@ impl NativeChartModule<'_> {
             .send(Message::Text(body.to_string().into()))
             .map_err(|e| e.to_string())?;
         let receipt = self.ws.read().map_err(|e| e.to_string())?;
-        let mut value: Value = serde_json::from_str(receipt.to_text().map_err(|e| e.to_string())?)
+        let value: Value = serde_json::from_str(receipt.to_text().map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-        let data = value
-            .as_object_mut()
-            .ok_or("Malformed module receipt")?
-            .remove("data");
-        body["writeAuthorized"] = json!(false);
-        if value != body || (phase == "commit") != data.is_some() {
-            return Err("Module operation fence refused".into());
-        }
-        if let Some(ref data) = data {
-            if data["chartId"] != self.chart_id
-                || data["revision"] != self.revision
-                || data["document"]["id"] != self.chart_id
-            {
-                return Err("Module read changed chart scope".into());
-            }
-        }
+        let data = verify_module_receipt(body, value, &self.chart_id, self.revision)?;
         self.sequence = sequence;
         self.failed = false;
         Ok(data)
@@ -540,6 +609,34 @@ impl NativeChartModule<'_> {
         Ok(data)
     }
 }
+/// Shared by the actual wire path and focused malformed-ack tests.
+fn verify_module_receipt(
+    mut expected: Value,
+    mut value: Value,
+    chart: &str,
+    revision: u64,
+) -> Result<Option<Value>, String> {
+    let data = value
+        .as_object_mut()
+        .ok_or("Malformed module receipt")?
+        .remove("data");
+    let commit = expected["op"] == "commit";
+    expected["writeAuthorized"] = json!(false);
+    if value != expected || commit != data.is_some() {
+        return Err("Module operation fence refused".into());
+    }
+    if let Some(ref data) = data {
+        if data["chartId"] != chart
+            || data["revision"] != revision
+            || !data["document"].is_object()
+            || data["document"]["id"] != chart
+        {
+            return Err("Module read changed chart scope".into());
+        }
+    }
+    Ok(data)
+}
+
 impl Drop for NativeChartModule<'_> {
     fn drop(&mut self) {
         let _ = self.ws.close(None);
@@ -1129,5 +1226,53 @@ impl ModuleSession {
             }
         }
         Err("Read-only reconnect exhausted".into())
+    }
+}
+
+#[cfg(test)]
+mod save_ack_tests {
+    use super::*;
+    #[test]
+    fn actual_module_receipt_validator_rejects_invalid_ack_fields() {
+        let body = json!({"generation":"a".repeat(32),"sequence":2,"op":"commit","operationId":"b".repeat(32),
+            "action":"read_chart","chartRevision":7,"confirmed":true});
+        let mut good = body.clone();
+        good["writeAuthorized"] = json!(false);
+        good["data"] = json!({"chartId":"chart-a","revision":7,"document":{"id":"chart-a"}});
+        assert!(verify_module_receipt(body.clone(), good.clone(), "chart-a", 7).is_ok());
+        for (key, value) in [
+            ("generation", json!("c".repeat(32))),
+            ("sequence", json!(3)),
+            ("operationId", json!("c".repeat(32))),
+            ("action", json!("write_chart")),
+            ("chartRevision", json!(8)),
+            ("confirmed", json!(false)),
+            ("writeAuthorized", json!(true)),
+            (
+                "data",
+                json!({"chartId":"chart-b","revision":7,"document":{"id":"chart-a"}}),
+            ),
+            (
+                "data",
+                json!({"chartId":"chart-a","revision":8,"document":{"id":"chart-a"}}),
+            ),
+            (
+                "data",
+                json!({"chartId":"chart-a","revision":7,"document":{"id":"chart-b"}}),
+            ),
+        ] {
+            let mut bad = good.clone();
+            bad[key] = value;
+            assert!(
+                verify_module_receipt(body.clone(), bad, "chart-a", 7).is_err(),
+                "{key}"
+            );
+        }
+        let mut extra = good.clone();
+        extra["unexpected"] = json!("deny");
+        assert!(verify_module_receipt(body.clone(), extra, "chart-a", 7).is_err());
+        let mut missing = good;
+        missing.as_object_mut().unwrap().remove("data");
+        assert!(verify_module_receipt(body, missing, "chart-a", 7).is_err());
     }
 }

@@ -1101,3 +1101,85 @@ retention/release, confirmed scope and real multi-panel/module behavior.
 No production editing or overwrite-save is enabled. Linux actual processes
 only; CPython 3.13 and true macOS/Windows GUI/power-loss qualification remain
 separate.
+
+### Stage 19: native Rust read-only save lifecycle and external revision handoff
+
+The actual native Rust client now has a bounded `NativeSaveLifecycle` on
+the existing authenticated presentation/Chart module-owner connection. It
+contains no persistence method, write action, save token, new Host route,
+startup bypass, automatic terminal release or user-workspace mutation.
+The egui application's current existing-workspace overwrite restriction
+is unchanged. This client library checkpoint is not yet wired into a
+native editor's save button.
+
+The supported scope is exactly **one Chart panel / one complete saved Chart
+revision**. The actual Host load is captured as the original semantic JSON
+value, not the lossy `LoadedWorkspace` serialization (which intentionally
+does not serialize opaque module state). Validate the strict v6 panel,
+dock, versioned Chart envelope, identifiers/revisions and exact owner
+snapshot scope. The real Host `native-save-check` also checks complete
+persisted Chart inventory and live saved cache using the original official
+worker. A hidden unsaved Chart, unsupported panel/inventory or changed
+snapshot cannot be silently omitted or adopted.
+
+The sequence is a read-only counterpart to the save lifecycle, not actual
+frontend `prepareSave/settleCharts/captureState/onSaved` or a persistence
+callback: prepare one real scoped read operation; cancel or explicitly
+confirm only that read; retain the actual exact Host JSON and real worker
+document/revision; acknowledge with a *second* real read on the same
+connection and revalidate exact captured snapshot/document. The in-memory
+ticket binds actual Host boot/session, presentation/module generations,
+worker PID/digest, workspace/snapshot/chart revisions and exact wire
+operation ID/sequence. One-shot preparation and acknowledgment, expiry,
+cancel/replay and exact response echo are enforced. A failed in-flight
+remote operation retires the connection; there is no automatic write
+reconnect. The original module-owner read/writer-denial protocol is
+unchanged. Unit tests exercise malformed response echo (including
+generation, sequence, action, op identity, data scope, unauthorized write,
+missing/extra fields) through the exact receipt validator used on the wire.
+
+`live_native_save_lifecycle.py` creates a real isolated original Host and
+official Chart with deterministic Market data, runs the actual Rust test
+on its authenticated Host-origin sockets, exercises cancellation/unconfirmed
+and wrong ticket, valid read capture/ack, replay, expiry, and explicitly
+claims a new generation. An actual ordinary Chart edit/save at outstanding
+preparation invalidates the old generation and snapshot. The actual Rust
+client then uses a newly claimed generation at the new revision and
+checks opaque state retention. A fresh **external** Host-origin read-only
+CanvasWorker observer (not a private worker route/secret) must receive an
+actual document with new revision/drawings and replacement bars; a real
+ordinary reader wins and the native observer is refused. A separate hidden
+unsaved Chart validates complete-inventory refusal. Exact raw stored
+snapshot and rows are checked in the Python fixture; the client's capture
+itself is semantic JSON, not on-disk bytes. No mutation by the lifecycle.
+
+The existing stage-18 actual live worker/Host fixture suite additionally
+accepts `--rust-client`. After successful isolated two-store checkpoint,
+original backend save event and local flow, exact **offline fixture-only**
+terminal reconciliation/release and genuine normal original Host/worker
+reopen, it invokes the actual Rust client on a fresh Host session/module
+generation and verifies the exact after revision in an externally visible
+Host-origin observer stream. The production startup gate is never bypassed.
+The earlier ambiguous after-replace/pre-decision state still quarantines;
+ordinary newer state after release is preserved.
+
+```sh
+# Build the locked Rust test first.
+cargo test --locked --manifest-path crates/talyx_native_shell/Cargo.toml
+PYTHONPATH="$PWD/sdk:$PWD" PYTHONDONTWRITEBYTECODE=1 \
+  python crates/talyx_native_shell/tests/live_native_save_lifecycle.py
+PYTHONPATH="$PWD/sdk:$PWD" PYTHONDONTWRITEBYTECODE=1 \
+  python crates/talyx_native_shell/tests/live_native_worker_receipt.py --rust-client
+```
+
+This is actual native Rust *read-only* client preparation/capture and
+acknowledgment, not a native editor save or frontend onSaved callback.
+No local pending edits exist to flush, no client write acknowledgment
+or transactional native save is implemented, and observer handoff is
+after an explicitly offline fixture-only release, not a production
+online terminal publication/recovery protocol. Still required: actual
+native panel local edit/settle lifecycle, complete multi-panel/module
+manifest, real write authorization with scope/operation/confirmation,
+durable coordinated ordinary reader/writer admission, atomic visibility,
+online terminal recovery/release and full target-platform qualification.
+No production editing, overwrite-save or startup release is enabled.
