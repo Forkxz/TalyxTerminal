@@ -566,6 +566,78 @@ cargo run --locked --features headless-capture --manifest-path crates/talyx_char
   --capture-fixture crates/talyx_chart_native/tests/fixtures/point_figure_projected_fixture.ndjson point-figure.png
 ```
 
+## Volume Footprint (read-only Market fixture)
+
+Volume Footprint is not a Chart private-stream event. The web controller
+subscribes to `market.footprint_session` and calls
+`market.read_footprint` on the public Host bridge. Chart's manifest
+requires Market, but the standalone native client currently receives only
+a window session for scoped private Chart HTTP/WS routes. The
+`/ws/bridge` handshake is governed by the original Host origin or desktop
+token policy; this adapter **does not** establish a new privileged bridge,
+forge a web origin, take a desktop credential or claim live Market access.
+It uses explicit offline fixture inputs until the Shell provides a verified
+shared read-only Market bridge. The `footprint_view` crate module is the
+single footprint reducer and painter for future Shell embedding.
+
+The fixture records are original Market public `FootprintResult` and
+`FootprintSessionItem` schemas inside explicitly adapter-owned
+subscription envelopes, with exact chart/instrument/series ID,
+timeframe, session scope, mode, requested step and generation.
+The actual `microstructure_calc.build_footprint_bars` receives synthetic
+timestamped aggressor-side trades; the one **inferred** bar is generated
+by the original `build_footprint_bars_from_ohlcv` from five synthetic
+lower-timeframe bars with measured fixture volume, explicitly marked
+inferred. No Rust computation infers bid/ask from a candle and no
+synthetic fixture is described as real market trades. The generator
+validates real Market public result/stream models and actual ChartDocument.
+The chart fixture carries 14 canonical five-minute bars: older range
+(9 records including one partial and one inferred), one missing bar,
+four session snapshot records and a real aggregate forming→closed update;
+a late older range result is tested not to overwrite the current stream
+bar. `reset` and scope/generation are adapter metadata, not additional
+Market API fields.
+
+The strict typed cache validates exact nanosecond bucket boundaries
+and integer UTC ms mapping, finite positive resolved price step,
+nonnegative and consistent totals/Delta, unique sorted price levels,
+POC level, actual side and imbalance flags/runs. Bounds: 8MB fixture,
+2048 records, 600 bars, 2048 levels per bar and 100000 total levels.
+Wrong scope, malformed/incompatible step, duplicate bars, stale
+generation, pre-snapshot bar or closed→forming rollback fail without
+partial mutation. Historical range does not overwrite a newer stream
+row; new generation is required after closed/reconnecting status.
+Trades-only rejects inferred data rather than treating it as exchange.
+Alignment requires exact canonical bar start and close boundary (or
+one-ms exclusive/inclusive difference); replay conservatively hides any
+cluster whose exclusive close is beyond known cutoff.
+
+The native series-owned primitive paints sell volume left, buy right,
+actual POC outline, per-side imbalance rails/stacked ranges, Delta and
+volume footer, and a narrow canonical OHLC spine. Inferred rows have
+a visible `~` marker. Cells use the **resolved Market step** without
+reconstructing or re-bucketing transactions; when space permits
+numbers are drawn, otherwise heat cells, and spacing below 18
+falls back to canonical candles. Original web closed-historical
+partial rule (<35% price range and <30% reported candle volume)
+and missing data also use a real canonical candle skeleton.
+A complete-range price scale includes the actual price bin upper
+edges and footer margin. Document appearance and bidAsk
+`showCandle/poc/stacked` settings are honored; delta/profile modes,
+value-area shading, adaptive price-step merge, ongoing Market paging,
+real session subscription and exact pixel parity are pending.
+Local visual override detaches only the owned primitive and restores
+canonical candles. Existing live Chart mode with no scoped Market
+data displays honest candle fallback and no live connection claim.
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_footprint_golden.py
+cargo run --locked --manifest-path crates/talyx_chart_native/Cargo.toml -- \
+  --headless-footprint-fixture crates/talyx_chart_native/tests/fixtures/footprint_chart_fixture.ndjson crates/talyx_chart_native/tests/fixtures/footprint_market_golden.ndjson
+cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- \
+  --capture-fixture crates/talyx_chart_native/tests/fixtures/footprint_chart_fixture.ndjson footprint.png footprint crates/talyx_chart_native/tests/fixtures/footprint_market_golden.ndjson
+```
+
 A physical native GUI integration on macOS/Windows, a production Chart/Market Host session with live market data, and actual visual parity remain to be verified. The fixed HTTP routes are exercised against a disposable loopback test server; the six projection goldens are generated by the actual Python backend source. The headless test uses the widget's real paint path, not a claim
 of completed native GUI acceptance.
 
@@ -574,9 +646,10 @@ of completed native GUI acceptance.
 1. Extend supported backend plots to remaining rich plot shapes and
    exact style/axis/legend behavior; extend history controls to date-based paging and exact visible edge margins; golden tests against original frontend semantics and contracts.
 2. Extend verified version-guarded stored anchor editing to pointer-drag editing, full styles/visibility/tool settings, synchronize layouts, settings, pane axes and workspace state. Continue preserving all unhandled fields and tools.
-3. Extend native specialized chart parity to footprint/orderflow/DOM and heatmaps without
+3. Extend native footprint functionality, orderflow/DOM and heatmaps without
    double calculation; validate backend indicator/replay/alert semantics and the explicit alert editor
    lost-acknowledgement acceptance case using an isolated real Host and native client before embedding.
-4. Benchmark sustained 50k×8 charts, package macOS/Windows/Linux, then
-   integrate with the separate native desktop-shell branch. Keep Electron
+4. Expose shared Chart presentation coordination for standalone and embedded Shell,
+   benchmark sustained 50k×8 charts and package macOS/Windows/Linux. Shell consumes
+   the shared crate rather than reimplementing Chart algorithms. Keep Electron
    fallback until the parity checklist passes.

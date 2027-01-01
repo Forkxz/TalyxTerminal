@@ -21,6 +21,7 @@ use talyx_chart_native::{
     drawing_commit::{Draft, StoredDraft, eligible, record, stored_candidates},
     drawing_view::StoredDrawings,
     feed::{Feed, MAX_BARS},
+    footprint_view::{self, FootprintCache, FootprintView},
     projection_view::{self, ProjectionView},
     series_view::ExternalView,
     transport::{Event, Source, Worker},
@@ -28,11 +29,13 @@ use talyx_chart_native::{
     workspace_alerts::{Alert, AlertLineView, AlertPriceUpdate, WorkspaceAlerts},
 };
 
-const USAGE: &str = "talyx-chart-native --fixture <ndjson> | --headless-fixture <ndjson> | --live <loopback-host-origin> <workspace-id> <chart-id>\nLive mode requires TALYX_WINDOW_SESSION in the environment; never put a session in argv.";
+const USAGE: &str = "talyx-chart-native --fixture <ndjson> | --headless-fixture <ndjson> | --footprint-fixture <chart.ndjson> <market.ndjson> | --headless-footprint-fixture <chart.ndjson> <market.ndjson> | --live <loopback-host-origin> <workspace-id> <chart-id>\nLive mode requires TALYX_WINDOW_SESSION in the environment; never put a session in argv.";
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if let [flag, path] = args.as_slice() {
-        if flag == "--headless-fixture" {
+    if let [flag, path, extra @ ..] = args.as_slice() {
+        if (flag == "--headless-fixture" && extra.is_empty())
+            || (flag == "--headless-footprint-fixture" && extra.len() == 1)
+        {
             let mut app = NativeChart::new(Source::Fixture(PathBuf::from(path)), true);
             let until = std::time::Instant::now() + Duration::from_secs(10);
             while app.transport != "Fixture complete (offline)" {
@@ -44,6 +47,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("Fixture timed out".into());
                 }
                 std::thread::sleep(Duration::from_millis(5));
+            }
+            if flag == "--headless-footprint-fixture" {
+                app.load_footprint_fixture(std::path::Path::new(&extra[0]))?;
+                app.chart
+                    .set_visible_bars((app.feed.closed().len() + 2).clamp(8, 30));
             }
             let context = egui::Context::default();
             let mut output = context.run_ui(
@@ -74,7 +82,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             && (theme.is_empty()
                 || theme == ["light"]
                 || theme == ["stored-editor"]
-                || (theme.len() == 2 && matches!(theme[0].as_str(), "alerts" | "alert-editor")))
+                || (theme.len() == 2
+                    && matches!(theme[0].as_str(), "alerts" | "alert-editor" | "footprint")))
         {
             let mut app = NativeChart::new(Source::Fixture(PathBuf::from(fixture)), true);
             app.use_dark = theme != ["light"];
@@ -134,6 +143,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     AlertPriceUpdate::review(&app.workspace, doc, &editor.original.id, price, now);
                 app.alert_editor = Some(editor);
             }
+            if theme.len() == 2 && theme[0] == "footprint" {
+                app.load_footprint_fixture(std::path::Path::new(&theme[1]))?;
+                app.chart
+                    .set_visible_bars((app.feed.closed().len() + 2).clamp(8, 30));
+            }
             if projection_view::mode(&app.feed, true).is_some() {
                 app.chart
                     .set_visible_bars((app.feed.closed().len() + 4).clamp(8, 80));
@@ -161,8 +175,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut controls = None;
     let mut workspace_source = None;
+    let mut footprint_path = None;
     let (source, fixture) = match args.as_slice() {
         [flag, path] if flag == "--fixture" => (Source::Fixture(PathBuf::from(path)), true),
+        [flag, path, market] if flag == "--footprint-fixture" => {
+            footprint_path = Some(PathBuf::from(market));
+            (Source::Fixture(PathBuf::from(path)), true)
+        }
         [flag, host, workspace, chart] if flag == "--live" => {
             let session = std::env::var("TALYX_WINDOW_SESSION")
                 .map_err(|_| "TALYX_WINDOW_SESSION is required")?;
@@ -195,6 +214,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(move |_| {
             let mut app = NativeChart::new(source, fixture);
             app.controls = controls;
+            app.pending_footprint = footprint_path;
             if let Some(source) = workspace_source {
                 app.workspace_worker = Some(talyx_chart_native::transport::spawn(source));
                 app.workspace_visible = true;
@@ -303,6 +323,10 @@ struct NativeChart {
     workspace: WorkspaceAlerts,
     workspace_lines: AlertLineView,
     projection_view: ProjectionView,
+    footprint_cache: FootprintCache,
+    footprint_view: FootprintView,
+    pending_footprint: Option<PathBuf>,
+    footprint_error: Option<String>,
     workspace_transport: &'static str,
     workspace_error: bool,
     workspace_visible: bool,
@@ -348,6 +372,10 @@ impl NativeChart {
             workspace: WorkspaceAlerts::default(),
             workspace_lines: AlertLineView::default(),
             projection_view: ProjectionView::default(),
+            footprint_cache: FootprintCache::default(),
+            footprint_view: FootprintView::default(),
+            pending_footprint: None,
+            footprint_error: None,
             workspace_transport: "Workspace unavailable",
             workspace_error: false,
             workspace_visible: false,
@@ -837,7 +865,10 @@ impl NativeChart {
             && old_forming.is_none_or(|time| time == forming.time)
             && let Some(bar) = projection_view::main_bar(
                 forming,
-                projection_view::mode(&self.feed, self.selected.is_none()).is_some(),
+                projection_view::mode(&self.feed, self.selected.is_none()).is_some()
+                    || self
+                        .footprint_cache
+                        .active_for(&self.feed, self.selected.is_none()),
             )
         {
             self.chart.update(SeriesId::MAIN, bar);
@@ -888,7 +919,10 @@ impl NativeChart {
         self.apply_navigation();
     }
     fn rebuild_main_bars(&mut self) {
-        let special = projection_view::mode(&self.feed, self.selected.is_none()).is_some();
+        let special = projection_view::mode(&self.feed, self.selected.is_none()).is_some()
+            || self
+                .footprint_cache
+                .active_for(&self.feed, self.selected.is_none());
         let bars = if self.feed.loaded {
             self.feed
                 .bars()
@@ -901,6 +935,23 @@ impl NativeChart {
         self.external.sync(&mut self.chart, &self.feed);
         self.drawings
             .sync(&mut self.chart, &self.feed, &self.external);
+    }
+    fn load_footprint_fixture(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<(), footprint_view::FootprintError> {
+        if !self.fixture {
+            return Err(footprint_view::FootprintError);
+        }
+        let doc = self
+            .feed
+            .document
+            .as_ref()
+            .ok_or(footprint_view::FootprintError)?;
+        let cache = FootprintCache::from_fixture(doc, footprint_view::read_fixture(path)?)?;
+        self.footprint_cache = cache;
+        self.rebuild_main_bars();
+        Ok(())
     }
     fn apply_navigation(&mut self) {
         if !self.feed.loaded {
@@ -1540,6 +1591,17 @@ impl NativeChart {
     fn render_ui(&mut self, ui: &mut egui::Ui) {
         self.drain();
         self.drain_workspace();
+        if self.fixture
+            && self.feed.loaded
+            && let Some(path) = self.pending_footprint.take()
+        {
+            match self.load_footprint_fixture(&path) {
+                Ok(()) => self
+                    .chart
+                    .set_visible_bars((self.feed.closed().len() + 2).clamp(8, 30)),
+                Err(e) => self.footprint_error = Some(e.to_string()),
+            }
+        }
         self.poll_control();
         self.reconcile_drawing_add();
         self.reconcile_stored_edit();
@@ -1619,13 +1681,23 @@ impl NativeChart {
             self.show_drawing_add(ui);
             self.show_stored_edit(ui);
             if let Some(doc) = &self.feed.document && matches!(doc.chart_type.as_str(), "renko" | "kagi" | "point_figure" | "line_break" | "range" | "heikin_ashi" | "footprint") {
+                if doc.chart_type=="footprint"{
+                    if self.footprint_cache.active_for(&self.feed,self.selected.is_none()){
+                        let (count,inferred)=self.footprint_cache.counts();
+                        ui.label(format!("OFFLINE Market clusters · {} scoped rows · {} inferred (~) · bid / ask · Delta / volume",count,inferred));
+                    }else{
+                        ui.label("Market footprint fixture unavailable or style overridden; candle fallback. Live Market bridge not connected.");
+                    }
+                }else{
                 match projection_view::mode(&self.feed,self.selected.is_none()) {
                     Some(projection_view::ProjectionMode::Kagi)=>{ui.label("Backend-projected Kagi · native yang/yin geometry");}
                     Some(projection_view::ProjectionMode::PointFigure(Some(b)))=>{ui.label(format!("Backend-projected Point & Figure · box {b}"));},
                     Some(projection_view::ProjectionMode::PointFigure(None))=>{ui.label("Point & Figure waiting for a valid backend box size");},
                     None=>{ui.label("Backend display rows, no second projection; specialized style pending or locally overridden.");}
                 }
+                }
             }
+            if let Some(e)=&self.footprint_error { ui.colored_label(egui::Color32::LIGHT_RED,e); }
             for (id, error) in &self.feed.indicator_errors { ui.label(format!("Indicator {id}: {error}")); }
             if let Some(error) = &self.error { ui.colored_label(egui::Color32::LIGHT_RED, error); }
             if let Some(problem) = &self.feed.problem {
@@ -1634,6 +1706,13 @@ impl NativeChart {
         });
         self.projection_view
             .sync(&mut self.chart, &self.feed, self.selected.is_none(), &theme);
+        self.footprint_view.sync(
+            &mut self.chart,
+            &self.footprint_cache,
+            &self.feed,
+            self.selected.is_none(),
+            &theme,
+        );
         self.show_workspace_alerts(ui);
         egui::CentralPanel::default().show(ui, |ui| {
             if !self.feed.loaded {

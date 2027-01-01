@@ -29,3 +29,5 @@ pub mod script_text;
 pub mod workspace_alerts;
 
 pub mod projection_view;
+
+pub mod footprint_view;
