@@ -1842,3 +1842,37 @@ any module operation; snapshot and Chart raw rows unchanged across each
 diagnostic. Existing native overwrite, production editing/recovery and
 multi-module flush remain off, as do user/workspace, live providers and
 macOS/Windows qualification.
+
+### Second-round Stage 34: exact shared Chart pin integration
+
+The Shell dependency and lock now pin
+`d104544737c6b0d60ad75fe92e825b7ce8775579` (Chart first-round handoff,
+tree `41b1793cdbcba7c1f6415f684b93282764b51e16`, implementation
+`22286317dd2c6fd3155a12ffbdc0a4dabcaa14d8`). From the former
+`a20ea236` pin the public `ChartScene`/`FeedBatch` contract used by
+Shell is unchanged; shared canonical-row conversion reuse is internal to
+Chart. No duplicate reducer, painter, benchmark, standalone alert controls
+or action implementation is added to Shell. The original Shell Host
+and Chart worker, including the native save diagnostic route and ordinary
+observer precedence, remain unchanged; no source merge or worker replacement.
+One egui-charts package identity remains pinned.
+
+Actual native integration recipe:
+`TALYX_NATIVE_DISPOSABLE_LATEST_PIN=yes TALYX_NATIVE_GUI_BINARY=/path/to/default/release/talyx-native-shell python crates/talyx_native_shell/tests/live_native_latest_pin.py NEW_OUTPUT_DIR`
+with an isolated original Host/Chart, deterministic copied Market fixture
+and private Linux Xvfb. It checks genuine plain-candle stream closed append,
+new authenticated observer after real disconnect, ordinary Chart priority,
+actual embedded paint and unchanged snapshot/Chart rows. Existing actual
+Shell observer reconnect/overlay and Stage 33 read-only save diagnostic
+remain the other boundary regressions; independent Chart standalone
+algorithm tests are not duplicated.
+
+Next shared API requirement: a Chart-owned **transport-free editor
+participant** bound to exact workspace/Chart identity/revision/generation,
+pending/dirty typed intents, real settle/prepareSave and complete
+PanelState v1 capture, explicit confirmation and exact onSaved/cancel/rollback
+acknowledgment. It must not invoke the standalone network action layer from
+Shell's read-only observer. Shell owns actual Host authentication, writer
+admission, transport, workspace coordination and durable transaction/recovery.
+Production write/overwrite remains blocked; no user profile, provider or
+macOS/Windows access.

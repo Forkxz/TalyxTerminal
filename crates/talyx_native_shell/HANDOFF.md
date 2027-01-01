@@ -9,17 +9,23 @@ No main merge, installer rollout or production workspace overwrite is part of th
 The latest implementation acceptance is a functional **read-only native Shell
 preview**, not a replacement for all Electron workflows.
 
-The dependency is intentionally pinned to the shared native Chart crate at
-`a20ea23664d81b8cd33c745c2048c8835a435104` (Chart stage 33), as declared
-in [Cargo.toml](Cargo.toml) and [Cargo.lock](Cargo.lock). It uses the single resolved
-egui-charts git revision `125bae96e92a5720a72c5bd3d6ee35f0c781bd62` and
+At the first-round implementation acceptance point, the dependency was pinned
+to `a20ea23664d81b8cd33c745c2048c8835a435104` (Chart stage 33). The subsequent
+second-round Stage 34 pin integration moves [Cargo.toml](Cargo.toml) and
+[Cargo.lock](Cargo.lock) to exact Chart first-round handoff
+`d104544737c6b0d60ad75fe92e825b7ce8775579` (see Stage 34 in [README.md](README.md));
+the matrix below remains a historical first-round acceptance record. Both pins
+use the single resolved egui-charts git revision `125bae96e92a5720a72c5bd3d6ee35f0c781bd62` and
 eframe 0.37.0. At initial handoff inspection the **independent** Chart branch was
 `17ac8a88fdf5eef9b26544f99aa0194833836cdb`; it then independently published
 Chart stage 38 `22286317dd2c6fd3155a12ffbdc0a4dabcaa14d8`, tree
 `de5aea4de80cdcc2e6cfde0c5fd6f9667df92ccd` with 118 standalone Chart tests.
-Features introduced after the pinned Chart commit are **not** claimed to be
-present in Shell.
-A future dependency update is an explicit pin/integration checkpoint, not
+At first-round acceptance, features introduced after the then-pinned Chart
+commit were **not** claimed to be present in Shell. Stage 34 changes the
+dependency, not the production Shell capability boundary: standalone Chart
+alert actions and future editor participant APIs are not automatically
+wired into Shell. Further dependency updates are explicit pin/integration
+checkpoints, not
 a merge of Chart implementation files. Verify the exact branch SHA, tree,
 Cargo graph, ABI/wire compatibility and genuine embedded fixtures before
 accepting a different pin.
