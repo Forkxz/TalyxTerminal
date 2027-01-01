@@ -1796,3 +1796,41 @@ original router ingress observe exact selected-definition requests only, no modu
 actions called, no saved/open workspace mutations. Actual Host shutdown clears
 the diagnostic view. This is a native metadata inspection slice, not module
 management, raw log access or actual trading/data-provider permissions.
+
+### Saved-state diagnostic in the actual native window (Stage 33)
+
+Original Electron Save runs mounted panel `prepareSave`/settle, captures live
+state, saves a snapshot with expected revision, calls module-owned `onSaved`
+and rolls back the prior snapshot on persistence failure. Close/exit includes
+separate unsaved/deletion/activity confirmation, live-frame flush and teardown.
+Native does not yet have those mounted editor/persistence participants or
+production cross-store compare-and-swap/commit/recovery admission. It must
+never treat a read or existing snapshot as a successful save.
+
+The saved-workspace toolbar now provides **Verify saved state**, explicitly
+a read-only diagnostic (one saved Chart panel). Entering it pauses/disposes
+only this UI's local Chart observer; original Host refuses a still-active
+observer or ordinary window/stream rather than bypassing it. The user
+explicitly confirms a read-only check. On the **same actual native
+presentation** established by the eframe window, a worker verifies the
+Host-derived complete saved Chart inventory, claims its existing separate
+read-only module owner and uses Stage 19's real prepare/capture/acknowledge
+lifecycle. The two confirmed reads are independently sequenced; no document,
+snapshot, token or raw module state is displayed or exported. The result is
+point-in-time, never a save, write grant, flush or `onSaved` callback. Scope,
+navigation, process/ordinary priority and owner loss retire the result; no
+automatic retry, no re-mount and no Host workspace close. Return to the saved
+preview to explicitly inspect/mount the Chart again. No new Host route,
+writer or module-manager path is introduced.
+
+Test the actual isolated original Host/Chart and deterministic synthetic
+Market in private Linux Xvfb:
+`TALYX_NATIVE_DISPOSABLE_UI_PREFLIGHT=yes TALYX_NATIVE_GUI_BINARY=/path/to/default/release/talyx-native-shell python crates/talyx_native_shell/tests/live_native_ui_save_preflight.py NEW_OUTPUT_DIR`.
+The actual UI starts a Chart observer, pauses it, explicitly confirms, and
+uses the same presentation generation for the original Host/worker's two
+prepared/confirmed read operations. Actual ordinary Chart stream revocation
+retires the result; extra hidden unsaved Chart inventory refuses before
+any module operation; snapshot and Chart raw rows unchanged across each
+diagnostic. Existing native overwrite, production editing/recovery and
+multi-module flush remain off, as do user/workspace, live providers and
+macOS/Windows qualification.

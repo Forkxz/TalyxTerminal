@@ -34,6 +34,16 @@ enum NameAction {
     LocalRename(String),
 }
 
+enum PreflightState {
+    Confirm,
+    Running,
+    Finished(Result<bridge::ReadOnlyPreflight, String>),
+}
+struct WorkspacePreflight {
+    info: SavedInfo,
+    state: PreflightState,
+}
+
 struct NameDialog {
     action: NameAction,
     name: String,
@@ -75,6 +85,7 @@ pub struct Shell {
     registry: Registry,
     worker: Option<ReadWorker>,
     native_owner: Option<(SavedInfo, bridge::NativeOwnerWorker)>,
+    preflight: Option<WorkspacePreflight>,
     #[cfg(test)]
     dock_body: Option<Rect>,
     tx: mpsc::Sender<Reply>,
@@ -149,6 +160,7 @@ impl Shell {
             registry: Registry::default(),
             worker,
             native_owner: None,
+            preflight: None,
             #[cfg(test)]
             dock_body: None,
             tx,
@@ -1440,6 +1452,17 @@ impl Shell {
             return;
         };
         let preview_state = self.catalog.preview_state(w, self.catalog_valid);
+        if self.preflight.as_ref().is_some_and(|attempt| {
+            w.info.as_ref() != Some(&attempt.info)
+                || !matches!(
+                    preview_state,
+                    PreviewState::Current {
+                        ordinary_busy: false
+                    }
+                )
+        }) {
+            self.preflight = None;
+        }
         ui.separator();
         ui.horizontal(|ui| {
             ui.heading(&w.title);
@@ -1478,6 +1501,7 @@ impl Shell {
                         self.endpoint.is_some()
                             && self.catalog_valid
                             && !self.fetching
+                            && self.preflight.is_none()
                             && matches!(preview_state, PreviewState::Current { .. }),
                         egui::Button::new("Rename on Host"),
                     )
@@ -1488,6 +1512,19 @@ impl Shell {
                         name: info.name.clone(),
                         error: None,
                     });
+                }
+                // Only actual eframe presentation can own this diagnostic.
+                let compatible=w.panels.len()==1 && w.panels[0].module()=="chart"
+                    && w.panels[0].panel_type()==Some("chart.main");
+                let owner_ready=self.native_owner.as_ref().is_some_and(|(same,owner)|same==info && owner.is_ready());
+                if ui.add_enabled(compatible && owner_ready && self.preflight.is_none()
+                    && matches!(preview_state,PreviewState::Current{ordinary_busy:false}),
+                    egui::Button::new("Verify saved state"))
+                    .on_disabled_hover_text("Requires one verified saved Chart panel and actual idle native presentation")
+                    .clicked()
+                {
+                    self.registry.dispose_all(); // retire only our observer/canvas
+                    self.preflight=Some(WorkspacePreflight{info:info.clone(),state:PreflightState::Confirm});
                 }
             }
         });
@@ -1522,6 +1559,64 @@ impl Shell {
                 .clicked()
             {
                 self.refresh();
+            }
+            return;
+        }
+        if let Some(attempt) = self.preflight.as_mut() {
+            self.registry.dispose_all();
+            let owner = self
+                .native_owner
+                .as_ref()
+                .filter(|(info, _)| info == &attempt.info)
+                .map(|(_, owner)| owner);
+            let ready = owner.is_some_and(|worker| worker.is_ready());
+            if matches!(attempt.state, PreflightState::Running) {
+                if let Some(result) = owner.and_then(|worker| worker.take_preflight()) {
+                    attempt.state = PreflightState::Finished(result);
+                } else if !ready {
+                    attempt.state = PreflightState::Finished(Err(
+                        "Native presentation lost; diagnostic retired".into(),
+                    ));
+                }
+            }
+            if !ready && matches!(attempt.state, PreflightState::Finished(Ok(_))) {
+                attempt.state = PreflightState::Finished(Err(
+                    "Native presentation changed; previous diagnostic expired".into(),
+                ));
+            }
+            let mut dismiss = false;
+            egui::Frame::new().fill(p.card).stroke(Stroke::new(1.,p.edge)).corner_radius(10).inner_margin(18).show(ui,|ui|{
+                ui.heading("Saved-state diagnostic · read-only");
+                ui.label("Local Chart preview paused. Verify the exact saved revision and real module inventory.");
+                ui.label(RichText::new("This is not Save, module flush, onSaved, or permission to overwrite. No workspace data will be written.").small().color(p.muted));
+                match &attempt.state {
+                    PreflightState::Confirm=>{
+                        ui.label("Confirm a one-time read-only capture and acknowledgment. Ordinary Host windows retain priority.");
+                        if ui.add_enabled(ready,egui::Button::new("Confirm read-only check")).clicked(){
+                            attempt.state=match owner.unwrap().request_preflight(){
+                                Ok(())=>PreflightState::Running,
+                                Err(error)=>PreflightState::Finished(Err(error)),
+                            };
+                        }
+                        if ui.button("Cancel diagnostic").clicked(){dismiss=true;}
+                    }
+                    PreflightState::Running=>{ui.spinner();ui.label("Checking actual saved snapshot and Chart inventory…");}
+                    PreflightState::Finished(Ok(receipt))=>{
+                        ui.colored_label(p.success,"Point-in-time saved state verified");
+                        ui.label(format!("Chart: {} · revision {}",receipt.chart_id,receipt.chart_revision));
+                        ui.label(format!("Confirmed read {} · independent acknowledgment {}",receipt.read_sequence,receipt.verification_sequence));
+                        ui.label(RichText::new("Write authorization: false · existing workspace remains read-only").color(p.ember_text));
+                        if ui.button("Return to saved preview").clicked(){dismiss=true;}
+                    }
+                    PreflightState::Finished(Err(error))=>{
+                        ui.colored_label(p.danger,format!("Diagnostic refused: {error}"));
+                        ui.label("Nothing was saved; reopen the current verified preview before retrying.");
+                        if ui.button("Return to saved preview").clicked(){dismiss=true;}
+                    }
+                }
+            });
+            if dismiss {
+                self.preflight = None;
             }
             return;
         }
@@ -1966,6 +2061,13 @@ impl eframe::App for Shell {
         } else {
             None
         };
+        if self
+            .preflight
+            .as_ref()
+            .is_some_and(|attempt| Some(&attempt.info) != scope.as_ref())
+        {
+            self.preflight = None;
+        }
         if self.native_owner.as_ref().map(|(info, _)| info) != scope.as_ref() {
             self.native_owner = None;
             if let (Some(info), Some(endpoint)) = (scope, self.endpoint.clone()) {

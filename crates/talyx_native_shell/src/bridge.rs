@@ -392,47 +392,150 @@ impl Drop for NativeOwnerSession {
 /// UI-frame lifetime worker. Only App::ui starts/renews it, not render() or
 /// screenshots. Loss of visibility, navigation or process/session closes it;
 /// a stale or revoked generation is never automatically resurrected.
+/// Summary only, no document, raw snapshot, write token or mutation API.
+#[derive(Debug)]
+pub struct ReadOnlyPreflight {
+    pub chart_id: String,
+    pub chart_revision: u64,
+    pub read_sequence: u64,
+    pub verification_sequence: u64,
+}
+
 pub struct NativeOwnerWorker {
     presented: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    request: mpsc::SyncSender<()>,
+    result: mpsc::Receiver<Result<ReadOnlyPreflight, String>>,
 }
 
 impl NativeOwnerWorker {
     pub fn start(endpoint: Endpoint, info: SavedInfo) -> Self {
-        use std::time::Instant;
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Instant,
+        };
         let presented = std::sync::Arc::new(std::sync::Mutex::new(Some(Instant::now())));
         let heartbeat = presented.clone();
+        let ready = std::sync::Arc::new(AtomicBool::new(false));
+        let running = ready.clone();
+        let (request, requests) = mpsc::sync_channel(1);
+        let (results, result) = mpsc::channel();
         thread::spawn(move || {
             let Ok(mut owner) = endpoint.native_window_owner(&info) else {
                 return;
             };
-            loop {
-                let live = heartbeat
+            let live = || {
+                heartbeat
                     .lock()
                     .ok()
                     .and_then(|g| *g)
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(4));
-                if !live || owner.check().is_err() {
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
+            };
+            loop {
+                if !live() || owner.check().is_err() {
                     break;
                 }
+                running.store(true, Ordering::Release);
                 for _ in 0..10 {
-                    if heartbeat.lock().map_or(true, |g| g.is_none()) {
+                    if !live() {
+                        running.store(false, Ordering::Release);
                         return;
+                    }
+                    if requests.try_recv().is_ok() {
+                        // Uses the SAME live presentation, never a new fake
+                        // owner or observer. A UI click owns this single attempt.
+                        let outcome = run_read_only_preflight(&endpoint, &info, &mut owner, &live);
+                        if !live() {
+                            running.store(false, Ordering::Release);
+                            return;
+                        }
+                        let _ = results.send(outcome);
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
             }
+            running.store(false, Ordering::Release);
         });
-        Self { presented }
+        Self {
+            presented,
+            ready,
+            request,
+            result,
+        }
     }
     pub fn presented(&self) {
         if let Ok(mut last) = self.presented.lock() {
             *last = Some(std::time::Instant::now());
         }
     }
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// Explicit UI confirmed diagnostic; no automatic retries.
+    pub fn request_preflight(&self) -> Result<(), String> {
+        if !self.is_ready() {
+            return Err("Native presentation is not verified".into());
+        }
+        self.request
+            .try_send(())
+            .map_err(|_| "Read-only diagnostic request unavailable".into())
+    }
+    pub fn take_preflight(&self) -> Option<Result<ReadOnlyPreflight, String>> {
+        self.result.try_recv().ok()
+    }
+}
+
+fn run_read_only_preflight(
+    endpoint: &Endpoint,
+    info: &SavedInfo,
+    owner: &mut NativeOwnerSession,
+    live: &impl Fn() -> bool,
+) -> Result<ReadOnlyPreflight, String> {
+    let check_live = || {
+        if live() {
+            Ok(())
+        } else {
+            Err("Native presentation dismissed".to_owned())
+        }
+    };
+    check_live()?;
+    owner.check()?;
+    // The real Host rejects ordinary owner or active Chart observer. It
+    // derives the complete saved inventory; there is no caller-supplied chart.
+    let complete = endpoint.check_native_save(&mut owner._bridge, info)?;
+    let [chart] = complete.charts.as_slice() else {
+        return Err("Read-only lifecycle currently requires one complete saved Chart".into());
+    };
+    check_live()?;
+    let mut module = endpoint.claim_chart_module(owner, info, &chart.chart_id, chart.revision)?;
+    let mut lifecycle = crate::save_lifecycle::NativeSaveLifecycle::new(&mut module)?;
+    let ticket = lifecycle.prepare_save()?;
+    if let Err(error) = check_live() {
+        let _ = lifecycle.cancel(&ticket);
+        return Err(error);
+    }
+    let capture = lifecycle.capture_state(&ticket, true)?;
+    check_live()?;
+    let receipt = lifecycle.acknowledge_read_only(&capture)?;
+    check_live()?;
+    if receipt.write_authorized()
+        || !receipt.different_verification_operation()
+        || receipt.capture().chart_revision() != chart.revision
+    {
+        return Err("Read-only receipt mismatch".into());
+    }
+    Ok(ReadOnlyPreflight {
+        chart_id: chart.chart_id.clone(),
+        chart_revision: chart.revision,
+        read_sequence: receipt.read_sequence(),
+        verification_sequence: receipt.verification_sequence(),
+    })
 }
 
 impl Drop for NativeOwnerWorker {
     fn drop(&mut self) {
+        self.ready
+            .store(false, std::sync::atomic::Ordering::Release);
         if let Ok(mut last) = self.presented.lock() {
             *last = None;
         }
