@@ -16,11 +16,12 @@ use std::{
     time::Duration,
 };
 use talyx_chart_native::{
-    adapter::{document_renderer as renderer, render_bar},
+    adapter::document_renderer as renderer,
     controls::{Action, Controls},
     drawing_commit::{Draft, StoredDraft, eligible, record, stored_candidates},
     drawing_view::StoredDrawings,
     feed::{Feed, MAX_BARS},
+    projection_view::{self, ProjectionView},
     series_view::ExternalView,
     transport::{Event, Source, Worker},
     wire::Message,
@@ -132,6 +133,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 editor.review =
                     AlertPriceUpdate::review(&app.workspace, doc, &editor.original.id, price, now);
                 app.alert_editor = Some(editor);
+            }
+            if projection_view::mode(&app.feed, true).is_some() {
+                app.chart
+                    .set_visible_bars((app.feed.closed().len() + 4).clamp(8, 80));
             }
             let (width, height) = (1440, 900);
             let ctx = egui::Context::default();
@@ -297,6 +302,7 @@ struct NativeChart {
     workspace_worker: Option<Worker>,
     workspace: WorkspaceAlerts,
     workspace_lines: AlertLineView,
+    projection_view: ProjectionView,
     workspace_transport: &'static str,
     workspace_error: bool,
     workspace_visible: bool,
@@ -341,6 +347,7 @@ impl NativeChart {
             workspace_worker: None,
             workspace: WorkspaceAlerts::default(),
             workspace_lines: AlertLineView::default(),
+            projection_view: ProjectionView::default(),
             workspace_transport: "Workspace unavailable",
             workspace_error: false,
             workspace_visible: false,
@@ -828,7 +835,10 @@ impl NativeChart {
             && self.feed.loaded
             && let Some(forming) = self.feed.forming()
             && old_forming.is_none_or(|time| time == forming.time)
-            && let Some(bar) = render_bar(forming)
+            && let Some(bar) = projection_view::main_bar(
+                forming,
+                projection_view::mode(&self.feed, self.selected.is_none()).is_some(),
+            )
         {
             self.chart.update(SeriesId::MAIN, bar);
             self.apply_navigation();
@@ -874,8 +884,16 @@ impl NativeChart {
         } else {
             self.chart.set_price_formatter(None);
         }
+        self.rebuild_main_bars();
+        self.apply_navigation();
+    }
+    fn rebuild_main_bars(&mut self) {
+        let special = projection_view::mode(&self.feed, self.selected.is_none()).is_some();
         let bars = if self.feed.loaded {
-            self.feed.bars().filter_map(render_bar).collect()
+            self.feed
+                .bars()
+                .filter_map(|bar| projection_view::main_bar(bar, special))
+                .collect()
         } else {
             Vec::new()
         };
@@ -883,7 +901,6 @@ impl NativeChart {
         self.external.sync(&mut self.chart, &self.feed);
         self.drawings
             .sync(&mut self.chart, &self.feed, &self.external);
-        self.apply_navigation();
     }
     fn apply_navigation(&mut self) {
         if !self.feed.loaded {
@@ -1579,6 +1596,7 @@ impl NativeChart {
                 if visual != self.selected {
                     self.selected = visual;
                     self.chart.set_chart_type(visual.unwrap_or_else(|| renderer(self.feed.document.as_ref().map(|d|d.chart_type.as_str()).unwrap_or("candles"))));
+                    self.rebuild_main_bars();
                 }
                 if ui.button("Latest / 120").clicked() { self.chart.set_visible_bars(120); self.chart.scroll_to_real_time(false); }
                 ui.separator();
@@ -1601,7 +1619,12 @@ impl NativeChart {
             self.show_drawing_add(ui);
             self.show_stored_edit(ui);
             if let Some(doc) = &self.feed.document && matches!(doc.chart_type.as_str(), "renko" | "kagi" | "point_figure" | "line_break" | "range" | "heikin_ashi" | "footprint") {
-                ui.label("Backend-projected data are displayed without re-projecting; specialized rendering and full parity pending.");
+                match projection_view::mode(&self.feed,self.selected.is_none()) {
+                    Some(projection_view::ProjectionMode::Kagi)=>{ui.label("Backend-projected Kagi · native yang/yin geometry");}
+                    Some(projection_view::ProjectionMode::PointFigure(Some(b)))=>{ui.label(format!("Backend-projected Point & Figure · box {b}"));},
+                    Some(projection_view::ProjectionMode::PointFigure(None))=>{ui.label("Point & Figure waiting for a valid backend box size");},
+                    None=>{ui.label("Backend display rows, no second projection; specialized style pending or locally overridden.");}
+                }
             }
             for (id, error) in &self.feed.indicator_errors { ui.label(format!("Indicator {id}: {error}")); }
             if let Some(error) = &self.error { ui.colored_label(egui::Color32::LIGHT_RED, error); }
@@ -1609,6 +1632,8 @@ impl NativeChart {
                 if let Some(message) = problem.get("message").and_then(|v| v.as_str()) { ui.label(message); }
             }
         });
+        self.projection_view
+            .sync(&mut self.chart, &self.feed, self.selected.is_none(), &theme);
         self.show_workspace_alerts(ui);
         egui::CentralPanel::default().show(ui, |ui| {
             if !self.feed.loaded {

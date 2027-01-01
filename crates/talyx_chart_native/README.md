@@ -105,7 +105,7 @@ Talyx Market / Chart Python backend
 | Pan/zoom/crosshair, latest view, dark/light, price precision | Native widget and controls |
 | SMA20, EMA50, RSI14, BB20 and basic trend/horizontal/vertical/Fibonacci editing tools | Local preview; explicit version-guarded append for supported local price-pane line/rectangle drawings; Fibonacci stays local |
 | Committed drawings | Canvas preview of trend/ray/extended line, horizontal/vertical/cross line and rectangle, exact UTC anchors/basic styles/visibility; explicit revision-guarded anchor update and single removal on unlocked, unsynced visible supported price-pane records |
-| Heikin-Ashi/brick/Kagi/P&F/range | 36 golden replace/splice cases from the original six Python projections preserve display rows exactly; basic candles only until specialized renderer parity |
+| Heikin-Ashi/brick/Kagi/P&F/range | 36 golden replace/splice cases from the original six Python projections preserve display rows exactly; native Kagi and P&F geometry; other types use backend candle rows |
 | Backend replay/status/delay | Read/display state; explicit native replay start/step/stop + incoming navigation events; ignore racing live forming ticks during replay |
 | History backfill/return to live and visible range | Explicit opt-in fixed Host routes, debounce visible time range, older/newer 500 bars, no redirects/proxies or retries; exact date backfill/edge margin not yet migrated |
 | Multi-chart layout and synchronized crosshairs | Pending (existing web continues to provide these) |
@@ -508,6 +508,64 @@ cargo run --locked --features headless-capture --manifest-path crates/talyx_char
   --capture-fixture crates/talyx_chart_native/tests/fixtures/alert_chart_fixture.ndjson alert-editor.png alert-editor crates/talyx_chart_native/tests/fixtures/workspace_alerts_golden.ndjson
 ```
 
+## Native Kagi and Point & Figure
+
+The original web adapters `engine/kagi.ts` and
+`engine/pointFigure.ts` display Chart's already-projected wire rows,
+not raw OHLC to be projected again. Rust keeps the original received
+main-series display bars, UTC display and source times, O/H/L/C, null
+volume and readout payload. The ordinary native candle host has only
+its rendering colours made transparent in the document-style Kagi/P&F
+modes; a series-owned read-only primitive paints the specialized
+geometry on the same ordinal mapping and price scale. Native
+`ChartType::Kagi` or `PointAndFigure` is deliberately never invoked on
+this backend data. Switching to a local visual override restores the
+original candle/line bar rendering and detaches only the specialized
+primitive. No stored drawing, user chart document or backend projection
+settings are changed.
+
+Kagi walks every preceding received retained column to reproduce the
+web yang/yin state: initially based on the first column direction,
+horizontal shoulders and waists join columns at each current open,
+and the vertical changes color/thickness at the previous bar's open
+on the matching crossing. Thick yang is 3 points, thin yin 1 point;
+document appearance up/down colors override the native theme. The
+visible range includes the preceding edge segment; a prior history
+outside the retained backend window is not fabricated. P&F reads the
+actual **resolved wire boxSize on a replacement** (not just the
+document's optional requested box). A rising column draws X marks,
+a falling or equal column O marks; one mark for each integral box
+from open through close including both ends. Each mark is centered at
+its actual level with a gap, 0.4 slot half-width and web-like width by
+zoom. The primitive contributes half a box above/below valid visible
+column extrema to autoscaling. Missing/invalid box sizes show a
+pending message rather than inventing a size or silently draw a
+reprojection. Invalid grid/over-limit columns are omitted with an
+explicit notice, bounded to 4097 marks per column and 50000 per visible
+frame. Drawing/pointer selection, main legend typography and exact
+pixel identity with Lightweight Charts remain unverified.
+
+The two new goldens are derived from 156 deterministic synthetic raw
+seed bars using the original Python CausalBarProjector,
+ChartDocument validation and the actual `flow_replay.bars_item` wire
+serializer on a disposable feed facade. This is not a live Host/Market
+session. The actual projector emits five forming/revised/closed splice
+updates (31–33 columns), a 16-column replay prefix from the same
+backend, and a fresh 33-column live replacement per chart type. The
+Rust suite checks exact prices/times/box preservation, Kagi historical
+turn and edge segments, P&F counts/half-box autoscale bounds/invalid
+inputs, actual native UI paint primitives, and detachment/restoration
+on local style override. The existing original six projection goldens
+remain unchanged. Headless capture of these same original produced
+rows uses the egui widget's real painting path.
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_special_projection_golden.py
+cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- \
+  --capture-fixture crates/talyx_chart_native/tests/fixtures/kagi_projected_fixture.ndjson kagi.png
+cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- \
+  --capture-fixture crates/talyx_chart_native/tests/fixtures/point_figure_projected_fixture.ndjson point-figure.png
+```
+
 A physical native GUI integration on macOS/Windows, a production Chart/Market Host session with live market data, and actual visual parity remain to be verified. The fixed HTTP routes are exercised against a disposable loopback test server; the six projection goldens are generated by the actual Python backend source. The headless test uses the widget's real paint path, not a claim
 of completed native GUI acceptance.
 
@@ -516,8 +574,9 @@ of completed native GUI acceptance.
 1. Extend supported backend plots to remaining rich plot shapes and
    exact style/axis/legend behavior; extend history controls to date-based paging and exact visible edge margins; golden tests against original frontend semantics and contracts.
 2. Extend verified version-guarded stored anchor editing to pointer-drag editing, full styles/visibility/tool settings, synchronize layouts, settings, pane axes and workspace state. Continue preserving all unhandled fields and tools.
-3. Port specialized projection display and orderflow/DOM controls without
-   double calculation; validate backend indicator/replay/alert semantics.
+3. Extend native specialized chart parity to footprint/orderflow/DOM and heatmaps without
+   double calculation; validate backend indicator/replay/alert semantics and the explicit alert editor
+   lost-acknowledgement acceptance case using an isolated real Host and native client before embedding.
 4. Benchmark sustained 50k×8 charts, package macOS/Windows/Linux, then
    integrate with the separate native desktop-shell branch. Keep Electron
    fallback until the parity checklist passes.
