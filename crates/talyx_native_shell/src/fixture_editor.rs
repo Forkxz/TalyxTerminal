@@ -1,6 +1,7 @@
 //! Feature-only actual disposable native editor transport. No default Shell
 //! route or broad RPC; actual eframe owner + one pipe ticket + one typed action.
 use super::*;
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use talyx_chart_native::{
@@ -24,12 +25,48 @@ pub struct SlotScope {
     pub revision: u64,
     pub epoch: u64,
 }
+#[derive(Clone, Debug)]
+pub struct MarketReady {
+    pub panel: String,
+    pub state: Value,
+    pub data: Value,
+    pub inventory_digest: String,
+}
+pub fn digest(value: &Value) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(value).expect("JSON value"))
+    )
+}
+pub fn market_state(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| map.len() == 7)
+        && matches!(value["area"].as_str(), Some("data" | "watchlists"))
+        && value["data"] == "sources"
+        && matches!(
+            value["market"].as_str(),
+            Some("global" | "a-shares" | "us" | "hk" | "tw" | "crypto")
+        )
+        && matches!(
+            value["page"].as_str(),
+            Some("overview" | "sectors" | "dragon-tiger")
+        )
+        && matches!(
+            value["list"].as_str(),
+            Some("mine" | "limit" | "yest" | "margin")
+        )
+        && matches!(
+            value["mode"].as_str(),
+            Some("conditions" | "formula" | "script")
+        )
+        && matches!(value["getTab"].as_str(), Some("history" | "live"))
+}
 pub struct Ready {
     pub binding: PanelBinding,
     pub panel: PanelState,
     pub revision: WorkspaceRevision,
     pub chart: String,
     pub slots: Vec<SlotScope>,
+    pub market: Option<MarketReady>,
 }
 pub enum Event {
     Ready(Box<Ready>),
@@ -49,7 +86,7 @@ pub struct Request {
 }
 pub enum Command {
     Edit(Request),
-    Save(Box<PreparedPanel>),
+    Save(Box<PreparedPanel>, Option<Value>),
 }
 pub struct EditorWorker {
     pub rx: mpsc::Receiver<Event>,
@@ -64,26 +101,37 @@ impl EditorWorker {
         }
     }
     pub fn start(launch: Launch) -> Self {
-        Self::start_inner(launch, false, false)
+        Self::start_inner(launch, false, false, false)
     }
     pub fn start_multi(launch: Launch) -> Self {
-        Self::start_inner(launch, true, false)
+        Self::start_inner(launch, true, false, false)
     }
     pub fn start_save_fixture(launch: Launch) -> Self {
-        Self::start_inner(launch, true, true)
+        Self::start_inner(launch, true, true, false)
     }
-    fn start_inner(launch: Launch, multi: bool, save_fixture: bool) -> Self {
+    pub fn start_mixed_save_fixture(launch: Launch) -> Self {
+        Self::start_inner(launch, true, true, true)
+    }
+    fn start_inner(launch: Launch, multi: bool, save_fixture: bool, mixed: bool) -> Self {
         let (tx, requests) = mpsc::sync_channel(1);
         let (events, rx) = mpsc::sync_channel(128);
         let heartbeat = Arc::new(Mutex::new(Some(Instant::now())));
         let live = heartbeat.clone();
         thread::spawn(move || {
-            if let Err(error) = run(launch, requests, &events, multi, save_fixture, &|| {
-                live.lock()
-                    .ok()
-                    .and_then(|t| *t)
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
-            }) {
+            if let Err(error) = run(
+                launch,
+                requests,
+                &events,
+                multi,
+                save_fixture,
+                mixed,
+                &|| {
+                    live.lock()
+                        .ok()
+                        .and_then(|t| *t)
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
+                },
+            ) {
                 let _ = events.try_send(Event::Failed(error));
             }
         });
@@ -103,6 +151,7 @@ fn run(
     events: &mpsc::SyncSender<Event>,
     multi: bool,
     save_fixture: bool,
+    mixed: bool,
     live: &impl Fn() -> bool,
 ) -> Result<(), String> {
     let Launch {
@@ -116,8 +165,18 @@ fn run(
     }
     let mut bridge = endpoint.connect()?;
     let loaded = bridge.load(&snapshot)?;
-    let [panel] = loaded.workspace.panels.as_slice() else {
-        return Err("One exact existing Chart panel required".into());
+    let (panel, market_panel) = match loaded.workspace.panels.as_slice() {
+        [panel] if !mixed => (panel, None),
+        [panel, market]
+            if mixed
+                && market.kind == "module:market"
+                && market.opaque_state["panelType"] == "market.main"
+                && market_state(&market.opaque_state["state"])
+                && panel.id != market.id =>
+        {
+            (panel, Some(market))
+        }
+        _ => return Err("Exact ordered existing Chart/Market panel inventory required".into()),
     };
     let state = crate::participant_inventory::chart_panel_state(panel)?;
     if state.chart_ids().len() != if multi { 2 } else { 1 } {
@@ -180,6 +239,18 @@ fn run(
     if save_fixture {
         scope["saveFixture"] = json!(true);
     }
+    if let Some(m) = market_panel {
+        let module = owner._bridge.module_record("market")?.module;
+        if module.source != "official"
+            || !module.enabled
+            || module.state != "ready"
+            || module.digest.is_empty()
+        {
+            return Err("Exact original Market worker unavailable".into());
+        }
+        scope["market"] = json!({"panel":m.id,"pid":module.pid.ok_or("Market worker unavailable")?,
+            "digest":module.digest,"stateDigest":digest(&m.opaque_state["state"])});
+    }
     let mut hello = scope.clone();
     hello["ticket"] = json!(ticket);
     socket
@@ -203,11 +274,55 @@ fn run(
         }
         scope[key] = json!(id);
     }
+    if mixed {
+        let d = value["scope"]["market"]["inventoryDigest"]
+            .as_str()
+            .ok_or("Missing Market inventory digest")?;
+        if d.len() != 64 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid Market inventory digest".into());
+        }
+        scope["market"]["inventoryDigest"] = json!(d);
+    }
     if value
         != json!({"kind":"ready","scope":scope,"editorAuthorized":true,"workspaceSaveAuthorized":false})
     {
         return Err("Exact disposable editor scope refused".into());
     }
+    let market = if let Some(m) = market_panel {
+        let raw: Value = serde_json::from_str(
+            socket
+                .read()
+                .map_err(|_| "Market inventory missing")?
+                .to_text()
+                .map_err(|_| "Invalid Market inventory")?,
+        )
+        .map_err(|_| "Malformed Market inventory")?;
+        let data = raw["data"].clone();
+        let hash = digest(&data);
+        if raw != json!({"kind":"market_inventory","scope":scope,"data":data})
+            || scope["market"]["inventoryDigest"] != hash
+            || data["sources"]["sources"]
+                .as_array()
+                .is_none_or(|a| a.len() > 40)
+            || data["watchlists"]["watchlists"]
+                .as_array()
+                .is_none_or(|a| a.len() > 40)
+            || serde_json::to_vec(&data)
+                .map_err(|_| "Invalid Market inventory")?
+                .len()
+                > 128 * 1024
+        {
+            return Err("Exact bounded original Market inventory refused".into());
+        }
+        Some(MarketReady {
+            panel: m.id.clone(),
+            state: m.opaque_state["state"].clone(),
+            data,
+            inventory_digest: hash,
+        })
+    } else {
+        None
+    };
     let binding = PanelBinding {
         workspace_id: loaded.info.workspace_id,
         panel_id,
@@ -223,6 +338,7 @@ fn run(
             revision: revision.clone(),
             chart: chart.clone(),
             slots: slots.clone(),
+            market: market.clone(),
         })))
         .map_err(|_| "Presentation dismissed")?;
     socket
@@ -232,6 +348,7 @@ fn run(
     let mut sent: Option<(EditIntent, Action, String)> = None;
     let mut acknowledged = false;
     let mut save_sent: Option<Box<PreparedPanel>> = None;
+    let mut market_sent: Option<Value> = None;
     let mut heartbeat = Instant::now();
     while live() {
         // While a confirmed bounded fixture transaction owns the Host lock,
@@ -271,7 +388,7 @@ fn run(
                         .send(Message::Text(body.to_string().into()))
                         .map_err(|_| "Edit outcome unknown; no retry")?;
                 }
-                Command::Save(prepared) => {
+                Command::Save(prepared, captured_market) => {
                     if !save_fixture
                         || !acknowledged
                         || save_sent.is_some()
@@ -291,8 +408,25 @@ fn run(
                         return Err("Exact complete prepared native save capture refused".into());
                     }
                     owner.check()?;
-                    let capture = json!({"operation":prepared.operation().id,"sequence":prepared.sequence(),"panelDigest":prepared.digest(),
+                    let mut capture = json!({"operation":prepared.operation().id,"sequence":prepared.sequence(),"panelDigest":prepared.digest(),
                     "panelState":prepared.state().value()});
+                    match (&market, captured_market) {
+                        (Some(m), Some(state)) if market_state(&state) => {
+                            let mut expected = m.state.clone();
+                            expected["area"] = state["area"].clone();
+                            if expected != state {
+                                return Err("Market capture altered unrelated state".into());
+                            }
+                            let inventory = json!([{"panel":binding.panel_id,"kind":"module:chart","state":prepared.state().value()},
+                                {"panel":m.panel,"kind":"module:market","state":state}]);
+                            capture["marketState"] = state;
+                            capture["marketInventoryDigest"] = json!(m.inventory_digest);
+                            capture["inventoryDigest"] = json!(digest(&inventory));
+                            market_sent = Some(capture.clone());
+                        }
+                        (None, None) => {}
+                        _ => return Err("Incomplete mixed participant capture".into()),
+                    }
                     let body =
                         json!({"kind":"save","scope":scope,"capture":capture,"confirmed":true});
                     save_sent = Some(prepared);
@@ -350,12 +484,17 @@ fn run(
                         .as_str()
                         .ok_or("Missing durable save receipt hash")?;
                     let decision = value["decision"].as_str().unwrap_or("");
+                    let mut expected = json!({"kind":"save_result","scope":scope,"operation":prepared.operation().id,
+                            "captureSequence":prepared.sequence(),"panelDigest":prepared.digest(),"state":prepared.state().value(),
+                            "decision":decision,"workspaceRevision":new_revision.as_str(),"saveReceiptHash":receipt_hash});
+                    if let Some(capture) = &market_sent {
+                        for key in ["marketState", "marketInventoryDigest", "inventoryDigest"] {
+                            expected[key] = capture[key].clone();
+                        }
+                    }
                     if receipt_hash.len() != 64
                         || !receipt_hash.bytes().all(|b| b.is_ascii_hexdigit())
-                        || value
-                            != json!({"kind":"save_result","scope":scope,"operation":prepared.operation().id,
-                            "captureSequence":prepared.sequence(),"panelDigest":prepared.digest(),"state":prepared.state().value(),
-                            "decision":decision,"workspaceRevision":new_revision.as_str(),"saveReceiptHash":receipt_hash})
+                        || value != expected
                         || !(decision == "committed"
                             && new_revision.as_str().is_some()
                             && new_revision != revision

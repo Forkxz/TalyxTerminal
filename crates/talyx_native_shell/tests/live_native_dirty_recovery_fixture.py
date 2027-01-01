@@ -21,22 +21,32 @@ from live_native_dirty_save_fixture import coherent_edit
 from live_native_startup_fence import refuse_cli,recv
 from native_dirty_recovery_fixture import (authorize,recovery,evidence,process_identity,stopped,AUTH)
 
-async def child(root,phase,pipe):
-    async with fixture(multi=True,save=True,save_fault="hold_"+phase,root=root,lock_profile=True) as (p,d,authority,approved,saved,before,record):
+async def child(root,phase,pipe,mixed=False):
+    async with fixture(multi=True,save=True,save_fault="hold_"+phase,root=root,lock_profile=True,mixed=mixed) as (p,d,authority,approved,saved,before,record):
         b,stamp,owner,beat,body,connect=await mount(p,authority,approved,saved)
         sock=await connect(body);scope=json.loads(await sock.recv())["scope"]
+        if mixed:
+            packet=json.loads(await sock.recv())
+            assert packet["kind"]=="market_inventory" and packet["scope"]==scope
+            assert digest(packet["data"])==scope["market"]["inventoryDigest"]
         ack=await coherent_edit(sock,scope,record)
         state=copy.deepcopy((await p.host.workspaces.load(saved["snapshotId"]))["workspace"]["panels"][0]["state"]["state"])
         state["revisions"][scope["chart"]]=ack["result"]["revision"]
         capture={"operation":uuid4().hex,"sequence":2,"panelDigest":digest(state),"panelState":state}
+        if mixed:
+            from host.native_mixed_save import inventory
+            market=copy.deepcopy((await p.host.workspaces.load(saved["snapshotId"]))["workspace"]["panels"][1]["state"]["state"])
+            market["area"]="watchlists"
+            capture.update(marketState=market,marketInventoryDigest=scope["market"]["inventoryDigest"],
+                           inventoryDigest=digest(inventory(scope,state,market)))
         pipe.send(("ready",{"host":process_identity(os.getpid()),"worker":process_identity(scope["pid"]),
                             "transaction":capture["operation"],
                             "modules":[process_identity(v.process.pid) for v in p.host.supervisor.processes.values()]}))
         await sock.send(json.dumps({"kind":"save","scope":scope,"capture":capture,"confirmed":True}))
         await asyncio.Event().wait()
 
-def worker(root,phase,pipe):
-    try:asyncio.run(child(root,phase,pipe))
+def worker(root,phase,pipe,mixed=False):
+    try:asyncio.run(child(root,phase,pipe,mixed))
     except BaseException as exc:
         pipe.send(("error",repr(exc)))
         raise

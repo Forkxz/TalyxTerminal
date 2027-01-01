@@ -48,10 +48,10 @@ def kill_release(root,phase,token=None):
     assert not (root/AUTH).exists()
     return admission_state(root)
 
-def seed_recovered(base,phase,expected):
+def seed_recovered(base,phase,expected,mixed=False):
     root=base/"data"
     context=multiprocessing.get_context("spawn");parent,child=context.Pipe()
-    proc=context.Process(target=worker,args=(base,phase,child));proc.start();child.close()
+    proc=context.Process(target=worker,args=(base,phase,child,mixed));proc.start();child.close()
     ready=None
     try:
         ready=recv(parent,"ready",40)

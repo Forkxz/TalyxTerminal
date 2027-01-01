@@ -14,7 +14,7 @@ fixture-layout-link = []
 # Offline actual ordinary replay-frame lab; no native replay commands.
 fixture-replay-recording = []
 # Explicit actual disposable authenticated editor; default application cannot mount.
-fixture-native-editor = []
+fixture-native-editor = ["dep:sha2"]
 
 [dependencies]
 talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "693e876c82f1b8c85438c0e3f62ab059f747f140", default-features = false }
@@ -25,6 +25,7 @@ chrono-tz = "0.10"
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = { version = "=0.10.9", optional = true }
 tungstenite = "0.28"
 url = "2"
 ureq = { version = "3.6.1", default-features = false, features = ["json"] }

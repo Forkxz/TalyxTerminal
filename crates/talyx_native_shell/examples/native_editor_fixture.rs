@@ -16,7 +16,9 @@ use talyx_chart_native::{
 use talyx_native_shell::{
     bridge::{
         Endpoint,
-        fixture_editor::{Command, EditorWorker, Event, Launch, Request, SlotScope},
+        fixture_editor::{
+            Command, EditorWorker, Event, Launch, MarketReady, Request, SlotScope, market_state,
+        },
     },
     theme::Theme,
 };
@@ -43,6 +45,10 @@ struct App {
     save_dispatched: bool,
     save_terminal: bool,
     save_status: Option<String>,
+    mixed: bool,
+    market: Option<MarketReady>,
+    prepared_market: Option<serde_json::Value>,
+    market_terminal: Option<String>,
 }
 impl App {
     fn retire(&mut self, reason: String) {
@@ -59,6 +65,7 @@ impl App {
             }
         }
         self.captured = None;
+        self.market = None; // original worker/session retired, no stale list
         if let Some(peer) = &mut self.peer {
             peer.feed = Feed::default();
             peer.scene.reset();
@@ -125,6 +132,11 @@ impl App {
                         peer_batch = Some(FeedBatch::new(&peer.feed));
                         self.peer = Some(peer);
                     }
+                    if self.mixed != ready.market.is_some() {
+                        self.retire("Incomplete actual Market participant".into());
+                        return;
+                    }
+                    self.market = ready.market;
                     self.participant = Some(p);
                     self.authorized = true;
                 }
@@ -200,12 +212,19 @@ impl App {
                         return;
                     }
                     let revision = p.workspace_revision().as_str().unwrap_or("").to_owned();
-                    println!(
-                        "FIXTURE_SAVE_RESULT {}",
-                        serde_json::json!({"committed":committed,"operation":prepared.operation().id,
+                    let mut report = serde_json::json!({"committed":committed,"operation":prepared.operation().id,
                         "captureSequence":prepared.sequence(),"panelDigest":prepared.digest(),"state":prepared.state().value(),
-                        "workspaceRevision":revision,"saveReceiptHash":receipt_hash,"dirtyAfterTerminal":dirty,"verifiedSavedApplied":committed})
-                    );
+                        "workspaceRevision":revision,"saveReceiptHash":receipt_hash,"dirtyAfterTerminal":dirty,"verifiedSavedApplied":committed});
+                    if let Some(state) = self.prepared_market.take() {
+                        report["marketState"] = state.clone();
+                        report["marketDirtyAfterTerminal"] = serde_json::json!(!committed);
+                        self.market_terminal = Some(format!(
+                            "Market navigation {} · {} · list scope retired",
+                            state["area"].as_str().unwrap_or("invalid"),
+                            if committed { "persisted" } else { "not saved" }
+                        ));
+                    }
+                    println!("FIXTURE_SAVE_RESULT {}", report);
                     self.save_terminal = true;
                     self.save_dispatched = false;
                     self.prepared = None;
@@ -253,6 +272,13 @@ impl App {
         if !self.multi || !self.authorized || !self.peer_current() {
             return Err("Both actual editor slots must be current".into());
         }
+        if self.mixed {
+            let m = self.market.as_ref().ok_or("No actual Market participant")?;
+            if !market_state(&m.state) {
+                return Err("Market navigation capture unavailable".into());
+            }
+            self.prepared_market = Some(m.state.clone());
+        }
         let p = self.participant.as_mut().ok_or("No mounted participant")?;
         let op = SaveOperation {
             id: uuid::Uuid::new_v4().simple().to_string(),
@@ -297,7 +323,10 @@ impl App {
             .as_ref()
             .ok_or("No actual save transport")?
             .tx
-            .try_send(Command::Save(Box::new(prepared.clone())))
+            .try_send(Command::Save(
+                Box::new(prepared.clone()),
+                self.prepared_market.clone(),
+            ))
             .map_err(|_| "Workspace save dispatch uncertain; no retry".to_owned())
     }
     fn cancel_workspace_save(&mut self) -> Result<(), String> {
@@ -311,6 +340,7 @@ impl App {
             .cancel_save(prepared)
             .map_err(str::to_owned)?;
         self.prepared = None;
+        self.prepared_market = None;
         self.captured = None;
         Ok(())
     }
@@ -356,7 +386,9 @@ impl eframe::App for App {
         }
         // Real eframe callback only, not a synthetic registration.
         if let Some(launch) = self.launch.take() {
-            self.worker = Some(if self.save_mode {
+            self.worker = Some(if self.mixed {
+                EditorWorker::start_mixed_save_fixture(launch)
+            } else if self.save_mode {
                 EditorWorker::start_save_fixture(launch)
             } else if self.multi {
                 EditorWorker::start_multi(launch)
@@ -368,7 +400,11 @@ impl eframe::App for App {
             worker.presented();
         }
         self.drain();
-        ui.heading("TALYX · Disposable native Chart editor");
+        ui.heading(if self.mixed {
+            "TALYX · Disposable mixed native workspace"
+        } else {
+            "TALYX · Disposable native Chart editor"
+        });
         ui.colored_label(
             egui::Color32::LIGHT_YELLOW,
             if self.save_mode {"Authenticated disposable save fixture only · complete captured panel · no production writer"}
@@ -386,6 +422,60 @@ impl eframe::App for App {
         }
         if let Some(error) = &self.error {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+        if let Some(status) = &self.market_terminal {
+            ui.label(status);
+        }
+        if self.mixed
+            && let Some(m) = &mut self.market
+        {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Market · original local read-only lists");
+                    let enabled = self.authorized
+                        && self.prepared.is_none()
+                        && !self.save_dispatched
+                        && !self.save_terminal;
+                    ui.add_enabled_ui(enabled, |ui| {
+                        if ui
+                            .selectable_label(m.state["area"] == "data", "Sources")
+                            .clicked()
+                        {
+                            m.state["area"] = serde_json::json!("data");
+                        }
+                        if ui
+                            .selectable_label(m.state["area"] == "watchlists", "Watchlists")
+                            .clicked()
+                        {
+                            m.state["area"] = serde_json::json!("watchlists");
+                        }
+                    });
+                });
+                if m.state["area"] == "data" {
+                    if let Some(rows) = m.data["sources"]["sources"].as_array() {
+                        for row in rows {
+                            ui.label(format!(
+                                "{} · {}",
+                                row["name"]
+                                    .as_str()
+                                    .or(row["source"].as_str())
+                                    .unwrap_or("Source"),
+                                row["state"].as_str().unwrap_or("read-only metadata")
+                            ));
+                        }
+                    }
+                } else if let Some(rows) = m.data["watchlists"]["watchlists"].as_array() {
+                    for row in rows {
+                        ui.label(format!(
+                            "{} · local watchlist (quotes off)",
+                            row["name"].as_str().unwrap_or("Unnamed")
+                        ));
+                    }
+                }
+                ui.label(
+                    "Capture: original Market Board navigation only · no provider or Market writes",
+                );
+            });
         }
         let mut event = None;
         let mut capture = false;
@@ -461,6 +551,7 @@ impl eframe::App for App {
                                     && peer_current
                                     && self.authorized
                                     && self.prepared.is_none()
+                                    && (!self.mixed || self.market.is_some())
                                     && !self.save_terminal
                                     && !self.save_dispatched,
                                 egui::Button::new("Prepare workspace save"),
@@ -547,7 +638,8 @@ impl eframe::App for App {
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let save_mode = args.len() == 5 && args[4] == "save-fixture";
+    let mixed = args.len() == 5 && args[4] == "mixed-save-fixture";
+    let save_mode = args.len() == 5 && (args[4] == "save-fixture" || mixed);
     let multi = args.len() == 5 && (args[4] == "multi" || save_mode);
     if args.len() != 4 && !multi {
         return Err("usage: native_editor_fixture HOST ORIGIN SNAPSHOT DRAWING; ticket via private stdin pipe".into());
@@ -587,6 +679,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 save_dispatched: false,
                 save_terminal: false,
                 save_status: None,
+                mixed,
+                market: None,
+                prepared_market: None,
+                market_terminal: None,
             }))
         }),
     )?;

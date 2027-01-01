@@ -41,12 +41,20 @@ def receipts(data,ws):
         return [json.loads(row[0]) for row in db.execute(f"SELECT receipt FROM {TABLE} WHERE workspace=?",(ws,))]
 
 @asynccontextmanager
-async def fixture(fault=None,multi=False,save=False,save_fault=None,root=None,lock_profile=False):
+async def fixture(fault=None,multi=False,save=False,save_fault=None,root=None,lock_profile=False,mixed=False):
     # All edits only in this fresh temporary profile, never a user workspace.
-    with (tempfile.TemporaryDirectory(prefix="talyx-native-editor-fixture-") if root is None else nullcontext(root)) as name:
+    with (tempfile.TemporaryDirectory(prefix="talyx-native-market-editor-" if mixed else "talyx-native-editor-fixture-") if root is None else nullcontext(root)) as name:
         d=Path(name);authority=Authority(d);authority.save_fault=save_fault
-        official=prepare(d/"modules",("market",))
-        entry=official/"market/backend/entry.py";entry.write_text(market_source(entry.read_text(),ROOT,"text"))
+        if mixed:
+            assert multi and save
+            official=d/"modules";official.mkdir()
+            market=official/"market";shutil.copytree(ROOT/"modules/market",market,symlinks=True)
+            # Original Market declarations/handlers and storage, deterministic
+            # ReplayEgress + MockBook only; actual original panel descriptor.
+            shutil.copyfile(HERE/"native_market_fixture_worker.py",market/"backend/entry.py")
+        else:
+            official=prepare(d/"modules",("market",))
+            entry=official/"market/backend/entry.py";entry.write_text(market_source(entry.read_text(),ROOT,"text"))
         chart=official/"chart";shutil.copytree(ROOT/"modules/chart",chart,symlinks=True)
         backend=chart/"backend"
         shutil.copyfile(HERE/"native_editor_worker_fixture.py",backend/"native_editor_worker_fixture.py")
@@ -74,24 +82,34 @@ async def fixture(fault=None,multi=False,save=False,save_fault=None,root=None,lo
                 instance=HostInstance(d/"data");instance.acquire({"fixture":"native-dirty-recovery"})
             async with running(d,official_root=official,wait=("market","chart")) as p:
                 ws=await p.workspace("Disposable native editor")
-                c=await p.call("chart.write_chart",{"operation":{"op":"create","symbol":"okx:BTC/USDT","timeframe":"1m"}},workspace=ws)
+                symbol=(json.loads((d/"data/modules/market/native-market-fixture-scope.json").read_text())["instrumentId"] if mixed else "okx:BTC/USDT")
+                if mixed:
+                    # Explicit setup of a synthetic global watchlist via the
+                    # original API, before any read-only capture measurement.
+                    await p.call("market.write_watchlist",{"operation":{"op":"create","name":"Fixture BTC",
+                        "sections":[{"name":"Local","symbols":[symbol]}]}},workspace=ws)
+                c=await p.call("chart.write_chart",{"operation":{"op":"create","symbol":symbol,"timeframe":"1m"}},workspace=ws)
                 cid,rev=c["chartId"],c["revision"]
                 c=await p.call("chart.write_chart",{"operation":{"op":"edit","chartId":cid,"baseRevision":rev,
                     "changes":[{"kind":"drawing","tool":"hline","points":[{"time":"2026-12-31T00:00:00Z","price":117.0}]}]}},workspace=ws)
                 rev=c["revision"]
                 slots=[{"chart":cid,"revision":rev,"epoch":1}]
                 if multi:
-                    peer=await p.call("chart.write_chart",{"operation":{"op":"create","symbol":"okx:BTC/USDT","timeframe":"1m"}},workspace=ws)
+                    peer=await p.call("chart.write_chart",{"operation":{"op":"create","symbol":symbol,"timeframe":"1m"}},workspace=ws)
                     other=await p.call("chart.write_chart",{"operation":{"op":"edit","chartId":peer["chartId"],"baseRevision":peer["revision"],
                         "changes":[{"kind":"drawing","tool":"hline","points":[{"time":"2026-12-31T00:00:00Z","price":125.0}]}]}},workspace=ws)
                     slots.append({"chart":other["chartId"],"revision":other["revision"],"epoch":2})
                 await route(p,"chart","POST","/charts/save",ws,{"charts":[{"chartId":v["chart"],"revision":v["revision"]} for v in slots]})
                 before=rows(d/"data",ws);document=json.loads(next(r for r in before if r[0]==cid)[3])
                 record=next(x for group in document["drawings"].values() for x in group)
-                saved=await p.host.workspaces.save({"name":"Disposable native editor","workspace":window_state({"id":"chart-panel",
-                    "kind":"module:chart","state":{"panelType":"chart.main","state":{"version":1,
+                panels=[{"id":"chart-panel","kind":"module:chart","state":{"panelType":"chart.main","state":{"version":1,
                         "layout":{"charts":[v["chart"] for v in slots],"active":cid},"revisions":{v["chart"]:v["revision"] for v in slots},
-                        "opaque":[None,{"keep":"fixture"}]}}})},ws)
+                        "opaque":[None,{"keep":"fixture"}]}}}]
+                if mixed:
+                    panels.append({"id":"market-panel","kind":"module:market","state":{"panelType":"market.main",
+                        "state":{"area":"data","market":"a-shares","page":"overview","list":"mine","mode":"conditions",
+                                 "data":"sources","getTab":"history"}}})
+                saved=await p.host.workspaces.save({"name":"Disposable native editor","workspace":window_state(*panels)},ws)
                 item=next(m for m in p.host.definitions() if m["id"]=="chart")
                 approved={"workspace":ws,"snapshot":saved["snapshotId"],"snapshotRevision":saved["revision"],"boot":p.host.boot_id,
                           "pid":item["pid"],"workerDigest":item["digest"],"panel":"chart-panel","chart":cid,"baseRevision":rev,"drawing":record["id"],"epoch":1}
@@ -99,6 +117,11 @@ async def fixture(fault=None,multi=False,save=False,save_fault=None,root=None,lo
                 if save:
                     assert multi
                     approved["saveFixture"]=True
+                if mixed:
+                    from host.native_dirty_save import digest
+                    market=next(m for m in p.host.definitions() if m["id"]=="market")
+                    approved["market"]={"panel":"market-panel","pid":market["pid"],"digest":market["digest"],
+                                        "stateDigest":digest(panels[1]["state"]["state"])}
                 authority.approve(approved)
                 yield p,d,authority,approved,saved,before,record
         finally:

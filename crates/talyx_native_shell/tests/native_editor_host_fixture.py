@@ -15,6 +15,8 @@ import websockets
 from websockets.exceptions import ConnectionClosed,InvalidHandshake
 from talyx_sdk import ContractError
 from host.native_save import chart_manifest
+from host.native_mixed_save import manifest,panels
+from host.native_dirty_save import digest,canonical
 from host.workspaces import NativeChartModuleOwner
 from host.files import finish_before_cancel
 from native_editor_save_host_fixture import coordinate
@@ -72,7 +74,7 @@ def install(app,host,authority: Authority):
             incoming=await asyncio.wait_for(socket.receive_json(),3)
             fields={"ticket","workspace","snapshot","snapshotRevision","boot","pid","workerDigest",
                     "owner","panel","chart","baseRevision","drawing","epoch"}
-            require(set(incoming) in (fields,fields|{"slots"},fields|{"slots","saveFixture"}),"Malformed editor claim")
+            require(set(incoming) in (fields,fields|{"slots"},fields|{"slots","saveFixture"},fields|{"slots","saveFixture","market"}),"Malformed editor claim")
             require("saveFixture" not in incoming or incoming["saveFixture"] is True,"Invalid fixture save opt-in")
             slots=slots_of(incoming)
             multi="slots" in incoming
@@ -80,7 +82,19 @@ def install(app,host,authority: Authority):
             process=host.supervisor.processes.get("chart");item=host.catalog.modules.get("chart")
             endpoint=process.endpoint if process else None
             routes=dict((process.ready_info or {}).get("routes") or {}) if process else {}
+            market_process=host.supervisor.processes.get("market") if "market" in incoming else None
+            market_endpoint=market_process.endpoint if market_process else None
+            market_item=host.catalog.modules.get("market") if market_process else None
             def verify():
+                if "market" in incoming:
+                    m=incoming["market"]
+                    require(set(m)=={"panel","pid","digest","stateDigest"}
+                            and host.supervisor.processes.get("market") is market_process
+                            and market_process is not None and market_process.state=="ready" and market_process.endpoint is market_endpoint
+                            and market_endpoint is not None and market_endpoint.pid==m["pid"]
+                            and host.catalog.modules.get("market") is market_item and market_item is not None
+                            and market_item.source=="official" and market_item.enabled and market_item.digest==m["digest"],
+                            "Exact official Market module retired")
                 require(host.sessions.get(session) is bridge and session not in host.shell_sessions
                         and host.workspaces.session_workspace(session) is None and presentation is not None
                         and host.workspaces.native_window_owners.get(ws) is presentation and not presentation.revoked.is_set()
@@ -104,9 +118,13 @@ def install(app,host,authority: Authority):
             async with host.workspaces.lock:
                 verify()
                 saved=await host.workspaces.load(incoming["snapshot"]);verify()
+                if "market" in incoming:
+                    _,market_panel=panels(saved["workspace"],incoming)
+                    require(digest(market_panel["state"]["state"])==incoming["market"]["stateDigest"],
+                            "Exact saved Market initial capture differs")
                 require(saved["revision"]==incoming["snapshotRevision"] and saved["workspaceId"]==ws
-                        and chart_manifest(saved["workspace"])==sorted([{"chartId":s["chart"],"revision":s["revision"]} for s in slots],key=lambda x:x["chartId"])
-                        and len(saved["workspace"]["panels"])==1 and saved["workspace"]["panels"][0]["id"]==incoming["panel"]
+                        and manifest(saved["workspace"],incoming)==sorted([{"chartId":s["chart"],"revision":s["revision"]} for s in slots],key=lambda x:x["chartId"])
+                        and len(saved["workspace"]["panels"])==(2 if "market" in incoming else 1) and saved["workspace"]["panels"][0]["id"]==incoming["panel"]
                         and saved["workspace"]["panels"][0]["state"]["state"]["layout"]["charts"]==[s["chart"] for s in slots],
                         "Exact complete ordered Chart panel fixture required")
                 claim={k:v for k,v in incoming.items() if k not in ("ticket","owner")}
@@ -118,6 +136,22 @@ def install(app,host,authority: Authority):
                 authority.used=True
                 module=NativeChartModuleOwner(ws,session,presentation,incoming["chart"])
                 host.workspaces.native_chart_module_owners[ws]=module
+            market_data=None
+            if "market" in incoming:
+                # No arbitrary forwarded RPC. Original read-only capabilities
+                # via the exact actual bridge caller, original Host authorization.
+                caller=bridge.caller({"ws":ws})
+                market_data={}
+                for key,cap,query in (("sources","market.read_source",{"view":"list"}),
+                    ("watchlists","market.read_watchlist",{"view":"list","includeQuotes":False,"limit":40})):
+                    verify();host.authorize(caller,cap,"call");resolved=host.resolve(cap,caller,"call")
+                    require(resolved.module=="market" and resolved.endpoint is market_endpoint and resolved.effects==("read",),
+                            "Market action outside exact read-only fixture grant")
+                    market_data[key]=await host.internal.call(caller,cap,query);verify()
+                require(len(canonical(market_data))<=128*1024 and market_data["sources"]["nextCursor"] is None
+                        and market_data["watchlists"]["nextCursor"] is None
+                        and len(market_data["sources"]["sources"])<=40 and len(market_data["watchlists"]["watchlists"])<=40,
+                        "Market captured read-only list incomplete")
             # Host-only route secret; fixture capability never forwarded from
             # generic user requests. Private worker ticket does not reach UI.
             async with asyncio.timeout(5):
@@ -125,11 +159,15 @@ def install(app,host,authority: Authority):
                     additional_headers={"x-talyx-route-secret":routes["secret"],"x-talyx-module":"chart","x-talyx-workspace":ws},
                     proxy=None,close_timeout=1)
                 worker={k:v for k,v in incoming.items() if k!="ticket"}|{"ticket":authority.worker_ticket,"writer":uuid4().hex}
+                if market_data is not None:
+                    worker["market"]=dict(incoming["market"],inventoryDigest=digest(market_data))
                 await upstream.send(json.dumps(worker));ready=json.loads(await upstream.recv())
             scope={k:v for k,v in worker.items() if k!="ticket"}|{"module":ready.get("scope",{}).get("module")}
             require(isinstance(scope["module"],str) and len(scope["module"])==32 and ready=={"kind":"ready","scope":scope,
                     "editorAuthorized":True,"workspaceSaveAuthorized":False},"Exact private worker acknowledgement required")
             verify();await socket.send_json(ready)
+            if market_data is not None:
+                await socket.send_json({"kind":"market_inventory","scope":scope,"data":market_data})
             sent=None
             acked=False
             async def forward():

@@ -26,7 +26,7 @@ async def serve_native_editor_fixture(app, socket: WebSocket):
         require(app.store.path.resolve()==Path(config["database"]).resolve(), "Not the disposable fixture store")
         claim=await asyncio.wait_for(socket.receive_json(),3)
         fields={"ticket","workspace","snapshot","snapshotRevision","boot","pid","workerDigest","owner","writer","panel","chart","baseRevision","drawing","epoch"}
-        require(set(claim) in (fields,fields|{"slots"},fields|{"slots","saveFixture"})
+        require(set(claim) in (fields,fields|{"slots"},fields|{"slots","saveFixture"},fields|{"slots","saveFixture","market"})
                 and secrets.compare_digest(claim["ticket"],config["ticket"]) and claim["pid"]==os.getpid()
                 and claim["workspace"]==socket.headers.get("x-talyx-workspace") and claim["epoch"]==1,
                 "Private fixture Host ticket or identity refused")

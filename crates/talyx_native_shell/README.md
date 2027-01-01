@@ -2159,3 +2159,57 @@ power-loss or cross-platform acceptance.
 TALYX_NATIVE_DISPOSABLE_EDITOR=yes TALYX_NO_AUTO_LAUNCH=1 \
 PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_dirty_release_fixture.py
 ```
+
+### Actual mixed Chart + Market navigation checkpoint (disposable)
+
+The feature-only mixed editor now mounts two original official Chart flows
+and a separate real official Market module with its original declarations,
+handlers, storage, and main-panel descriptor. The Market fixture uses only
+the deterministic local MockBook/ReplayEgress source, and seeds one
+synthetic watchlist via the original API before the save test. The actual
+Host authorizes only the fixed bounded original `market.read_source`
+list and `market.read_watchlist` list with quotes off for the exact live
+presentation, boot, workspace, saved snapshot and separate Market worker
+PID/digest. No generic Market RPC, provider call, source settings change,
+live quotes, or watchlist mutation is exposed by the native adapter.
+
+The native Market Sources and Watchlists views display those actual read
+results. The original Market frontend `module.tsx` exposes local
+`captureState`, not a `prepareSave` or `onSaved` callback; this bounded
+native adapter preserves the exact original Board state shape and permits
+only its local area navigation between data/sources and watchlists. Other
+routes, selected IDs, screener/editor state and unrecognized versions are
+not claimed or silently accepted. Both local navigation and the complete
+shared Chart prepared capture freeze before explicit workspace save
+confirmation.
+
+The separate fixture capture validates the entire ordered two-panel
+Chart+Market manifest and digest, the independent actual Market read
+inventory digest, the exact Market generation throughout admission and
+save, and both original Chart current/saved rows. Market navigation is
+persisted only in the Host snapshot; the worker handles the same scoped
+Chart saved-column transaction and verified receipt. Market logical
+SQLite rows and persisted file bytes remain unchanged in the save oracle.
+The normal Chart-only preflight remains strict (unknown/other modules
+still block), and there is no production native writer or broader
+multi-module authorization.
+
+The actual original Host/Chart/Market process-boundary fixture separately
+reconciles and releases a committed mixed transaction and reopens both
+workers twice with the exact saved navigation, both Chart revisions,
+original source/watchlist records and unchanged Market storage, without
+re-seeding. The native Xvfb fixture drives physical navigation, anchor
+review/confirmation, complete capture and separate workspace save.
+This is one bounded module state adapter, not general Market business UI
+parity or a claim of Quant/Agent/Developer save hooks.
+
+```bash
+TALYX_NATIVE_DISPOSABLE_EDITOR=yes TALYX_NO_AUTO_LAUNCH=1 TALYX_RECORDED_DOM_FIXTURE=yes \
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_mixed_save_fixture.py
+TALYX_NATIVE_DISPOSABLE_EDITOR=yes TALYX_NO_AUTO_LAUNCH=1 TALYX_RECORDED_DOM_FIXTURE=yes \
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_mixed_reopen_fixture.py
+# Same exact locked native_editor_fixture feature example and private Xvfb:
+TALYX_NATIVE_DISPOSABLE_EDITOR=yes TALYX_NO_AUTO_LAUNCH=1 TALYX_RECORDED_DOM_FIXTURE=yes \
+TALYX_NATIVE_EDITOR_BINARY="$PWD/crates/talyx_native_shell/target/release/examples/native_editor_fixture" \
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_mixed_save_gui.py /tmp/native-mixed-save-ui
+```

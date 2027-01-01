@@ -2623,6 +2623,7 @@ dependencies = [
  "libloading",
  "serde",
  "serde_json",
+ "sha2",
  "talyx-chart-native",
  "tungstenite",
  "ureq",

@@ -38,11 +38,20 @@ class MockBook(Source):
 
 class FixtureMarket(app.Market):
     def __init__(self,ctx,root,**options):
-        assert any(part.startswith("talyx-native-market-") for part in root.parts), "disposable fixture only"
+        assert any(part.startswith("talyx-native-market-") for part in root.parts) or (
+            os.environ.get("TALYX_NATIVE_DISPOSABLE_EDITOR")=="yes" and
+            any(part.startswith("talyx-native-dirty-recovery-market-") for part in root.parts)), "disposable fixture only"
         super().__init__(ctx,root,egress=ReplayEgress(),sources=[],**options)
         self.registry.add(MockBook(self))
     async def start(self,*,load_catalogs=True):
         await super().start(load_catalogs=False)
+        # Reopen of exact independently released mixed fixture: reuse original
+        # persisted synthetic seed, no reseeding Market storage.
+        scope_path=self.root/"native-market-fixture-scope.json"
+        if scope_path.exists() and any(part.startswith("talyx-native-dirty-recovery-market-") for part in self.root.parts):
+            seed=json.loads(scope_path.read_text())
+            assert self.identity.record(seed["instrumentId"])
+            return
         iid=self.identity.upsert_contracts("mockbook",[{"venueId":"mockbook","symbol":"BTC/USDT",
             "displaySymbol":"BTC/USDT","base":"BTC","quote":"USDT","marketType":"spot",
             "assetClass":"crypto","name":"BTC","active":True,"calendarId":"24_7"}])[0]

@@ -20,6 +20,7 @@ from talyx_sdk.native_save_fence import FenceMarker, CHART_DATABASE
 from talyx_sdk.atomic import write_atomic
 from .native_journal import MAX_IMAGE,MAX_JOURNAL,JournalConflict
 from .native_save import chart_manifest
+from .native_mixed_save import manifest,panels,expected_market,inventory
 
 JOURNAL = "platform/native-dirty-save-fixture.json"
 CHECKPOINT = "platform/native-dirty-save-checkpoint.json"
@@ -53,12 +54,17 @@ def revision(record):
     # Same Host saved snapshot content fingerprint.
     return digest({k:record[k] for k in ("name","summary","workspace")})
 
-def captured_record(old:dict,panel:str,state:dict):
+def captured_record(old:dict,panel:str,state:dict,scope=None,market=None):
     """Build the exact existing-workspace replacement: no adoption/deletion,
     no changed layout/opaque content except captured current revisions."""
     import copy
     out=copy.deepcopy(old)
-    [before]=old["workspace"]["panels"];[after]=out["workspace"]["panels"]
+    if scope is not None and "market" in scope:
+        before,old_market=panels(old["workspace"],scope)
+        after,new_market=panels(out["workspace"],scope)
+        new_market["state"]["state"]=expected_market(old_market["state"]["state"],market)
+    else:
+        [before]=old["workspace"]["panels"];[after]=out["workspace"]["panels"]
     require(before["id"]==panel and after["id"]==panel and before["kind"]=="module:chart","Exact existing single panel required")
     original=before["state"]["state"]
     expected=copy.deepcopy(original);expected["revisions"]=state["revisions"]
@@ -79,7 +85,10 @@ class DirtyIntent:
     edit:dict
     def validate(self):
         s,c=self.scope,self.capture
-        require(set(c)=={"operation","sequence","panelDigest","panelState"} and type(c["sequence"]) is int and c["sequence"]>=2
+        fields={"operation","sequence","panelDigest","panelState"}
+        mixed="market" in s
+        if mixed:fields|={"marketState","marketInventoryDigest","inventoryDigest"}
+        require(set(c)==fields and type(c["sequence"]) is int and c["sequence"]>=2
                 and c["panelDigest"]==digest(c["panelState"]),"Invalid shared participant capture digest/sequence")
         require(0<len(self.before_snapshot)<=MAX_IMAGE and 0<len(self.after_snapshot)<=MAX_IMAGE,"Snapshot bound")
         old=orjson.loads(self.before_snapshot);new=orjson.loads(self.after_snapshot)
@@ -87,13 +96,20 @@ class DirtyIntent:
             require(record["workspaceId"]==s["workspace"] and record["snapshotId"]==s["snapshot"]
                     and record["revision"]==revision(record),"Snapshot scope/content hash mismatch")
         require(old["revision"]==s["snapshotRevision"] and new["revision"]!=old["revision"],"Invalid saved revision advance")
-        old_ids={r["chartId"]:r["revision"] for r in chart_manifest(old["workspace"])}
-        new_ids={r["chartId"]:r["revision"] for r in chart_manifest(new["workspace"])}
+        old_ids={r["chartId"]:r["revision"] for r in manifest(old["workspace"],s)}
+        new_ids={r["chartId"]:r["revision"] for r in manifest(new["workspace"],s)}
         require(len(old_ids)==2 and set(old_ids)==set(new_ids)==set(c["panelState"]["revisions"])
                 and new_ids==c["panelState"]["revisions"],"Incomplete captured Chart inventory")
         import copy
         expected=copy.deepcopy(old);expected["savedAt"]=new["savedAt"];expected["revision"]=new["revision"]
-        [panel]=expected["workspace"]["panels"];require(panel["id"]==s["panel"],"Wrong captured panel")
+        if mixed:
+            panel,market=panels(expected["workspace"],s)
+            require(c["marketInventoryDigest"]==s["market"]["inventoryDigest"]
+                    and c["inventoryDigest"]==digest(inventory(s,c["panelState"],c["marketState"])),
+                    "Incomplete mixed inventory digest")
+            market["state"]["state"]=expected_market(market["state"]["state"],c["marketState"])
+        else:[panel]=expected["workspace"]["panels"]
+        require(panel["id"]==s["panel"],"Wrong captured panel")
         original=panel["state"]["state"];expected_state=copy.deepcopy(original);expected_state["revisions"]=new_ids
         require(c["panelState"]==expected_state,"Opaque capture changed")
         panel["state"]["state"]=c["panelState"]

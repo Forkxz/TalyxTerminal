@@ -46,7 +46,7 @@ async def coordinate(host,authority,scope,capture,upstream,verify,routes):
         path=host.workspaces._snapshot_path(scope["snapshot"])
         before_snapshot=path.read_bytes()
         require(orjson.loads(before_snapshot)==old and old["revision"]==scope["snapshotRevision"],"Old exact snapshot changed")
-        after=captured_record(old,scope["panel"],capture["panelState"])
+        after=captured_record(old,scope["panel"],capture["panelState"],scope,capture.get("marketState"))
         before_rows=read_rows(root,scope["workspace"])
         after_rows=tuple((*row[:4],row[2],row[3]) for row in before_rows)
         intent=DirtyIntent(scope,capture,before_snapshot,orjson.dumps(after),before_rows,after_rows,read_edit(root,scope["workspace"]))
@@ -99,6 +99,10 @@ async def coordinate(host,authority,scope,capture,upstream,verify,routes):
                 "panelDigest":capture["panelDigest"],"state":capture["panelState"],"decision":terminal,
                 "workspaceRevision":old["revision"] if abort else after["revision"],
                 "saveReceiptHash":hashlib.sha256(final.encode()).hexdigest()}
+        if "market" in scope:
+            result["marketState"]=capture["marketState"]
+            result["marketInventoryDigest"]=capture["marketInventoryDigest"]
+            result["inventoryDigest"]=capture["inventoryDigest"]
         if not abort:
             # Actual original worker re-check proves the saved revision in both
             # SQLite and live cache after its onSaved-equivalent publication.
