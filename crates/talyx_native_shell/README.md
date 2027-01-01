@@ -761,3 +761,97 @@ paths are unchanged; no native save, authoring or writer permissions are
 added. Cross-platform macOS/Windows actual GUI validation is still
 separate, as is the next same-Chart-database transaction identity and
 coordinated live recovery stage.
+
+### Stage 15: same-Chart-database transaction identity (disposable lab)
+
+Stage 13's independent SQLite ledger provides startup quarantine, but cannot
+prove that the identity and Chart mutation committed in one transaction.
+`host/native_transaction.py` adds a **pure decision model** for an actual
+receipt in the *same* Chart database. It binds the exact validated stage-12
+intent (including both raw snapshot/complete scoped Chart images) by digest,
+transaction ID, scope, historical boot/PID/digest and owner/module generations.
+No production route, Store method, writer grant or automatic recovery is added.
+
+`tests/live_native_same_db_receipt.py` creates real ordinary Host and official
+Chart saved states and read-only historical owner receipts in a fresh synthetic
+profile; it also saves a genuine unrelated workspace/Chart. It then stops the
+actual Host and Chart processes, verifies known worker/descendant death, and
+makes independent disposable profile copies. The test-only storage participant
+uses the real `HostInstance` exclusive profile lock, exact raw scoped rows from
+the official `chart.db`, FULL synchronous WAL and `BEGIN IMMEDIATE`. It
+creates an experimental singleton receipt table **inside that same chart.db**
+and performs the receipt update and complete scoped row mutation in the same
+SQLite transaction. No actual native live Chart worker save is invoked and the
+ordinary worker's Store/prepareSave/onSaved paths are unchanged.
+
+Ordering in the isolated storage participant:
+
+1. Install the durable Host startup marker, full fsynced journal and independent
+   Chart quarantine ledger **before** any committed row mutation. Missing,
+   corrupt or mismatched participant/journal identity blocks all recovery writes.
+   A crash during partial marker installation leaves the profile quarantined;
+   this stage intentionally does not auto-repair one-sided admission.
+2. In one SQLite transaction, verify exact before scope/inventory, insert the
+   exact pending identity receipt, update existing Chart rows including both
+   current and saved revision/documents, and commit. A killed transaction rolls
+   back **both** row effects and receipt/table creation.
+3. Persist journal database phase, CAS exact snapshot bytes via fsync + atomic
+   replacement + directory fsync, then persist snapshot phase. Verify both
+   exact after images **and** the matching pending same-DB receipt.
+4. Fsync the journal committed decision, then finalize the same-DB receipt
+   to committed in its own transaction. Recovery after a durable commit
+   decision may complete this receipt transition without altering either image.
+5. Before a durable commit decision, exact recognized state with matching
+   pending same-DB receipt is compensated by restoring the before Chart rows
+   and writing the aborted receipt **in the same SQLite transaction**. Restore
+   only recognized snapshot bytes, verify both before images and the aborted
+   receipt, then persist the aborted journal decision. A crash during
+   compensation retries idempotently. An unapplied prepared intent with no
+   receipt is only abortable when both stores are exactly before.
+
+A matching after image **without** its same-DB receipt (or with another
+transaction/intent/owner identity) is not authorship and cannot be compensated
+or accepted as committed. Unknown/newer ordinary values in either store,
+corruption, replay, phase inconsistencies and terminal mismatches fail closed.
+No receipt or journal clearing is performed by the storage participant.
+
+The harness sends real SIGKILL to actual storage participant subprocesses at
+12 commit boundaries (including two partial admission boundaries), five
+compensation boundaries, and a separate recovery-finalization boundary. It
+checks actual SQLite integrity, exact raw before/after rows and snapshot,
+atomic receipt rollback/commit, competing Host/profile lock refusal and
+idempotence. Real production Host CLI startup is refused with unresolved
+one-sided or matching pending markers. After a verified terminal decision,
+**only the disposable test** removes stage-13 quarantine markers under the
+exclusive profile lock, leaving the exact terminal same-DB receipt and journal,
+then genuinely restarts Host and the official Chart worker to read recovered
+saved data. A later ordinary Chart edit/Host save via original APIs is retained
+byte-for-byte when stale journal recovery is retried. To model an older or
+non-cooperating process, a separate test clone deliberately removes its own
+pending quarantine guards (this is NOT an authorized recovery transition),
+performs a genuine newer ordinary edit/save, and restores those old guards:
+pending-receipt compensation refuses the newer values. Either one-store
+conflict alone also refuses all writes. A separate actual unrelated
+workspace's raw Chart rows and opaque snapshot are checked across all trials.
+No user profile or broker is accessed.
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_same_db_receipt.py
+```
+
+**Remaining boundary:** this is an actual SQLite transaction and storage
+participant process crash experiment, but **offline**, not actual live native
+worker mutation or distributed atomic visibility. The experimental receipt
+table is deliberately test-only; current production Host/Chart startup
+consult stage-13 quarantine markers, not this table. Fixture-only marker
+removal after a terminal proof is not a durable production release protocol;
+it does not recover a crash during release. A real implementation still needs
+the worker to own the transactional receipt in its actual mutation/flush path,
+coordinated Host/worker recovery admission and lock ordering including prior
+worker termination, journal+receipt durable retention/release, fenced real
+module `prepareSave`/`onSaved`, snapshot/presentation/cache consistency,
+explicit user confirmation, and genuine kill/restart testing at live
+transaction/compensation/release boundaries. No production native editor or
+existing workspace overwrite is enabled. Filesystem power-loss and macOS
+Apple Silicon CPython 3.13 / Windows actual GUI acceptance remain separate.
+The exact stage-14 Chart pin is unchanged.
