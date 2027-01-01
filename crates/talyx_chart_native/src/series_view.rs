@@ -1,6 +1,7 @@
 //! Native presentation adapter for supported backend-computed line plots and comparisons.
 use crate::{
     feed::Feed,
+    marker_view::{Anchor, MarkerView, is_marker},
     rich_view::{RichView, is_curve, plan as rich_plan},
     series::{IndicatorData, RowData, plot_rows, plotted_value, stack_source},
 };
@@ -55,6 +56,7 @@ pub struct ExternalView {
     pub pending_outputs: usize,
     last_revision: Option<u64>,
     pub rich: RichView,
+    pub markers: MarkerView,
 }
 impl ExternalView {
     pub fn pane(&self, name: &str) -> Option<PaneId> {
@@ -65,7 +67,7 @@ impl ExternalView {
         }
     }
     pub fn count(&self) -> usize {
-        self.series.len() + self.rich.count()
+        self.series.len() + self.rich.count() + self.markers.output_count
     }
     pub fn sync(&mut self, chart: &mut Chart, feed: &Feed) {
         let mut desired = Vec::new();
@@ -130,7 +132,10 @@ impl ExternalView {
                     let Some(plot) = str_at(meta, "id") else {
                         continue;
                     };
-                    if matches!(str_at(meta, "kind"), Some("hline" | "fill")) || is_curve(meta) {
+                    if matches!(str_at(meta, "kind"), Some("hline" | "fill"))
+                        || is_curve(meta)
+                        || is_marker(meta)
+                    {
                         continue;
                     }
                     let style = item
@@ -407,6 +412,13 @@ impl ExternalView {
             }
         }
         self.pending_outputs += self.rich.sync(chart, feed, rich, &self.panes, rich_scale);
+        self.pending_outputs += self.markers.sync(chart, feed, |anchor| match anchor {
+            Anchor::Main => Some(SeriesId::MAIN),
+            Anchor::Local { instance, plot } => self
+                .series
+                .get(&Key::Indicator(instance.clone(), plot.clone()))
+                .map(|(id, _, _, _)| *id),
+        });
         if document_changed {
             let mut at = 1;
             for (name, factor) in &pane_order {

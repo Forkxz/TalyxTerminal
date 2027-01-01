@@ -1919,3 +1919,259 @@ fn stacked_inverted_source_values_preserve_raw_whitespace_offsets_and_format() {
         Some(-8.)
     );
 }
+
+#[test]
+fn actual_pyne_annotations_keep_source_color_offset_and_native_anchors() {
+    use eframe::egui::Color32;
+    use egui_charts::{
+        model::{BarData, Marker, MarkerPos, MarkerShape},
+        widget::{Chart, SeriesId},
+    };
+    use talyx_chart_native::{
+        marker_view::{Anchor, plan},
+        series_view::ExternalView,
+    };
+    let fixture = include_str!("fixtures/pine_annotation_golden.ndjson");
+    let mut f = Feed::default();
+    for line in fixture.lines() {
+        frame(&mut f, serde_json::from_str(line).unwrap()).unwrap();
+    }
+    let times = f.bars().map(|b| b.time).collect::<Vec<_>>();
+    let (plans, pending) = plan(&f);
+    assert_eq!(pending, 1); // Letter at source 159 -> logical 161; no invented timestamp
+    assert_eq!(plans.len(), 6); // excludes display.data_window
+    let by = |name: &str| {
+        plans
+            .iter()
+            .find(|p| {
+                p.markers.first().is_some_and(|(_, _, m)| {
+                    m.id.as_ref().unwrap().contains(&format!("\"{name}\""))
+                })
+            })
+            .unwrap()
+    };
+    let buy = by("Buy");
+    assert_eq!(
+        buy.markers
+            .iter()
+            .map(|(i, _, m)| (*i, m.time.timestamp_millis()))
+            .collect::<Vec<_>>(),
+        vec![(119, times[117]), (133, times[131]), (147, times[145])]
+    );
+    let m = &buy.markers[0].2;
+    assert_eq!(
+        (m.position, m.shape, m.color, m.size, m.text.as_deref()),
+        (
+            MarkerPos::BelowBar,
+            MarkerShape::ArrowUp,
+            Color32::from_rgb(76, 175, 80),
+            1.5,
+            Some("BUY")
+        )
+    );
+    let letters = by("Letter");
+    assert_eq!(letters.markers.len(), 6);
+    assert_eq!(letters.markers[0].2.time.timestamp_millis(), times[119]);
+    assert_eq!(
+        (
+            letters.markers[0].2.position,
+            letters.markers[0].2.shape,
+            letters.markers[0].2.size,
+            letters.markers[0].2.text.as_deref()
+        ),
+        (
+            MarkerPos::AboveBar,
+            MarkerShape::Circle,
+            0.75,
+            Some("R REV")
+        )
+    );
+    let arrows = by("Direction");
+    assert_eq!(
+        arrows
+            .markers
+            .iter()
+            .map(|(i, _, _)| *i)
+            .collect::<Vec<_>>(),
+        vec![104, 121, 126, 143, 148]
+    );
+    assert_eq!(
+        (
+            arrows.markers[0].2.position,
+            arrows.markers[0].2.shape,
+            arrows.markers[0].2.color
+        ),
+        (
+            MarkerPos::AboveBar,
+            MarkerShape::ArrowDown,
+            Color32::from_rgb(242, 54, 69)
+        )
+    );
+    assert_eq!(
+        (
+            arrows.markers[1].2.position,
+            arrows.markers[1].2.shape,
+            arrows.markers[1].2.color
+        ),
+        (
+            MarkerPos::BelowBar,
+            MarkerShape::ArrowUp,
+            Color32::from_rgb(8, 153, 129)
+        )
+    );
+    let absolute = by("Absolute");
+    assert_eq!(absolute.markers.len(), 4);
+    let m = &absolute.markers[0].2;
+    assert_eq!(m.position, MarkerPos::AtPriceMiddle);
+    assert_eq!(m.shape, MarkerShape::Square); // original LWC diamond mapping, not native diamond
+    assert_eq!(
+        m.price,
+        f.indicators["signals"].rows.value("Absolute", times[102])
+    );
+    assert_eq!(m.size, 2.);
+    assert_eq!(by("Forced").anchor, Anchor::Main);
+    assert_eq!(
+        by("Forced").markers[0].2.time.timestamp_millis(),
+        times[118]
+    );
+    assert_eq!(
+        by("Local").anchor,
+        Anchor::Local {
+            instance: "local".into(),
+            plot: "Anchor".into()
+        }
+    );
+    assert_eq!(by("Local").markers[0].2.shape, MarkerShape::Square);
+
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    assert!(chart.set_markers(
+        SeriesId::MAIN,
+        vec![
+                Marker::new(chrono::DateTime::from_timestamp_millis(times[118]).unwrap())
+                    .with_id("not-pine")
+                    .with_text("other owner")
+            ]
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.pending_outputs, 1);
+    assert_eq!(view.count(), 7); // 6 marker outputs and actual local column series
+    let local = chart
+        .series()
+        .find(|(_, opt)| opt.name == "Anchor")
+        .unwrap()
+        .0;
+    assert_eq!(chart.series_pane(local), view.pane("local"));
+    assert_eq!(chart.markers(local).len(), 4);
+    assert_eq!(chart.markers(SeriesId::MAIN).len(), 23); // 22 Pine annotations, one external owner
+    assert!(
+        chart.markers(SeriesId::MAIN)[1..]
+            .windows(2)
+            .all(|w| w[0].time <= w[1].time)
+    );
+    view.sync(&mut chart, &f);
+    assert_eq!(chart.markers(SeriesId::MAIN).len(), 23); // no duplicates
+    // A local relative marker must never be interpolated onto an absent
+    // host value by the widget. Mark the output pending, then restore.
+    let local_t = times[121];
+    frame(&mut f,json!({"type":"indicator","instanceId":"local","op":"append","time":[local_t],"values":{"Anchor":[null]}})).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.pending_outputs, 2);
+    assert_eq!(chart.markers(local).len(), 3);
+    frame(&mut f,json!({"type":"indicator","instanceId":"local","op":"append","time":[local_t],"values":{"Anchor":[5.]}})).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.pending_outputs, 1);
+    assert_eq!(chart.markers(local).len(), 4);
+    let mut docframe: Value = serde_json::from_str(fixture.lines().next().unwrap()).unwrap();
+    docframe["revision"] = json!(2);
+    docframe["document"]["indicators"][0]["styles"] =
+        json!({"Buy":{"visible":false},"Letter":{"color":"#FFFFFF"}});
+    frame(&mut f, docframe.clone()).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(chart.markers(SeriesId::MAIN).len(), 20);
+    // Original markerOutput ignores style.color, including for a char with text.
+    let letter = chart
+        .markers(SeriesId::MAIN)
+        .iter()
+        .find(|m| m.text.as_deref() == Some("R REV"))
+        .unwrap();
+    assert_eq!(letter.color, Color32::from_rgb(255, 152, 0));
+    let t = times[156];
+    frame(&mut f,json!({"type":"indicator","instanceId":"signals","op":"append","time":[t],"values":{"Letter":[0.]}})).unwrap();
+    view.sync(&mut chart, &f);
+    assert!(
+        !chart
+            .markers(SeriesId::MAIN)
+            .iter()
+            .any(|m| m.time.timestamp_millis() == times[158] && m.text.as_deref() == Some("R REV"))
+    );
+    // Actual incoming target bar releases the held +2 marker.
+    let t1 = times[159] + 60000;
+    let t2 = t1 + 60000;
+    frame(
+        &mut f,
+        bars("append", vec![bar(t1, 120.), bar(t2, 121.)], json!({})),
+    )
+    .unwrap();
+    chart.set_data(SeriesId::MAIN, f.bars().filter_map(render_bar).collect());
+    view.sync(&mut chart, &f);
+    assert_eq!(view.pending_outputs, 0);
+    assert!(
+        chart
+            .markers(SeriesId::MAIN)
+            .iter()
+            .any(|m| m.time.timestamp_millis() == t2 && m.text.as_deref() == Some("R REV"))
+    );
+    docframe["revision"] = json!(3);
+    docframe["document"]["indicators"][0]["visible"] = json!(false);
+    docframe["document"]["indicators"][1]["visible"] = json!(false);
+    frame(&mut f, docframe).unwrap();
+    view.sync(&mut chart, &f);
+    assert_eq!(chart.markers(SeriesId::MAIN).len(), 1);
+    assert_eq!(
+        chart.markers(SeriesId::MAIN)[0].id.as_deref(),
+        Some("not-pine")
+    );
+    assert!(chart.markers(local).is_empty());
+    f.await_replace();
+    view.sync(&mut chart, &f);
+    assert_eq!(chart.markers(SeriesId::MAIN).len(), 1);
+}
+
+#[test]
+fn annotations_do_not_fallback_to_wrong_local_series_or_invent_time() {
+    use talyx_chart_native::marker_view::{Anchor, plan};
+    let mut f = Feed::default();
+    let times = vec![60000, 120000, 300000];
+    let mut d = doc(1, "BTC", "candles");
+    d["document"]["panes"] = json!([{"id":"price"},{"id":"local"}]);
+    d["document"]["indicators"] = json!([{"id":"i","paneId":"local","visible":true}]);
+    frame(&mut f, d).unwrap();
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            times.iter().map(|t| bar(*t, 10.)).collect(),
+            json!({}),
+        ),
+    )
+    .unwrap();
+    frame(&mut f,json!({"type":"indicator","instanceId":"i","op":"replace","time":times,
+        "meta":[{"id":"line","kind":"plot"},{"id":"columns","kind":"plot","style":"histogram"},
+          {"id":"local","kind":"shape"},{"id":"offset","kind":"shape","force_overlay":true,"offset":1,"show_last":3},
+          {"id":"extreme","kind":"shape","force_overlay":true,"offset":i64::MAX},
+          {"id":"left","kind":"shape","force_overlay":true,"offset":i64::MIN},
+          {"id":"zero","kind":"shape","force_overlay":true,"show_last":0},
+          {"id":"only","kind":"shape","force_overlay":true,"display":"data_window"}],
+        "values":{"line":[1.,2.,3.],"columns":[1.,2.,3.],"local":[1.,1.,1.],"offset":[null,1.,0.],
+        "extreme":[1.,0.,null],"left":[1.,1.,1.],"zero":[1.,1.,1.],"only":[1.,1.,1.]}})).unwrap();
+    let (p, pending) = plan(&f);
+    assert_eq!(pending, 2); // unsupported first local line host, huge positive offset
+    assert_eq!(p.len(), 4);
+    assert!(p.iter().all(|p| p.anchor == Anchor::Main));
+    assert_eq!(p[0].markers.len(), 1);
+    assert_eq!(p[0].markers[0].2.time.timestamp_millis(), 300000);
+    assert!(p[1..].iter().all(|p| p.markers.is_empty()));
+}
