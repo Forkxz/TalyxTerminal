@@ -1561,3 +1561,115 @@ fn actual_native_multi_panel_scope() {
         assert_eq!(p.opaque_state, q.opaque_state);
     }
 }
+
+#[test]
+fn saved_preview_catalog_fences_boot_revision_and_missing_open_record() {
+    use talyx_native_shell::model::{Catalog, OpenRecord, PreviewState};
+    let mut loaded: LoadedWorkspace = serde_json::from_value(layout()).unwrap();
+    loaded.boot_id = "host-a".into();
+    let mut catalog = Catalog::default();
+    catalog.boot_id = "host-a".into();
+    catalog.workspaces.saved.push(loaded.info.clone());
+    catalog.open.push(OpenRecord {
+        workspace_id: loaded.info.workspace_id.clone(),
+        snapshot_id: Some(loaded.info.snapshot_id.clone()),
+        ..Default::default()
+    });
+    let original = loaded.info.clone();
+    let workspace = NativeWorkspace::from_loaded(loaded).unwrap();
+    assert!(matches!(
+        catalog.preview_state(&workspace, false),
+        PreviewState::Unavailable(_)
+    ));
+    assert_eq!(
+        catalog.preview_state(&workspace, true),
+        PreviewState::Current {
+            ordinary_busy: false
+        }
+    );
+    catalog.open[0].has_window = true;
+    assert_eq!(
+        catalog.preview_state(&workspace, true),
+        PreviewState::Current {
+            ordinary_busy: true
+        }
+    );
+    catalog.open[0].has_window = false;
+    catalog.open[0].unsaved = Some(true);
+    assert_eq!(
+        catalog.preview_state(&workspace, true),
+        PreviewState::Current {
+            ordinary_busy: true
+        }
+    );
+    catalog.open[0].unsaved = Some(false);
+    catalog.open[0].snapshot_id = Some("different".into());
+    assert!(matches!(
+        catalog.preview_state(&workspace, true),
+        PreviewState::Unavailable(_)
+    ));
+    catalog.open.clear();
+    assert_eq!(
+        catalog.preview_state(&workspace, true),
+        PreviewState::Reopen(original.clone())
+    );
+    catalog.boot_id = "host-b".into();
+    assert_eq!(
+        catalog.preview_state(&workspace, true),
+        PreviewState::Reload(original.clone())
+    );
+    catalog.boot_id = "host-a".into();
+    catalog.workspaces.saved[0].revision = "new".into();
+    assert_eq!(
+        catalog.preview_state(&workspace, true),
+        PreviewState::Reload(catalog.workspaces.saved[0].clone())
+    );
+    catalog.workspaces.saved.clear();
+    assert!(matches!(
+        catalog.preview_state(&workspace, true),
+        PreviewState::Unavailable(_)
+    ));
+    assert_eq!(workspace.info.as_ref(), Some(&original));
+    assert!(workspace.save_request("refused").is_err());
+}
+
+#[test]
+#[ignore = "Only run through live_native_catalog_lifecycle.py with disposable original Host"]
+fn actual_native_catalog_open() {
+    assert_eq!(
+        std::env::var("TALYX_NATIVE_DISPOSABLE_HOST").unwrap(),
+        "yes"
+    );
+    let endpoint = Endpoint::new(
+        &std::env::var("TALYX_NATIVE_TEST_HOST").unwrap(),
+        &std::env::var("TALYX_NATIVE_TEST_ORIGIN").unwrap(),
+    )
+    .unwrap();
+    let snapshot = std::env::var("TALYX_NATIVE_TEST_SAVE_SNAPSHOT").unwrap();
+    let mut bridge = endpoint.connect().unwrap();
+    let catalog = bridge.catalog().unwrap();
+    let info = catalog
+        .workspaces
+        .saved
+        .iter()
+        .find(|r| r.snapshot_id == snapshot)
+        .unwrap()
+        .clone();
+    assert!(!catalog.boot_id.is_empty());
+    let mut stale = info.clone();
+    stale.revision = "0".repeat(64);
+    assert!(bridge.open_catalog(&stale).unwrap_err().contains("changed"));
+    let loaded = bridge.open_catalog(&info).unwrap();
+    assert_eq!(loaded.info, info);
+    assert_eq!(loaded.boot_id, catalog.boot_id);
+    assert_eq!(
+        bridge.load(&snapshot).unwrap().workspace.layout,
+        loaded.workspace.layout
+    );
+    assert!(
+        NativeWorkspace::from_loaded(loaded)
+            .unwrap()
+            .save_request("refused")
+            .is_err()
+    );
+}

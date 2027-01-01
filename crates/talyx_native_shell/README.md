@@ -1299,3 +1299,60 @@ local-only divider resize, and exact unchanged scoped SQLite rows/snapshot
 bytes. Optional Xvfb GUI drives actual visible pane buttons/focus/divider
 and closes the real native window; not an Electron or Chart core algorithm
 parity claim.
+
+### Stage 23: saved workspace freshness and actual native catalog lifecycle
+
+The native tab is linked to the actual Host boot, saved snapshot identity
+and revision, and an open record pointing to that same snapshot. A visible
+native window reads the original public catalog every three seconds (one
+request in flight, no background write); unchanged identity retains the
+existing live observer/adapter, while stale, missing, ambiguous or
+unavailable snapshots hide the old module UI and retire its presentation
+lease. The Workspaces list distinguishes a local focus, reload and reopen
+from a new preview; a closed Host record is not reopened automatically.
+An explicit saved-catalog action checks the selected identity before
+opening and verifies the open record and saved revision again afterwards.
+It never retargets an already open record at another snapshot or calls
+ordinary Electron focus/registration. This is an observed read boundary,
+not an atomic lock or a write grant. Closing a local tab leaves the Host
+record alone. Existing saved-layout overwrite and recovery remain disabled.
+
+`live_native_catalog_lifecycle.py OUTPUT --gui` validates on an isolated
+original Host/official Chart worker: exact old revision rejection, actual
+Home/Workspaces click to open, unchanged live preview across automatic
+catalog refresh, public fixture rename invalidation/reload, public fixture
+Host close and explicit reopen, manager focus, local-only tab close and
+unchanged Chart DB rows/snapshot opaque layout. Only the intentional
+disposable fixture rename changes snapshot metadata. Real Linux eframe
+window screenshot, synthetic prices, no user workspace.
+
+#### Source-only desktop/Market transport feasibility (not enabled)
+
+`host/__main__.py` creates a fresh per-instance `desktopToken` and puts it
+in owner-private `host/instance.json` via `host/instance.py`. Original
+Electron main `desktop/src/backend.ts` probes that live Host identity;
+`desktop/src/bridge.ts` explicitly connects to `/ws/bridge` with
+Authorization Bearer and **no Origin**, then receives the welcome/boot
+and desktop-control handshake. `host/server.py` admits either exactly
+the configured web UI Origin or that desktop-token/no-Origin handshake.
+The existing Rust preview's configured browser-origin connection is not
+a verified native desktop credential and is not expanded to Market.
+`platform.workspace.register_shell` is a write-side top-level window
+registration, not a read-only Market prerequisite; it must not be
+simulated. The existing private Chart observer is independently scoped
+by real Host preview checks.
+
+The original public Market declarations include read-effect
+`market.read_footprint`, `market.footprint_session` stream and
+`market.read_series` for order_book; original frontend code supplies
+series/instrument, timeframe, source/session and bounded window parameters.
+A subsequent transport-only milestone could use the original owned desktop
+launch/credential handoff in an explicitly authorized disposable Host,
+fail closed on Host boot/session/snapshot/Market PID/digest changes, permit
+only the exact declared read/subscription capabilities and scopes, and
+retire subscriptions on scope change/close. The desktop token currently
+grants the broader desktop bridge rather than a narrowly read-only lease;
+an explicit authorized credential handoff or narrower Host admission
+would be required before connecting a native Market client. No credential
+was loaded/copied, no Origin policy changed, no Market call/subscribe sent,
+and no Chart parsing, reducers or rendering duplicated in this stage.

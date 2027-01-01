@@ -94,6 +94,8 @@ pub struct SavedLayout {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadedWorkspace {
+    #[serde(skip)]
+    pub boot_id: String,
     #[serde(flatten)]
     pub info: SavedInfo,
     pub workspace: SavedLayout,
@@ -210,6 +212,8 @@ pub struct OpenRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Catalog {
+    #[serde(skip)]
+    pub boot_id: String,
     pub workspaces: SavedList,
     pub modules: Vec<Module>,
     #[serde(default)]
@@ -236,6 +240,7 @@ pub enum LayoutMode {
 
 #[derive(Debug, Clone)]
 pub struct NativeWorkspace {
+    pub loaded_boot: String,
     pub id: String,
     pub title: String,
     pub panels: Vec<PanelInfo>,
@@ -246,6 +251,73 @@ pub struct NativeWorkspace {
     pub mode: LayoutMode,
     pub dock: Option<Node>,
     pub dock_error: Option<String>,
+}
+
+/// A local tab is not an authoritative Host window. Never display mounted
+/// business-module state when its catalog/boot/snapshot is no longer current.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreviewState {
+    Current { ordinary_busy: bool },
+    Reload(SavedInfo),
+    Reopen(SavedInfo),
+    Unavailable(&'static str),
+}
+impl Catalog {
+    pub fn preview_state(&self, workspace: &NativeWorkspace, verified: bool) -> PreviewState {
+        if !workspace.saved {
+            return PreviewState::Current {
+                ordinary_busy: false,
+            };
+        }
+        if !verified || self.boot_id.is_empty() {
+            return PreviewState::Unavailable(
+                "Host catalog unavailable · refresh to verify this preview",
+            );
+        }
+        let Some(old) = &workspace.info else {
+            return PreviewState::Unavailable("Saved identity unavailable");
+        };
+        let mut matches = self
+            .workspaces
+            .saved
+            .iter()
+            .filter(|row| row.workspace_id == old.workspace_id);
+        let Some(current) = matches.next() else {
+            return PreviewState::Unavailable(
+                "Saved workspace is missing or unreadable · old preview hidden",
+            );
+        };
+        if matches.next().is_some() {
+            return PreviewState::Unavailable(
+                "Ambiguous saved workspace identity · old preview hidden",
+            );
+        }
+        let mut opened = self
+            .open
+            .iter()
+            .filter(|r| r.workspace_id == old.workspace_id);
+        let open = opened.next();
+        if opened.next().is_some()
+            || open.is_some_and(|r| r.snapshot_id.as_deref() != Some(current.snapshot_id.as_str()))
+        {
+            return PreviewState::Unavailable(
+                "Host has a different open snapshot · do not displace it",
+            );
+        }
+        if workspace.loaded_boot != self.boot_id
+            || old.snapshot_id != current.snapshot_id
+            || old.revision != current.revision
+        {
+            return PreviewState::Reload(current.clone());
+        }
+        if let Some(open) = open {
+            PreviewState::Current {
+                ordinary_busy: open.has_window || open.unsaved == Some(true),
+            }
+        } else {
+            PreviewState::Reopen(current.clone())
+        }
+    }
 }
 
 impl NativeWorkspace {
@@ -273,6 +345,7 @@ impl NativeWorkspace {
             Err(e) => (None, Some(e)),
         };
         Ok(Self {
+            loaded_boot: loaded.boot_id,
             id: loaded.info.workspace_id.clone(),
             title: loaded.info.name.clone(),
             panels: loaded.workspace.panels,
@@ -288,6 +361,7 @@ impl NativeWorkspace {
 
     pub fn scratch(id: String) -> Self {
         Self {
+            loaded_boot: String::new(),
             id,
             title: "Untitled".into(),
             panels: vec![],

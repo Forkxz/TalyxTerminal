@@ -929,6 +929,7 @@ impl Bridge {
 
     pub fn catalog(&mut self) -> Result<Catalog, String> {
         let mut catalog = Catalog {
+            boot_id: self.stamp.boot_id.clone(),
             workspaces: self.query(Query::Workspaces)?,
             modules: self.query(Query::Modules)?,
             open: self.query(Query::Open)?,
@@ -938,7 +939,8 @@ impl Bridge {
     }
 
     pub fn load(&mut self, snapshot: &str) -> Result<LoadedWorkspace, String> {
-        let loaded: LoadedWorkspace = self.query(Query::Load(snapshot.to_owned()))?;
+        let mut loaded: LoadedWorkspace = self.query(Query::Load(snapshot.to_owned()))?;
+        loaded.boot_id = self.stamp.boot_id.clone();
         loaded.validate()?;
         if loaded.info.snapshot_id != snapshot {
             return Err("Host returned a different snapshot".into());
@@ -948,12 +950,42 @@ impl Bridge {
     /// Explicit open in Host without mounting/focusing an Electron window. An already-open
     /// record is left entirely alone (including any unsaved presentation from that other window).
     pub fn open_saved(&mut self, snapshot: &str) -> Result<LoadedWorkspace, String> {
+        self.open_verified(snapshot, None)
+    }
+
+    /// User selected a catalog entry; do not silently substitute a newer
+    /// revision or retarget a different already-open Host snapshot.
+    pub fn open_catalog(&mut self, expected: &SavedInfo) -> Result<LoadedWorkspace, String> {
+        self.open_verified(&expected.snapshot_id, Some(expected))
+    }
+    fn open_verified(
+        &mut self,
+        snapshot: &str,
+        expected: Option<&SavedInfo>,
+    ) -> Result<LoadedWorkspace, String> {
         let loaded = self.load(snapshot)?;
+        if expected.is_some_and(|e| {
+            e.workspace_id != loaded.info.workspace_id
+                || e.snapshot_id != loaded.info.snapshot_id
+                || e.revision != loaded.info.revision
+        }) {
+            return Err(
+                "Saved workspace changed; refresh the catalog and select its current revision"
+                    .into(),
+            );
+        }
         let existing: Vec<OpenRecord> = self.query(Query::Open)?;
-        if !existing
+        if let Some(record) = existing
             .iter()
-            .any(|r| r.workspace_id == loaded.info.workspace_id)
+            .find(|r| r.workspace_id == loaded.info.workspace_id)
         {
+            if record.snapshot_id.as_deref() != Some(snapshot) {
+                return Err(
+                    "Host has a different open snapshot; native preview will not displace it"
+                        .into(),
+                );
+            }
+        } else {
             let opened: OpenRecord = self.query(Query::OpenSaved(snapshot.to_owned()))?;
             if opened.workspace_id != loaded.info.workspace_id
                 || opened.snapshot_id.as_deref() != Some(snapshot)
@@ -961,7 +993,22 @@ impl Bridge {
                 return Err("Host opened an unexpected workspace".into());
             }
         }
-        Ok(loaded)
+        // Confirm after the open/read path; not an atomic Host write lock.
+        let after: Vec<OpenRecord> = self.query(Query::Open)?;
+        if !after.iter().any(|r| {
+            r.workspace_id == loaded.info.workspace_id && r.snapshot_id.as_deref() == Some(snapshot)
+        }) {
+            return Err(
+                "Workspace closed or changed during open; refresh before trying again".into(),
+            );
+        }
+        let fresh = self.load(snapshot)?;
+        if fresh.info.workspace_id != loaded.info.workspace_id
+            || fresh.info.revision != loaded.info.revision
+        {
+            return Err("Saved workspace changed during open; refresh before trying again".into());
+        }
+        Ok(fresh)
     }
 
     pub fn rename_saved(
@@ -1118,6 +1165,20 @@ pub fn fetch_workspace(endpoint: Endpoint, snapshot: String, sender: mpsc::Sende
     thread::spawn(move || {
         let _ = sender.send(Reply::Loaded(
             endpoint.connect().and_then(|mut b| b.open_saved(&snapshot)),
+        ));
+    });
+}
+
+pub fn fetch_catalog_workspace(
+    endpoint: Endpoint,
+    expected: SavedInfo,
+    sender: mpsc::Sender<Reply>,
+) {
+    thread::spawn(move || {
+        let _ = sender.send(Reply::Loaded(
+            endpoint
+                .connect()
+                .and_then(|mut b| b.open_catalog(&expected)),
         ));
     });
 }

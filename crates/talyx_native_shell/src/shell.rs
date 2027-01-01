@@ -3,7 +3,9 @@
 use crate::{
     bridge::{self, Endpoint, Reply},
     dock::{Axis, DropZone},
-    model::{Catalog, LayoutMode, NativeWorkspace, SavedInfo, Summary, Tile, validate_name},
+    model::{
+        Catalog, LayoutMode, NativeWorkspace, PreviewState, SavedInfo, Summary, Tile, validate_name,
+    },
     registry::{PanelScope, ReadWorker, Registry, Status as ModuleStatus},
     theme::{Palette, Theme},
 };
@@ -11,7 +13,11 @@ use chrono::{Local, Offset, Utc};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
-use std::{collections::HashSet, sync::mpsc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -40,6 +46,11 @@ pub struct Shell {
     catalog: Catalog,
     ready: bool,
     fetching: bool,
+    background_fetch: bool,
+    refresh_pending: bool,
+    catalog_valid: bool,
+    catalog_error: Option<String>,
+    last_catalog_attempt: Option<Instant>,
     loading_workspace: bool,
     status: Option<String>,
     notice: Option<String>,
@@ -93,6 +104,11 @@ impl Shell {
             catalog: Catalog::default(),
             ready: false,
             fetching: false,
+            background_fetch: false,
+            refresh_pending: false,
+            catalog_valid: false,
+            catalog_error: None,
+            last_catalog_attempt: None,
             loading_workspace: false,
             status: None,
             notice: None,
@@ -116,30 +132,39 @@ impl Shell {
         }
     }
 
+    fn active_preview_state(&self) -> Option<PreviewState> {
+        self.workspaces
+            .iter()
+            .find(|w| Some(&w.id) == self.active.as_ref())
+            .map(|w| self.catalog.preview_state(w, self.catalog_valid))
+    }
     fn refresh(&mut self) {
+        self.status = None;
+        self.refresh_catalog(false);
+    }
+    fn refresh_catalog(&mut self, background: bool) {
         if self.fetching {
+            if !background {
+                self.refresh_pending = true;
+            }
             return;
         }
         if let Some(endpoint) = &self.endpoint {
             self.fetching = true;
-            self.status = None;
+            self.background_fetch = background;
+            self.last_catalog_attempt = Some(Instant::now());
             bridge::fetch_catalog(endpoint.clone(), self.tx.clone());
         }
     }
 
     fn open_saved(&mut self, info: &SavedInfo) {
-        if self.workspaces.iter().any(|w| w.id == info.workspace_id) {
-            self.active = Some(info.workspace_id.clone());
-            self.screen = Screen::Workspace;
-            return;
-        }
-        if self.loading_workspace || self.fetching {
+        if self.loading_workspace || !self.catalog_valid {
             return;
         }
         if let Some(endpoint) = &self.endpoint {
             self.loading_workspace = true;
             self.status = None;
-            bridge::fetch_workspace(endpoint.clone(), info.snapshot_id.clone(), self.tx.clone());
+            bridge::fetch_catalog_workspace(endpoint.clone(), info.clone(), self.tx.clone());
         }
     }
 
@@ -156,17 +181,36 @@ impl Shell {
             match reply {
                 Reply::Catalog(result) => {
                     self.fetching = false;
+                    let previous = self.active_preview_state();
+                    self.background_fetch = false;
                     match result {
                         Ok(catalog) => {
-                            // Fresh catalog may reveal a changed Host process or snapshot. Do not retain old adapter data.
-                            self.registry.dispose_all();
+                            let boot_changed = self.catalog.boot_id != catalog.boot_id;
                             self.catalog = catalog;
                             self.ready = true;
-                            self.status = None;
+                            self.catalog_valid = true;
+                            self.catalog_error = None;
+                            let now = self.active_preview_state();
+                            if boot_changed || previous != now {
+                                self.registry.dispose_all();
+                            }
+                            if now
+                                .as_ref()
+                                .is_some_and(|state| !matches!(state, PreviewState::Current { .. }))
+                            {
+                                self.notice = None;
+                            }
                         }
                         Err(error) => {
-                            self.status = Some(error);
+                            self.catalog_valid = false;
+                            self.catalog_error = Some(error);
+                            self.notice = None;
+                            self.registry.dispose_all();
                         }
+                    }
+                    if self.refresh_pending {
+                        self.refresh_pending = false;
+                        self.refresh_catalog(false);
                     }
                 }
                 Reply::Loaded(result) | Reply::Saved(result) => {
@@ -177,16 +221,31 @@ impl Shell {
                             if let Some(w) =
                                 self.workspaces.iter_mut().find(|w| w.id == workspace.id)
                             {
-                                *w = workspace;
+                                // Focusing an unchanged current tab preserves only its local preview
+                                // geometry; a changed snapshot or Host boot replaces the tab entirely.
+                                if w.info == workspace.info
+                                    && w.loaded_boot == workspace.loaded_boot
+                                {
+                                    w.title = workspace.title;
+                                } else {
+                                    self.registry.dispose_all();
+                                    *w = workspace;
+                                }
                             } else {
                                 self.workspaces.push(workspace);
                             }
                             self.screen = Screen::Workspace;
                             self.notice = Some("Host workspace and saved layout verified.".into());
+                            // The loaded reply can be newer than an in-flight catalog.
+                            // Require a fresh catalog before mounting its live modules.
+                            self.catalog_valid = false;
                             self.refresh();
                         }
                         Err(error) => {
                             self.status = Some(error);
+                            self.catalog_valid = false;
+                            self.registry.dispose_all();
+                            self.refresh_catalog(true);
                         }
                     }
                 }
@@ -197,11 +256,12 @@ impl Shell {
                             if let Some(w) =
                                 self.workspaces.iter_mut().find(|w| w.id == workspace.id)
                             {
-                                w.title = workspace.title.clone();
-                                w.info = workspace.info.clone();
+                                *w = workspace.clone();
+                                self.registry.dispose_all();
                             }
                             self.notice =
                                 Some(format!("Renamed and verified: {}", workspace.title));
+                            self.catalog_valid = false;
                             self.refresh();
                         }
                         Err(error) => self.status = Some(error),
@@ -404,7 +464,7 @@ impl Shell {
                     self.refresh();
                 }
                 ui.label(
-                    RichText::new(if self.fetching {
+                    RichText::new(if self.fetching && !self.background_fetch {
                         "Loading Host…"
                     } else {
                         self.source
@@ -414,7 +474,7 @@ impl Shell {
                 );
             });
         });
-        if self.fetching || self.loading_workspace {
+        if (self.fetching && !self.background_fetch) || self.loading_workspace {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Reading TALYX Host…");
@@ -422,6 +482,14 @@ impl Shell {
         }
         if let Some(notice) = &self.notice {
             ui.colored_label(p.success, notice);
+        }
+        if let Some(error) = &self.catalog_error {
+            ui.colored_label(p.danger, format!("Host catalog unavailable: {error}"));
+            ui.label(
+                RichText::new("Saved previews are unavailable until verified again.")
+                    .small()
+                    .color(p.muted),
+            );
         }
         if let Some(error) = &self.status {
             ui.colored_label(p.danger, error);
@@ -807,17 +875,51 @@ impl Shell {
                                         p.ember_text,
                                         if open.unsaved == Some(true) {
                                             "Open on Host · unsaved changes not included"
+                                        } else if open.has_window {
+                                            "Open in another TALYX window · saved preview only"
                                         } else {
-                                            "Open on Host"
+                                            "Open on Host · no ordinary window"
                                         },
                                     );
                                 }
+                                if let Some(local) =
+                                    self.workspaces.iter().find(|w| w.id == info.workspace_id)
+                                {
+                                    let label = match self
+                                        .catalog
+                                        .preview_state(local, self.catalog_valid)
+                                    {
+                                        PreviewState::Current { .. } => "Native preview open",
+                                        PreviewState::Reload(_) => "Native preview needs reload",
+                                        PreviewState::Reopen(_) => "Native preview needs reopen",
+                                        PreviewState::Unavailable(_) => {
+                                            "Native preview unavailable"
+                                        }
+                                    };
+                                    ui.label(RichText::new(label).small().color(p.muted));
+                                }
                             });
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                let action = self
+                                    .workspaces
+                                    .iter()
+                                    .find(|w| w.id == info.workspace_id)
+                                    .map(|w| self.catalog.preview_state(w, self.catalog_valid));
+                                let label = match action {
+                                    Some(PreviewState::Current { .. }) => "Focus preview",
+                                    Some(PreviewState::Reload(_)) => "Reload preview",
+                                    Some(PreviewState::Reopen(_)) => "Reopen preview",
+                                    _ => "Open workspace",
+                                };
                                 if ui
                                     .add_enabled(
-                                        !self.loading_workspace,
-                                        egui::Button::new("Open workspace"),
+                                        self.catalog_valid
+                                            && !self.loading_workspace
+                                            && !matches!(
+                                                action,
+                                                Some(PreviewState::Unavailable(_))
+                                            ),
+                                        egui::Button::new(label),
                                     )
                                     .clicked()
                                 {
@@ -825,7 +927,9 @@ impl Shell {
                                 }
                                 if ui
                                     .add_enabled(
-                                        self.endpoint.is_some() && !self.fetching,
+                                        self.endpoint.is_some()
+                                            && self.catalog_valid
+                                            && !self.fetching,
                                         egui::Button::new("Rename"),
                                     )
                                     .clicked()
@@ -847,6 +951,23 @@ impl Shell {
                         "{} · not available in saved preview",
                         open.name.as_deref().unwrap_or("Untitled")
                     ));
+                }
+            }
+            for w in self.workspaces.clone().iter().filter(|w| {
+                w.saved
+                    && !self
+                        .catalog
+                        .workspaces
+                        .saved
+                        .iter()
+                        .any(|i| i.workspace_id == w.id)
+            }) {
+                if ui
+                    .button(format!("{} · unavailable native tab", w.title))
+                    .clicked()
+                {
+                    self.active = Some(w.id.clone());
+                    self.screen = Screen::Workspace;
                 }
             }
             for w in self.workspaces.clone().iter().filter(|w| !w.saved) {
@@ -949,8 +1070,16 @@ impl Shell {
         ui.horizontal_wrapped(|ui| {
             let mut remove = None;
             for w in &self.workspaces {
+                let label = if matches!(
+                    self.catalog.preview_state(w, self.catalog_valid),
+                    PreviewState::Current { .. }
+                ) {
+                    w.title.clone()
+                } else {
+                    format!("{} · unavailable", w.title)
+                };
                 if ui
-                    .selectable_label(self.active.as_ref() == Some(&w.id), &w.title)
+                    .selectable_label(self.active.as_ref() == Some(&w.id), label)
                     .clicked()
                 {
                     self.active = Some(w.id.clone());
@@ -981,6 +1110,7 @@ impl Shell {
             self.screen = Screen::Home;
             return;
         };
+        let preview_state = self.catalog.preview_state(w, self.catalog_valid);
         ui.separator();
         ui.horizontal(|ui| {
             ui.heading(&w.title);
@@ -1016,7 +1146,10 @@ impl Shell {
             if let Some(info) = &w.info {
                 if ui
                     .add_enabled(
-                        self.endpoint.is_some() && !self.fetching,
+                        self.endpoint.is_some()
+                            && self.catalog_valid
+                            && !self.fetching
+                            && matches!(preview_state, PreviewState::Current { .. }),
                         egui::Button::new("Rename on Host"),
                     )
                     .clicked()
@@ -1029,7 +1162,52 @@ impl Shell {
                 }
             }
         });
+        if !matches!(preview_state, PreviewState::Current { .. }) {
+            self.registry.dispose_all();
+            let (reason, next) = match preview_state {
+                PreviewState::Reload(info) => (
+                    "Saved workspace or Host generation changed. Reload the current verified snapshot.",
+                    Some((info, "Reload saved preview")),
+                ),
+                PreviewState::Reopen(info) => (
+                    "Workspace closed on Host. Reopen it explicitly to resume native preview.",
+                    Some((info, "Reopen saved preview")),
+                ),
+                PreviewState::Unavailable(reason) => (reason, None),
+                PreviewState::Current { .. } => unreachable!(),
+            };
+            egui::Frame::new().fill(p.card).stroke(Stroke::new(1.,p.ember)).corner_radius(8).inner_margin(18).show(ui,|ui|{
+                ui.heading("Preview unavailable");
+                ui.colored_label(p.ember_text,reason);
+                ui.label("Old panels and live data are hidden. No Host window is closed or overwritten.");
+            });
+            if let Some((info, label)) = next {
+                if ui
+                    .add_enabled(!self.loading_workspace, egui::Button::new(label))
+                    .clicked()
+                {
+                    self.open_saved(&info);
+                }
+            } else if ui
+                .add_enabled(!self.fetching, egui::Button::new("Refresh catalog"))
+                .clicked()
+            {
+                self.refresh();
+            }
+            return;
+        }
         if w.saved {
+            if matches!(
+                preview_state,
+                PreviewState::Current {
+                    ordinary_busy: true
+                }
+            ) {
+                ui.colored_label(
+                    p.ember_text,
+                    "Another Host window or unsaved session is active · saved layout only",
+                );
+            }
             ui.label(RichText::new("Native layout preview · drag dividers to resize locally; saved workspace remains untouched.").small().color(p.muted));
             if let Some(err) = &w.dock_error {
                 ui.label(
@@ -1424,10 +1602,26 @@ impl Shell {
 
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Only actual native windows poll the existing read-only catalog.
+        // No background/pseudo-window mounts or Host writes are performed.
+        if !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false))
+            && !self.loading_workspace
+            && self
+                .last_catalog_attempt
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+        {
+            self.refresh_catalog(true);
+        }
         self.render(ui);
         // This callback belongs to the actual eframe window; render() also
         // serves headless capture/tests and does not claim presentation.
         let scope = if self.screen == Screen::Workspace
+            && matches!(
+                self.active_preview_state(),
+                Some(PreviewState::Current {
+                    ordinary_busy: false
+                })
+            )
             && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false))
         {
             self.workspaces
