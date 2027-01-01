@@ -38,6 +38,42 @@ pub enum Mode {
     Auto,
     Trades,
 }
+/// A local display choice, not a Market request identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClusterMode {
+    BidAsk,
+    Delta,
+    Profile,
+    DeltaProfile,
+}
+impl ClusterMode {
+    pub fn for_doc(doc: &Document) -> Option<Self> {
+        match doc.display.pointer("/footprint/cluster") {
+            None => Some(Self::BidAsk),
+            Some(v) => match v.as_str()? {
+                "bidAsk" => Some(Self::BidAsk),
+                "delta" => Some(Self::Delta),
+                "profile" => Some(Self::Profile),
+                "deltaProfile" => Some(Self::DeltaProfile),
+                _ => None,
+            },
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BidAsk => "Bid / Ask",
+            Self::Delta => "Delta",
+            Self::Profile => "Volume Profile",
+            Self::DeltaProfile => "Delta Profile",
+        }
+    }
+}
+fn default_ratio() -> f64 {
+    3.
+}
+fn default_run() -> usize {
+    3
+}
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Scope {
@@ -48,6 +84,10 @@ pub struct Scope {
     pub session_scope: String,
     pub mode: Mode,
     pub requested_step: Option<f64>,
+    #[serde(default = "default_ratio")]
+    pub imbalance_ratio: f64,
+    #[serde(default = "default_run")]
+    pub min_imbalance_run: usize,
 }
 fn str_field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k)?
@@ -76,13 +116,21 @@ impl Scope {
             return None;
         }
         let settings = doc.display.get("footprint");
-        if settings
-            .and_then(|v| v.get("cluster"))
-            .and_then(Value::as_str)
-            .is_some_and(|v| v != "bidAsk")
-        {
-            return None;
-        }
+        // Cluster is only a presentation mode; verify it is recognized but
+        // do not retire received data just for a different local renderer.
+        ClusterMode::for_doc(doc)?;
+        let ratio = match settings.and_then(|v| v.get("imbalanceRatio")) {
+            None => default_ratio(),
+            Some(v) => v
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 1. && *v <= 100.)?,
+        };
+        let run = match settings.and_then(|v| v.get("minImbalanceRun")) {
+            None => default_run(),
+            Some(v) => usize::try_from(v.as_u64()?)
+                .ok()
+                .filter(|n| (1..=20).contains(n))?,
+        };
         let mode = match settings
             .and_then(|v| v.get("mode"))
             .and_then(Value::as_str)
@@ -113,6 +161,8 @@ impl Scope {
             session_scope: str_field(&doc.series, "sessionScope")?.into(),
             mode,
             requested_step,
+            imbalance_ratio: ratio,
+            min_imbalance_run: run,
         })
     }
     pub fn matches(&self, doc: &Document) -> bool {
@@ -586,6 +636,100 @@ pub fn aligned<'a>(
     Some(bar)
 }
 
+/// Original web computeValueArea: start at the nearest received POC,
+/// or max-volume bucket if absent. Expand to the larger neighbor, up on
+/// ties, until 70% of total volume is included. Bounds are received bucket
+/// prices, not inferred market trades or extrapolated price steps.
+pub fn value_area(levels: &[Level], poc: Option<f64>) -> Option<(f64, f64)> {
+    if levels.is_empty() {
+        return None;
+    }
+    let volumes: Vec<_> = levels
+        .iter()
+        .map(|l| {
+            if l.total_volume > 0. {
+                l.total_volume
+            } else {
+                (l.buy_volume + l.sell_volume).max(0.)
+            }
+        })
+        .collect();
+    if volumes.iter().any(|v| !v.is_finite() || *v < 0.) {
+        return None;
+    }
+    let total: f64 = volumes.iter().sum();
+    if !total.is_finite() {
+        return None;
+    }
+    let mut center = 0;
+    let mut best = f64::INFINITY;
+    let mut max_vol = -1.;
+    for (i, l) in levels.iter().enumerate() {
+        if let Some(p) = poc {
+            let d = (l.price - p).abs();
+            if d < best {
+                center = i;
+                best = d;
+            }
+        } else if volumes[i] > max_vol {
+            center = i;
+            max_vol = volumes[i];
+        }
+    }
+    let mut lo = center;
+    let mut hi = center;
+    let mut acc = volumes[center];
+    while acc < total * 0.7 && (lo > 0 || hi + 1 < levels.len()) {
+        let down = if lo > 0 { volumes[lo - 1] } else { -1. };
+        let up = if hi + 1 < levels.len() {
+            volumes[hi + 1]
+        } else {
+            -1.
+        };
+        if up >= down {
+            hi += 1;
+            acc += volumes[hi];
+        } else {
+            lo -= 1;
+            acc += volumes[lo];
+        }
+    }
+    Some((levels[lo].price, levels[hi].price))
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProfileWidths {
+    pub total: f32,
+    pub sell: f32,
+    pub buy: f32,
+    pub neutral: f32,
+}
+/// Geometry exactly from the stored base-bucket side and total volumes.
+pub fn profile_widths(level: &Level, max_total: f64, col_w: f32) -> ProfileWidths {
+    let w = ((level.total_volume / max_total.max(1e-12)).clamp(0., 1.) as f32 * col_w)
+        .max(2.)
+        .min(col_w);
+    let sell = if level.total_volume > 0. {
+        (level.sell_volume / level.total_volume).clamp(0., 1.) as f32 * w
+    } else {
+        0.
+    };
+    let buy = if level.total_volume > 0. {
+        ((level.buy_volume / level.total_volume).max(0.) as f32 * w).min((w - sell).max(0.))
+    } else {
+        0.
+    };
+    ProfileWidths {
+        total: w,
+        sell,
+        buy,
+        neutral: (w - sell - buy).max(0.),
+    }
+}
+pub fn delta_profile_width(delta: f64, max_abs_delta: f64, half: f32) -> f32 {
+    ((delta.abs() / max_abs_delta.max(1e-12)).clamp(0., 1.) as f32 * half)
+        .max(2.)
+        .min(half)
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Look {
     up: Color32,
@@ -595,6 +739,7 @@ struct Look {
     show_candle: bool,
     show_poc: bool,
     show_stacked: bool,
+    cluster: ClusterMode,
 }
 impl Look {
     fn new(doc: &Document, theme: &Theme) -> Self {
@@ -615,6 +760,7 @@ impl Look {
             show_candle: yes("showCandle"),
             show_poc: yes("poc"),
             show_stacked: yes("stacked"),
+            cluster: ClusterMode::for_doc(doc).unwrap_or(ClusterMode::BidAsk),
         }
     }
 }
@@ -700,11 +846,15 @@ impl FootprintPrimitive {
         let half = ((col_w - spine) / 2.).max(2.);
         let left = x - spine / 2. - half;
         let right = x + spine / 2. + half;
-        let max = f
+        let max_side = f
             .levels
             .iter()
             .fold(1e-12f64, |a, l| a.max(l.buy_volume).max(l.sell_volume));
+        let max_total = f.levels.iter().fold(1e-12f64, |a, l| a.max(l.total_volume));
+        let max_delta = f.levels.iter().fold(1e-12f64, |a, l| a.max(l.delta.abs()));
+        let va = value_area(&f.levels, Some(f.poc));
         let mut bottom = f32::NEG_INFINITY;
+        let mut drew_numbers = false;
         for l in &f.levels {
             let a = v.mapping.price_to_y(l.price + step);
             let z = v.mapping.price_to_y(l.price);
@@ -725,41 +875,137 @@ impl FootprintPrimitive {
             if top + h < v.mapping.rect.top() || top > v.mapping.rect.bottom() {
                 continue;
             }
-            let sell = Rect::from_min_size(Pos2::new(left, top), vec2(half, h));
-            let buy = Rect::from_min_size(Pos2::new(x + spine / 2., top), vec2(half, h));
-            for (rect, vol, color, imb) in [
-                (sell, l.sell_volume, self.look.down, l.sell_imbalance),
-                (buy, l.buy_volume, self.look.up, l.buy_imbalance),
-            ] {
-                let alpha =
-                    (0.10 + 0.62 * (vol / max).clamp(0., 1.) as f32 + if imb { 0.12 } else { 0. })
-                        .min(0.9);
-                p.rect_filled(rect, 0., color.gamma_multiply(alpha));
-                if half >= 22. && h >= 13. {
-                    p.text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        compact(vol),
-                        FontId::monospace(10.),
-                        self.look.text,
-                    );
+            let in_va =
+                va.is_some_and(|(lo, hi)| l.price >= lo - step * 0.1 && l.price <= hi + step * 0.1);
+            let is_poc = self.look.show_poc && same_price(l.price, f.poc, step);
+            let full = Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, top + h));
+            let mut poc_rect = full;
+            match self.look.cluster {
+                ClusterMode::BidAsk => {
+                    let detailed = half >= 22. && h >= 13.;
+                    drew_numbers |= detailed;
+                    let sell = Rect::from_min_size(Pos2::new(left, top), vec2(half, h));
+                    let buy = Rect::from_min_size(Pos2::new(x + spine / 2., top), vec2(half, h));
+                    for (rect, vol, color, imb) in [
+                        (sell, l.sell_volume, self.look.down, l.sell_imbalance),
+                        (buy, l.buy_volume, self.look.up, l.buy_imbalance),
+                    ] {
+                        // Original web VA/volume response (native colors and text).
+                        let curve = (vol / max_side).clamp(0., 1.).powf(0.58) as f32;
+                        let alpha = if vol <= 0. {
+                            if in_va { 0.06 } else { 0.025 }
+                        } else if detailed {
+                            if imb {
+                                if in_va { 0.62 } else { 0.44 }
+                            } else if in_va {
+                                0.18 + 0.46 * curve
+                            } else {
+                                0.06 + 0.18 * curve
+                            }
+                        } else if in_va {
+                            0.30 + 0.62 * curve
+                        } else {
+                            0.09 + 0.22 * curve
+                        };
+                        p.rect_filled(rect, 0., color.gamma_multiply(alpha));
+                        if detailed {
+                            p.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                compact(vol),
+                                FontId::monospace(10.),
+                                self.look
+                                    .text
+                                    .gamma_multiply(if in_va || imb { 1. } else { 0.76 }),
+                            );
+                        }
+                        if imb && detailed {
+                            let rail = if rect.center().x < x {
+                                rect.left()
+                            } else {
+                                rect.right() - 2.
+                            };
+                            p.rect_filled(
+                                Rect::from_min_size(Pos2::new(rail, top), vec2(2., h)),
+                                0.,
+                                color,
+                            );
+                        }
+                    }
                 }
-                if imb {
-                    let rail = if rect.center().x < x {
-                        rect.left()
+                ClusterMode::Delta => {
+                    let detailed = col_w >= 32. && h >= 13.;
+                    drew_numbers |= detailed;
+                    let curve = (l.delta.abs() / max_delta).clamp(0., 1.).powf(0.58) as f32;
+                    let alpha = if detailed {
+                        if in_va {
+                            0.20 + 0.44 * curve
+                        } else {
+                            0.08 + 0.20 * curve
+                        }
+                    } else if in_va {
+                        0.30 + 0.58 * curve
                     } else {
-                        rect.right() - 2.
+                        0.10 + 0.24 * curve
                     };
+                    let color = if l.delta >= 0. {
+                        self.look.up
+                    } else {
+                        self.look.down
+                    };
+                    p.rect_filled(full, 0., color.gamma_multiply(alpha));
+                    if detailed {
+                        p.text(
+                            full.center(),
+                            Align2::CENTER_CENTER,
+                            format!(
+                                "{}{}",
+                                if l.delta > 0. { "+" } else { "" },
+                                compact(l.delta)
+                            ),
+                            FontId::monospace(10.),
+                            self.look.text.gamma_multiply(if in_va { 1. } else { 0.76 }),
+                        );
+                    }
+                }
+                ClusterMode::Profile => {
+                    let w = profile_widths(l, max_total, right - left);
+                    let alpha = if in_va { 0.72 } else { 0.26 };
+                    let mut a = left;
+                    for (size, color) in [
+                        (w.sell, self.look.down),
+                        (w.buy, self.look.up),
+                        (w.neutral, self.look.text.gamma_multiply(0.45)),
+                    ] {
+                        if size > 0. {
+                            p.rect_filled(
+                                Rect::from_min_size(Pos2::new(a, top), vec2(size, h)),
+                                0.,
+                                color.gamma_multiply(alpha),
+                            );
+                            a += size;
+                        }
+                    }
+                    poc_rect = Rect::from_min_size(Pos2::new(left, top), vec2(w.total, h));
+                }
+                ClusterMode::DeltaProfile => {
+                    let w = delta_profile_width(l.delta, max_delta, half);
+                    let (a, color) = if l.delta >= 0. {
+                        (x + spine / 2., self.look.up)
+                    } else {
+                        (x - spine / 2. - w, self.look.down)
+                    };
+                    poc_rect = Rect::from_min_size(Pos2::new(a, top), vec2(w, h));
                     p.rect_filled(
-                        Rect::from_min_size(Pos2::new(rail, top), vec2(2., h)),
+                        poc_rect,
                         0.,
-                        color,
+                        color.gamma_multiply(if in_va { 0.76 } else { 0.28 }),
                     );
                 }
             }
-            if self.look.show_poc && same_price(l.price, f.poc, step) {
+            if is_poc {
                 p.rect_stroke(
-                    Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, top + h)),
+                    poc_rect,
                     0.,
                     Stroke::new(1., self.look.poc),
                     StrokeKind::Inside,
@@ -769,7 +1015,7 @@ impl FootprintPrimitive {
         if self.look.show_candle {
             self.candle(p, v, b, x, spine);
         }
-        if self.look.show_stacked {
+        if self.look.show_stacked && self.look.cluster == ClusterMode::BidAsk && drew_numbers {
             for (runs, rail, col) in [
                 (&f.sell_imbalance_runs, left - 2., self.look.down),
                 (&f.buy_imbalance_runs, right, self.look.up),
@@ -790,7 +1036,11 @@ impl FootprintPrimitive {
                 }
             }
         }
-        if half >= 22. && bottom.is_finite() && bottom + 22. < v.mapping.rect.bottom() {
+        if half >= 22.
+            && drew_numbers
+            && bottom.is_finite()
+            && bottom + 22. < v.mapping.rect.bottom()
+        {
             let delta = format!(
                 "{}{}{}",
                 if f.side_kind == SideKind::Inferred {

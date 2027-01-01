@@ -583,7 +583,10 @@ single footprint reducer and painter for future Shell embedding.
 The fixture records are original Market public `FootprintResult` and
 `FootprintSessionItem` schemas inside explicitly adapter-owned
 subscription envelopes, with exact chart/instrument/series ID,
-timeframe, session scope, mode, requested step and generation.
+timeframe, session scope, mode, requested step, imbalance ratio/minimum
+run and generation. Cluster mode is a presentation choice, not a
+Market request identity; changing the real imbalance settings retires
+the previous cache and requires newly scoped data.
 The actual `microstructure_calc.build_footprint_bars` receives synthetic
 timestamped aggressor-side trades; the one **inferred** bar is generated
 by the original `build_footprint_bars_from_ohlcv` from five synthetic
@@ -622,16 +625,41 @@ falls back to canonical candles. Original web closed-historical
 partial rule (<35% price range and <30% reported candle volume)
 and missing data also use a real canonical candle skeleton.
 A complete-range price scale includes the actual price bin upper
-edges and footer margin. Document appearance and bidAsk
-`showCandle/poc/stacked` settings are honored; delta/profile modes,
-value-area shading, adaptive price-step merge, ongoing Market paging,
-real session subscription and exact pixel parity are pending.
+edges and footer margin. Document appearance and `showCandle/poc/stacked` settings are
+honored (outer stacked rails only in detailed bid/ask mode).
+
+Four native cluster modes consume **the exact same received Market
+levels**: bid/ask (separate sell and buy cells), delta (signed
+net-side heat cells and numbers), volume profile (left-aligned
+proportional sell, buy and neutral width), delta profile (signed
+width around the spine). A display-only mode switch retains the scoped
+Market dataset, replaces just the owned primitive, and keeps canonical
+OHLC, timestamp, payload and base-step geometry. The original web
+70% Value Area expands from its nearest POC bucket toward the larger
+neighbor, upward on ties. Retain the received Market POC, use exact
+original row volumes and Value Area for opacity, and distinguish
+inferred rows even when the selected profile has no numbered cells.
+The original TypeScript `computeValueArea` directly generates 20
+reference cases from actual Market fixture records and tie/zero/null
+POC/single/empty edge cases. The Rust tests check exact VA bounds,
+profile width/domain, real native paint of all four modes, and the
+cache boundary between display-only changes and changed Market
+request settings. Original Market JSON payloads stay byte-for-byte
+equivalent as parsed values; the added explicit scope parameters and
+three chart documents vary presentation only.
+
+Adaptive price-step merge, ongoing Market paging, real session
+subscription and exact pixel parity remain pending.
 Local visual override detaches only the owned primitive and restores
 canonical candles. Existing live Chart mode with no scoped Market
 data displays honest candle fallback and no live connection claim.
 
 ```sh
 PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_footprint_golden.py
+node --experimental-strip-types crates/talyx_chart_native/tests/generate_footprint_value_area.mjs
+# For alternate actual GUI captures, use footprint_delta_chart_fixture.ndjson,
+# footprint_profile_chart_fixture.ndjson or footprint_delta_profile_chart_fixture.ndjson
+# with the same footprint_market_golden.ndjson.
 cargo run --locked --manifest-path crates/talyx_chart_native/Cargo.toml -- \
   --headless-footprint-fixture crates/talyx_chart_native/tests/fixtures/footprint_chart_fixture.ndjson crates/talyx_chart_native/tests/fixtures/footprint_market_golden.ndjson
 cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- \

@@ -54,7 +54,8 @@ def main():
       "projection":{},"display":{"appearance":{"up":"#26A69A","down":"#EF5350"},"footprint":{"mode":"auto","cluster":"bidAsk","step":STEP,"poc":True,"stacked":True,"showCandle":True}},
       "panes":[{"id":"price","height":1.}],"indicators":[],"drawings":{}}).model_dump(mode="json")
     scope={"chartId":doc["id"],"instrumentId":doc["instrument"]["instrumentId"],"seriesId":doc["series"]["seriesId"],"timeframe":"5m",
-           "sessionScope":doc["series"]["sessionScope"],"mode":"auto","requestedStep":STEP}
+           "sessionScope":doc["series"]["sessionScope"],"mode":"auto","requestedStep":STEP,
+           "imbalanceRatio":3.0,"minImbalanceRun":3}
     def wrap(kind,payload,generation=1):return {"generation":generation,"scope":scope,"kind":kind,"payload":payload}
     def result(bars):
         return FootprintResult.model_validate({"symbol":BTC["symbol"],"instrumentId":scope["instrumentId"],"timeframe":"5m","priceStep":STEP,
@@ -76,6 +77,11 @@ def main():
     for k in ("time","closeTime","open","high","low","close","volume"):
         price[k]=[int(b[k])//NS if k in ("time","closeTime") else b[k] for b in full]
     (DEST/"footprint_chart_fixture.ndjson").write_text(enc(chart)+"\n"+enc(price)+"\n")
+    for cluster,suffix in [("delta","delta"),("profile","profile"),("deltaProfile","delta_profile")]:
+        other=json.loads(enc(chart))
+        other["document"]["display"]["footprint"]["cluster"]=cluster
+        (DEST/f"footprint_{suffix}_chart_fixture.ndjson").write_text(enc(other)+"\n"+enc(price)+"\n")
+
     (DEST/"footprint_market_golden.ndjson").write_text("".join(enc(v)+"\n" for v in frames))
     print("Original Market aggregation:",len(full),"canonical bars,",len(older),"range records, 4 session snapshot, actual close delta, late range overlap; incomplete, missing and inferred distinctly present.")
 if __name__=="__main__":main()

@@ -106,6 +106,8 @@ fn fail_closed_scope_generation_invalid_step_and_snapshot_order_transactionally(
         ("/scope/seriesId", json!("other")),
         ("/scope/timeframe", json!("1m")),
         ("/scope/sessionScope", json!("other")),
+        ("/scope/imbalanceRatio", json!(4.)),
+        ("/scope/minImbalanceRun", json!(4)),
         ("/generation", json!(2)),
         ("/payload/instrumentId", json!("foreign")),
         ("/payload/timeframe", json!("1m")),
@@ -185,7 +187,7 @@ fn alignment_partial_skeleton_missing_inferred_and_exclusive_replay_cutoff() {
     wrong.document.as_mut().unwrap().series["seriesId"] = json!("foreign");
     assert!(!c.active_for(&wrong, true));
     let mut unsupported = f.clone();
-    unsupported.document.as_mut().unwrap().display["footprint"]["cluster"] = json!("delta");
+    unsupported.document.as_mut().unwrap().display["footprint"]["cluster"] = json!("unknown");
     assert!(!c.active_for(&unsupported, true));
 }
 fn shapes(s: &Shape, out: &mut Vec<String>, yellow: &mut usize) {
@@ -271,5 +273,129 @@ fn actual_native_cluster_and_skeleton_zoom_paint_no_optimistic_or_fake_trade_dat
             .bars(SeriesId::MAIN)
             .iter()
             .all(|b| b.colors.is_none())
+    );
+}
+
+#[test]
+fn exact_original_web_value_area_reference_and_profile_geometry() {
+    use talyx_chart_native::footprint_view::{
+        Level, delta_profile_width, profile_widths, value_area,
+    };
+    let cases: Value =
+        serde_json::from_str(include_str!("fixtures/footprint_value_area_golden.json")).unwrap();
+    for c in cases.as_array().unwrap() {
+        let levels: Vec<Level> = serde_json::from_value(c["levels"].clone()).unwrap();
+        let expected = c["expected"]["val"]
+            .as_f64()
+            .zip(c["expected"]["vah"].as_f64());
+        assert_eq!(
+            value_area(&levels, c["poc"].as_f64()),
+            expected,
+            "{}",
+            c["name"]
+        );
+    }
+    let l = Level {
+        price: 100.,
+        buy_volume: 4.,
+        sell_volume: 3.,
+        total_volume: 10.,
+        delta: 1.,
+        buy_imbalance: false,
+        sell_imbalance: false,
+    };
+    let w = profile_widths(&l, 20., 100.);
+    assert!(
+        (w.total - 50.).abs() < 1e-5
+            && (w.sell - 15.).abs() < 1e-5
+            && (w.buy - 20.).abs() < 1e-5
+            && (w.neutral - 15.).abs() < 1e-5
+    );
+    assert_eq!(delta_profile_width(-6., 12., 40.), 20.);
+    assert_eq!(delta_profile_width(6., 12., 40.), 20.);
+    assert_eq!(delta_profile_width(0., 12., 40.), 2.);
+}
+#[test]
+fn actual_all_four_cluster_modes_share_scope_and_paint_without_rebucking() {
+    use talyx_chart_native::{
+        footprint_view::ClusterMode,
+        scene::{ChartScene, FeedBatch, SceneUpdate},
+    };
+    let charts = [
+        include_str!("fixtures/footprint_chart_fixture.ndjson"),
+        include_str!("fixtures/footprint_delta_chart_fixture.ndjson"),
+        include_str!("fixtures/footprint_profile_chart_fixture.ndjson"),
+        include_str!("fixtures/footprint_delta_profile_chart_fixture.ndjson"),
+    ];
+    let modes = [
+        ClusterMode::BidAsk,
+        ClusterMode::Delta,
+        ClusterMode::Profile,
+        ClusterMode::DeltaProfile,
+    ];
+    let mut f = feed();
+    let c = cache();
+    let mut scene = ChartScene::new();
+    let mut batch = FeedBatch::new(&f);
+    batch.mark_reset();
+    assert_eq!(scene.sync_batch(&f, batch), SceneUpdate::Rebuilt);
+    assert_eq!(
+        scene.set_footprint_cache(&f, c.clone()),
+        SceneUpdate::Rebuilt
+    );
+    let ctx = egui::Context::default();
+    for (i, input) in charts.iter().enumerate() {
+        let mut doc: Value = serde_json::from_str(input.lines().next().unwrap()).unwrap();
+        doc["revision"] = json!(i + 2);
+        let mut batch = FeedBatch::new(&f);
+        let Message::Frame(frame) = wire::parse(doc.to_string().as_bytes()).unwrap() else {
+            panic!()
+        };
+        batch.apply(&mut f, frame).unwrap();
+        assert_eq!(scene.sync_batch(&f, batch), SceneUpdate::Rebuilt);
+        assert_eq!(
+            ClusterMode::for_doc(f.document.as_ref().unwrap()),
+            Some(modes[i])
+        );
+        // Different display modes do not request a different Market data scope.
+        assert!(scene.footprint_active(&f));
+        assert_eq!(scene.footprint_counts(), (13, 1));
+        assert!(scene.main_series_matches_feed(&f));
+        scene.prepare_paint(&f, &Theme::dark(), None, true);
+        let (text, poc) = paint(&mut scene.chart, &ctx, 16);
+        assert!(poc >= 8, "mode {i} POC paint count {poc}");
+        assert!(
+            text.iter().any(|s| s.starts_with("~")),
+            "mode {i} inferred marker"
+        );
+        let signed = text
+            .iter()
+            .filter(|s| s.starts_with("+") || s.starts_with("-"))
+            .count();
+        if i == 1 {
+            assert!(signed > 20, "delta cells: {signed}");
+        }
+        if i >= 2 {
+            assert!(signed <= 1, "profile has no numbered delta cells: {signed}");
+        }
+    }
+    // Imbalance settings are real Market request parameters, unlike cluster.
+    let mut doc: Value = serde_json::from_str(charts[0].lines().next().unwrap()).unwrap();
+    doc["revision"] = json!(6);
+    doc["document"]["display"]["footprint"]["imbalanceRatio"] = json!(4.);
+    let mut batch = FeedBatch::new(&f);
+    let Message::Frame(frame) = wire::parse(doc.to_string().as_bytes()).unwrap() else {
+        panic!()
+    };
+    batch.apply(&mut f, frame).unwrap();
+    assert_eq!(scene.sync_batch(&f, batch), SceneUpdate::Rebuilt);
+    assert!(!scene.footprint_active(&f));
+    assert_eq!(scene.footprint_counts(), (0, 0));
+    assert!(
+        FootprintCache::from_fixture(
+            f.document.as_ref().unwrap(),
+            parse_fixture(include_str!("fixtures/footprint_market_golden.ndjson")).unwrap()
+        )
+        .is_err()
     );
 }

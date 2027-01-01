@@ -1569,7 +1569,8 @@ impl NativeChart {
                 if doc.chart_type=="footprint"{
                     if self.scene.footprint_active(&self.feed){
                         let (count,inferred)=self.scene.footprint_counts();
-                        ui.label(format!("OFFLINE Market clusters · {} scoped rows · {} inferred (~) · bid / ask · Delta / volume",count,inferred));
+                        let cluster=footprint_view::ClusterMode::for_doc(doc).map_or("unsupported",|c|c.as_str());
+                        ui.label(format!("OFFLINE Market clusters · {} scoped rows · {} inferred (~) · {} · VA 70%",count,inferred,cluster));
                     }else{
                         ui.label("Market footprint fixture unavailable or style overridden; candle fallback. Live Market bridge not connected.");
                     }
