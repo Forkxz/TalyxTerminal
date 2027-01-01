@@ -200,13 +200,37 @@ pub enum Settle {
     Waiting(Vec<String>),
     Blocked(Vec<String>),
 }
+/// Exact original Host SavedInfo.revision: lowercase SHA256 of snapshot
+/// content, or None for an unsaved workspace. Not a numeric Chart revision.
+/// Parsing is shape validation only; coordinator verifies the actual Host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRevision(Option<String>);
+impl WorkspaceRevision {
+    pub fn parse(value: Option<&str>) -> Result<Self, &'static str> {
+        match value {
+            None => Ok(Self(None)),
+            Some(hash)
+                if hash.len() == 64
+                    && hash
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+            {
+                Ok(Self(Some(hash.to_owned())))
+            }
+            _ => Err("Invalid Host snapshot revision"),
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
 /// Workspace coordinator's actual operation binding; expected revision refers
 /// to the Host snapshot, not an individual Chart document revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaveOperation {
     pub id: String,
     pub binding: PanelBinding,
-    pub expected_workspace_revision: u64,
+    pub expected_workspace_revision: WorkspaceRevision,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedPanel {
@@ -239,7 +263,7 @@ pub struct VerifiedCommitReceipt {
     pub capture_sequence: u64,
     pub panel_digest: String,
     pub persisted_panel_state: Value,
-    pub workspace_revision: u64,
+    pub workspace_revision: WorkspaceRevision,
 }
 
 /// No transport, no writes, no auth tokens. Each mounted panel owns exactly
@@ -247,7 +271,7 @@ pub struct VerifiedCommitReceipt {
 pub struct ChartPanelParticipant {
     binding: PanelBinding,
     saved: PanelState,
-    workspace_revision: u64,
+    workspace_revision: WorkspaceRevision,
     slots: BTreeMap<String, Slot>,
     seq: u64,
     prepared: Option<PreparedPanel>,
@@ -256,9 +280,9 @@ impl ChartPanelParticipant {
     pub fn new(
         binding: PanelBinding,
         saved: PanelState,
-        workspace_revision: u64,
+        workspace_revision: WorkspaceRevision,
     ) -> Result<Self, &'static str> {
-        if !binding.valid() || workspace_revision >= MAX_REV {
+        if !binding.valid() {
             return Err("Invalid mounted panel scope");
         }
         let slots = saved
@@ -277,6 +301,9 @@ impl ChartPanelParticipant {
     }
     pub fn binding(&self) -> &PanelBinding {
         &self.binding
+    }
+    pub fn workspace_revision(&self) -> &WorkspaceRevision {
+        &self.workspace_revision
     }
     pub fn saved_state(&self) -> &PanelState {
         &self.saved
@@ -712,13 +739,13 @@ impl ChartPanelParticipant {
             || receipt.capture_sequence != prepared.sequence
             || receipt.panel_digest != prepared.digest
             || receipt.persisted_panel_state != *state.value()
-            || self.workspace_revision.checked_add(1) != Some(receipt.workspace_revision)
-            || receipt.workspace_revision >= MAX_REV
+            || receipt.workspace_revision.as_str().is_none()
+            || (self.workspace_revision == receipt.workspace_revision && self.saved != state)
         {
             return Err("Wrong or stale verified receipt");
         }
         self.saved = state;
-        self.workspace_revision = receipt.workspace_revision;
+        self.workspace_revision = receipt.workspace_revision.clone();
         self.prepared = None;
         Ok(())
     }

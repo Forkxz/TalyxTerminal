@@ -13,10 +13,8 @@ use std::{path::PathBuf, time::Duration};
 use talyx_chart_native::{
     alert_history::AlertHistory,
     controls::{Action, Controls},
-    drawing_commit::{
-        Draft, DrawingOutcome, DrawingReview, SentDrawing, StoredDraft, eligible, record,
-        stored_candidates,
-    },
+    drawing_commit::{Draft, DrawingOutcome, DrawingReview, SentDrawing, StoredDraft, record},
+    drawing_editor_ui::{DrawingEditorUi, EditorContext, EditorEvent, EditorMode},
     feed::Feed,
     footprint_view::{self, FootprintCache},
     projection_view,
@@ -29,6 +27,9 @@ use talyx_chart_native::{
         SentAlertCreate, SentAlertUpdate, WorkspaceAlerts, WorkspaceFrame,
     },
 };
+
+#[cfg(any(test, all(target_os = "linux", feature = "headless-capture")))]
+use talyx_chart_native::{drawing_commit::stored_candidates, drawing_editor_ui::StoredEditor};
 
 const USAGE: &str = "talyx-chart-native --fixture <ndjson> | --headless-fixture <ndjson> | --footprint-fixture <chart.ndjson> <market.ndjson> | --headless-footprint-fixture <chart.ndjson> <market.ndjson> | --orderbook-fixture <chart.ndjson> <market.ndjson> | --dom-fixture <chart.ndjson> <market.ndjson> | --headless-dom-fixture <chart.ndjson> <market.ndjson> | --headless-orderbook-fixture <chart.ndjson> <market.ndjson> | --live <loopback-host-origin> <workspace-id> <chart-id>\nLive mode requires TALYX_WINDOW_SESSION in the environment; never put a session in argv.";
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -136,8 +137,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .into_iter()
                     .next()
                     .ok_or("Fixture has no eligible drawing")?;
-                app.stored_editor = StoredEditor::new(&app.feed, candidate);
-                app.enable_stored_edit = true;
+                app.drawing_editor.stored_editor = StoredEditor::new(&app.feed, candidate);
+                app.drawing_editor.enable_stored_edit = true;
                 app.fixture_stored_preview = true; // no HTTP client exists; actions disabled
             }
             if theme.len() == 2 && theme[0] == "alert-editor" {
@@ -268,50 +269,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-struct StoredEditor {
-    chart_id: String,
-    group: String,
-    revision: u64,
-    before: serde_json::Value,
-    fields: Vec<(String, String)>,
-}
-impl StoredEditor {
-    fn new(feed: &Feed, before: serde_json::Value) -> Option<Self> {
-        let fields = before["points"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|p| (p["time"].to_string(), p["price"].to_string()))
-            .collect();
-        Some(Self {
-            chart_id: feed.document.as_ref()?.id.clone(),
-            group: feed.drawing_group.clone()?,
-            revision: feed.revision?,
-            before,
-            fields,
-        })
-    }
-    fn matches_current(&self, feed: &Feed) -> bool {
-        feed.document
-            .as_ref()
-            .is_some_and(|d| d.id == self.chart_id)
-            && feed.drawing_group.as_ref() == Some(&self.group)
-            && feed.revision == Some(self.revision)
-            && stored_candidates(feed).iter().any(|r| r == &self.before)
-    }
-    fn points(&self) -> Option<serde_json::Value> {
-        Some(serde_json::Value::Array(
-            self.fields
-                .iter()
-                .map(|(time, price)| {
-                    let time = time.trim().parse::<i64>().ok()?;
-                    let price = price.trim().parse::<f64>().ok().filter(|p| p.is_finite())?;
-                    Some(serde_json::json!({"time":time,"price":price}))
-                })
-                .collect::<Option<Vec<_>>>()?,
-        ))
-    }
-}
 struct AlertEditor {
     original: Alert,
     epoch: u64,
@@ -418,13 +375,10 @@ struct NativeChart {
     controls: Option<Controls>,
     pending_replay: Option<SentReplay>,
     control_shared: bool,
-    enable_drawing_add: bool,
-    enable_stored_edit: bool,
+    drawing_editor: DrawingEditorUi,
     fixture_stored_preview: bool,
-    stored_editor: Option<StoredEditor>,
     reviewed_stored: Option<(StoredDraft, bool)>,
     sent_stored: std::collections::BTreeSet<(String, String, String, u64)>,
-    draft_selection: Option<usize>,
     reviewed_drawing: Option<(Draft, bool)>,
     pending_drawing: Option<SentDrawing>,
     sent_drawings: std::collections::BTreeSet<usize>,
@@ -468,13 +422,10 @@ impl NativeChart {
             controls: None,
             pending_replay: None,
             control_shared: false,
-            enable_drawing_add: false,
-            enable_stored_edit: false,
+            drawing_editor: DrawingEditorUi::default(),
             fixture_stored_preview: false,
-            stored_editor: None,
             reviewed_stored: None,
             sent_stored: std::collections::BTreeSet::new(),
-            draft_selection: None,
             reviewed_drawing: None,
             pending_drawing: None,
             sent_drawings: std::collections::BTreeSet::new(),
@@ -1537,10 +1488,8 @@ impl NativeChart {
     // A new connection generation cannot reuse an unsent review, even if
     // the server reports the same numeric revision after reconnect.
     fn invalidate_drawing_reviews(&mut self) {
-        self.enable_drawing_add = false;
-        self.enable_stored_edit = false;
+        self.drawing_editor.invalidate();
         self.invalidate_alert_review("Review invalidated by chart connection change.");
-        self.stored_editor = None;
         if self
             .reviewed_drawing
             .as_ref()
@@ -1736,300 +1685,153 @@ impl NativeChart {
                         .drawings_mut()
                         .delete_drawing(draft.local_id);
                 }
-                self.draft_selection = None;
+                self.drawing_editor.draft_selection = None;
             }
             DrawingReview::Stored(_) => {
                 self.reviewed_stored = None;
-                self.stored_editor = None;
+                self.drawing_editor.stored_editor = None;
             }
         }
     }
     fn show_drawing_add(&mut self, ui: &mut egui::Ui) {
-        if self.controls.is_none() {
-            return;
+        self.show_drawing_editor(ui, true);
+    }
+    fn show_stored_edit(&mut self, ui: &mut egui::Ui) {
+        self.show_drawing_editor(ui, false);
+    }
+    fn show_drawing_editor(&mut self, ui: &mut egui::Ui, add: bool) {
+        let mode = if self.controls.is_some() {
+            EditorMode::Editable
+        } else if self.fixture_stored_preview {
+            EditorMode::OfflineExample
+        } else {
+            EditorMode::Hidden
+        };
+        let busy = self.controls_busy();
+        let ctx = EditorContext {
+            chart: &self.scene.chart,
+            feed: &self.feed,
+            mode,
+            ready: self.transport == "Receiving" && !busy,
+            busy,
+            reviewed_add: self.reviewed_drawing.as_ref(),
+            reviewed_stored: self.reviewed_stored.as_ref(),
+            sent_drawings: &self.sent_drawings,
+            sent_stored: &self.sent_stored,
+        };
+        let event = if add {
+            self.drawing_editor.show_add(ui, &ctx)
+        } else {
+            self.drawing_editor.show_stored(ui, &ctx)
+        };
+        if let Some(event) = event {
+            self.handle_drawing_editor_event(event);
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(
-                &mut self.enable_drawing_add,
-                "Allow explicit new drawing additions",
-            );
-            if !self.enable_drawing_add {
-                return;
+    }
+    fn handle_drawing_editor_event(&mut self, event: EditorEvent) {
+        match event {
+            EditorEvent::Review(review) => {
+                if self.reviewed_drawing.is_some() || self.reviewed_stored.is_some() {
+                    return;
+                }
+                match review {
+                    DrawingReview::Add(d) => self.reviewed_drawing = Some((d, false)),
+                    DrawingReview::Stored(d) => self.reviewed_stored = Some((d, false)),
+                }
+                self.control_status = None;
             }
-            ui.label(
-                "Appends local price-pane drawings only; existing edits use a separate review.",
-            );
-            let candidates = self
-                .scene
-                .chart
-                .drawings()
-                .drawings
-                .iter()
-                .filter(|d| {
-                    eligible(&self.scene.chart, d.id) && !self.sent_drawings.contains(&d.id)
-                })
-                .map(|d| (d.id, format!("{:?} #{}", d.tool_type, d.id)))
-                .collect::<Vec<_>>();
-            if self
-                .draft_selection
-                .is_none_or(|id| !candidates.iter().any(|(n, _)| *n == id))
-            {
-                self.draft_selection = candidates.first().map(|(id, _)| *id);
-            }
-            egui::ComboBox::from_id_salt("save-drawing-selected")
-                .selected_text(
-                    candidates
-                        .iter()
-                        .find(|(id, _)| Some(*id) == self.draft_selection)
-                        .map(|(_, s)| s.as_str())
-                        .unwrap_or("No eligible local drawing"),
-                )
-                .show_ui(ui, |ui| {
-                    for (id, label) in &candidates {
-                        ui.selectable_value(&mut self.draft_selection, Some(*id), label);
+            EditorEvent::Confirm(review) => {
+                if self.controls_busy()
+                    || self.transport != "Receiving"
+                    || self.pending_drawing.is_some()
+                {
+                    return;
+                }
+                let valid = match &review {
+                    DrawingReview::Add(d) => {
+                        self.drawing_editor.enable_drawing_add
+                            && self
+                                .reviewed_drawing
+                                .as_ref()
+                                .is_some_and(|(r, s)| !s && r == d)
+                            && !self.sent_drawings.contains(&d.local_id)
+                            && d.matches_current(&self.scene.chart, &self.feed)
                     }
-                });
-            let ready = self.transport == "Receiving"
-                && !self.controls_busy()
-                && self.reviewed_drawing.is_none()
-                && self.reviewed_stored.is_none();
-            if ui
-                .add_enabled(
-                    ready && self.draft_selection.is_some(),
-                    egui::Button::new("Review add"),
-                )
-                .clicked()
-                && let Some(id) = self.draft_selection
-            {
-                match Draft::review(&self.scene.chart, &self.feed, id) {
-                    Ok(d) => {
-                        self.reviewed_drawing = Some((d, false));
-                        self.control_status = None;
+                    DrawingReview::Stored(d) => {
+                        self.drawing_editor.enable_stored_edit
+                            && self
+                                .reviewed_stored
+                                .as_ref()
+                                .is_some_and(|(r, s)| !s && r == d)
+                            && !self.sent_stored.contains(&(
+                                d.chart_id.clone(),
+                                d.group.clone(),
+                                d.record_id.clone(),
+                                d.base_revision,
+                            ))
+                            && d.matches_current(&self.feed)
                     }
-                    Err(e) => self.control_status = Some(e.into()),
+                };
+                if !valid {
+                    return;
+                }
+                if self
+                    .controls
+                    .as_mut()
+                    .is_some_and(|c| c.send(review.action()))
+                {
+                    match &review {
+                        DrawingReview::Add(d) => {
+                            self.sent_drawings.insert(d.local_id);
+                            if let Some((_, sent)) = &mut self.reviewed_drawing {
+                                *sent = true;
+                            }
+                        }
+                        DrawingReview::Stored(d) => {
+                            self.sent_stored.insert((
+                                d.chart_id.clone(),
+                                d.group.clone(),
+                                d.record_id.clone(),
+                                d.base_revision,
+                            ));
+                            if let Some((_, sent)) = &mut self.reviewed_stored {
+                                *sent = true;
+                            }
+                        }
+                    }
+                    self.pending_drawing = Some(SentDrawing::new(review));
                 }
             }
-        });
-        if let Some((draft, sent)) = self.reviewed_drawing.as_ref() {
-            if *sent {
-                ui.label(format!(
-                    "Awaiting Chart revision/record {}. Never automatically resend.",
-                    draft.record_id
-                ));
-                if ui
-                    .add_enabled(
-                        !self.controls_busy(),
-                        egui::Button::new("Stop tracking (do not resend)"),
-                    )
-                    .clicked()
+            EditorEvent::CancelAdd => {
+                if self.reviewed_drawing.as_ref().is_some_and(|(_, s)| !s) {
+                    self.reviewed_drawing = None;
+                }
+            }
+            EditorEvent::CancelStored => {
+                if self.reviewed_stored.as_ref().is_some_and(|(_, s)| !s) {
+                    self.reviewed_stored = None;
+                    self.drawing_editor.stored_editor = None;
+                }
+            }
+            EditorEvent::StopTrackingAdd => {
+                if !self.controls_busy() && self.reviewed_drawing.as_ref().is_some_and(|(_, s)| *s)
                 {
                     self.reviewed_drawing = None;
                     self.pending_drawing = None;
                     self.control_status =
                         Some("Stopped tracking; drawing outcome unconfirmed. No retry.".into());
                 }
-            } else {
-                ui.label(format!(
-                    "Review: {} → current group {} at revision {}. Adds ONE new record only.",
-                    draft.record["tool"].as_str().unwrap_or("drawing"),
-                    draft.group,
-                    draft.base_revision
-                ));
-                let valid = self.enable_drawing_add
-                    && self.transport == "Receiving"
-                    && !self.controls_busy()
-                    && draft.matches_current(&self.scene.chart, &self.feed);
-                if !valid {
-                    ui.label("Chart revision, group, drawing, or connection changed. Cancel and review again.");
-                }
-                let mut do_send = false;
-                let mut cancel = false;
-                ui.horizontal(|ui| {
-                    do_send = ui
-                        .add_enabled(valid, egui::Button::new("Confirm add to Chart"))
-                        .clicked();
-                    cancel = ui.button("Cancel").clicked();
-                });
-                if do_send {
-                    let review = DrawingReview::Add(draft.clone());
-                    let action = review.action();
-                    if self.controls.as_mut().is_some_and(|c| c.send(action)) {
-                        self.pending_drawing = Some(SentDrawing::new(review));
-                        self.sent_drawings.insert(draft.local_id);
-                        if let Some((_, sent)) = self.reviewed_drawing.as_mut() {
-                            *sent = true;
-                        }
-                    }
-                } else if cancel {
-                    self.reviewed_drawing = None;
-                }
             }
-        }
-    }
-    fn show_stored_edit(&mut self, ui: &mut egui::Ui) {
-        if self.controls.is_none() && !self.fixture_stored_preview {
-            return;
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.enable_stored_edit, "Allow explicit stored drawing edits");
-            if !self.enable_stored_edit || self.reviewed_stored.is_some() {return;}
-            let candidates = stored_candidates(&self.feed);
-            let selected=self.stored_editor.as_ref().and_then(|e|e.before["id"].as_str()).unwrap_or("Select drawing").to_owned();
-            egui::ComboBox::from_id_salt("stored-drawing-selected").selected_text(selected).show_ui(ui, |ui| {
-                for record in candidates {
-                    let id=record["id"].as_str().unwrap_or("");
-                    let label=format!("{} · {}",record["tool"].as_str().unwrap_or("drawing"),id);
-                    if ui.selectable_label(self.stored_editor.as_ref().is_some_and(|e|e.before==record),label).clicked() {
-                        self.stored_editor=StoredEditor::new(&self.feed,record);
-                    }
-                }
-            });
-            if ui.button("Clear selection").clicked() {self.stored_editor=None;}
-            ui.label("Only unlocked, unsynced, visible price-pane drawings; one record, no workspace save.");
-            if self.fixture_stored_preview {ui.small("Offline editor example: Host actions disabled");}
-        });
-        let ready = self.enable_stored_edit
-            && self.controls.is_some()
-            && self.transport == "Receiving"
-            && !self.controls_busy()
-            && self.reviewed_drawing.is_none();
-        if self.enable_stored_edit && self.reviewed_stored.is_none() {
-            if let Some(editor) = self.stored_editor.as_mut() {
-                let current = editor.matches_current(&self.feed);
-                if !current {
-                    ui.label("Stored record/revision/group changed; clear selection and reselect.");
-                }
-                for (index, (time, price)) in editor.fields.iter_mut().enumerate() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("Anchor {} UTC epoch ms", index + 1));
-                        ui.add(egui::TextEdit::singleline(time).desired_width(130.));
-                        if let Some(instant) = time
-                            .trim()
-                            .parse::<i64>()
-                            .ok()
-                            .and_then(chrono::DateTime::from_timestamp_millis)
-                        {
-                            ui.small(instant.format("%Y-%m-%d %H:%M:%S%.3f UTC").to_string());
-                        }
-                        ui.label("Price");
-                        ui.add(egui::TextEdit::singleline(price).desired_width(100.));
-                    });
-                }
-                let mut request = None;
-                ui.horizontal_wrapped(|ui| {
-                    let points = editor.points();
-                    if ui
-                        .add_enabled(
-                            ready && current && points.is_some(),
-                            egui::Button::new("Review anchor update"),
-                        )
-                        .clicked()
-                    {
-                        request = points.map(Some);
-                    }
-                    if ui
-                        .add_enabled(ready && current, egui::Button::new("Review removal"))
-                        .clicked()
-                    {
-                        request = Some(None);
-                    }
-                });
-                if let Some(points) = request {
-                    match StoredDraft::review(&self.feed, &editor.before, points) {
-                        Ok(d) => {
-                            let key = (
-                                d.chart_id.clone(),
-                                d.group.clone(),
-                                d.record_id.clone(),
-                                d.base_revision,
-                            );
-                            if self.sent_stored.contains(&key) {
-                                self.control_status=Some("A command for this record and revision was already sent; no retry.".into());
-                            } else {
-                                self.reviewed_stored = Some((d, false));
-                                self.control_status = None;
-                            }
-                        }
-                        Err(e) => self.control_status = Some(e.into()),
-                    }
-                }
-            }
-        }
-        if let Some((draft, sent)) = self.reviewed_stored.as_ref() {
-            if *sent {
-                ui.label(format!(
-                    "Awaiting exact stored record change for {}. Never automatically resend.",
-                    draft.record_id
-                ));
-                if ui
-                    .add_enabled(
-                        !self.controls_busy(),
-                        egui::Button::new("Stop tracking stored edit (do not resend)"),
-                    )
-                    .clicked()
-                {
+            EditorEvent::StopTrackingStored => {
+                if !self.controls_busy() && self.reviewed_stored.as_ref().is_some_and(|(_, s)| *s) {
                     self.reviewed_stored = None;
                     self.pending_drawing = None;
+                    self.drawing_editor.stored_editor = None;
                     self.control_status =
                         Some("Stopped tracking; stored edit outcome unconfirmed. No retry.".into());
-                    self.stored_editor = None;
-                }
-            } else {
-                let verb = if draft.points.is_some() {
-                    "Update anchors"
-                } else {
-                    "Remove"
-                };
-                ui.label(format!(
-                    "Review: {verb} {} in {} revision {}. Other stored records unchanged.",
-                    draft.record_id, draft.group, draft.base_revision
-                ));
-                ui.label(format!("Before: {}", draft.before["points"]));
-                if let Some(points) = &draft.points {
-                    ui.label(format!("After: {points}"));
-                } else {
-                    ui.colored_label(
-                        egui::Color32::LIGHT_RED,
-                        "This removes the selected record from the open Chart and may pause related drawing alerts.",
-                    );
-                }
-                let valid = ready && draft.matches_current(&self.feed);
-                if !valid {
-                    ui.label(
-                        "Revision, record, group or connection changed. Cancel and select again.",
-                    );
-                }
-                let (mut confirm, mut cancel) = (false, false);
-                ui.horizontal_wrapped(|ui| {
-                    confirm = ui
-                        .add_enabled(valid, egui::Button::new(format!("Confirm {verb}")))
-                        .clicked();
-                    cancel = ui.button("Cancel stored edit").clicked();
-                });
-                if confirm {
-                    let key = (
-                        draft.chart_id.clone(),
-                        draft.group.clone(),
-                        draft.record_id.clone(),
-                        draft.base_revision,
-                    );
-                    if self
-                        .controls
-                        .as_mut()
-                        .is_some_and(|c| c.send(draft.action()))
-                    {
-                        self.pending_drawing =
-                            Some(SentDrawing::new(DrawingReview::Stored(draft.clone())));
-                        self.sent_stored.insert(key);
-                        if let Some((_, sent)) = self.reviewed_stored.as_mut() {
-                            *sent = true;
-                        }
-                    }
-                } else if cancel {
-                    self.reviewed_stored = None;
-                    self.stored_editor = None;
                 }
             }
+            EditorEvent::Error(e) => self.control_status = Some(e),
         }
     }
     fn view_action(&self) -> Option<Action> {
@@ -2404,20 +2206,20 @@ mod stored_editor_tests {
         app.feed.drawing_group = Some("other-group".into());
         assert!(!editor.matches_current(&app.feed)); // identical record, wrong group
         app.feed.drawing_group = Some(original);
-        app.feed.revision = Some(editor.revision + 1);
+        app.feed.revision = Some(editor.revision() + 1);
         assert!(!editor.matches_current(&app.feed));
-        app.feed.revision = Some(editor.revision);
+        app.feed.revision = Some(editor.revision());
         assert!(editor.matches_current(&app.feed));
-        app.stored_editor = Some(editor);
+        app.drawing_editor.stored_editor = Some(editor);
         app.reviewed_stored = Some((
             StoredDraft::review(&app.feed, &record, None).unwrap(),
             false,
         ));
-        app.enable_stored_edit = true;
+        app.drawing_editor.enable_stored_edit = true;
         app.invalidate_drawing_reviews();
         assert!(app.reviewed_stored.is_none());
-        assert!(app.stored_editor.is_none());
-        assert!(!app.enable_stored_edit);
+        assert!(app.drawing_editor.stored_editor.is_none());
+        assert!(!app.drawing_editor.enable_stored_edit);
         app.reviewed_stored = Some((StoredDraft::review(&app.feed, &record, None).unwrap(), true));
         app.invalidate_drawing_reviews();
         assert!(app.reviewed_stored.is_some()); // sent review may still reconcile, never resend

@@ -1738,3 +1738,33 @@ native drawing add via the shared reconciler, consuming the canonical stream
 before polling HTTP; prior two-chart capture/cancel remains verified. Unit
 cases check response order, stale/rejected/lost acknowledgement, wrong
 returned record, exact original default normalization, and advanced revision.
+
+### Stage 42 – shared drawing editor presenter and exact Host snapshot revision
+
+The standalone window has no second copy of drawing selection, anchor editing,
+review text, confirmation buttons or cancel/stop-tracking controls. The Chart
+crate exposes `drawing_editor_ui::DrawingEditorUi` to a mounted native Shell.
+It accepts a borrowed `EditorContext` (current chart/feed, explicit mode,
+owner-supplied readiness, reviewed records, and sent ledger), and returns
+typed `EditorEvent::{Review, Confirm, CancelAdd, CancelStored,
+StopTrackingAdd, StopTrackingStored, Error}`. The presenter has only local
+selection/opt-in/text state: it cannot dispatch HTTP, acknowledge, mutate a
+Chart, update the sent ledger, or save a workspace. Standalone explicitly
+revalidates the exact pending review and its sent ledger before queueing
+a typed action through its original transport. Shell must instead stage
+the shared review with its authenticated ChartPanelParticipant,
+confirm_dispatch and use the participant's single tracker; current observer
+mode cannot emit edit events. Mode changes invalidate the UI selection;
+read-only stored anchors are disabled. Offline examples have no Host actions.
+
+The workspace coordinator now uses `WorkspaceRevision::parse(Option<&str>)`
+for the original Host's full lowercase 64-digit SHA256 SavedInfo.revision
+(or explicit unsaved None), not a numeric Chart document revision. No
+truncation, numeric increment, or fabricated hash. A verified receipt
+must contain a saved revision; changed panel state cannot reuse the old
+snapshot hash. An unchanged saved workspace may keep the same hash.
+Chart revisions remain numeric and independent. Hash shape validation is
+not authentication; only the external coordinator can verify the actual
+Host transaction and its durable outcome. The disposable original Host
+fixture creates a baseline snapshot and compares it byte-for-value after
+native capture/cancel; native never performs a workspace save.

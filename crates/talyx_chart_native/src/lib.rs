@@ -49,3 +49,5 @@ pub mod layout_navigation;
 
 pub mod panel_participant;
 pub mod replay_control;
+
+pub mod drawing_editor_ui;

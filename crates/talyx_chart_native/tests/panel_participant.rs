@@ -5,7 +5,7 @@ use talyx_chart_native::{
     feed::Feed,
     panel_participant::{
         ChartPanelParticipant, PanelBinding, PanelState, SaveOperation, Settle,
-        VerifiedCommitReceipt,
+        VerifiedCommitReceipt, WorkspaceRevision,
     },
     wire::{self, Message},
 };
@@ -43,18 +43,23 @@ fn make_feed(id: &str, rev: u64, drawing: Value) -> Feed {
 fn original() -> Value {
     serde_json::from_str(include_str!("fixtures/native_drawing.json")).unwrap()
 }
+fn workspace_revision(n: u64) -> WorkspaceRevision {
+    WorkspaceRevision::parse(Some(&format!("{n:064x}"))).unwrap()
+}
 fn op(binding: &PanelBinding, expected: u64, id: &str) -> SaveOperation {
     SaveOperation {
         id: id.into(),
         binding: binding.clone(),
-        expected_workspace_revision: expected,
+        expected_workspace_revision: workspace_revision(expected),
     }
 }
 fn ready() -> (ChartPanelParticipant, Feed, Feed, PanelBinding) {
     let binding = scope();
     let a = make_feed("a", 2, original());
     let b = make_feed("b", 1, original());
-    let mut p = ChartPanelParticipant::new(binding.clone(), panel("a", "b", 2), 7).unwrap();
+    let mut p =
+        ChartPanelParticipant::new(binding.clone(), panel("a", "b", 2), workspace_revision(7))
+            .unwrap();
     p.open("a", 1).unwrap();
     p.open("b", 1).unwrap();
     p.observe("a", 1, &a).unwrap();
@@ -74,7 +79,9 @@ fn exact_inventory_and_opaque_state_no_fallback() {
         assert!(PanelState::parse(raw).is_err());
     }
     let binding = scope();
-    let mut p = ChartPanelParticipant::new(binding.clone(), panel("a", "b", 2), 7).unwrap();
+    let mut p =
+        ChartPanelParticipant::new(binding.clone(), panel("a", "b", 2), workspace_revision(7))
+            .unwrap();
     p.open("a", 1).unwrap();
     p.open("b", 1).unwrap();
     let a = make_feed("a", 2, original());
@@ -139,12 +146,17 @@ fn typed_drawing_operation_blocks_prepare_until_exact_http_and_stream_match() {
         capture_sequence: prepared.sequence(),
         panel_digest: prepared.digest().into(),
         persisted_panel_state: captured,
-        workspace_revision: 8,
+        workspace_revision: workspace_revision(8),
     };
     receipt.panel_digest = "wrong".into();
     assert!(p.on_verified_saved(&prepared, &receipt).is_err());
     assert!(p.dirty());
     receipt.panel_digest = prepared.digest().into();
+    receipt.workspace_revision = workspace_revision(7);
+    assert!(p.on_verified_saved(&prepared, &receipt).is_err()); // dirty panel cannot keep same content hash
+    receipt.workspace_revision = WorkspaceRevision::parse(None).unwrap();
+    assert!(p.on_verified_saved(&prepared, &receipt).is_err()); // actual save cannot result in unsaved scope
+    receipt.workspace_revision = workspace_revision(8);
     p.on_verified_saved(&prepared, &receipt).unwrap();
     assert!(!p.dirty());
     assert!(p.on_verified_saved(&prepared, &receipt).is_err());
@@ -238,4 +250,186 @@ fn shared_drawing_ack_exact_record_confirmation_and_unknown_outcome() {
     assert_eq!(bad.reconcile(&f), DrawingOutcome::OutcomeUnknown);
     f.revision = Some(4);
     assert_eq!(valid.reconcile(&f), DrawingOutcome::RecordDiffers);
+}
+
+#[test]
+fn workspace_revision_is_exact_hash_or_unsaved_not_numeric() {
+    let hash = "db1f98a8e23324ccfb3fd974b504353a480048b414d44e08ccc314b3c105f8ce";
+    let rev = WorkspaceRevision::parse(Some(hash)).unwrap();
+    assert_eq!(rev.as_str(), Some(hash));
+    for invalid in [
+        "7",
+        "",
+        &hash[..63],
+        "DB1f98a8e23324ccfb3fd974b504353a480048b414d44e08ccc314b3c105f8ce",
+        "zb1f98a8e23324ccfb3fd974b504353a480048b414d44e08ccc314b3c105f8ce",
+    ] {
+        assert!(WorkspaceRevision::parse(Some(invalid)).is_err());
+    }
+    assert_ne!(rev, WorkspaceRevision::parse(None).unwrap());
+    let (mut p, _, _, binding) = ready();
+    let prepared = p.prepare_save(op(&binding, 7, "unchanged")).unwrap();
+    let receipt = VerifiedCommitReceipt {
+        operation: prepared.operation().clone(),
+        capture_sequence: prepared.sequence(),
+        panel_digest: prepared.digest().into(),
+        persisted_panel_state: prepared.state().value().clone(),
+        workspace_revision: workspace_revision(7),
+    };
+    p.on_verified_saved(&prepared, &receipt).unwrap(); // unchanged snapshot legitimately retains hash
+    assert_eq!(p.workspace_revision(), &workspace_revision(7));
+}
+
+#[test]
+fn shared_drawing_ui_emits_only_exact_typed_review_and_confirm_and_observer_never_dispatches() {
+    use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect, Shape};
+    use std::collections::BTreeSet;
+    use talyx_chart_native::{
+        drawing_commit::DrawingReview,
+        drawing_editor_ui::{
+            DrawingEditorUi, EditorContext, EditorEvent, EditorMode, StoredEditor,
+        },
+        scene::ChartScene,
+    };
+    fn locate(s: &Shape, label: &str) -> Option<Pos2> {
+        match s {
+            Shape::Text(t) if t.galley.text() == label => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            Shape::Vec(v) => v.iter().find_map(|s| locate(s, label)),
+            _ => None,
+        }
+    }
+    fn frame(
+        gui: &egui::Context,
+        editor: &mut DrawingEditorUi,
+        ctx: &EditorContext<'_>,
+        events: Vec<Event>,
+    ) -> (egui::FullOutput, Option<EditorEvent>) {
+        let mut event = None;
+        let out = gui.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1180., 760.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                assert!(editor.show_add(ui, ctx).is_none());
+                event = editor.show_stored(ui, ctx);
+            },
+        );
+        (out, event)
+    }
+    fn button(out: &egui::FullOutput, label: &str) -> Pos2 {
+        out.shapes
+            .iter()
+            .find_map(|s| locate(&s.shape, label))
+            .unwrap_or_else(|| panic!("missing actual painted {label}"))
+    }
+    fn click(
+        gui: &egui::Context,
+        editor: &mut DrawingEditorUi,
+        ctx: &EditorContext<'_>,
+        pos: Pos2,
+    ) -> Option<EditorEvent> {
+        let (_, down) = frame(
+            gui,
+            editor,
+            ctx,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(down.is_none());
+        frame(
+            gui,
+            editor,
+            ctx,
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        )
+        .1
+    }
+    let feed = make_feed("editor-chart", 2, original());
+    let original_records = feed.document.as_ref().unwrap().drawings.clone();
+    let record = stored_candidates(&feed).into_iter().next().unwrap();
+    let scene = ChartScene::new();
+    let gui = egui::Context::default();
+    let (sent_drawings, sent_stored) = (BTreeSet::new(), BTreeSet::new());
+    let mut editor = DrawingEditorUi::default();
+    editor.enable_stored_edit = true;
+    editor.stored_editor = StoredEditor::new(&feed, record.clone());
+    let mut ctx = EditorContext {
+        chart: &scene.chart,
+        feed: &feed,
+        mode: EditorMode::Editable,
+        ready: true,
+        busy: false,
+        reviewed_add: None,
+        reviewed_stored: None,
+        sent_drawings: &sent_drawings,
+        sent_stored: &sent_stored,
+    };
+    let (paint, _) = frame(&gui, &mut editor, &ctx, vec![]);
+    let pos = button(&paint, "Review removal");
+    let Some(EditorEvent::Review(DrawingReview::Stored(review))) =
+        click(&gui, &mut editor, &ctx, pos)
+    else {
+        panic!("typed review event")
+    };
+    assert_eq!(review, StoredDraft::review(&feed, &record, None).unwrap());
+    let stage = (review.clone(), false);
+    ctx.reviewed_stored = Some(&stage); // only the owner returns its staged review
+    let (paint, _) = frame(&gui, &mut editor, &ctx, vec![]);
+    let pos = button(&paint, "Confirm Remove");
+    let Some(EditorEvent::Confirm(DrawingReview::Stored(confirmed))) =
+        click(&gui, &mut editor, &ctx, pos)
+    else {
+        panic!("typed confirm event")
+    };
+    assert_eq!(confirmed, review);
+    assert_eq!(feed.document.as_ref().unwrap().drawings, original_records);
+    let mut stale = feed.clone();
+    stale.revision = Some(3);
+    ctx.feed = &stale;
+    let (paint, _) = frame(&gui, &mut editor, &ctx, vec![]);
+    assert!(click(&gui, &mut editor, &ctx, button(&paint, "Confirm Remove")).is_none());
+    ctx.feed = &feed;
+    ctx.mode = EditorMode::ReadOnly;
+    ctx.reviewed_stored = None;
+    let (paint, _) = frame(&gui, &mut editor, &ctx, vec![]);
+    assert!(!editor.enable_stored_edit && editor.stored_editor.is_none()); // authority change invalidates local selections
+    assert!(
+        click(
+            &gui,
+            &mut editor,
+            &ctx,
+            button(&paint, "Show stored drawings")
+        )
+        .is_none()
+    );
+    editor.stored_editor = StoredEditor::new(&feed, record);
+    let (paint, _) = frame(&gui, &mut editor, &ctx, vec![]);
+    let _ = button(&paint, "Read-only observer: Host actions disabled");
+    assert!(click(&gui, &mut editor, &ctx, button(&paint, "Review removal")).is_none());
+    ctx.reviewed_stored = Some(&stage); // stale/foreign review view still cannot make observer confirm
+    let (paint, event) = frame(&gui, &mut editor, &ctx, vec![]);
+    assert!(event.is_none());
+    assert!(
+        paint
+            .shapes
+            .iter()
+            .all(|s| locate(&s.shape, "Confirm Remove").is_none())
+    );
+    assert_eq!(feed.document.as_ref().unwrap().drawings, original_records);
 }

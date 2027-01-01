@@ -12,7 +12,9 @@ use talyx_chart_native::{
         Draft, DrawingOutcome, DrawingReview, SentDrawing, StoredDraft, stored_candidates,
     },
     feed::Feed,
-    panel_participant::{ChartPanelParticipant, PanelBinding, PanelState, SaveOperation, Settle},
+    panel_participant::{
+        ChartPanelParticipant, PanelBinding, PanelState, SaveOperation, Settle, WorkspaceRevision,
+    },
     transport::{Event, Source, Worker, chart_url, spawn},
     wire::Message,
 };
@@ -83,7 +85,11 @@ fn actual_panel_participant_settles_original_two_chart_inventory() {
         owner_generation: "fixture-owner".into(),
     };
     let state=PanelState::parse(json!({"version":1,"layout":{"charts":[a,b],"active":a,"arrangement":"2","opaque":{"fixture":true}},"revisions":{(&a):2,(&b):1},"opaqueTop":["keep",3]})).unwrap();
-    let mut p = ChartPanelParticipant::new(binding.clone(), state.clone(), 0).unwrap();
+    let exact_hash = std::env::var("TALYX_NATIVE_TEST_SNAPSHOT_REVISION").unwrap();
+    let revision = WorkspaceRevision::parse(Some(&exact_hash)).unwrap();
+    let mut p =
+        ChartPanelParticipant::new(binding.clone(), state.clone(), revision.clone()).unwrap();
+    assert_eq!(p.workspace_revision().as_str(), Some(exact_hash.as_str()));
     p.open(&a, 1).unwrap();
     p.open(&b, 1).unwrap();
     p.observe(&a, 1, &fa).unwrap();
@@ -105,7 +111,7 @@ fn actual_panel_participant_settles_original_two_chart_inventory() {
     let op = SaveOperation {
         id: "fixture-capture-only".into(),
         binding,
-        expected_workspace_revision: 0,
+        expected_workspace_revision: revision,
     };
     assert!(p.prepare_save(op.clone()).is_err());
     let r = wait_reply(&mut controls);
@@ -134,6 +140,7 @@ fn actual_panel_participant_settles_original_two_chart_inventory() {
     assert!(p.dirty()); // no Host snapshot commit, no onSaved operation
     assert!(p.capture(&capture).is_err());
     assert_eq!(p.saved_state(), &state);
+    assert_eq!(p.workspace_revision().as_str(), Some(exact_hash.as_str()));
     println!(
         "PASS original Host real drawing commit, complete two-chart capture with opaque layout, cancel retains dirty and no save"
     );
