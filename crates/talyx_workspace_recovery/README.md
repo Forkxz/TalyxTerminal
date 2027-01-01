@@ -225,3 +225,83 @@ release workflow). The original 168 Python safety/contract tests pass.
 All actual cases are synthetic disposable Linux profiles only; existing
 production Python, SQLite executor, ordinary authority, Market providers
 and Chart implementation remain unchanged.
+
+## Stage 51: explicit Rust same-database saved-only recovery
+
+The existing stopped disposable recovery controller validates the complete
+original DirtyIntent, one-time authority, exact historical stopped Host and
+worker identities, current snapshot and receipts under HostInstance flock.
+With the additional explicit option below, the Rust DB executable performs
+the actual original saved-only recovery transaction, not a second decision
+or a generic SQL bridge. The same exact inherited flock description and
+private chart directory fd are held throughout. An independent lock probe
+must show contention. The binary is SHA-verified and sealed before use.
+No real profile, general DB filename, live worker mutation, Chart algorithm
+or Market source/provider compatibility is changed.
+
+Only the original chart.db in the bounded disposable profile may be opened,
+with original WAL mode, synchronous FULL, BEGIN IMMEDIATE, no arbitrary SQL
+or table arguments. The exact two-chart ordered raw current/saved inventory,
+prior edit receipt text, and pending transaction marker must match.
+The three fixed transitions are:
+
+* no-effect abort: insert the exact aborted receipt only, no Chart row change;
+* compensation: CAS only saved_revision and saved_document back to the exact
+  dirty preimage and atomically transition the same-DB pending receipt;
+* commit finalization: no Chart row mutation, exact same-DB pending to
+  committed receipt CAS.
+
+The opaque current documents/revisions are never written by this executor.
+It checks the original schema and raw pre/post rows and receipts before and
+after SQLite COMMIT. Python also performs independent original readback.
+An interrupted invocation is not acknowledged, retried or silently switched
+to Python. A new explicit authorized recovery uses the original evidence
+classifier. Exact terminal rows can complete the existing release workflow;
+ambiguous and foreign state stays fenced. The original ordinary admission,
+production/default Python recovery and terminal release deletion logic remain
+unchanged. The actual test exercises Linux process-kill recovery, not
+hardware power-loss durability; macOS/Windows are not verified. The
+schema, exact sealed executables, private profile and lock are an explicit
+fixture-only contract, not a general production storage API.
+
+In the Stage49/50 disposable environment, build the optional bundled SQLite
+executor alongside the two existing tools:
+
+```sh
+cargo test --release --locked --features db-recovery --manifest-path crates/talyx_workspace_recovery/Cargo.toml
+cargo build --release --locked --features db-recovery --manifest-path crates/talyx_workspace_recovery/Cargo.toml
+export TALYX_NATIVE_RECOVERY_DB=rust
+export TALYX_NATIVE_DB_BINARY="$PWD/crates/talyx_workspace_recovery/target/release/talyx-workspace-db-recover"
+export TALYX_NATIVE_DB_BINARY_SHA256="$(sha256sum "$TALYX_NATIVE_DB_BINARY" | cut -d' ' -f1)"
+python crates/talyx_native_shell/tests/live_native_recovery_db_faults.py
+python crates/talyx_native_shell/tests/live_native_dirty_recovery_fixture.py
+python crates/talyx_native_shell/tests/live_native_dirty_release_fixture.py
+```
+
+Rust uses pinned rusqlite 0.37.0 with bundled SQLite 3.50.2; the actual
+original Python fixture uses SQLite 3.55.0. The original WAL database is
+opened and read back across the two implementations, not a copied or
+reconstructed test database.
+
+### Actual Stage 51 isolated acceptance
+
+The optimized locked crate tests (5/5) and three Release executables
+passed on Rust 1.101.0 Linux. The exact DB binary SHA256 is
+`1f562bad522efe18d7d736a934913a6b806d77d4e4e95e80748b07da382fe173`.
+The actual original Host/Chart stopped-profile tests held and SIGKILLed
+the Rust process before and after SQLite COMMIT for compensation and
+commit finalization; concurrent original HostInstance acquisition was
+refused. Fresh authorized recovery selected compensate-old / finish-abort-old
+and finalize-commit / retain-commit respectively. Original pending or exact
+terminal same-DB receipt and raw current/saved images were preserved at
+each boundary; subsequent explicit release and original Host/Chart reopen
+succeeded. The genuine pending recovery refused a valid-token wrong Rust
+DB SHA before any durable mutation. Exact raw edit mismatch, changed
+current/saved bytes, well-formed foreign transaction marker with regenerated
+checksum, wrong directory, independent held-lock descriptor, and stale
+transaction replay all refused with exact expected errors and unchanged
+original evidence. Seven original Host process-kill cases still passed;
+ambiguous/newer-conflict cases did not mutate rows/snapshot. The prior
+4,802-case decision oracle, genuine file writer and parent lock process-kill
+tests, and 168 original Python contract tests passed with the common
+inherited-lock helper.

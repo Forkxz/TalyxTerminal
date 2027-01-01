@@ -22,6 +22,7 @@ from host.native_dirty_save import (read_journal,DirtyJournal,JOURNAL,canonical,
     require,DECISION)
 from native_recovery_rust_adapter import classify_fixture
 from native_recovery_persist_adapter import check_persistence_fixture,persist_fixture
+from native_recovery_db_adapter import check_db_fixture,recover_db_fixture
 from talyx_sdk.native_save_fence import (HOST_MARKER, CHART_LEDGER, CHART_DATABASE,
     CHART_RECEIPT_TABLE,_host_marker,_chart_marker,database_receipt,admission_state)
 from native_editor_save_worker_fixture import ledger
@@ -81,7 +82,7 @@ def evidence(root):
     path=root/"platform"/"snapshots"/(i.scope["snapshot"]+".json")
     return j,_host_marker(root/HOST_MARKER),_chart_marker(root/CHART_LEDGER),database_receipt(root/CHART_DATABASE),path.read_bytes(),read_rows(root,i.scope["workspace"]),read_edit(root,i.scope["workspace"]),optional(root/DECISION),optional(root/PLAN)
 
-def recovery(root,token):
+def recovery(root,token,db_fault=None):
     root=private_disposable(root)
     lock=HostInstance(root)
     # Actual OS profile lock, also used by original Host CLI.
@@ -102,6 +103,8 @@ def recovery(root,token):
         action=classify_fixture(*e)
         if action=="conflict":return action
         check_persistence_fixture(root,lock)
+        rust_db=check_db_fixture(root,lock)
+        require(db_fault is None or rust_db,"Rust database fault requires explicit opt-in")
         journal_bytes=j.encode()
         commit=action in ("finalize-commit","retain-commit")
         phase="committed" if commit else "aborted"
@@ -119,21 +122,24 @@ def recovery(root,token):
             persist_fixture(root,JOURNAL,next_journal,journal_bytes,lock)
             journal_bytes=next_journal
         if r!=final:
-            with closing(sqlite3.connect(root/CHART_DATABASE,isolation_level=None)) as db:
-                db.execute("PRAGMA synchronous=FULL")
-                db.execute("BEGIN IMMEDIATE")
-                require(raw_rows(db,i.scope["workspace"])==rows and edit_receipt(db,i.scope["workspace"])==i.edit,
-                        "Recovery current rows/receipt changed")
-                if action=="abort-unapplied":
-                    require(r is None and rows==i.before_rows,"Not exact no-effect abort")
-                    db.execute(f"CREATE TABLE {CHART_RECEIPT_TABLE}(singleton INTEGER PRIMARY KEY CHECK(singleton=1), marker BLOB NOT NULL)")
-                    db.execute(f"INSERT INTO {CHART_RECEIPT_TABLE} VALUES(1,?)",(final.encode(),))
-                else:
-                    require(r==m,"Recovery pending identity changed")
-                    if not commit:compare_rows(db,i.after_rows,i.before_rows)
-                    require(db.execute(f"UPDATE {CHART_RECEIPT_TABLE} SET marker=? WHERE singleton=1 AND marker=?",(final.encode(),m.encode())).rowcount==1,"Recovery receipt CAS failed")
-                require(raw_rows(db,i.scope["workspace"])==(i.after_rows if commit else i.before_rows),"Recovery raw result differs")
-                db.execute("COMMIT")
+            if rust_db:
+                recover_db_fixture(root,lock,i,action,rows,r,final,db_fault)
+            else:
+                with closing(sqlite3.connect(root/CHART_DATABASE,isolation_level=None)) as db:
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute("BEGIN IMMEDIATE")
+                    require(raw_rows(db,i.scope["workspace"])==rows and edit_receipt(db,i.scope["workspace"])==i.edit,
+                            "Recovery current rows/receipt changed")
+                    if action=="abort-unapplied":
+                        require(r is None and rows==i.before_rows,"Not exact no-effect abort")
+                        db.execute(f"CREATE TABLE {CHART_RECEIPT_TABLE}(singleton INTEGER PRIMARY KEY CHECK(singleton=1), marker BLOB NOT NULL)")
+                        db.execute(f"INSERT INTO {CHART_RECEIPT_TABLE} VALUES(1,?)",(final.encode(),))
+                    else:
+                        require(r==m,"Recovery pending identity changed")
+                        if not commit:compare_rows(db,i.after_rows,i.before_rows)
+                        require(db.execute(f"UPDATE {CHART_RECEIPT_TABLE} SET marker=? WHERE singleton=1 AND marker=?",(final.encode(),m.encode())).rowcount==1,"Recovery receipt CAS failed")
+                    require(raw_rows(db,i.scope["workspace"])==(i.after_rows if commit else i.before_rows),"Recovery raw result differs")
+                    db.execute("COMMIT")
         current_ledger=_chart_marker(root/CHART_LEDGER)
         if current_ledger!=final:
             require(current_ledger==m,"Independent ledger changed")

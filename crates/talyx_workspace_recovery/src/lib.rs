@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[cfg(target_os = "linux")]
+pub mod linux_scope;
+
 pub const MAX_MARKER: usize = 4096;
 pub const MAX_REQUEST: usize = 64 * 1024;
 

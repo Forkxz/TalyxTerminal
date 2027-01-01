@@ -7,16 +7,18 @@ mod linux {
     use serde::{Deserialize, Serialize};
     use std::{
         ffi::CString,
-        fs::{self, File, OpenOptions},
+        fs::File,
         io::{self, Read, Write},
         os::{
             fd::{AsRawFd, FromRawFd, RawFd},
-            unix::fs::{MetadataExt, OpenOptionsExt},
+            unix::fs::MetadataExt,
         },
-        path::{Component, Path, PathBuf},
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
-    use talyx_workspace_recovery::sha256;
+    use talyx_workspace_recovery::{
+        linux_scope::{DisposableDirectory, inherited_lock, owned_directory},
+        sha256,
+    };
 
     const MAX_HEADER: usize = 4096;
     // Original DirtyJournal <=32 MiB; its base64 terminal archive can exceed
@@ -120,112 +122,6 @@ mod linux {
         Ok((request, body))
     }
 
-    fn owned_directory(fd: RawFd) -> Result<(File, PathBuf)> {
-        // SAFETY: dup returns a new owned descriptor or negative errno. No
-        // incoming descriptor ownership is assumed by this program.
-        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-        if dup < 0 {
-            return Err("Cannot duplicate platform directory fd");
-        }
-        let dir = unsafe { File::from_raw_fd(dup) };
-        let info = dir.metadata().map_err(|_| "Invalid directory fd")?;
-        let uid = unsafe { libc::geteuid() };
-        if !info.is_dir() || info.uid() != uid {
-            return Err("Not an owned platform directory");
-        }
-        // Restrict this fixture binary itself to the original stopped-profile
-        // test path shape. The outer executor also independently proves the
-        // private profile and actual OS lock; this is not a general capability.
-        let actual = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()))
-            .map_err(|_| "No inherited directory identity")?;
-        let parts: Vec<_> = actual.components().collect();
-        let valid = match parts.as_slice() {
-            [
-                Component::RootDir,
-                Component::Normal(t),
-                Component::Normal(profile),
-                Component::Normal(data),
-                Component::Normal(platform),
-            ] => {
-                *t == "tmp"
-                    && *data == "data"
-                    && *platform == "platform"
-                    && profile
-                        .to_str()
-                        .is_some_and(|v| v.starts_with("talyx-native-dirty-recovery-"))
-            }
-            _ => false,
-        };
-        if !valid {
-            return Err("Non-disposable directory fd refused");
-        }
-        let profile = actual
-            .parent()
-            .and_then(Path::parent)
-            .ok_or("Missing private parent")?;
-        let owner = fs::symlink_metadata(profile).map_err(|_| "Private parent unavailable")?;
-        if !owner.is_dir() || owner.uid() != uid || owner.mode() & 0o777 != 0o700 {
-            return Err("Private fixture parent required");
-        }
-        Ok((dir, actual))
-    }
-
-    /// Inherit the exact original flock open-file-description. A separate
-    /// lock probe must show contention, and flock on the inherited *same*
-    /// description must succeed (another independent descriptor cannot).
-    /// Do not LOCK_UN: parent normally retains the lock; if it is SIGKILLed,
-    /// the child inherits it until its own exit.
-    fn inherited_lock(fd: RawFd, platform: &Path) -> Result<File> {
-        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-        if dup < 0 {
-            return Err("Cannot duplicate original profile lock");
-        }
-        let lock = unsafe { File::from_raw_fd(dup) };
-        let actual = fs::read_link(format!("/proc/self/fd/{}", lock.as_raw_fd()))
-            .map_err(|_| "No original lock identity")?;
-        let expected = platform
-            .parent()
-            .ok_or("No data root")?
-            .join("host/host.lock");
-        if actual != expected {
-            return Err("Foreign original profile lock");
-        }
-        let info = lock
-            .metadata()
-            .map_err(|_| "Original lock metadata unavailable")?;
-        if !info.is_file() || info.uid() != unsafe { libc::geteuid() } || info.nlink() != 1 {
-            return Err("Original lock is not owned regular file");
-        }
-        let probe = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&expected)
-            .map_err(|_| "Cannot probe original profile lock")?;
-        let pinfo = probe
-            .metadata()
-            .map_err(|_| "Profile lock probe unavailable")?;
-        if pinfo.dev() != info.dev() || pinfo.ino() != info.ino() {
-            return Err("Original profile lock inode changed");
-        }
-        let status = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if status == 0 {
-            // Independent probe acquired an unlocked file. Dropping the
-            // probe releases only this separate description; refuse.
-            return Err("Original profile lock was not held");
-        }
-        if !matches!(
-            io::Error::last_os_error().raw_os_error(),
-            Some(libc::EWOULDBLOCK) | Some(libc::EACCES)
-        ) {
-            return Err("Original profile lock contention unverified");
-        }
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("Inherited descriptor does not own original profile lock");
-        }
-        Ok(lock)
-    }
-
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct Observed {
         image: Image,
@@ -322,8 +218,8 @@ mod linux {
     }
 
     fn persist(r: &Request, bytes: &[u8]) -> Result<()> {
-        let (dir, actual) = owned_directory(r.directory_fd)?;
-        let _lock = inherited_lock(r.lock_fd, &actual)?;
+        let (dir, data_root) = owned_directory(r.directory_fd, DisposableDirectory::Platform)?;
+        let _lock = inherited_lock(r.lock_fd, &data_root)?;
         let fd = dir.as_raw_fd();
         let name = CString::new(r.name.as_str()).map_err(|_| "Bad target name")?;
         let original = inspect(fd, &name)?;

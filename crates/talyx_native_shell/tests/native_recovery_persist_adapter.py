@@ -43,15 +43,20 @@ def check_persistence_fixture(root,lock):
         raise ValueError("Original profile lock fd identity changed")
     return True
 
-def private_platform_fd(root,relative):
+def private_root(root):
     root=Path(root).resolve()
-    relative=Path(relative)
     if (os.environ.get("TALYX_NATIVE_DISPOSABLE_EDITOR")!="yes"
             or root.name!="data" or root.parent.parent!=Path("/tmp").resolve()
             or not root.parent.name.startswith("talyx-native-dirty-recovery-")
             or root.parent.stat().st_uid!=os.getuid()
-            or stat.S_IMODE(root.parent.stat().st_mode)!=0o700
-            or len(relative.parts)!=2 or relative.parts[0]!="platform"
+            or stat.S_IMODE(root.parent.stat().st_mode)!=0o700):
+        raise ValueError("Not an exact disposable recovery root")
+    return root
+
+def private_platform_fd(root,relative):
+    root=private_root(root)
+    relative=Path(relative)
+    if (len(relative.parts)!=2 or relative.parts[0]!="platform"
             or relative.name not in ALLOWED):
         raise ValueError("Not an exact disposable recovery platform file")
     fd=os.open(root/"platform",os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)

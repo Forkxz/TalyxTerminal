@@ -8,6 +8,7 @@ paths, process authorization token, chart document or snapshot bytes are sent.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -86,7 +87,8 @@ def verified_binary(binary_key,sha_key):
 def rust_binary():
     return verified_binary(BINARY,BINARY_SHA)
 
-def sealed_run(binary,raw,*,extra_fds=(),timeout=4):
+@contextmanager
+def sealed_executable(binary):
     # Execute the exact SHA-verified bytes, not a re-opened mutable path.
     # Linux-only disposable original executor; absence of sealed memory
     # execution is a hard refusal rather than a less strict fallback.
@@ -112,15 +114,18 @@ def sealed_run(binary,raw,*,extra_fds=(),timeout=4):
         fcntl.fcntl(fd,add,seals)
         if fcntl.fcntl(fd,get)&seals!=seals:
             raise ValueError("Rust recovery executable was not sealed")
-        result = subprocess.run([f"/proc/self/fd/{fd}"], input=raw, capture_output=True,
-                                pass_fds=(fd,*extra_fds), timeout=timeout, cwd="/tmp",
-                                env={"LANG":"C.UTF-8"}, check=False)
+        yield fd
     except (ImportError,AttributeError,OSError,subprocess.TimeoutExpired) as exc:
         raise ValueError("Rust recovery decision unavailable; no fallback") from exc
     finally:
         if fd is not None:
             os.close(fd)
-    return result
+
+def sealed_run(binary,raw,*,extra_fds=(),timeout=4):
+    with sealed_executable(binary) as fd:
+        return subprocess.run([f"/proc/self/fd/{fd}"], input=raw, capture_output=True,
+                              pass_fds=(fd,*extra_fds), timeout=timeout, cwd="/tmp",
+                              env={"LANG":"C.UTF-8"}, check=False)
 
 def rust_decide(value,*,log=True):
     binary,digest = rust_binary()
