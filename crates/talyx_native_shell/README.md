@@ -1994,3 +1994,32 @@ PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_ed
 ```
 Production native overwrite/save, mixed-module participation, automatic
 recovery and Mac/Windows packaging remain disabled/unverified.
+
+### Simultaneously mounted editor slots (disposable fixture checkpoint)
+The same opt-in authenticated editor fixture accepts exactly one saved Chart
+panel containing **two** distinct existing Charts. The Host validates the full
+ordered inventory against its saved snapshot and original Chart manifest;
+a single real owner/module/writer generation mounts two independent private
+original ChartFlows simultaneously. Each raw SDK frame is wrapped by a bounded
+`TEX1` module-generation/slot-index/epoch header, verified by Host and Rust
+before decoding the unchanged payload with the shared Chart crate. Unknown
+slot, wrong generation/epoch or foreign Chart document retires the entire
+fixture; ordinary admission on either peer revokes both. The Rust client
+has a bounded 128-event queue and fail-closed retirement.
+
+The actual native fixture renders both independent shared ChartScene instances
+and one shared ChartPanelParticipant; both real slots must be current to
+review, and the previously constrained one existing anchor update may target
+only the approved first Chart. The peer stays immutable. A genuine confirmed
+edit permits the shared participant to prepare/capture the complete ordered
+panel state, exact current revisions and opaque fields, then cancel locally
+while remaining dirty. The fixture does not call Host save, worker save,
+onSaved or authorize a workspace write. Worker loss retires both slots and
+leaves capture blocked; no reassignment or automatic retry.
+The separate durable coordinator remains a future checkpoint.
+
+Run the actual two-slot protocol oracle with the same explicit disposable
+environment as above and `tests/live_native_multi_editor_fixture.py`.
+For the actual native dual-scene/pointer/capture gate, append `--multi` after the
+output directory to `tests/live_native_editor_gui.py`; the same exact feature
+example retains single-slot mode when the extra argument is absent.

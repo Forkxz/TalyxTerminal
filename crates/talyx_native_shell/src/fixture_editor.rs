@@ -15,15 +15,23 @@ pub struct Launch {
     pub drawing: String,
     pub ticket: String,
 }
+#[derive(Clone, Debug)]
+pub struct SlotScope {
+    pub chart: String,
+    pub revision: u64,
+    pub epoch: u64,
+}
 pub struct Ready {
     pub binding: PanelBinding,
     pub panel: PanelState,
     pub revision: WorkspaceRevision,
     pub chart: String,
+    pub slots: Vec<SlotScope>,
 }
 pub enum Event {
     Ready(Box<Ready>),
     Frame(Box<Frame>),
+    SlotFrame(SlotScope, Box<Frame>),
     Ack(EditIntent, Action, Value),
     Failed(String),
 }
@@ -44,18 +52,24 @@ impl EditorWorker {
         }
     }
     pub fn start(launch: Launch) -> Self {
+        Self::start_inner(launch, false)
+    }
+    pub fn start_multi(launch: Launch) -> Self {
+        Self::start_inner(launch, true)
+    }
+    fn start_inner(launch: Launch, multi: bool) -> Self {
         let (tx, requests) = mpsc::sync_channel(1);
-        let (events, rx) = mpsc::channel();
+        let (events, rx) = mpsc::sync_channel(128);
         let heartbeat = Arc::new(Mutex::new(Some(Instant::now())));
         let live = heartbeat.clone();
         thread::spawn(move || {
-            if let Err(error) = run(launch, requests, &events, &|| {
+            if let Err(error) = run(launch, requests, &events, multi, &|| {
                 live.lock()
                     .ok()
                     .and_then(|t| *t)
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
             }) {
-                let _ = events.send(Event::Failed(error));
+                let _ = events.try_send(Event::Failed(error));
             }
         });
         Self { rx, tx, heartbeat }
@@ -71,7 +85,8 @@ impl Drop for EditorWorker {
 fn run(
     launch: Launch,
     requests: mpsc::Receiver<Request>,
-    events: &mpsc::Sender<Event>,
+    events: &mpsc::SyncSender<Event>,
+    multi: bool,
     live: &impl Fn() -> bool,
 ) -> Result<(), String> {
     let Launch {
@@ -89,11 +104,23 @@ fn run(
         return Err("One exact existing Chart panel required".into());
     };
     let state = crate::participant_inventory::chart_panel_state(panel)?;
-    let [chart] = state.chart_ids() else {
-        return Err("One exact Chart fixture required".into());
-    };
-    let chart = chart.clone();
-    let base = state.revision(&chart).ok_or("Missing saved revision")?;
+    if state.chart_ids().len() != if multi { 2 } else { 1 } {
+        return Err("Exact fixture Chart inventory required".into());
+    }
+    let slots = state
+        .chart_ids()
+        .iter()
+        .enumerate()
+        .map(|(index, chart)| {
+            Ok(SlotScope {
+                chart: chart.clone(),
+                revision: state.revision(chart).ok_or("Missing saved revision")?,
+                epoch: index as u64 + 1,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let chart = slots[0].chart.clone();
+    let base = slots[0].revision;
     let revision = WorkspaceRevision::parse(Some(&loaded.info.revision)).map_err(str::to_owned)?;
     let panel_id = panel.id.clone();
     drop(bridge);
@@ -126,6 +153,14 @@ fn run(
     let mut scope = json!({"workspace":loaded.info.workspace_id,"snapshot":snapshot,"snapshotRevision":loaded.info.revision,
         "boot":owner._bridge.stamp.boot_id,"pid":pid,"workerDigest":module.digest,"owner":owner.generation,"panel":panel_id,
         "chart":chart,"baseRevision":base,"drawing":drawing,"epoch":1});
+    if multi {
+        scope["slots"] = json!(
+            slots
+                .iter()
+                .map(|s| json!({"chart":s.chart,"revision":s.revision,"epoch":s.epoch}))
+                .collect::<Vec<_>>()
+        );
+    }
     let mut hello = scope.clone();
     hello["ticket"] = json!(ticket);
     socket
@@ -163,11 +198,12 @@ fn run(
         owner_generation: scope["writer"].as_str().unwrap().into(),
     };
     events
-        .send(Event::Ready(Box::new(Ready {
+        .try_send(Event::Ready(Box::new(Ready {
             binding,
             panel: state,
             revision,
             chart: chart.clone(),
+            slots: slots.clone(),
         })))
         .map_err(|_| "Presentation dismissed")?;
     socket
@@ -211,24 +247,39 @@ fn run(
                 .map_err(|_| "Edit outcome unknown; no retry")?;
         }
         match socket.read() {
-            Ok(Message::Binary(bytes)) => match wire::parse(&bytes).map_err(|e| e.to_string())? {
-                wire::Message::Frame(frame) => {
-                    if let Frame::Document {
-                        document, revision, ..
-                    } = &frame
-                    {
-                        if document.id != chart
-                            || (*revision != base && !(sent.is_some() && *revision == base + 1))
+            Ok(Message::Binary(bytes)) => {
+                let (slot, payload) = if multi {
+                    decode_slot(&bytes, scope["module"].as_str().unwrap(), &slots)?
+                } else {
+                    (&slots[0], bytes.as_ref())
+                };
+                match wire::parse(payload).map_err(|e| e.to_string())? {
+                    wire::Message::Frame(frame) => {
+                        if let Frame::Document {
+                            document, revision, ..
+                        } = &frame
                         {
-                            return Err("Foreign or stale editor document".into());
+                            if document.id != slot.chart
+                                || (*revision != slot.revision
+                                    && !(slot.chart == chart
+                                        && sent.is_some()
+                                        && *revision == base + 1))
+                            {
+                                return Err("Foreign or stale scoped editor document".into());
+                            }
                         }
+                        let event = if multi {
+                            Event::SlotFrame(slot.clone(), Box::new(frame))
+                        } else {
+                            Event::Frame(Box::new(frame))
+                        };
+                        events.try_send(event).map_err(
+                            |_| "Editor bounded event queue full or presentation dismissed",
+                        )?;
                     }
-                    events
-                        .send(Event::Frame(Box::new(frame)))
-                        .map_err(|_| "Presentation dismissed")?;
+                    _ => return Err("Unexpected editor frame".into()),
                 }
-                _ => return Err("Unexpected editor frame".into()),
-            },
+            }
             Ok(Message::Text(text)) => {
                 let value: Value =
                     serde_json::from_str(&text).map_err(|_| "Malformed edit acknowledgement")?;
@@ -244,7 +295,7 @@ fn run(
                 }
                 acknowledged = true;
                 events
-                    .send(Event::Ack(
+                    .try_send(Event::Ack(
                         intent.clone(),
                         action.clone(),
                         value["result"].clone(),
@@ -268,4 +319,23 @@ fn run(
     }
     let _ = socket.close(None);
     Ok(())
+}
+
+/// Independent scope wrapper, not a Chart data parser. Validate header before
+/// passing the unchanged original worker payload to the shared Chart parser.
+fn decode_slot<'a, 'b>(
+    bytes: &'a [u8],
+    module: &str,
+    slots: &'b [SlotScope],
+) -> Result<(&'b SlotScope, &'a [u8]), String> {
+    if bytes.len() <= 45 || &bytes[..4] != b"TEX1" || &bytes[4..36] != module.as_bytes() {
+        return Err("Wrong editor frame generation".into());
+    }
+    let slot = slots
+        .get(bytes[36] as usize)
+        .ok_or("Wrong editor frame slot")?;
+    if u64::from_be_bytes(bytes[37..45].try_into().unwrap()) != slot.epoch {
+        return Err("Wrong editor frame epoch".into());
+    }
+    Ok((slot, &bytes[45..]))
 }

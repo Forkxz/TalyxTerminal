@@ -41,7 +41,7 @@ def receipts(data,ws):
         return [json.loads(row[0]) for row in db.execute(f"SELECT receipt FROM {TABLE} WHERE workspace=?",(ws,))]
 
 @asynccontextmanager
-async def fixture(fault=None):
+async def fixture(fault=None,multi=False):
     # All edits only in this fresh temporary profile, never a user workspace.
     with tempfile.TemporaryDirectory(prefix="talyx-native-editor-fixture-") as name:
         d=Path(name);authority=Authority(d)
@@ -74,15 +74,23 @@ async def fixture(fault=None):
                 c=await p.call("chart.write_chart",{"operation":{"op":"edit","chartId":cid,"baseRevision":rev,
                     "changes":[{"kind":"drawing","tool":"hline","points":[{"time":"2026-12-31T00:00:00Z","price":117.0}]}]}},workspace=ws)
                 rev=c["revision"]
-                await route(p,"chart","POST","/charts/save",ws,{"charts":[{"chartId":cid,"revision":rev}]})
-                before=rows(d/"data",ws);document=json.loads(before[0][3])
+                slots=[{"chart":cid,"revision":rev,"epoch":1}]
+                if multi:
+                    peer=await p.call("chart.write_chart",{"operation":{"op":"create","symbol":"okx:BTC/USDT","timeframe":"1m"}},workspace=ws)
+                    other=await p.call("chart.write_chart",{"operation":{"op":"edit","chartId":peer["chartId"],"baseRevision":peer["revision"],
+                        "changes":[{"kind":"drawing","tool":"hline","points":[{"time":"2026-12-31T00:00:00Z","price":125.0}]}]}},workspace=ws)
+                    slots.append({"chart":other["chartId"],"revision":other["revision"],"epoch":2})
+                await route(p,"chart","POST","/charts/save",ws,{"charts":[{"chartId":v["chart"],"revision":v["revision"]} for v in slots]})
+                before=rows(d/"data",ws);document=json.loads(next(r for r in before if r[0]==cid)[3])
                 record=next(x for group in document["drawings"].values() for x in group)
                 saved=await p.host.workspaces.save({"name":"Disposable native editor","workspace":window_state({"id":"chart-panel",
                     "kind":"module:chart","state":{"panelType":"chart.main","state":{"version":1,
-                        "layout":{"charts":[cid],"active":cid},"revisions":{cid:rev},"opaque":[None,{"keep":"fixture"}]}}})},ws)
+                        "layout":{"charts":[v["chart"] for v in slots],"active":cid},"revisions":{v["chart"]:v["revision"] for v in slots},
+                        "opaque":[None,{"keep":"fixture"}]}}})},ws)
                 item=next(m for m in p.host.definitions() if m["id"]=="chart")
                 approved={"workspace":ws,"snapshot":saved["snapshotId"],"snapshotRevision":saved["revision"],"boot":p.host.boot_id,
                           "pid":item["pid"],"workerDigest":item["digest"],"panel":"chart-panel","chart":cid,"baseRevision":rev,"drawing":record["id"],"epoch":1}
+                if multi:approved["slots"]=slots
                 authority.approve(approved)
                 yield p,d,authority,approved,saved,before,record
         finally:harness.create_app=make_app

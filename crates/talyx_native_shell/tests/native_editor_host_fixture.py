@@ -29,6 +29,30 @@ class Authority:
 def require(ok,message):
     if not ok:raise ContractError("permission_denied",message)
 
+def slots_of(claim):
+    """Fixed ordered inventory; optional slot wrapper retains Stage37 single
+    fixture compatibility. Multi-slot epochs are explicit and distinct."""
+    slots=claim.get("slots")
+    if slots is None:
+        return [{"chart":claim["chart"],"revision":claim["baseRevision"],"epoch":claim["epoch"]}]
+    require(isinstance(slots,list) and len(slots)==2 and all(isinstance(s,dict) and set(s)=={"chart","revision","epoch"}
+            and isinstance(s["chart"],str) and type(s["revision"]) is int and s["revision"]>=0
+            and type(s["epoch"]) is int for s in slots),"Malformed exact editor slots")
+    require(len({s["chart"] for s in slots})==2 and [s["epoch"] for s in slots]==[1,2]
+            and slots[0]=={"chart":claim["chart"],"revision":claim["baseRevision"],"epoch":claim["epoch"]},
+            "Duplicate/foreign editor slot or epoch")
+    return slots
+
+def validate_slot_bytes(message,scope,slots):
+    # Original SDK wire bytes remain unchanged after the explicit bounded
+    # scope header; unknown generation/slot/epoch is never forwarded.
+    require(len(message)>45 and message[:4]==b"TEX1" and message[4:36]==scope["module"].encode()
+            and message[36]<len(slots) and int.from_bytes(message[37:45],"big")==slots[message[36]]["epoch"],
+            "Wrong editor frame generation/slot/epoch")
+    data=json.loads(message[45:])
+    if data.get("type")=="document":
+        require(data["document"]["id"]==slots[message[36]]["chart"],"Wrong chart document for editor slot")
+
 def install(app,host,authority: Authority):
     require(host.config.data_dir.resolve()==authority.root/"data" and not host.config.desktop_token,
             "Only explicit fixture profile, no desktop token")
@@ -42,9 +66,11 @@ def install(app,host,authority: Authority):
         owner=module=upstream=None;tasks=[]
         try:
             incoming=await asyncio.wait_for(socket.receive_json(),3)
-            require(set(incoming)=={"ticket","workspace","snapshot","snapshotRevision","boot","pid","workerDigest",
-                                   "owner","panel","chart","baseRevision","drawing","epoch"},
-                    "Malformed editor claim")
+            fields={"ticket","workspace","snapshot","snapshotRevision","boot","pid","workerDigest",
+                    "owner","panel","chart","baseRevision","drawing","epoch"}
+            require(set(incoming) in (fields,fields|{"slots"}),"Malformed editor claim")
+            slots=slots_of(incoming)
+            multi="slots" in incoming
             ws=incoming["workspace"]; presentation=host.workspaces.native_window_owners.get(ws)
             process=host.supervisor.processes.get("chart");item=host.catalog.modules.get("chart")
             endpoint=process.endpoint if process else None
@@ -74,9 +100,10 @@ def install(app,host,authority: Authority):
                 verify()
                 saved=await host.workspaces.load(incoming["snapshot"]);verify()
                 require(saved["revision"]==incoming["snapshotRevision"] and saved["workspaceId"]==ws
-                        and chart_manifest(saved["workspace"])==[{"chartId":incoming["chart"],"revision":incoming["baseRevision"]}]
-                        and len(saved["workspace"]["panels"])==1 and saved["workspace"]["panels"][0]["id"]==incoming["panel"],
-                        "Exact complete single Chart fixture required")
+                        and chart_manifest(saved["workspace"])==sorted([{"chartId":s["chart"],"revision":s["revision"]} for s in slots],key=lambda x:x["chartId"])
+                        and len(saved["workspace"]["panels"])==1 and saved["workspace"]["panels"][0]["id"]==incoming["panel"]
+                        and saved["workspace"]["panels"][0]["state"]["state"]["layout"]["charts"]==[s["chart"] for s in slots],
+                        "Exact complete ordered Chart panel fixture required")
                 claim={k:v for k,v in incoming.items() if k not in ("ticket","owner")}
                 require(not authority.used and authority.approved==claim and isinstance(incoming["ticket"],str)
                         and secrets.compare_digest(incoming["ticket"],authority.ticket),
@@ -107,6 +134,7 @@ def install(app,host,authority: Authority):
                     # Bytes are original SDK Chart wire frames; text is one
                     # exact scoped authoritative worker response, never RPC.
                     if isinstance(message,bytes):
+                        if multi:validate_slot_bytes(message,scope,slots)
                         await socket.send_bytes(message)
                     else:
                         reply=json.loads(message);data=reply.get("result")
