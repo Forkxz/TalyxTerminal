@@ -282,3 +282,93 @@ export TALYX_HOST_CATALOG_TEST_BINARY="$PWD/crates/talyx_host_catalog/target/rel
 python crates/talyx_host_catalog/tests/manifest_parity.py
 python crates/talyx_host_catalog/tests/live_host_manifest.py
 ```
+
+## Stage 57: original Host capability route selection
+
+Explicit existing Linux native-catalog opt-in now selects capabilities
+for the original Host's incoming calls and subscriptions using the
+sealed Rust helper. Its single-operation query contains only the exact
+capability string, call/sub kind and current scoped declaration names.
+No invocation body, caller identity, credentials, worker PID, endpoint
+or live process state is passed. It returns a bounded route-kind plan;
+it cannot invoke a capability or perform a write. The complete original
+selection precedence is platform namespace first, then extension
+implementation names (original split with a retained remainder), then
+installed module action/event/stream declarations; subscription events
+precede same-named streams. A missing namespace, action or stream keeps
+the original localized diagnostic. A malformed one-colon extension,
+unrecognized kind, malformed declaration inventory or inconsistent
+selected response fails unavailable rather than silently accepting.
+Original Python mode is unchanged.
+
+The original Kernel router still invokes `Host.authorize` using the
+original stamped caller. The existing dependency and trigger
+exception, extension-owner and declared-caller checks, original effect
+recording, actual worker enabled/failed/ready/starting selection and
+endpoint identity, readiness queue, stream event delivery, response
+validation, cancellation and restart handling remain Python.
+A returned successful native plan must be consistent with the exact
+local declaration, kind and namespace; only the current live Host can
+obtain an endpoint. No caching or authorization expansion, including
+writes through original authorized calls. The selector is a read-only
+planner, not a blanket read-only restriction on existing legitimate
+Host actions.
+
+### Actual Stage 57 acceptance
+
+Locked Rust optimized 8/8 tests and Release passed, exact binary
+SHA256 `65bbb570a397f68f9349a20bd85f84b04e476d6b974d6ebac87dad8b1e2b7c0d`.
+Actual original Host same-instant Python oracle versus native path:
+4,396 combined resolve/authorize cases, 156 actual and special
+capabilities, seven caller contexts (user, AI, code and modules),
+both call/subscription, English/zh-CN and 28 disposable declaration
+collision cases. All results matched (1,384 routes including exact
+endpoint object identity/effects/event flag, 3,012 original errors).
+Malformed extension/declaration inventory explicitly refused.
+
+Real original Host/websocket/worker fixture on both paths proved
+foreign origin refusal, exact user/workspace/module stamping and
+impersonation refusals, actual module-only action, dependency denial
+for foreign call/ordinary subscription while the original authorized
+trigger subscription returns the exact cursor, genuine extension calls
+and original input/output validation, actual event and stream
+publication, missing/unstarted/disabled responses. A real installed
+worker enabled, disabled and re-enabled with fresh endpoint. A changed
+worker with stale generated contract failed activation, and the old
+endpoint did not receive the next call. Only original contract
+generation and reload admitted the new route. A real in-flight request
+interrupted by worker SIGKILL received provider_restarted; the
+supervisor recovered a different PID and current endpoint. Explicit
+selected-unavailable response refused before original routing, no
+fallback. Actual selected fixture recorded 4,021 native selections.
+
+The sealed subprocess per selection is deliberately experimental.
+Observed mixed direct route/authorization decision latency (including
+Python denials before native selection) p50 2.596 ms, p99 4.619 ms in
+the single isolated Linux run; not a full end-to-end throughput or
+20 ms transport SLA acceptance. Original Python path remains default.
+A bounded persistent or in-process native transport and original timing
+tests are a prerequisite to making native route selection the default.
+No live providers, user data, platform installer, Mac/Windows or
+production activation are claimed. Market and Chart source unchanged.
+
+```sh
+export PYTHONPATH="$PWD/sdk:$PWD"
+export TALYX_HOST_CATALOG_TEST_BINARY="$PWD/crates/talyx_host_catalog/target/release/talyx-host-catalog"
+python crates/talyx_host_catalog/tests/live_host_routes.py
+```
+
+The previous Stage 54/55/56 actual catalog, dependency/lifecycle and
+manifest/contract suites also passed on this exact binary (including
+2,852 dependency and 1,044 schema corpus cases). The expanded default
+original route/window/worker/lifecycle test run had 36 passing and two
+failures. Both failures were reproduced with identical diagnostics in
+a separate exact Stage 56 parent checkout (`82cfe35d196bc1f33f146542de52b890bf2c9343`)
+using the same isolated cloud environment: original
+`test_reloading_one_module_restarts_only_it` leaves a generated
+contract stale while changing its handler; original
+`test_upgrade_with_changed_requirements_rolls_back_offline_to_intact_old_venv`
+fails contract generation with missing `pydantic` in its isolated
+fixture virtual environment. No default path was changed to mask them.
+The Stage 57 fixture specifically verifies the real stale-contract
+rejection and subsequent correct original generation/reload lifecycle.

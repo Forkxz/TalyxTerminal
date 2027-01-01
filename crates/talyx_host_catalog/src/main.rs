@@ -506,6 +506,83 @@ fn contract_identity(input: ContractIdentity) -> Value {
     };
     json!({"kind":kind})
 }
+// Pure route selection only: no caller authorization, effects, endpoints,
+// worker process state or invocation data enter this plan.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RouteKind {
+    Call,
+    Sub,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteDeclarations {
+    owner: String,
+    actions: Vec<String>,
+    streams: Vec<String>,
+    events: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteQuery {
+    capability: String,
+    kind: RouteKind,
+    declarations: Option<RouteDeclarations>,
+}
+fn route_selection(input: RouteQuery) -> Result<Value> {
+    let (owner, name) = input
+        .capability
+        .split_once('.')
+        .unwrap_or((&input.capability, ""));
+    if let Some(declared) = &input.declarations {
+        if declared.owner != owner {
+            return Err("Mismatched route declaration owner");
+        }
+        for names in [&declared.actions, &declared.streams, &declared.events] {
+            if names.len() > 65_536 || names.iter().collect::<HashSet<_>>().len() != names.len() {
+                return Err("Invalid route declaration inventory");
+            }
+        }
+    }
+    let call = matches!(input.kind, RouteKind::Call);
+    // Platform namespace always precedes extension interpretation.
+    let plan = if owner == "platform" {
+        let declared = input.declarations.ok_or("Missing platform declarations")?;
+        if !call && declared.events.iter().any(|v| v == name) {
+            "platform-event"
+        } else if call && declared.actions.iter().any(|v| v == name) {
+            "platform-call"
+        } else if !call && declared.streams.iter().any(|v| v == name) {
+            "platform-stream"
+        } else {
+            "platform-missing"
+        }
+    } else if name.contains(':') {
+        // Original split(':', 2) retains further colons in the rest.
+        // A malformed one-colon name cannot yield an invocation.
+        if name.splitn(3, ':').count() != 3 {
+            return Err("Malformed extension capability");
+        }
+        "implementation"
+    } else if let Some(declared) = input.declarations {
+        if call {
+            if declared.actions.iter().any(|v| v == name) {
+                "module-call"
+            } else {
+                "missing-action"
+            }
+        } else if declared.events.iter().any(|v| v == name) {
+            "module-event"
+        } else if declared.streams.iter().any(|v| v == name) {
+            "module-stream"
+        } else {
+            "missing-stream"
+        }
+    } else {
+        "missing-module"
+    };
+    Ok(json!({"kind":plan}))
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -530,6 +607,7 @@ fn evaluate(request: Request) -> Result<Value> {
         "dependents" => dependents(input(request.payload)?),
         "validate-manifest-v5" => manifest_validation(input(request.payload)?),
         "contract-identity" => Ok(contract_identity(input(request.payload)?)),
+        "route-selection" => route_selection(input(request.payload)?),
         _ => Err("Unsupported catalog operation"),
     }
 }
@@ -753,6 +831,76 @@ mod tests {
             })
             .is_err()
         );
+    }
+    #[test]
+    fn route_selection_exact_precedence_and_namespace() {
+        let select = |cap: &str, kind: RouteKind, owner: Option<&str>| {
+            route_selection(RouteQuery {
+                capability: cap.into(),
+                kind,
+                declarations: owner.map(|owner| RouteDeclarations {
+                    owner: owner.into(),
+                    actions: vec!["both".into(), "point:m:rest".into()],
+                    streams: vec!["both".into(), "stream".into()],
+                    events: vec!["both".into(), "event".into()],
+                }),
+            })
+        };
+        for (cap, kind, owner, expected) in [
+            (
+                "platform.both",
+                RouteKind::Call,
+                Some("platform"),
+                "platform-call",
+            ),
+            (
+                "platform.both",
+                RouteKind::Sub,
+                Some("platform"),
+                "platform-event",
+            ),
+            (
+                "platform.stream",
+                RouteKind::Sub,
+                Some("platform"),
+                "platform-stream",
+            ),
+            (
+                "platform.point:m:rest",
+                RouteKind::Call,
+                Some("platform"),
+                "platform-call",
+            ),
+            (
+                "platform.unknown:m:rest",
+                RouteKind::Call,
+                Some("platform"),
+                "platform-missing",
+            ),
+            ("m.both", RouteKind::Call, Some("m"), "module-call"),
+            ("m.both", RouteKind::Sub, Some("m"), "module-event"),
+            ("m.stream", RouteKind::Sub, Some("m"), "module-stream"),
+            ("m.event", RouteKind::Call, Some("m"), "missing-action"),
+            ("m", RouteKind::Sub, Some("m"), "missing-stream"),
+            ("missing.action", RouteKind::Call, None, "missing-module"),
+            (
+                "missing.point:m:rest:extra",
+                RouteKind::Call,
+                None,
+                "implementation",
+            ),
+            (
+                "m.point:m:rest",
+                RouteKind::Sub,
+                Some("m"),
+                "implementation",
+            ),
+        ] {
+            assert_eq!(select(cap, kind, owner).unwrap(), json!({"kind":expected}));
+        }
+        assert!(select("m.point:m", RouteKind::Call, None).is_err());
+        assert!(select("platform.both", RouteKind::Call, None).is_err());
+        assert!(select("m.both", RouteKind::Call, Some("other")).is_err());
     }
     #[test]
     fn original_contract_identity_complete() {

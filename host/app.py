@@ -843,7 +843,68 @@ class Host:
 
     # ── where calls go and who may make them ─────────────────────────────
 
+    def _native_resolve(self, capability: str, caller: dict, kind: str) -> Route:
+        """Select from current declarations; the original Host is the only
+        authorization, effect, process readiness and endpoint authority.
+        No request body, caller record or endpoint crosses the native boundary.
+        The synchronous selector never retains route or worker identity."""
+        from host.native_catalog import NativeCatalogUnavailable
+        owner, _, name = capability.partition(".")
+        item = None
+        declarations = None
+        if owner == "platform":
+            declarations = {"owner": owner, "actions": list(platform.module.actions),
+                            "streams": list(platform.module.streams), "events": list(platform.module.events)}
+        elif ":" not in name:
+            item = self.catalog.modules.get(owner)
+            if item is not None:
+                contract = item.contract
+                if any(not isinstance(contract.get(key), dict) for key in ("actions", "streams", "events")):
+                    raise NativeCatalogUnavailable()
+                declarations = {"owner": owner, **{key:list(contract[key]) for key in ("actions", "streams", "events")}}
+        plan = self.native_catalog.route_selection(capability, kind, declarations)
+
+        # Successful plans are bounded by exact original declarations and
+        # kind; never derive caller restrictions/effects from Rust or forward
+        # an endpoint index supplied by the selector.
+        if plan == "platform-event" and owner == "platform" and kind != "call" and name in platform.module.events:
+            return Route("platform", None, event=True)
+        if plan == "platform-call" and owner == "platform" and kind == "call" and name in platform.module.actions:
+            self.check_callers(caller, capability, platform.module.actions[name].callers)
+            return Route("platform", self.platform)
+        if plan == "platform-stream" and owner == "platform" and kind != "call" and name not in platform.module.events and name in platform.module.streams:
+            return Route("platform", self.platform)
+        if plan == "platform-missing" and owner == "platform":
+            raise ContractError("unknown_capability", t("The platform has no {capability}", capability=capability))
+        if plan == "implementation" and owner != "platform" and name.count(":") >= 2:
+            point, implementer, rest = name.split(":", 2)
+            if caller.get("module") != owner:
+                raise ContractError("permission_denied", t("Only {owner} calls implementations of {owner}.{point}", owner=owner, point=point))
+            return self._module_route(implementer)
+        if owner == "platform" or ":" in name:
+            raise NativeCatalogUnavailable()
+        if plan == "missing-module" and item is None:
+            raise ContractError("unknown_capability", t("No module {owner} is installed", owner=owner))
+        if item is None:
+            raise NativeCatalogUnavailable()
+        contract = item.contract
+        if plan == "module-call" and kind == "call" and name in contract["actions"]:
+            action = contract["actions"][name]
+            self.check_callers(caller, capability, action.get("callers"))
+            return self._module_route(owner, tuple(action["effects"]))
+        if plan == "module-event" and kind != "call" and name in contract["events"]:
+            return Route(owner, None, event=True)
+        if plan == "module-stream" and kind != "call" and name not in contract["events"] and name in contract["streams"]:
+            return self._module_route(owner)
+        if plan == "missing-action" and kind == "call":
+            raise ContractError("unknown_capability", t("{owner} has no action {name}", owner=owner, name=name))
+        if plan == "missing-stream" and kind != "call":
+            raise ContractError("unknown_capability", t("{owner} has no stream or event {name}", owner=owner, name=name))
+        raise NativeCatalogUnavailable()
+
     def resolve(self, capability: str, caller: dict, kind: str) -> Route:
+        if self.native_catalog is not None:
+            return self._native_resolve(capability, caller, kind)
         owner, _, name = capability.partition(".")
         if owner == "platform":
             if kind != "call" and name in platform.module.events:

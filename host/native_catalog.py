@@ -173,3 +173,11 @@ class NativeCatalog:
             or result["kind"] not in ("ok","not-object","module-mismatch")):
             raise NativeCatalogUnavailable()
         return result["kind"]
+
+    def route_selection(self,capability,kind,declarations):
+        result=self.request("route-selection",{"capability":capability,"kind":kind,"declarations":declarations})
+        if (not isinstance(result,dict) or set(result)!={"kind"}
+            or result["kind"] not in ("platform-event","platform-call","platform-stream","platform-missing",
+                "implementation","module-call","module-event","module-stream","missing-action","missing-stream","missing-module")):
+            raise NativeCatalogUnavailable()
+        return result["kind"]
