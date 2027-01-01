@@ -1,14 +1,19 @@
 //! Read-only script-produced drawings. They are not editable stored drawings
 //! and never enter the widget's user drawing manager or Host save protocol.
 use crate::{
+    curve_view::CurvePoint,
     feed::Feed,
+    script_text::{LabelText, ScriptTable, label_layout, paint_label, paint_table, paint_tip},
     series::IndicatorData,
     series_view::parse_color,
     wire::{IndicatorFrame, RowOp, WireError},
 };
 use chrono::{DateTime, Utc};
 use eframe::egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, pos2};
-use egui_charts::widget::{Chart, Primitive, PrimitiveId, PrimitivePass, PrimitiveView, SeriesId};
+use egui_charts::widget::{
+    Chart, PaneId, PanePrimitive, PanePrimitiveView, Primitive, PrimitiveId, PrimitivePass,
+    PrimitiveView, SeriesId,
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -192,6 +197,9 @@ pub enum ScriptTarget {
         plot: String,
         pane: String,
     },
+    TablePane {
+        pane: String,
+    },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Extend {
@@ -211,6 +219,17 @@ pub enum Style {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptShape {
+    Label {
+        id: u64,
+        at: DateTime<Utc>,
+        bar_anchor: Option<DateTime<Utc>>,
+        price: Option<f64>,
+        label: LabelText,
+    },
+    Table {
+        id: u64,
+        table: ScriptTable,
+    },
     Linefill {
         id: u64,
         lines: [LineGeometry; 2],
@@ -252,6 +271,8 @@ impl ScriptShape {
             Self::Line { prices, .. } | Self::Box { prices, .. } => prices.to_vec(),
             Self::Linefill { lines, .. } => lines.iter().flat_map(|l| l.prices).collect(),
             Self::Polyline { points, .. } => points.iter().map(|p| p.1).collect(),
+            Self::Label { price, .. } => price.iter().copied().collect(),
+            Self::Table { .. } => vec![],
         }
     }
 }
@@ -334,8 +355,83 @@ fn invisible(v: &Value, key: &str) -> bool {
     v.get(key)
         .is_none_or(|c| c.is_null() || c.as_str() == Some("na"))
 }
+/// Original Math.round(logical) selects the nearest received bar; ties go right.
+fn nearest_bar(t: DateTime<Utc>, times: &[i64]) -> Option<DateTime<Utc>> {
+    let ms = t.timestamp_millis();
+    let i = match times.binary_search(&ms) {
+        Ok(i) => i,
+        Err(i) if i > 0 && i < times.len() => {
+            if (ms as i128 - times[i - 1] as i128) < (times[i] as i128 - ms as i128) {
+                i - 1
+            } else {
+                i
+            }
+        }
+        _ => return None,
+    };
+    DateTime::from_timestamp_millis(times[i])
+}
+/// Resolve bar-relative labels against actual native host values after the
+/// adapter's offset/stack/NA mapping, never the raw label.y placeholder.
+pub fn resolve_label(shape: &mut ScriptShape, chart: &Chart, host: SeriesId) -> bool {
+    let ScriptShape::Label {
+        bar_anchor,
+        price,
+        label,
+        ..
+    } = shape
+    else {
+        return true;
+    };
+    let Some(t) = *bar_anchor else {
+        return price.is_some();
+    };
+    let curve = chart.custom_points::<CurvePoint>(host);
+    let resolved = if !curve.is_empty() {
+        curve
+            .binary_search_by_key(&t, |p| p.time)
+            .ok()
+            .and_then(|i| curve[i].value)
+    } else {
+        let bars = chart.bars(host);
+        bars.binary_search_by_key(&t, |b| b.time)
+            .ok()
+            .filter(|&i| !bars[i].is_whitespace())
+            .map(|i| {
+                if label.yloc == "abovebar" {
+                    bars[i].high
+                } else {
+                    bars[i].low
+                }
+            })
+    };
+    *price = resolved.filter(|v| v.is_finite());
+    price.is_some()
+}
 fn convert(family: &str, v: &Value, state: &DrawingState, times: &[i64]) -> Option<ScriptShape> {
     let i = id(v).ok()?;
+    if family == "tables" {
+        return Some(ScriptShape::Table {
+            id: i,
+            table: ScriptTable::parse(v)?,
+        });
+    }
+    if family == "labels" {
+        let label = LabelText::parse(v)?;
+        let anchor = at(v.get("x")?, text(v, "xloc")?, state, times)?;
+        let (bar_anchor, price) = if label.yloc == "price" {
+            (None, Some(price(v, "y")?))
+        } else {
+            (Some(nearest_bar(anchor, times)?), None)
+        };
+        return Some(ScriptShape::Label {
+            id: i,
+            at: anchor,
+            bar_anchor,
+            price,
+            label,
+        });
+    }
     if family == "linefills" {
         let a = v.get("line1_state")?;
         let b = v.get("line2_state")?;
@@ -501,21 +597,37 @@ pub fn plan(feed: &Feed) -> (Vec<ScriptGroup>, usize) {
         } else {
             None
         };
-        pending += ["labels", "tables"]
-            .iter()
-            .map(|family| set.get(*family).map_or(0, Vec::len))
-            .sum::<usize>();
         let mut groups: BTreeMap<ScriptTarget, Vec<ScriptShape>> = BTreeMap::new();
-        // The web paints linefills, boxes, lines, then polylines, independent of creation order.
-        for family in ["linefills", "boxes", "lines", "polylines"] {
+        // Labels follow polygons; tables attach to the pane independently.
+        for family in [
+            "linefills",
+            "boxes",
+            "lines",
+            "polylines",
+            "labels",
+            "tables",
+        ] {
             for v in set.get(family).into_iter().flatten() {
-                let target = if pane == "price"
+                let main = pane == "price"
                     || force_overlay(v)
                     || (family == "linefills"
                         && ["line1_state", "line2_state"]
                             .iter()
-                            .any(|k| v.get(k).is_some_and(force_overlay)))
-                {
+                            .any(|k| v.get(k).is_some_and(force_overlay)));
+                let target = if family == "tables" {
+                    if main {
+                        Some(ScriptTarget::TablePane {
+                            pane: "price".into(),
+                        })
+                    } else if doc.panes.iter().any(|p| {
+                        text(p, "id") == Some(pane)
+                            && p.get("collapsed").and_then(Value::as_bool) != Some(true)
+                    }) {
+                        Some(ScriptTarget::TablePane { pane: pane.into() })
+                    } else {
+                        None
+                    }
+                } else if main {
                     Some(ScriptTarget::Main)
                 } else {
                     local.clone()
@@ -812,6 +924,17 @@ impl ScriptPrimitive {
         };
         for shape in &g.shapes {
             match shape {
+                ScriptShape::Label {
+                    at,
+                    price: Some(price),
+                    label,
+                    ..
+                } => {
+                    if let Some(x) = x(*at) {
+                        paint_label(&p, pos2(x, view.mapping.price_to_y(*price)), label);
+                    }
+                }
+                ScriptShape::Label { .. } | ScriptShape::Table { .. } => {}
                 ScriptShape::Linefill { lines, fill, .. } => {
                     let ends = |l: &LineGeometry| {
                         extended_endpoints(
@@ -947,6 +1070,37 @@ impl Primitive for ScriptPrimitive {
         if !g.behind && pass == PrimitivePass::Series {
             Self::paint(p, v, &g);
         }
+        if pass == PrimitivePass::Above {
+            let rect = v.mapping.rect;
+            let Some(mouse) = p.ctx().pointer_hover_pos().filter(|m| rect.contains(*m)) else {
+                return;
+            };
+            let painter = p.with_clip_rect(rect);
+            for shape in g.shapes.iter().rev() {
+                let ScriptShape::Label {
+                    at,
+                    price: Some(price),
+                    label,
+                    ..
+                } = shape
+                else {
+                    continue;
+                };
+                if label.tooltip.is_empty()
+                    || !v.bars.first().is_some_and(|b| *at >= b.time)
+                    || !v.bars.last().is_some_and(|b| *at <= b.time)
+                {
+                    continue;
+                }
+                let Some(x) = v.time_to_x(*at) else { continue };
+                if label_layout(&painter, pos2(x, v.mapping.price_to_y(*price)), label)
+                    .is_some_and(|l| l.hit.contains(mouse))
+                {
+                    paint_tip(&painter, mouse, &label.tooltip, rect);
+                    break;
+                }
+            }
+        }
     }
     fn autoscale(
         &self,
@@ -962,30 +1116,64 @@ impl Primitive for ScriptPrimitive {
         Some(prices.fold((first, first), |(lo, hi), v| (lo.min(v), hi.max(v))))
     }
 }
+struct ScriptTablePrimitive(Arc<Mutex<ScriptGroup>>);
+impl PanePrimitive for ScriptTablePrimitive {
+    fn draw(&self, p: &Painter, v: &PanePrimitiveView<'_>, pass: PrimitivePass) {
+        if pass != PrimitivePass::Above {
+            return;
+        }
+        let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let painter = p.with_clip_rect(v.rect);
+        for shape in &g.shapes {
+            if let ScriptShape::Table { table, .. } = shape {
+                paint_table(&painter, table, v.rect)
+            }
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptOwner {
+    Series(SeriesId),
+    Pane(PaneId),
+}
 #[derive(Default)]
 pub struct ScriptDrawingsView {
-    // Use (ordered group index, target) instead of a user drawing id.
-    owned: BTreeMap<(usize, ScriptTarget), (SeriesId, PrimitiveId, Arc<Mutex<ScriptGroup>>)>,
+    // Use group index and target, not editable drawing ids.
+    owned: BTreeMap<(usize, ScriptTarget), (ScriptOwner, PrimitiveId, Arc<Mutex<ScriptGroup>>)>,
     pub count: usize,
 }
 impl ScriptDrawingsView {
     pub fn sync(
         &mut self,
         chart: &mut Chart,
-        feed: &Feed,
+        planned: (Vec<ScriptGroup>, usize),
         mut resolve: impl FnMut(&ScriptTarget) -> Option<SeriesId>,
+        mut pane: impl FnMut(&str) -> Option<PaneId>,
     ) -> usize {
-        let (groups, mut pending) = plan(feed);
+        let (groups, mut pending) = planned;
         self.count = 0;
         let mut active = BTreeSet::new();
-        for (i, g) in groups.into_iter().enumerate() {
+        for (i, mut g) in groups.into_iter().enumerate() {
             let key = (i, g.target.clone());
-            let Some(host) = resolve(&g.target) else {
+            let owner = match &g.target {
+                ScriptTarget::TablePane { pane: name } => pane(name).map(ScriptOwner::Pane),
+                _ => resolve(&g.target).map(ScriptOwner::Series),
+            };
+            let Some(owner) = owner else {
                 pending += g.shapes.len();
                 continue;
             };
+            if let ScriptOwner::Series(host) = owner {
+                let before = g.shapes.len();
+                g.shapes
+                    .retain_mut(|shape| resolve_label(shape, chart, host));
+                pending += before - g.shapes.len();
+            }
+            if g.shapes.is_empty() {
+                continue;
+            }
             if let Some((existing, _, value)) = self.owned.get(&key)
-                && *existing == host
+                && *existing == owner
             {
                 self.count += g.shapes.len();
                 *value.lock().unwrap_or_else(|p| p.into_inner()) = g;
@@ -997,8 +1185,16 @@ impl ScriptDrawingsView {
             }
             let count = g.shapes.len();
             let value = Arc::new(Mutex::new(g));
-            if let Some(id) = chart.attach_primitive(host, ScriptPrimitive(value.clone())) {
-                self.owned.insert(key.clone(), (host, id, value));
+            let id = match owner {
+                ScriptOwner::Series(host) => {
+                    chart.attach_primitive(host, ScriptPrimitive(value.clone()))
+                }
+                ScriptOwner::Pane(host) => {
+                    chart.attach_pane_primitive(host, ScriptTablePrimitive(value.clone()))
+                }
+            };
+            if let Some(id) = id {
+                self.owned.insert(key.clone(), (owner, id, value));
                 self.count += count;
                 active.insert(key);
             } else {

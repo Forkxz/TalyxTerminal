@@ -25,3 +25,4 @@ pub mod ohlc_view;
 pub mod color_view;
 
 pub mod script_drawings;
+pub mod script_text;

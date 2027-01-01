@@ -428,6 +428,7 @@ impl ExternalView {
         }
         let (rich, rich_pending) = rich_plan(feed, &pane_order);
         let color_plan = self.colors.plan(feed);
+        let script_plan = crate::script_drawings::plan(feed);
         self.pending_outputs = pending + rich_pending;
         let active = desired
             .iter()
@@ -457,6 +458,10 @@ impl ExternalView {
                     .filter(|name| name.as_str() != "price")
                     .cloned(),
             )
+            .chain(script_plan.0.iter().filter_map(|g| match &g.target {
+                ScriptTarget::TablePane { pane } if pane != "price" => Some(pane.clone()),
+                _ => None,
+            }))
             .collect::<BTreeSet<_>>();
         // Create stable native panes in document order, preserve them across indicator value updates.
         for (pane, factor) in &pane_order {
@@ -525,18 +530,30 @@ impl ExternalView {
         }
         self.pending_outputs += self.rich.sync(chart, feed, rich, &self.panes, rich_scale);
         self.pending_outputs += self.colors.sync(chart, feed, color_plan, &self.panes);
-        self.pending_outputs += self.scripts.sync(chart, feed, |target| match target {
-            ScriptTarget::Main => Some(SeriesId::MAIN),
-            ScriptTarget::Local {
-                instance,
-                plot,
-                pane: _,
-            } => self
-                .series
-                .get(&Key::Indicator(instance.clone(), plot.clone()))
-                .map(|(id, _, _, _)| *id)
-                .or_else(|| self.rich.curve_series(instance, plot)),
-        });
+        self.pending_outputs += self.scripts.sync(
+            chart,
+            script_plan,
+            |target| match target {
+                ScriptTarget::Main => Some(SeriesId::MAIN),
+                ScriptTarget::Local {
+                    instance,
+                    plot,
+                    pane: _,
+                } => self
+                    .series
+                    .get(&Key::Indicator(instance.clone(), plot.clone()))
+                    .map(|(id, _, _, _)| *id)
+                    .or_else(|| self.rich.curve_series(instance, plot)),
+                ScriptTarget::TablePane { .. } => None,
+            },
+            |pane| {
+                if pane == "price" {
+                    Some(PaneId::MAIN)
+                } else {
+                    self.panes.get(pane).copied()
+                }
+            },
+        );
         self.pending_outputs += self.markers.sync(chart, feed, |anchor| match anchor {
             Anchor::Main => Some(SeriesId::MAIN),
             Anchor::Local { instance, plot } => self

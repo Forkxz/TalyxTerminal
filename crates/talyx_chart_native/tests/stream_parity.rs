@@ -3222,3 +3222,279 @@ fn polygon_unknown_anchor_bad_identity_na_and_point_budget_are_not_fabricated() 
     );
     assert_eq!(groups.iter().map(|g| g.shapes.len()).sum::<usize>(), 9);
 }
+
+#[test]
+fn actual_worker_labels_tables_and_passive_tooltip_use_real_host() {
+    use eframe::egui::{Color32, Event, Pos2, Rect, Shape, vec2};
+    use egui_charts::{
+        model::BarData,
+        widget::{Chart, SeriesId},
+    };
+    use talyx_chart_native::{
+        script_drawings::{ScriptShape, ScriptTarget, plan, resolve_label},
+        series_view::ExternalView,
+    };
+    let frames = include_str!("fixtures/pine_text_golden.ndjson")
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    let mut f = Feed::default();
+    for v in &frames[..3] {
+        frame(&mut f, v.clone()).unwrap();
+    }
+    let times = f.bars().map(|b| b.time).collect::<Vec<_>>();
+    let (groups, pending) = plan(&f);
+    assert_eq!(pending, 0);
+    assert_eq!(groups.len(), 4);
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.pending_outputs, 0);
+    assert_eq!(view.scripts.count, 6);
+    let local = chart.pane_series(view.pane("local").unwrap())[0];
+    let main = groups
+        .iter()
+        .find(|g| g.target == ScriptTarget::Main)
+        .unwrap();
+    let mut above = main.shapes[1].clone();
+    assert!(
+        matches!(&above,ScriptShape::Label{id:2,at,bar_anchor:Some(t),price:None,..} if at.timestamp_millis()==times[137]+30_000 && t.timestamp_millis()==times[138])
+    );
+    assert!(resolve_label(&mut above, &chart, SeriesId::MAIN));
+    assert!(
+        matches!(above,ScriptShape::Label{price:Some(n),..} if n==chart.bars(SeriesId::MAIN)[138].high)
+    );
+    let mut below = groups
+        .iter()
+        .find(|g| matches!(g.target, ScriptTarget::Local { .. }))
+        .unwrap()
+        .shapes[0]
+        .clone();
+    assert!(resolve_label(&mut below, &chart, local));
+    assert!(
+        matches!(below,ScriptShape::Label{id:3,price:Some(n),..} if n==chart.bars(local)[138].low && n!=0.)
+    );
+    let table_group = groups
+        .iter()
+        .find(|g| {
+            g.target
+                == (ScriptTarget::TablePane {
+                    pane: "price".into(),
+                })
+        })
+        .unwrap();
+    assert!(
+        matches!(&table_group.shapes[0],ScriptShape::Table{id:4,table} if table.cells.len()==4 && table.cells[0].end_col==1 && table.cells[0].text=="Merged header")
+    );
+    for fr in &frames[3..] {
+        frame(&mut f, fr.clone()).unwrap();
+    }
+    chart.set_data(SeriesId::MAIN, f.bars().filter_map(render_bar).collect());
+    view.sync(&mut chart, &f);
+    let (after, pending) = plan(&f);
+    assert_eq!(pending, 0);
+    assert!(
+        after
+            .iter()
+            .flat_map(|g| &g.shapes)
+            .any(|s| matches!(s, ScriptShape::Label { id: 7, .. }))
+    );
+    assert!(
+        !after
+            .iter()
+            .flat_map(|g| &g.shapes)
+            .any(|s| matches!(s, ScriptShape::Label { id: 6, .. }))
+    );
+    assert!(after.iter().flat_map(|g| &g.shapes).any(
+        |s| matches!(s,ScriptShape::Table{id:4,table} if table.cells.iter().any(|c|c.text=="160.0"))
+    ));
+    assert!(chart.drawings().drawings.is_empty());
+    let ctx = eframe::egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1440., 900.));
+    let mut output = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            chart.show(ui);
+        },
+    );
+    fn has_text(shape: &Shape, needle: &str) -> bool {
+        match shape {
+            Shape::Text(t) => t.galley.text() == needle,
+            Shape::Vec(v) => v.iter().any(|s| has_text(s, needle)),
+            _ => false,
+        }
+    }
+    fn fill_rect(shape: &Shape, c: Color32) -> Option<Rect> {
+        match shape {
+            Shape::Rect(r) if r.fill == c => Some(r.rect),
+            Shape::Vec(v) => v.iter().find_map(|s| fill_rect(s, c)),
+            _ => None,
+        }
+    }
+    for needle in [
+        "Price",
+        "left",
+        "Above actual bar",
+        "Local below",
+        "Local price",
+        "Merged header",
+        "160.0",
+        "Local table",
+        "Two",
+        "lines",
+    ] {
+        assert!(
+            output.shapes.iter().any(|s| has_text(&s.shape, needle)),
+            "missing actual text {needle}"
+        );
+    }
+    assert!(!output.shapes.iter().any(|s| has_text(&s.shape, "Covered")));
+    let orange = output
+        .shapes
+        .iter()
+        .find_map(|s| fill_rect(&s.shape, Color32::from_rgb(255, 152, 0)))
+        .unwrap();
+    output.textures_delta.clear();
+    let mut hover = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![Event::PointerMoved(orange.center())],
+            ..Default::default()
+        },
+        |ui| {
+            chart.show(ui);
+        },
+    );
+    assert!(
+        hover
+            .shapes
+            .iter()
+            .any(|s| has_text(&s.shape, "Price label"))
+    );
+    hover.textures_delta.clear();
+    f.await_replace();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.scripts.count, 0);
+}
+
+#[test]
+fn table_only_pane_and_missing_relative_host_no_dummy_series() {
+    use egui_charts::{model::BarData, widget::Chart};
+    use talyx_chart_native::series_view::ExternalView;
+    let frames = include_str!("fixtures/pine_text_golden.ndjson")
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    let mut f = Feed::default();
+    for v in &frames[..3] {
+        frame(&mut f, v.clone()).unwrap();
+    }
+    f.indicators.get_mut("drawing").unwrap().meta.clear();
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.scripts.count, 4); // two main labels plus two tables, no local labels
+    assert_eq!(view.pending_outputs, 2);
+    let pane = view.pane("local").unwrap();
+    assert!(chart.pane_series(pane).is_empty());
+    let ctx = eframe::egui::Context::default();
+    let mut out = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(1200., 900.),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            chart.show(ui);
+        },
+    );
+    assert!(out.shapes.iter().any(
+        |s| matches!(&s.shape,eframe::egui::Shape::Text(t) if t.galley.text()=="Local table")
+    ));
+    out.textures_delta.clear();
+    f.indicators
+        .get_mut("drawing")
+        .unwrap()
+        .script_drawings
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .get_mut("tables")
+        .unwrap()
+        .clear();
+    view.sync(&mut chart, &f);
+    assert!(view.pane("local").is_none());
+}
+
+#[test]
+fn table_merge_layout_bounds_and_label_pointer_geometry() {
+    use eframe::egui::{Pos2, Rect, pos2, vec2};
+    use talyx_chart_native::script_text::{LabelText, ScriptTable, label_layout, table_layout};
+    let frame: Value = serde_json::from_str(
+        include_str!("fixtures/pine_text_golden.ndjson")
+            .lines()
+            .nth(2)
+            .unwrap(),
+    )
+    .unwrap();
+    let raw = &frame["drawings"]["tables"][0];
+    let table = ScriptTable::parse(raw).unwrap();
+    let mut invalid = raw.clone();
+    invalid["cells"][1]["merge"] = json!([0, 0, 0, 0]);
+    assert!(ScriptTable::parse(&invalid).is_none());
+    let mut invalid = raw.clone();
+    invalid["rows"] = json!(10000);
+    assert!(ScriptTable::parse(&invalid).is_none());
+    let mut invalid = raw.clone();
+    invalid["cells"][4]["text"] = json!("x".repeat(4097));
+    assert!(ScriptTable::parse(&invalid).is_none());
+    let mut invalid = raw.clone();
+    invalid["cells"][1]["merge"] = Value::Null;
+    assert!(ScriptTable::parse(&invalid).is_none());
+    let label = LabelText::parse(&frame["drawings"]["labels"][1]).unwrap();
+    let ctx = eframe::egui::Context::default();
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(500., 400.));
+    let mut output = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        },
+        |ui| {
+            let layout = table_layout(ui.painter(), &table, rect);
+            assert!((layout.rect.right() - 492.).abs() < 0.01);
+            assert_eq!(layout.rect.top(), 8.);
+            assert!((layout.cells[0].width() - layout.widths.iter().sum::<f32>()).abs() < 0.001);
+            assert!(layout.cells[1].top() >= layout.cells[0].bottom() - 0.001);
+            let layout = label_layout(ui.painter(), pos2(100., 200.), &label).unwrap();
+            assert_eq!(layout.rect.bottom(), 194.);
+            assert!(layout.pointer.is_some());
+            assert!(layout.hit.contains(pos2(100., 200.)));
+            for v in [
+                "top_left",
+                "top_center",
+                "top_right",
+                "middle_left",
+                "middle_center",
+                "middle_right",
+                "bottom_left",
+                "bottom_center",
+                "bottom_right",
+            ] {
+                let mut t = table.clone();
+                t.position = v.into();
+                let l = table_layout(ui.painter(), &t, rect);
+                assert!(rect.contains_rect(l.rect), "{v}");
+            }
+        },
+    );
+    output.textures_delta.clear();
+}
