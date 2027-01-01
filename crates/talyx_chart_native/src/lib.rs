@@ -45,3 +45,5 @@ pub mod realized_profile;
 pub mod crosshair_sync;
 
 pub mod layout_navigation;
+
+pub mod replay_control;

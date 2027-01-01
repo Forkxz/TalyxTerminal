@@ -40,6 +40,24 @@ impl StoredDrawings {
                 if !visible_at(record, doc.timeframe()) {
                     continue;
                 }
+                // Original default replay anti-spoiler: pre-existing
+                // drawings whose every anchor is after the received cutoff
+                // are hidden, not erased or modified.
+                if let Some(cutoff) = feed.replay_cutoff()
+                    && record
+                        .get("points")
+                        .and_then(Value::as_array)
+                        .is_some_and(|points| {
+                            !points.is_empty()
+                                && points.iter().all(|p| {
+                                    p.get("time")
+                                        .and_then(Value::as_i64)
+                                        .is_some_and(|t| t > cutoff)
+                                })
+                        })
+                {
+                    continue;
+                }
                 let pane_name = record
                     .get("paneId")
                     .and_then(Value::as_str)

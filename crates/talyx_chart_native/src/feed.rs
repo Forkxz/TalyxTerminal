@@ -30,9 +30,11 @@ pub struct Feed {
     // Canonical rows' actual mode is separate from replay control messages.
     // Consumers requiring exact temporal scope must wait for matching rows.
     bars_replay: Option<bool>,
+    rewind_wait_for_clock_below: Option<i64>,
     pub navigation: Option<crate::wire::Navigation>,
     pub replay_at: Option<i64>,
     pub replay_end: bool,
+    pub replay_state_serial: u64,
     pub unsupported_frames: usize,
     pub indicators: BTreeMap<String, IndicatorData>,
     pub comparisons: BTreeMap<String, ComparisonData>,
@@ -53,17 +55,56 @@ impl Feed {
         self.loaded && self.closed.len() + usize::from(self.forming.is_some()) >= self.expected_rows
     }
 
-    /// Ensure a mode change or rewind control has not exposed stale rows
-    /// to a scope-sensitive consumer before the matching replacement arrives.
+    /// A replay control and its authoritative price data are separate stream
+    /// messages. Do not display an old live/replay window or a step's
+    /// replacement/append ahead of the state announcing its actual clock.
+    /// Projected row timestamps may be synthetic, so check sourceTime.
+    pub fn presentation_current(&self) -> bool {
+        if !self.loaded
+            || self.bars_replay != Some(self.replay)
+            || self.rewind_wait_for_clock_below.is_some()
+        {
+            return false;
+        }
+        if !self.replay {
+            return true;
+        }
+        let Some(at) = self.replay_at else {
+            return false;
+        };
+        let last = self.forming.as_ref().or_else(|| self.closed.last());
+        // On ordinary time bars the original replay item announces the
+        // exact last received open timestamp. On projected data the raw
+        // observation clock can advance without producing a new column.
+        last.is_none_or(|bar| match bar.source_time {
+            Some(source) => source <= at,
+            None => bar.time == at,
+        })
+    }
     pub fn crosshair_window_current(&self) -> bool {
-        self.loaded
-            && self.bars_replay == Some(self.replay)
-            && (!self.replay
-                || self
-                    .closed
-                    .last()
-                    .zip(self.replay_at)
-                    .is_none_or(|(last, at)| last.time <= at))
+        self.presentation_current()
+    }
+
+    /// Original web default anti-spoiler cutoff: end of last closed
+    /// received bar, or the announced replay time, whichever is later.
+    /// A developing bar's nominal future close is not evidence.
+    pub fn replay_cutoff(&self) -> Option<i64> {
+        if !self.replay || !self.presentation_current() {
+            return None;
+        }
+        let at = self.replay_at?;
+        Some(self.closed.last().map_or(at, |b| {
+            at.max(if b.close_time > b.time {
+                b.close_time - 1
+            } else {
+                b.source_time.unwrap_or(b.time)
+            })
+        }))
+    }
+    fn retire_mode_outputs(&mut self) {
+        self.indicators.clear();
+        self.comparisons.clear();
+        self.indicator_errors.clear();
     }
 
     /// A new subscription must not append to the old generation's window.
@@ -73,6 +114,7 @@ impl Feed {
         self.revision = None;
         self.replay_known = false;
         self.bars_replay = None;
+        self.rewind_wait_for_clock_below = None;
         self.navigation = None;
         self.indicators.clear();
         self.comparisons.clear();
@@ -104,6 +146,7 @@ impl Feed {
         self.replay = false;
         self.replay_known = false;
         self.bars_replay = None;
+        self.rewind_wait_for_clock_below = None;
         self.navigation = None;
         self.replay_at = None;
         self.replay_end = false;
@@ -166,7 +209,7 @@ impl Feed {
             }
             Frame::Bars(frame) => self.apply_bars(*frame),
             Frame::Update { bar, replay } => {
-                if !self.loaded || replay != self.replay {
+                if !self.loaded || replay != self.replay || self.bars_replay != Some(replay) {
                     return Ok(false);
                 }
                 bar.validate()?;
@@ -203,6 +246,17 @@ impl Feed {
                 Ok(false)
             }
             Frame::Replay { active, at, end } => {
+                let changed = !self.replay_known
+                    || self.replay != active
+                    || self.replay_at != at
+                    || self.replay_end != end;
+                let rewind = active && self.replay_at.zip(at).is_some_and(|(old, new)| new < old);
+                // Actual worker snapshots are freshly bound after the
+                // mode/rewind item. Retire any previous worker's rows even
+                // if replacement arrived first or dropped only a forming bar.
+                if active != self.replay || rewind {
+                    self.retire_mode_outputs();
+                }
                 let mut retired = false;
                 for data in self.indicators.values_mut() {
                     if data.profile.is_some()
@@ -219,18 +273,35 @@ impl Feed {
                         retired = true;
                     }
                 }
+                if !active
+                    || self
+                        .rewind_wait_for_clock_below
+                        .zip(at)
+                        .is_some_and(|(old, new)| new < old)
+                {
+                    self.rewind_wait_for_clock_below = None;
+                }
                 self.replay = active;
                 self.replay_known = true;
                 self.replay_at = at;
                 self.replay_end = end;
-                Ok(retired)
+                self.replay_state_serial = self.replay_state_serial.wrapping_add(1);
+                Ok(retired || changed)
             }
             Frame::Navigate(nav) => {
                 self.navigation = Some(nav);
                 Ok(false)
             }
             Frame::Indicator(frame) => {
-                if !self.loaded {
+                // The actual original worker tags indicator mode. Older
+                // untagged live fixtures remain supported, never untagged
+                // replay or a delayed worker from the opposite mode.
+                if !self.loaded
+                    || match frame.replay {
+                        Some(mode) => self.bars_replay != Some(mode) || self.replay != mode,
+                        None => self.bars_replay != Some(false) || self.replay,
+                    }
+                {
                     return Ok(false);
                 }
                 let id = frame.instance_id.clone();
@@ -241,7 +312,7 @@ impl Feed {
                                 && crate::realized_profile::is_definition(i)
                         })
                     });
-                    if !known || frame.replay != Some(self.replay) {
+                    if !known || frame.replay != self.bars_replay {
                         return Ok(false);
                     }
                 }
@@ -252,7 +323,7 @@ impl Feed {
                                 && crate::heatmap_view::is_definition(i)
                         })
                     });
-                    if !known || frame.replay != Some(self.replay) {
+                    if !known || frame.replay != self.bars_replay {
                         return Ok(false);
                     }
                     let cells = raw
@@ -305,7 +376,7 @@ impl Feed {
                 Ok(true)
             }
             Frame::Comparison(frame) => {
-                if !self.loaded {
+                if !self.loaded || self.bars_replay != Some(self.replay) {
                     return Ok(false);
                 }
                 let id = frame.comparison_id.clone();
@@ -326,6 +397,9 @@ impl Feed {
                 instance_id,
                 message,
             } => {
+                if !self.loaded || self.bars_replay != Some(self.replay) {
+                    return Ok(false);
+                }
                 self.indicators.remove(&instance_id);
                 self.indicator_errors.insert(instance_id, message);
                 Ok(true)
@@ -338,7 +412,11 @@ impl Feed {
     }
 
     fn apply_bars(&mut self, frame: BarsFrame) -> Result<bool, WireError> {
-        if frame.op != Operation::Replace && !self.loaded {
+        if frame.op != Operation::Replace
+            && (!self.loaded || self.bars_replay != Some(frame.replay))
+        {
+            // Delayed live append must not contaminate replay rows (or vice
+            // versa). Only a replacement can install the new mode.
             return Ok(false);
         }
         // Validate the entire payload before changing any current data.
@@ -346,6 +424,32 @@ impl Feed {
         let old_empty = self.closed.is_empty() && self.forming.is_none();
         match frame.op {
             Operation::Replace => {
+                let mode_change = self.bars_replay.is_some_and(|mode| mode != frame.replay);
+                let rewind = frame.replay
+                    && self.closed.last().is_some_and(|old| {
+                        rows.last().is_none_or(|new| {
+                            new.source_time.unwrap_or(new.time)
+                                < old.source_time.unwrap_or(old.time)
+                        })
+                    });
+                if mode_change {
+                    self.rewind_wait_for_clock_below = None;
+                }
+                if rewind
+                    && self.bars_replay == Some(true)
+                    && let Some(old_at) = self.replay_at
+                    && self
+                        .closed
+                        .last()
+                        .is_some_and(|old| old.source_time.unwrap_or(old.time) <= old_at)
+                {
+                    // Actual backend sends rewind bars before its lower
+                    // replay item. Do not infer the new clock from rows.
+                    self.rewind_wait_for_clock_below = Some(old_at);
+                }
+                if mode_change || rewind {
+                    self.retire_mode_outputs();
+                }
                 // Script bar_index drawings belong to the old aligned
                 // window until their own new worker replace arrives.
                 for data in self.indicators.values_mut() {
@@ -410,6 +514,7 @@ impl Feed {
             self.bars_replay = Some(frame.replay);
         } else if self.bars_replay != Some(frame.replay) {
             self.bars_replay = None;
+            self.rewind_wait_for_clock_below = None;
         }
         if !self.replay_known {
             self.replay = frame.replay;

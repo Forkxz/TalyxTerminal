@@ -397,6 +397,19 @@ fn navigation_and_replay_ignore_racing_live_ticks() {
         .unwrap()
     );
     assert!(f.forming().is_none());
+    // An actual mode-specific replacement must precede a replay update.
+    assert!(
+        !frame(
+            &mut f,
+            json!({"type":"update","bar":bar(120000,12.),"replay":true})
+        )
+        .unwrap()
+    );
+    assert!(!f.presentation_current());
+    let mut replacement = bars("replace", vec![bar(60000, 10.)], json!({}));
+    replacement["replay"] = json!(true);
+    frame(&mut f, replacement).unwrap();
+    assert!(f.presentation_current());
     assert!(
         frame(
             &mut f,
@@ -404,6 +417,13 @@ fn navigation_and_replay_ignore_racing_live_ticks() {
         )
         .unwrap()
     );
+    assert!(!f.presentation_current()); // clock has not arrived
+    frame(
+        &mut f,
+        json!({"type":"replay","active":true,"at":120000,"end":false}),
+    )
+    .unwrap();
+    assert!(f.presentation_current());
     assert_eq!(f.forming().unwrap().close, 12.);
     frame(
         &mut f,
@@ -2744,6 +2764,24 @@ fn color_offsets_repaint_only_received_replay_and_forming_rows() {
         short[key].as_array_mut().unwrap().truncate(3);
     }
     frame(&mut f, short).unwrap();
+    // Prior live worker rows are retired. Simulate the next replay worker
+    // replacement using only the three already received fixture rows.
+    assert!(f.indicators.is_empty());
+    for line in fixture.lines().skip(2) {
+        let mut v: Value = serde_json::from_str(line).unwrap();
+        if v["type"] != "indicator" {
+            continue;
+        }
+        v["replay"] = json!(true);
+        v["op"] = json!("replace");
+        v["time"].as_array_mut().unwrap().truncate(3);
+        for field in ["values", "colors"] {
+            for column in v[field].as_object_mut().unwrap().values_mut() {
+                column.as_array_mut().unwrap().truncate(3);
+            }
+        }
+        frame(&mut f, v).unwrap();
+    }
     chart.set_data(SeriesId::MAIN, f.bars().filter_map(render_bar).collect());
     view.sync(&mut chart, &f);
     assert_eq!(chart.bars(SeriesId::MAIN).len(), 3);

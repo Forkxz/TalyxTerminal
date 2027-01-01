@@ -1164,3 +1164,69 @@ TALYX_NAVIGATION_CAPTURE="$PWD/layout-navigation.png" LIBGL_ALWAYS_SOFTWARE=1 ca
   --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml \
   --test layout_navigation capture_native_layout_date_range -- --ignored --nocapture
 ```
+
+## Replay: authoritative state, separate UI drains, and no premature resend
+
+The original Chart worker delivers replay controls and actual price data
+as separate ordered stream messages. On start/rewind it emits a replay
+bars replacement before the new replay item; step appends/replaces actual
+rows before announcing the advanced clock; stop announces live state
+before the new live replacement. A client can paint between these
+messages. The shared `Feed` retains the mode of its actual canonical
+rows independently of the announced mode. On ordinary time bars the
+latest received open must match the announced replay clock; projected
+rows use their original source timestamp (a raw clock can advance
+without generating another projected column). A lower replay replacement
+also explicitly waits for the following lower clock rather than inferring
+it from bars. A stale opposite-mode append/update cannot contaminate
+the new row mode. Replay/live mode switches and rewinds retire old
+worker indicator/comparison data; actual mode-tagged indicator rows
+must belong to the current mode. Untagged legacy live indicator
+fixtures remain supported; untagged replay rows are not accepted.
+
+During an unmatched transition the shared `ChartScene` holds all
+received price rows in the reducer, but removes old main-series
+presentation and owned overlays, and displays a waiting label instead
+of painting either old live/future bars or new bars before the matching
+state. Valid canonical rows are installed only after the mode and clock
+agree. Backend drawings with **all** preexisting anchors strictly
+beyond the default original replay cutoff are temporarily hidden (not
+deleted or edited); ordinary past/spanning drawings and newly received
+authoritative Pine data remain distinct. This implements the original
+default anti-spoiler for supported stored drawings, not the optional
+web replay-hide override or local session-created drawing exception.
+The chart has no new persistence behavior, withholds DOM, price overlays
+and crosshair on a mismatch, and does not invent any missing bar,
+indicator or future point.
+
+The native replay request tracker also separates HTTP acceptance from
+the corresponding fresh, coherent workspace/chart stream state.
+A second action is disabled while a sent replay start/step/stop remains
+unconfirmed, even after the HTTP reply. The current doc/series, newer
+actual replay state, expected exact ordinary-bar start/open, advanced
+clock or end state, and matching data window must agree; either arrival
+order is accepted. An interruption is not retried and disables shared
+control until explicitly enabled again. The user may explicitly stop
+waiting after the request has returned and 65 seconds have elapsed;
+the outcome is marked unknown, not silently resubmitted. This is
+session-local control reconciliation, not a durable cross-process
+request ledger or proof of attribution in a concurrent ordinary window.
+
+The opt-in acceptance harness uses the actual isolated Host,
+authenticated native window session, original Chart worker and a
+synthetic Market fixture with 50 distinct closed candles. Two actual
+committed fixture drawings and the original SMA worker are present.
+The native test drives real start, step, restart/rewind, step-to-end
+and stop through Controls and reads each actual Worker frame in its
+own FeedBatch/scene drain. It checks data before HTTP and stream
+confirmation, the exact canonical row prefixes, pending empty native
+scene/owned layers during the real message boundaries, stored
+anti-spoiler, and the original worker indicator recovery. The isolated
+Host counts exactly the five typed requests and query-only reads
+the original SQLite chart rows before/after; replay does not persist
+a document change. Neither harness nor actual client uses a production
+fixture route, private user profile, live provider, or notification.
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/verify_live_replay_session.py
+```

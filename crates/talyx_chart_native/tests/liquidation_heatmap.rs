@@ -297,7 +297,7 @@ fn malformed_wrong_scope_reset_and_replay_cannot_retain_or_show_foreign_grid() {
         json!({"type":"replay","active":true,"at":f_time(&original),"end":false}),
     )
     .unwrap();
-    assert!(f.indicators["lh"].heatmap.is_none());
+    assert!(f.indicators.get("lh").is_none_or(|d| d.heatmap.is_none()));
     assert_eq!(s.estimated_heatmaps(), 0);
     assert_eq!(
         apply(&mut f, &mut s, final_frame.clone()).unwrap(),
@@ -320,7 +320,7 @@ fn malformed_wrong_scope_reset_and_replay_cannot_retain_or_show_foreign_grid() {
     let mut reset = frames(REPLAY)[2].clone();
     reset["replay"] = json!(true);
     apply(&mut f, &mut s, reset).unwrap();
-    assert!(f.indicators["lh"].heatmap.is_none());
+    assert!(f.indicators.get("lh").is_none_or(|d| d.heatmap.is_none()));
     assert_eq!(s.estimated_heatmaps(), 0);
     apply(&mut f, &mut s, replay_frame).unwrap();
     apply(

@@ -16,6 +16,7 @@ use talyx_chart_native::{
     feed::Feed,
     footprint_view::{self, FootprintCache},
     projection_view,
+    replay_control::{SentReplay, is_replay_action},
     scene::{ChartScene, FeedBatch, SceneUpdate},
     transport::{Event, Source, Worker},
     wire::Message,
@@ -373,6 +374,7 @@ struct NativeChart {
     error: Option<String>,
     studies: [Option<SeriesId>; 4],
     controls: Option<Controls>,
+    pending_replay: Option<SentReplay>,
     control_shared: bool,
     enable_drawing_add: bool,
     enable_stored_edit: bool,
@@ -413,6 +415,7 @@ impl NativeChart {
             error: None,
             studies: [None; 4],
             controls: None,
+            pending_replay: None,
             control_shared: false,
             enable_drawing_add: false,
             enable_stored_edit: false,
@@ -513,7 +516,7 @@ impl NativeChart {
             && self.workspace.ready
             && self.workspace_transport == "Workspace live"
             && self.transport == "Receiving"
-            && self.feed.loaded
+            && self.feed.presentation_current()
             && !self.feed.partial
             && self.feed.complete_window()
             && !self.feed.replay
@@ -808,6 +811,7 @@ impl NativeChart {
             match event {
                 Event::Connecting => {
                     self.transport = "Connecting";
+                    self.invalidate_replay_request();
                     self.invalidate_drawing_reviews();
                     self.feed.await_replace();
                     batch.mark_reset();
@@ -818,11 +822,13 @@ impl NativeChart {
                 }
                 Event::Disconnected => {
                     self.transport = "Disconnected; retrying";
+                    self.invalidate_replay_request();
                     self.invalidate_drawing_reviews();
                     self.feed.await_replace();
                     batch.mark_reset();
                 }
                 Event::Finished => {
+                    self.invalidate_replay_request();
                     self.invalidate_drawing_reviews();
                     self.transport = if self.fixture {
                         "Fixture complete (offline)"
@@ -833,6 +839,7 @@ impl NativeChart {
                 Event::Error(error) => {
                     self.error = Some(error);
                     self.transport = "Data error";
+                    self.invalidate_replay_request();
                     self.invalidate_drawing_reviews();
                     self.feed.await_replace();
                     batch.mark_reset();
@@ -843,6 +850,7 @@ impl NativeChart {
                             Ok(_) => {}
                             Err(error) => {
                                 self.error = Some(error.to_string());
+                                self.invalidate_replay_request();
                                 self.invalidate_drawing_reviews();
                                 self.feed.await_replace();
                                 batch.mark_reset();
@@ -854,6 +862,7 @@ impl NativeChart {
         }
         if self.scene.sync_batch(&self.feed, batch) == SceneUpdate::Rejected {
             self.error = Some("Native widget rejected canonical bar presentation".into());
+            self.invalidate_replay_request();
             self.invalidate_drawing_reviews();
         }
         self.apply_navigation();
@@ -891,7 +900,7 @@ impl NativeChart {
         Ok(())
     }
     fn apply_navigation(&mut self) {
-        if !self.feed.loaded {
+        if !self.feed.presentation_current() {
             return;
         }
         let Some(nav) = self.feed.navigation.take() else {
@@ -957,21 +966,65 @@ impl NativeChart {
             self.reviewed_stored = None;
         }
     }
+    fn invalidate_replay_request(&mut self) {
+        if self.pending_replay.take().is_some() {
+            self.control_shared = false;
+            self.control_status = Some(
+                "Replay request interrupted; outcome unknown. Check current stream; no retry."
+                    .into(),
+            );
+        }
+    }
     fn controls_busy(&self) -> bool {
-        self.controls
-            .as_ref()
-            .is_some_and(|controls| controls.pending)
+        self.pending_replay.is_some()
+            || self
+                .controls
+                .as_ref()
+                .is_some_and(|controls| controls.pending)
     }
     fn send_action(&mut self, action: Action) {
+        if self.controls_busy() || !self.feed.presentation_current() {
+            return;
+        }
+        let replay = if is_replay_action(&action) {
+            let Some(sent) = SentReplay::review(&self.feed, &action) else {
+                return;
+            };
+            Some(sent)
+        } else {
+            None
+        };
         if self.control_shared
             && let Some(controls) = self.controls.as_mut()
             && controls.send(action.clone())
         {
+            if let Some(sent) = replay {
+                self.pending_replay = Some(sent);
+            }
             if action.is_view() {
                 self.last_reported_view = Some(action);
             } else {
                 self.control_status = Some("Waiting for the Host stream…".into());
             }
+        }
+    }
+    fn reconcile_replay_request(&mut self) {
+        if self
+            .pending_replay
+            .as_ref()
+            .is_some_and(|sent| !sent.scope_matches(&self.feed))
+        {
+            self.invalidate_replay_request();
+            return;
+        }
+        if self
+            .pending_replay
+            .as_ref()
+            .is_some_and(|sent| sent.confirmed(&self.feed))
+        {
+            self.pending_replay = None;
+            self.control_status =
+                Some("Replay request accepted and matching canonical stream received.".into());
         }
     }
     fn poll_control(&mut self) {
@@ -1021,8 +1074,14 @@ impl NativeChart {
                     }
                 }
                 Action::ReplayStart { .. } | Action::ReplayStep { .. } | Action::ReplayStop => {
-                    self.control_status =
-                        Some("Host replay request accepted; state follows stream.".into());
+                    if let Some(sent) = self.pending_replay.as_mut()
+                        && sent.acknowledge(&response.action)
+                    {
+                        self.control_status = Some(
+                            "Host replay accepted; awaiting matching state and canonical bars."
+                                .into(),
+                        );
+                    }
                 }
                 _ => {}
             },
@@ -1032,6 +1091,7 @@ impl NativeChart {
                 {
                     return;
                 }
+                self.pending_replay = None;
                 self.control_status = Some(error);
                 // Do not repeat a failed command or continue sending viewport mutations automatically.
                 self.control_shared = false;
@@ -1391,7 +1451,7 @@ impl NativeChart {
     }
     fn report_visible_range(&mut self) {
         if !self.control_shared
-            || !self.feed.loaded
+            || !self.feed.presentation_current()
             || self.feed.partial
             || !self.feed.complete_window()
         {
@@ -1435,7 +1495,17 @@ impl NativeChart {
                 return;
             }
             ui.label("Affects the same open chart's runtime; no persisted edits or orders.");
-            let ready = self.feed.loaded
+            if self
+                .pending_replay
+                .as_ref()
+                .is_some_and(SentReplay::waiting_long)
+                && self.controls.as_ref().is_some_and(|c| !c.pending)
+                && ui.button("Stop waiting (outcome unknown)").clicked()
+            {
+                self.invalidate_replay_request();
+                return;
+            }
+            let ready = self.feed.presentation_current()
                 && !self.feed.partial
                 && self.feed.complete_window()
                 && !self.controls_busy();
@@ -1472,10 +1542,18 @@ impl NativeChart {
                     .find(|b| b.time >= r.from.timestamp_millis())
                     .map(|b| b.time)
             });
+            let can_start = ready
+                && at.is_some_and(|t| {
+                    !self.feed.replay || self.feed.replay_at.is_some_and(|clock| t < clock)
+                });
             if ui
                 .add_enabled(
-                    ready && !self.feed.replay && at.is_some(),
-                    egui::Button::new("Replay from view start"),
+                    can_start,
+                    egui::Button::new(if self.feed.replay {
+                        "Rewind replay to view start"
+                    } else {
+                        "Replay from view start"
+                    }),
                 )
                 .clicked()
                 && let Some(at) = at
@@ -1549,6 +1627,7 @@ impl NativeChart {
             }
         }
         self.poll_control();
+        self.reconcile_replay_request();
         self.reconcile_drawing_add();
         self.reconcile_stored_edit();
         self.reconcile_alert_edit();
@@ -1574,6 +1653,7 @@ impl NativeChart {
                 if let Some(status) = &self.feed.status { ui.label(format!("Market: {status}")); }
                 if let Some(minutes) = self.feed.delay_minutes { ui.label(format!("Delay: {minutes} min")); }
                 if self.feed.replay { ui.label("BACKEND REPLAY"); }
+                if self.scene.presentation_pending() { ui.label("REPLAY/LIVE TRANSITION · DATA WITHHELD"); }
                 if self.feed.live_only { ui.label("LIVE ONLY"); }
                 if self.feed.partial || (self.feed.loaded && !self.feed.complete_window()) { ui.label("LOADING HISTORY"); }
                 if self.feed.has_more_before { ui.label("Older history available"); }
@@ -1586,7 +1666,7 @@ impl NativeChart {
                 if let Some(doc) = &self.feed.document {
                     ui.label(format!("{}  |  {}  |  {}", doc.symbol(), doc.timeframe(), doc.chart_type));
                 }
-                ui.label(format!("{} closed bars", if self.feed.loaded { self.feed.closed().len() } else { 0 }));
+                ui.label(format!("{} closed bars", if self.feed.presentation_current() { self.feed.closed().len() } else { 0 }));
                 if self.feed.forming().is_some() { ui.label("forming bar"); }
                 if self.feed.bars().last().is_some_and(|bar| bar.volume.is_none()) { ui.label("Latest volume unavailable"); }
                 ui.separator();

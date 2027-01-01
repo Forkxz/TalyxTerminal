@@ -90,6 +90,7 @@ pub struct ChartScene {
     crosshair_instance: u64,
     crosshair_generation: u64,
     layout_crosshair: Option<crate::crosshair_sync::Placement>,
+    presentation_pending: bool,
 }
 impl Default for ChartScene {
     fn default() -> Self {
@@ -122,6 +123,7 @@ impl ChartScene {
             },
             crosshair_generation: 0,
             layout_crosshair: None,
+            presentation_pending: false,
         }
     }
     /// Shell session invalidation can retire the entire widget. Standalone
@@ -131,6 +133,9 @@ impl ChartScene {
     }
     pub fn visual(&self) -> Option<ChartType> {
         self.visual
+    }
+    pub fn presentation_pending(&self) -> bool {
+        self.presentation_pending
     }
     pub fn backend_plots(&self) -> usize {
         self.external.count() + self.heatmaps.count() + self.realized_profiles.count()
@@ -166,8 +171,14 @@ impl ChartScene {
         available: bool,
         context: crate::dom_view::Context,
     ) {
-        self.dom
-            .show(ui, feed, &self.orderbook_cache, theme, available, context);
+        self.dom.show(
+            ui,
+            feed,
+            &self.orderbook_cache,
+            theme,
+            available && feed.presentation_current(),
+            context,
+        );
     }
     pub fn liquidity_active(&self) -> bool {
         self.liquidity.active()
@@ -313,7 +324,8 @@ impl ChartScene {
                 data.script_drawings.snapshot.is_some() || data.script_drawings.missing_snapshot
             })
             && batch.was_loaded
-            && feed.loaded
+            && !self.presentation_pending
+            && feed.presentation_current()
             && let Some(forming) = feed.forming()
             && batch.old_forming.is_none_or(|time| time == forming.time)
             && let Some(bar) = projection_view::main_bar(forming, self.transparent_host(feed))
@@ -371,6 +383,13 @@ impl ChartScene {
         self.rebuild_main_bars(feed)
     }
     fn rebuild_main_bars(&mut self, feed: &Feed) -> SceneUpdate {
+        self.presentation_pending = feed.loaded && !feed.presentation_current();
+        let empty = Feed::default();
+        let feed = if feed.presentation_current() {
+            feed
+        } else {
+            &empty
+        };
         let special = self.transparent_host(feed);
         let bars = if feed.loaded {
             feed.bars()
@@ -403,6 +422,10 @@ impl ChartScene {
         workspace: Option<&WorkspaceAlerts>,
         chart_stream_available: bool,
     ) {
+        let empty = Feed::default();
+        let ready = feed.presentation_current();
+        let feed = if ready { feed } else { &empty };
+        let chart_stream_available = chart_stream_available && ready;
         if self
             .crosshair_member(feed, chart_stream_available)
             .is_none()
@@ -461,7 +484,7 @@ impl ChartScene {
     pub fn main_series_matches_feed(&self, feed: &Feed) -> bool {
         let special = self.transparent_host(feed);
         let actual = self.chart.bars(SeriesId::MAIN);
-        if !feed.loaded {
+        if !feed.presentation_current() {
             return actual.is_empty();
         }
         let expected = feed
@@ -594,7 +617,11 @@ impl ChartScene {
         )
     }
     pub fn show(&mut self, ui: &mut eframe::egui::Ui) -> eframe::egui::Response {
-        self.chart.show(ui)
+        if self.presentation_pending {
+            ui.label("Waiting for matching replay/live state and canonical bars; previous data withheld.")
+        } else {
+            self.chart.show(ui)
+        }
     }
 }
 pub fn timeframe(s: &str) -> Option<Timeframe> {
