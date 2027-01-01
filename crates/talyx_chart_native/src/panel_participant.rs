@@ -5,7 +5,7 @@
 //! commit/rollback across stores and verify a receipt independently.
 use crate::{
     controls::Action,
-    drawing_commit::{Draft, DrawingOutcome, DrawingReview, SentDrawing, StoredDraft},
+    drawing_commit::{Draft, DrawingOutcome, DrawingReview, SentDrawing, StoredDraft, StoredKey},
     feed::Feed,
 };
 use egui_charts::widget::Chart;
@@ -157,6 +157,12 @@ impl EditIntent {
     pub fn action(&self) -> Action {
         self.expectation.action()
     }
+    pub fn review(&self) -> &DrawingReview {
+        &self.expectation
+    }
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
 }
 #[derive(Debug, Clone, PartialEq)]
 enum EditPhase {
@@ -166,6 +172,63 @@ enum EditPhase {
 struct PendingEdit {
     intent: EditIntent,
     phase: EditPhase,
+}
+/// Borrowed exact staged intent and whether it has been dispatched.
+/// The intent is not network authority; the owner must independently verify
+/// its actual lease before sending.
+pub struct PendingEditView<'a> {
+    pub intent: &'a EditIntent,
+    pub sent: bool,
+}
+/// Retain exact terminal outcome for the owning editor, including failure
+/// across disconnect or explicit Stop Tracking. Not a confirmed workspace save.
+pub struct CompletedEdit {
+    pub intent: EditIntent,
+    pub outcome: DrawingOutcome,
+}
+/// Immutable per-chart view. No duplicate Shell review state or sent ledger.
+pub struct SlotEditView<'a> {
+    feed: &'a Feed,
+    epoch: u64,
+    pub current: bool,
+    pub ready: bool,
+    pub pending: Option<PendingEditView<'a>>,
+    pub completed: Option<&'a CompletedEdit>,
+    pub failure: Option<&'a str>,
+    pub local_uncommitted: bool,
+    pub sent_drawings: &'a BTreeSet<usize>,
+    pub sent_stored: &'a BTreeSet<StoredKey>,
+}
+impl<'a> SlotEditView<'a> {
+    pub fn feed(&self) -> &'a Feed {
+        self.feed
+    }
+    /// Same shared exact local geometry retirement as standalone. Never
+    /// retire a previous connection's draft, a foreign selection or an
+    /// unresolved result. Caller still reports remaining local dirty work.
+    pub fn retire_confirmed_local(&self, chart: &mut Chart) -> bool {
+        if !self.current {
+            return false;
+        }
+        let Some(c) = self.completed else {
+            return false;
+        };
+        if c.intent.epoch() != self.epoch
+            || self.feed.revision != c.intent.review().revision().checked_add(1)
+            || self.feed.drawing_group.as_deref() != Some(c.intent.review().group())
+            || !self
+                .feed
+                .document
+                .as_ref()
+                .is_some_and(|doc| doc.id == c.intent.chart_id())
+        {
+            return false;
+        }
+        match c.intent.review() {
+            DrawingReview::Add(d) => d.retire_confirmed_local(chart, &c.outcome),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,6 +244,9 @@ struct Slot {
     pending: Option<PendingEdit>,
     failure: Option<String>,
     local_uncommitted: bool,
+    sent_drawings: BTreeSet<usize>,
+    sent_stored: BTreeSet<StoredKey>,
+    completed: Option<CompletedEdit>,
 }
 impl Default for Slot {
     fn default() -> Self {
@@ -191,6 +257,52 @@ impl Default for Slot {
             pending: None,
             failure: None,
             local_uncommitted: false,
+            sent_drawings: BTreeSet::new(),
+            sent_stored: BTreeSet::new(),
+            completed: None,
+        }
+    }
+}
+impl Slot {
+    fn was_sent(&self, review: &DrawingReview) -> bool {
+        match review {
+            DrawingReview::Add(d) => self.sent_drawings.contains(&d.local_id),
+            DrawingReview::Stored(d) => self.sent_stored.contains(&d.key()),
+        }
+    }
+    fn record_sent(&mut self, review: &DrawingReview) {
+        match review {
+            DrawingReview::Add(d) => {
+                self.sent_drawings.insert(d.local_id);
+            }
+            DrawingReview::Stored(d) => {
+                self.sent_stored.insert(d.key());
+            }
+        }
+    }
+    fn finish(&mut self, outcome: DrawingOutcome) {
+        debug_assert!(outcome.terminal());
+        if let Some(p) = self.pending.take()
+            && matches!(p.phase, EditPhase::Sent(_))
+        {
+            if outcome != DrawingOutcome::Confirmed {
+                self.failure = Some(outcome.label());
+            }
+            self.completed = Some(CompletedEdit {
+                intent: p.intent,
+                outcome,
+            });
+        }
+    }
+    fn retire_pending(&mut self) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| matches!(p.phase, EditPhase::Sent(_)))
+        {
+            self.finish(DrawingOutcome::OutcomeUnknown);
+        } else {
+            self.pending = None;
         }
     }
 }
@@ -267,7 +379,10 @@ pub struct VerifiedCommitReceipt {
 }
 
 /// No transport, no writes, no auth tokens. Each mounted panel owns exactly
-/// one instance. Recreate on changes to host/presentation/module generation.
+/// one instance. Recreate on changes to host/presentation/module generation;
+/// a coordinator must retain unresolved failures from retired instances and
+/// explicitly reconcile them before any new writer is admitted. Rebinding
+/// must not be used to forget a dispatched-but-unconfirmed mutation.
 pub struct ChartPanelParticipant {
     binding: PanelBinding,
     saved: PanelState,
@@ -322,6 +437,43 @@ impl ChartPanelParticipant {
         }
         Ok(slot)
     }
+    /// Exact selected document, generation, pending review/dispatch and sent
+    /// ledgers, all borrowed from the sole participant. `ready` is a local
+    /// coherence gate only, never lease/authentication or a save permission.
+    pub fn editor_view<'a>(
+        &'a self,
+        id: &str,
+        epoch: u64,
+        feed: &'a Feed,
+    ) -> Result<SlotEditView<'a>, &'static str> {
+        let slot = self.slots.get(id).ok_or("Unknown Chart identity")?;
+        if epoch == 0 || slot.epoch != epoch {
+            return Err("Stale Chart stream generation");
+        }
+        let current = feed.document.as_ref().is_some_and(|doc| doc.id == id)
+            && Self::observation_matches(slot, feed);
+        Ok(SlotEditView {
+            feed,
+            epoch,
+            current,
+            ready: current
+                && slot.failure.is_none()
+                && self.prepared.is_none()
+                && !slot
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.phase, EditPhase::Sent(_))),
+            pending: slot.pending.as_ref().map(|p| PendingEditView {
+                intent: &p.intent,
+                sent: matches!(p.phase, EditPhase::Sent(_)),
+            }),
+            completed: slot.completed.as_ref(),
+            failure: slot.failure.as_deref(),
+            local_uncommitted: slot.local_uncommitted,
+            sent_drawings: &slot.sent_drawings,
+            sent_stored: &slot.sent_stored,
+        })
+    }
     /// New stream generation retires old authority; unresolved dispatched work
     /// survives as a failure, not an automatic replay. A fresh confirmed open
     /// must be observed, including for a chart with the same revision.
@@ -330,14 +482,7 @@ impl ChartPanelParticipant {
         if epoch <= slot.epoch || epoch == 0 {
             return Err("Stale Chart stream generation");
         }
-        if slot
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.phase != EditPhase::Reviewed)
-        {
-            slot.failure = Some("Dispatched edit unresolved across stream change".into());
-        }
-        slot.pending = None;
+        slot.retire_pending();
         slot.observation = None;
         slot.epoch = epoch;
         self.prepared = None;
@@ -345,8 +490,11 @@ impl ChartPanelParticipant {
     }
     pub fn fail(&mut self, id: &str, epoch: u64, message: &str) -> Result<(), &'static str> {
         let slot = self.slot(id, epoch)?;
+        slot.retire_pending();
         slot.observation = None;
-        slot.failure = Some(message.to_owned());
+        if slot.failure.is_none() {
+            slot.failure = Some(message.to_owned());
+        }
         self.prepared = None;
         Ok(())
     }
@@ -354,14 +502,7 @@ impl ChartPanelParticipant {
     /// available for Save. Caller decides when to open a newer generation.
     pub fn disconnected(&mut self, id: &str, epoch: u64) -> Result<(), &'static str> {
         let slot = self.slot(id, epoch)?;
-        if slot
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.phase != EditPhase::Reviewed)
-        {
-            slot.failure = Some("Dispatched edit outcome unresolved".into());
-        }
-        slot.pending = None;
+        slot.retire_pending();
         slot.observation = None;
         self.prepared = None;
         Ok(())
@@ -458,12 +599,9 @@ impl ChartPanelParticipant {
                 }
                 EditPhase::Sent(sent) => {
                     let outcome = sent.reconcile(feed);
-                    if outcome == DrawingOutcome::Confirmed {
-                        slot.pending = None;
-                        // Only the owning editor may clear its local draft.
-                    } else if outcome.terminal() {
-                        slot.failure = Some(outcome.label());
-                        slot.pending = None;
+                    if outcome.terminal() {
+                        slot.finish(outcome);
+                        // Only the owning editor may clear its exact local draft.
                     }
                 }
                 _ => {}
@@ -504,6 +642,7 @@ impl ChartPanelParticipant {
         let slot = self.slot(&id, epoch)?;
         if slot.failure.is_some()
             || slot.pending.is_some()
+            || slot.was_sent(&expectation)
             || !Self::observation_matches(slot, feed)
             || !slot.observation.as_ref().is_some_and(|o| {
                 Some(o.revision) == feed.revision
@@ -572,6 +711,7 @@ impl ChartPanelParticipant {
         }
         let slot = self.slot(intent.chart_id(), intent.epoch)?;
         if slot.failure.is_some()
+            || slot.was_sent(&intent.expectation)
             || !Self::observation_matches(slot, feed)
             || !slot.observation.as_ref().is_some_and(|o| {
                 o.revision == intent.expectation.revision() && o.group == intent.expectation.group()
@@ -585,6 +725,7 @@ impl ChartPanelParticipant {
             .filter(|p| &p.intent == intent && p.phase == EditPhase::Reviewed)
             .ok_or("Unmatched or already dispatched intent")?;
         pending.phase = EditPhase::Sent(SentDrawing::new(intent.expectation.clone()));
+        slot.record_sent(&intent.expectation);
         Ok(intent.action())
     }
     pub fn cancel_review(&mut self, intent: &EditIntent) -> Result<(), &'static str> {
@@ -600,6 +741,26 @@ impl ChartPanelParticipant {
             return Err("Cannot cancel dispatched intent");
         }
         slot.pending = None;
+        Ok(())
+    }
+    /// Explicitly stop tracking only the exact already dispatched intent.
+    /// It remains an unresolved sticky failure and sent ledger entry. Late
+    /// ACKs, reconnect, or a matching observation cannot turn it into a
+    /// successful save or permit a retry.
+    pub fn stop_tracking(&mut self, intent: &EditIntent) -> Result<(), &'static str> {
+        if intent.binding != self.binding {
+            return Err("Wrong panel generation");
+        }
+        let slot = self.slot(intent.chart_id(), intent.epoch)?;
+        if !slot
+            .pending
+            .as_ref()
+            .is_some_and(|p| &p.intent == intent && matches!(p.phase, EditPhase::Sent(_)))
+        {
+            return Err("Cannot stop tracking undispatched or unmatched intent");
+        }
+        slot.finish(DrawingOutcome::OutcomeUnknown);
+        self.prepared = None;
         Ok(())
     }
     /// An actual Host response is not an authoritative stream frame. Match
@@ -631,8 +792,7 @@ impl ChartPanelParticipant {
         // here. ACK success is deliberately insufficient; observe() follows.
         let outcome = sent.reconcile(&Feed::default());
         if outcome.terminal() {
-            slot.failure = Some(outcome.label());
-            slot.pending = None;
+            slot.finish(outcome);
             Err("Edit response unresolved")
         } else {
             Ok(())

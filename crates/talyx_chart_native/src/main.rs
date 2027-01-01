@@ -13,7 +13,7 @@ use std::{path::PathBuf, time::Duration};
 use talyx_chart_native::{
     alert_history::AlertHistory,
     controls::{Action, Controls},
-    drawing_commit::{Draft, DrawingOutcome, DrawingReview, SentDrawing, StoredDraft, record},
+    drawing_commit::{Draft, DrawingReview, SentDrawing, StoredDraft},
     drawing_editor_ui::{DrawingEditorUi, EditorContext, EditorEvent, EditorMode},
     feed::Feed,
     footprint_view::{self, FootprintCache},
@@ -1676,15 +1676,7 @@ impl NativeChart {
                 self.reviewed_drawing = None;
                 // Local geometry remains visible on an ambiguous/rejected
                 // result; exact HTTP AND authoritative stream are required.
-                if outcome == DrawingOutcome::Confirmed
-                    && record(&self.scene.chart, draft.local_id, &draft.record_id)
-                        .is_ok_and(|r| r == draft.record)
-                {
-                    self.scene
-                        .chart
-                        .drawings_mut()
-                        .delete_drawing(draft.local_id);
-                }
+                draft.retire_confirmed_local(&mut self.scene.chart, &outcome);
                 self.drawing_editor.draft_selection = None;
             }
             DrawingReview::Stored(_) => {
@@ -1714,8 +1706,8 @@ impl NativeChart {
             mode,
             ready: self.transport == "Receiving" && !busy,
             busy,
-            reviewed_add: self.reviewed_drawing.as_ref(),
-            reviewed_stored: self.reviewed_stored.as_ref(),
+            reviewed_add: self.reviewed_drawing.as_ref().map(|(d, s)| (d, *s)),
+            reviewed_stored: self.reviewed_stored.as_ref().map(|(d, s)| (d, *s)),
             sent_drawings: &self.sent_drawings,
             sent_stored: &self.sent_stored,
         };
@@ -1763,12 +1755,7 @@ impl NativeChart {
                                 .reviewed_stored
                                 .as_ref()
                                 .is_some_and(|(r, s)| !s && r == d)
-                            && !self.sent_stored.contains(&(
-                                d.chart_id.clone(),
-                                d.group.clone(),
-                                d.record_id.clone(),
-                                d.base_revision,
-                            ))
+                            && !self.sent_stored.contains(&d.key())
                             && d.matches_current(&self.feed)
                     }
                 };
@@ -1788,12 +1775,7 @@ impl NativeChart {
                             }
                         }
                         DrawingReview::Stored(d) => {
-                            self.sent_stored.insert((
-                                d.chart_id.clone(),
-                                d.group.clone(),
-                                d.record_id.clone(),
-                                d.base_revision,
-                            ));
+                            self.sent_stored.insert(d.key());
                             if let Some((_, sent)) = &mut self.reviewed_stored {
                                 *sent = true;
                             }

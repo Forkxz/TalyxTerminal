@@ -4,6 +4,7 @@
 use crate::{
     drawing_commit::{Draft, DrawingReview, StoredDraft, eligible, stored_candidates},
     feed::Feed,
+    panel_participant::SlotEditView,
 };
 use eframe::egui;
 use egui_charts::widget::Chart;
@@ -17,7 +18,7 @@ pub enum EditorMode {
     Editable,
 }
 
-pub type StoredKey = (String, String, String, u64);
+pub use crate::drawing_commit::StoredKey;
 /// These are borrowed views of the authority owner's exact state, not a
 /// second review ledger or optimistic copies.
 pub struct EditorContext<'a> {
@@ -26,12 +27,44 @@ pub struct EditorContext<'a> {
     pub mode: EditorMode,
     pub ready: bool,
     pub busy: bool,
-    pub reviewed_add: Option<&'a (Draft, bool)>,
-    pub reviewed_stored: Option<&'a (StoredDraft, bool)>,
+    pub reviewed_add: Option<(&'a Draft, bool)>,
+    pub reviewed_stored: Option<(&'a StoredDraft, bool)>,
     pub sent_drawings: &'a BTreeSet<usize>,
     pub sent_stored: &'a BTreeSet<StoredKey>,
 }
 
+impl<'a> EditorContext<'a> {
+    /// Build a presenter view directly from the mounted Chart participant.
+    /// `owner_ready`/mode/busy must be supplied by the actual authenticated
+    /// embedding; a local participant view does not grant write permission.
+    pub fn from_slot(
+        chart: &'a Chart,
+        mode: EditorMode,
+        owner_ready: bool,
+        busy: bool,
+        slot: &SlotEditView<'a>,
+    ) -> Self {
+        let (reviewed_add, reviewed_stored) =
+            match slot.pending.as_ref().map(|p| (p.intent, p.sent)) {
+                Some((intent, sent)) => match intent.review() {
+                    DrawingReview::Add(d) => (Some((d, sent)), None),
+                    DrawingReview::Stored(d) => (None, Some((d, sent))),
+                },
+                None => (None, None),
+            };
+        Self {
+            chart,
+            feed: slot.feed(),
+            mode,
+            ready: mode == EditorMode::Editable && owner_ready && slot.ready,
+            busy,
+            reviewed_add,
+            reviewed_stored,
+            sent_drawings: slot.sent_drawings,
+            sent_stored: slot.sent_stored,
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub enum EditorEvent {
     Review(DrawingReview),
@@ -131,7 +164,7 @@ impl DrawingEditorUi {
             }
         });
         if let Some((draft, sent)) = ctx.reviewed_add {
-            if *sent {
+            if sent {
                 ui.label(format!(
                     "Awaiting Chart revision/record {}. Never automatically resend.",
                     draft.record_id
@@ -259,12 +292,7 @@ impl DrawingEditorUi {
                 if let Some(points) = request {
                     match StoredDraft::review(ctx.feed, &editor.before, points) {
                         Ok(d) => {
-                            let key = (
-                                d.chart_id.clone(),
-                                d.group.clone(),
-                                d.record_id.clone(),
-                                d.base_revision,
-                            );
+                            let key = d.key();
                             if ctx.sent_stored.contains(&key) {
                                 event = Some(EditorEvent::Error("A command for this record and revision was already sent; no retry.".into()));
                             } else {
@@ -279,7 +307,7 @@ impl DrawingEditorUi {
         if ctx.mode == EditorMode::Editable
             && let Some((draft, sent)) = ctx.reviewed_stored
         {
-            if *sent {
+            if sent {
                 ui.label(format!(
                     "Awaiting exact stored record change for {}. Never automatically resend.",
                     draft.record_id

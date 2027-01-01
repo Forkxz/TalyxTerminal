@@ -134,6 +134,16 @@ fn typed_drawing_operation_blocks_prepare_until_exact_http_and_stream_match() {
         .unwrap();
     p.observe("a", 1, &next).unwrap(); // reconcile same current feed after HTTP
     assert!(matches!(p.settle(), Settle::Blocked(_)));
+    {
+        use talyx_chart_native::drawing_commit::DrawingOutcome;
+        let view = p.editor_view("a", 1, &next).unwrap();
+        assert!(view.current && view.ready && view.local_uncommitted);
+        assert!(view.pending.is_none() && view.failure.is_none());
+        let completed = view.completed.unwrap();
+        assert_eq!(completed.outcome, DrawingOutcome::Confirmed);
+        assert_eq!(&completed.intent, &intent);
+        assert!(view.sent_stored.contains(&review.key()));
+    }
     p.local_uncommitted("a", 1, false).unwrap();
     assert_eq!(p.settle(), Settle::Ready);
     assert!(p.dirty());
@@ -389,7 +399,7 @@ fn shared_drawing_ui_emits_only_exact_typed_review_and_confirm_and_observer_neve
     };
     assert_eq!(review, StoredDraft::review(&feed, &record, None).unwrap());
     let stage = (review.clone(), false);
-    ctx.reviewed_stored = Some(&stage); // only the owner returns its staged review
+    ctx.reviewed_stored = Some((&stage.0, stage.1)); // only the owner returns its staged review
     let (paint, _) = frame(&gui, &mut editor, &ctx, vec![]);
     let pos = button(&paint, "Confirm Remove");
     let Some(EditorEvent::Confirm(DrawingReview::Stored(confirmed))) =
@@ -422,7 +432,7 @@ fn shared_drawing_ui_emits_only_exact_typed_review_and_confirm_and_observer_neve
     let (paint, _) = frame(&gui, &mut editor, &ctx, vec![]);
     let _ = button(&paint, "Read-only observer: Host actions disabled");
     assert!(click(&gui, &mut editor, &ctx, button(&paint, "Review removal")).is_none());
-    ctx.reviewed_stored = Some(&stage); // stale/foreign review view still cannot make observer confirm
+    ctx.reviewed_stored = Some((&stage.0, stage.1)); // stale/foreign review view still cannot make observer confirm
     let (paint, event) = frame(&gui, &mut editor, &ctx, vec![]);
     assert!(event.is_none());
     assert!(
@@ -432,4 +442,169 @@ fn shared_drawing_ui_emits_only_exact_typed_review_and_confirm_and_observer_neve
             .all(|s| locate(&s.shape, "Confirm Remove").is_none())
     );
     assert_eq!(feed.document.as_ref().unwrap().drawings, original_records);
+}
+
+#[test]
+fn mounted_view_borrows_the_one_ledger_and_stop_tracking_preserves_unresolved_failure() {
+    use talyx_chart_native::{
+        drawing_commit::{DrawingOutcome, DrawingReview},
+        drawing_editor_ui::{EditorContext, EditorMode},
+        scene::ChartScene,
+    };
+    let (mut p, a, b, binding) = ready();
+    let scene = ChartScene::new();
+    let record = stored_candidates(&a).into_iter().next().unwrap();
+    let review = StoredDraft::review(&a, &record, None).unwrap();
+    assert!(p.editor_view("a", 2, &a).is_err());
+    assert!(!p.editor_view("a", 1, &b).unwrap().current);
+    {
+        let view = p.editor_view("a", 1, &a).unwrap();
+        assert!(view.current && view.ready && view.pending.is_none() && view.completed.is_none());
+        let context =
+            EditorContext::from_slot(&scene.chart, EditorMode::ReadOnly, true, false, &view);
+        assert!(!context.ready);
+        assert!(std::ptr::eq(context.feed, &a));
+        let context =
+            EditorContext::from_slot(&scene.chart, EditorMode::Editable, false, false, &view);
+        assert!(!context.ready);
+    }
+    let cancelled = p.stage_stored(1, &a, review.clone()).unwrap();
+    assert!(p.stop_tracking(&cancelled).is_err());
+    {
+        let view = p.editor_view("a", 1, &a).unwrap();
+        let pending = view.pending.as_ref().unwrap();
+        assert_eq!(pending.intent, &cancelled);
+        assert!(!pending.sent && view.ready && view.sent_stored.is_empty());
+        let context =
+            EditorContext::from_slot(&scene.chart, EditorMode::Editable, true, false, &view);
+        assert!(context.ready);
+        match pending.intent.review() {
+            DrawingReview::Stored(d) => {
+                assert!(std::ptr::eq(context.reviewed_stored.unwrap().0, d))
+            }
+            _ => panic!("wrong type"),
+        }
+    }
+    p.cancel_review(&cancelled).unwrap();
+    let intent = p.stage_stored(1, &a, review.clone()).unwrap();
+    assert_ne!(intent.sequence(), cancelled.sequence());
+    assert!(p.stop_tracking(&cancelled).is_err());
+    let action = p.confirm_dispatch(&intent, &a, None).unwrap();
+    {
+        let view = p.editor_view("a", 1, &a).unwrap();
+        assert!(view.current && !view.ready && view.pending.as_ref().unwrap().sent);
+        assert!(view.sent_stored.contains(&review.key()));
+        let context =
+            EditorContext::from_slot(&scene.chart, EditorMode::Editable, true, false, &view);
+        assert!(!context.ready && context.reviewed_stored.unwrap().1);
+    }
+    assert!(p.cancel_review(&intent).is_err());
+    p.stop_tracking(&intent).unwrap();
+    assert!(p.stop_tracking(&intent).is_err());
+    {
+        let view = p.editor_view("a", 1, &a).unwrap();
+        assert!(view.current && !view.ready && view.pending.is_none());
+        assert!(view.failure.unwrap().contains("unknown"));
+        let c = view.completed.unwrap();
+        assert_eq!(&c.intent, &intent);
+        assert_eq!(c.outcome, DrawingOutcome::OutcomeUnknown);
+        assert!(view.sent_stored.contains(&review.key()));
+    }
+    let returned = json!({"chartId":"a","revision":3,"drawingGroup":"golden","document":{"id":"a","drawings":{"golden":[]}},"syncedCharts":[]});
+    assert!(
+        p.acknowledge(&intent, &action, Ok(&returned), Some(200))
+            .is_err()
+    );
+    let mut advanced = a.clone();
+    advanced.revision = Some(3);
+    advanced.document.as_mut().unwrap().drawings["golden"] = json!([]);
+    p.observe("a", 1, &advanced).unwrap();
+    p.open("a", 2).unwrap();
+    p.observe("a", 2, &advanced).unwrap();
+    let view = p.editor_view("a", 2, &advanced).unwrap();
+    assert!(view.current && !view.ready && view.pending.is_none());
+    assert_eq!(view.completed.unwrap().intent.epoch(), 1);
+    assert!(view.sent_stored.contains(&review.key()));
+    assert!(p.editor_view("a", 1, &advanced).is_err());
+    assert!(p.prepare_save(op(&binding, 7, "blocked")).is_err());
+    let other = p.editor_view("b", 1, &b).unwrap();
+    assert!(other.ready && other.sent_stored.is_empty() && other.completed.is_none());
+}
+
+#[test]
+fn mounted_add_uses_exact_sent_id_and_shared_local_retirement_only_after_confirmation() {
+    use egui_charts::{
+        drawings::{Drawing, DrawingToolType},
+        model::BarData,
+        widget::Chart,
+    };
+    use talyx_chart_native::{
+        adapter::render_bar,
+        drawing_commit::{Draft, DrawingOutcome, eligible},
+    };
+    let (mut p, a, _, _) = ready();
+    let first = a.bars().next().unwrap();
+    let mut chart = Chart::new(BarData::from_bars(
+        a.bars().filter_map(render_bar).collect(),
+    ));
+    let local = chart
+        .create_drawing(
+            Drawing::new(0, DrawingToolType::HorizontalLine),
+            &[(
+                chrono::DateTime::from_timestamp_millis(first.time).unwrap(),
+                first.close,
+            )],
+        )
+        .unwrap();
+    let draft = Draft::review(&chart, &a, local).unwrap();
+    p.local_uncommitted("a", 1, true).unwrap();
+    let intent = p.stage_add(1, &chart, &a, draft.clone()).unwrap();
+    let action = p.confirm_dispatch(&intent, &a, Some(&chart)).unwrap();
+    let mut next = a.clone();
+    next.revision = Some(3);
+    next.document.as_mut().unwrap().drawings["golden"]
+        .as_array_mut()
+        .unwrap()
+        .push(draft.record.clone());
+    p.observe("a", 1, &next).unwrap(); // stream first: preserve local draft
+    {
+        let view = p.editor_view("a", 1, &next).unwrap();
+        assert!(view.pending.as_ref().unwrap().sent && view.sent_drawings.contains(&local));
+        assert!(view.completed.is_none());
+        assert!(!view.retire_confirmed_local(&mut chart) && eligible(&chart, local));
+    }
+    let reply = json!({"chartId":"a","revision":3,"drawingGroup":"golden","document":{"id":"a","drawings":next.document.as_ref().unwrap().drawings},"syncedCharts":[]});
+    p.acknowledge(&intent, &action, Ok(&reply), Some(200))
+        .unwrap();
+    p.observe("a", 1, &next).unwrap();
+    let view = p.editor_view("a", 1, &next).unwrap();
+    assert_eq!(view.completed.unwrap().outcome, DrawingOutcome::Confirmed);
+    assert!(view.local_uncommitted && view.sent_drawings.contains(&local));
+    // Exact geometry has not been retired by the tracker. If edited, retain it.
+    let width = chart
+        .drawings()
+        .drawings
+        .iter()
+        .find(|d| d.id == local)
+        .unwrap()
+        .stroke_width;
+    chart
+        .drawings_mut()
+        .edit_drawing(local, |d| d.stroke_width = width + 1.)
+        .unwrap();
+    assert!(!view.retire_confirmed_local(&mut chart) && eligible(&chart, local));
+    chart
+        .drawings_mut()
+        .edit_drawing(local, |d| d.stroke_width = width)
+        .unwrap();
+    // A new review ID at next revision cannot replay the already-dispatched local drawing.
+    let replay = Draft::review(&chart, &next, local).unwrap();
+    assert!(p.stage_add(1, &chart, &next, replay).is_err());
+    // Rebind to current view after the rejected attempt and remove only this exact local geometry.
+    let view = p.editor_view("a", 1, &next).unwrap();
+    assert!(view.retire_confirmed_local(&mut chart));
+    assert!(!eligible(&chart, local));
+    assert!(!view.retire_confirmed_local(&mut chart));
+    p.local_uncommitted("a", 1, false).unwrap();
+    assert_eq!(p.settle(), Settle::Ready);
 }

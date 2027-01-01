@@ -1768,3 +1768,32 @@ not authentication; only the external coordinator can verify the actual
 Host transaction and its durable outcome. The disposable original Host
 fixture creates a baseline snapshot and compares it byte-for-value after
 native capture/cancel; native never performs a workspace save.
+
+### Stage 43 – single mounted editing ledger and borrowed presentation
+
+`ChartPanelParticipant::editor_view(chart_id, epoch, &feed)` returns the exact
+per-slot coherence, ready/pending/terminal outcome and failure, plus borrowed
+sent IDs and stored revision keys from the participant itself. The
+`EditorContext::from_slot(chart, mode, owner_ready, busy, &view)` adapter
+uses the **same exact borrowed Feed** and review object; Shell need not
+recreate the standalone review tuples or maintain a parallel sent ledger.
+The external owner must supply independently authenticated mode/readiness;
+a locally coherent view does not authorize a network action or a save.
+
+The participant marks an exact scope/record/local ID dispatched once
+before returning its typed action. A reviewed but undispatched intent can
+be cancelled without error. Explicit `stop_tracking(&intent)` is only for
+the exact dispatched intent, preserves OutcomeUnknown and the sent ledger,
+blocks prepare indefinitely, and cannot be repaired by a late HTTP reply,
+a matching stream frame, or reconnect. Owner revocation or transport failure
+likewise retires a pending dispatched edit as unknown. Terminal results
+include the exact intent, epoch, and disposition; the original owner must
+retain unresolved outcomes across creation of a new participant/owner scope.
+
+`SlotEditView::retire_confirmed_local` calls the same Chart-owned exact local
+geometry removal guard used in standalone. It requires a Confirmed terminal
+outcome, exact current document/group/next revision and original epoch,
+and the original local geometry; no unknown/rejected/stale/altered geometry
+is deleted. The owner separately reports any remaining local drafts, so
+clearing one exact local drawing is not a workspace save-ready assertion.
+No Host route or production writer changed.

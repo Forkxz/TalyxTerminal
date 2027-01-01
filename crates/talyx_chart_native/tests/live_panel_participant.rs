@@ -103,7 +103,16 @@ fn actual_panel_participant_settles_original_two_chart_inventory() {
     let points = json!([{"time":60002,"price":10.25},{"time":120030,"price":13.0}]);
     let review = StoredDraft::review(&fa, &before, Some(points.clone())).unwrap();
     let intent = p.stage_stored(1, &fa, review).unwrap();
+    {
+        let view = p.editor_view(&a, 1, &fa).unwrap();
+        assert!(view.ready && !view.pending.as_ref().unwrap().sent);
+        assert_eq!(view.pending.unwrap().intent, &intent);
+    }
     let action = p.confirm_dispatch(&intent, &fa, None).unwrap();
+    {
+        let view = p.editor_view(&a, 1, &fa).unwrap();
+        assert!(!view.ready && view.pending.unwrap().sent);
+    }
     let mut controls = Controls::new(&origin, &workspace, &a, &session).unwrap();
     assert!(controls.send(action.clone()));
     assert!(!controls.send(action.clone()));
@@ -130,6 +139,13 @@ fn actual_panel_participant_settles_original_two_chart_inventory() {
     });
     p.observe(&a, 1, &fa).unwrap();
     assert_eq!(p.settle(), Settle::Ready);
+    {
+        let view = p.editor_view(&a, 1, &fa).unwrap();
+        assert!(view.ready && view.pending.is_none() && view.failure.is_none());
+        let result = view.completed.unwrap();
+        assert_eq!(&result.intent, &intent);
+        assert_eq!(result.outcome, DrawingOutcome::Confirmed);
+    }
     assert!(p.dirty());
     let capture = p.prepare_save(op).unwrap();
     let current = p.capture(&capture).unwrap();

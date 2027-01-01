@@ -152,6 +152,18 @@ impl Draft {
             && record(chart, self.local_id, &self.record_id)
                 .is_ok_and(|record| record == self.record)
     }
+    /// Remove only this exact still-present local geometry after the owning
+    /// shared tracker independently confirms HTTP AND authoritative document.
+    /// Unknown/rejected or altered geometry stays visible for review.
+    pub fn retire_confirmed_local(&self, chart: &mut Chart, outcome: &DrawingOutcome) -> bool {
+        if outcome != &DrawingOutcome::Confirmed
+            || !record(chart, self.local_id, &self.record_id).is_ok_and(|r| r == self.record)
+        {
+            return false;
+        }
+        chart.drawings_mut().delete_drawing(self.local_id);
+        true
+    }
     pub fn confirmed(&self, feed: &Feed) -> bool {
         feed.loaded
             && feed.document.as_ref().is_some_and(|doc| {
@@ -256,7 +268,19 @@ fn same_points(a: &Value, b: &Value) -> bool {
             a["time"].as_i64() == b["time"].as_i64() && a["price"].as_f64() == b["price"].as_f64()
         })
 }
+/// Exact record scope keyed by Chart identity, drawing group, record ID and
+/// reviewed base revision; both standalone and mounted authority retain it.
+pub type StoredKey = (String, String, String, u64);
 impl StoredDraft {
+    pub fn key(&self) -> StoredKey {
+        (
+            self.chart_id.clone(),
+            self.group.clone(),
+            self.record_id.clone(),
+            self.base_revision,
+        )
+    }
+
     pub fn review(
         feed: &Feed,
         before: &Value,
