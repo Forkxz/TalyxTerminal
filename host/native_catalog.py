@@ -132,3 +132,25 @@ class NativeCatalog:
         if not isinstance(value,list) or any(not isinstance(item,dict) for item in value):
             raise NativeCatalogUnavailable()
         return value
+
+
+    def dependency_check(self,module_id,requires,require_enabled,modules):
+        result=self.request("check-dependencies",{
+            "moduleId":module_id,"requires":requires,"requireEnabled":require_enabled,"modules":modules})
+        if result=={"kind":"ok"}:
+            return result
+        if not isinstance(result,dict):
+            raise NativeCatalogUnavailable()
+        if set(result)=={"kind","ids"} and result["kind"]=="missing":
+            ids=result["ids"]
+            if isinstance(ids,list) and ids and all(isinstance(v,str) for v in ids) and len(ids)==len(set(ids)):
+                return result
+        if set(result)=={"kind","dep"} and result["kind"]=="cycle" and isinstance(result["dep"],str) and result["dep"]:
+            return result
+        raise NativeCatalogUnavailable()
+
+    def dependents(self,module_id,modules):
+        result=self.request("dependents",{"moduleId":module_id,"modules":modules})
+        if not isinstance(result,list) or any(not isinstance(v,str) for v in result) or result!=sorted(set(result)):
+            raise NativeCatalogUnavailable()
+        return result

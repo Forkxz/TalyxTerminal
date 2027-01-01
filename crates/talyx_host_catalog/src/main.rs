@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -319,6 +319,151 @@ fn implementations(input: Extensions) -> Result<Value> {
     }
     Ok(Value::Array(result))
 }
+// Host dependency planner. Inputs preserve the original insertion order for
+// missing required diagnostics; traversal uses sorted edges irrespective of
+// optional/enabled status, exactly as the original reachable-cycle check.
+const MAX_GRAPH_EDGES: usize = 65_536;
+const MAX_GRAPH_DEPTH: usize = 512;
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Dependency {
+    id: String,
+    optional: bool,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphModule {
+    id: String,
+    enabled: bool,
+    requires: Vec<Dependency>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DependencyCheck {
+    module_id: String,
+    requires: Vec<Dependency>,
+    require_enabled: bool,
+    modules: Vec<GraphModule>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DependentsQuery {
+    module_id: String,
+    modules: Vec<GraphModule>,
+}
+fn validate_requires(requires: &[Dependency], total: &mut usize) -> Result<()> {
+    *total = total
+        .checked_add(requires.len())
+        .ok_or("Catalog dependency edge bound")?;
+    if *total > MAX_GRAPH_EDGES {
+        return Err("Catalog dependency edge bound");
+    }
+    let mut names = HashSet::new();
+    if requires.iter().any(|d| !names.insert(&d.id)) {
+        return Err("Duplicate dependency name in ordered facts");
+    }
+    Ok(())
+}
+fn validate_graph(modules: &[GraphModule], proposed: &[Dependency]) -> Result<()> {
+    if modules.len() > MAX_MODULES {
+        return Err("Catalog dependency module bound");
+    }
+    let mut ids = HashSet::new();
+    let mut total = 0;
+    for item in modules {
+        if item.id.is_empty() || !ids.insert(&item.id) {
+            return Err("Duplicate or invalid dependency module identity");
+        }
+        validate_requires(&item.requires, &mut total)?;
+    }
+    validate_requires(proposed, &mut total)
+}
+fn sorted_edges(deps: &[Dependency]) -> Vec<String> {
+    let mut res: Vec<String> = deps.iter().map(|d| d.id.clone()).collect();
+    res.sort();
+    res
+}
+fn first_cycle(graph: &HashMap<String, Vec<String>>, start: &str) -> Result<Option<String>> {
+    // Iterative equivalent of the Python recursive DFS; explicit conservative
+    // resource bounds fail closed on excessively deep graphs.
+    let mut visiting = HashSet::from([start.to_owned()]);
+    let mut visited = HashSet::new();
+    let mut stack = vec![(start.to_owned(), 0usize)];
+    while let Some((node, next)) = stack.last_mut() {
+        let edges = graph.get(node).ok_or("Dependency traversal node missing")?;
+        if *next == edges.len() {
+            let (done, _) = stack.pop().ok_or("Dependency traversal stack missing")?;
+            visiting.remove(&done);
+            visited.insert(done);
+            continue;
+        }
+        let dep = edges[*next].clone();
+        *next += 1;
+        if dep == *node || visiting.contains(&dep) {
+            return Ok(Some(dep));
+        }
+        if graph.contains_key(&dep) && !visited.contains(&dep) {
+            if stack.len() >= MAX_GRAPH_DEPTH {
+                return Err("Catalog dependency depth bound");
+            }
+            visiting.insert(dep.clone());
+            stack.push((dep, 0));
+        }
+    }
+    Ok(None)
+}
+fn check_dependencies(input: DependencyCheck) -> Result<Value> {
+    validate_graph(&input.modules, &input.requires)?;
+    if input.module_id.is_empty() {
+        return Err("Invalid proposed dependency module identity");
+    }
+    if input.require_enabled {
+        let enabled: HashMap<&str, bool> = input
+            .modules
+            .iter()
+            .map(|m| (m.id.as_str(), m.enabled))
+            .collect();
+        let missing: Vec<&str> = input
+            .requires
+            .iter()
+            .filter(|dep| !dep.optional && !enabled.get(dep.id.as_str()).copied().unwrap_or(false))
+            .map(|dep| dep.id.as_str())
+            .collect();
+        if !missing.is_empty() {
+            return Ok(json!({"kind":"missing","ids":missing}));
+        }
+    }
+    let mut graph: HashMap<String, Vec<String>> = input
+        .modules
+        .iter()
+        .map(|m| (m.id.clone(), sorted_edges(&m.requires)))
+        .collect();
+    // Replace the candidate module's edges with the proposed declaration;
+    // it may not yet exist (install), or may be disabled (upgrade/reload).
+    graph.insert(input.module_id.clone(), sorted_edges(&input.requires));
+    match first_cycle(&graph, &input.module_id)? {
+        Some(dep) => Ok(json!({"kind":"cycle","dep":dep})),
+        None => Ok(json!({"kind":"ok"})),
+    }
+}
+fn dependents(input: DependentsQuery) -> Result<Value> {
+    validate_graph(&input.modules, &[])?;
+    let mut result: Vec<String> = input
+        .modules
+        .into_iter()
+        .filter(|m| {
+            m.enabled
+                && m.id != input.module_id
+                && m.requires
+                    .iter()
+                    .any(|d| d.id == input.module_id && !d.optional)
+        })
+        .map(|m| m.id)
+        .collect();
+    result.sort();
+    serde_json::to_value(result).map_err(|_| "Dependency inventory encoding")
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -339,6 +484,8 @@ fn evaluate(request: Request) -> Result<Value> {
         "list" => inventory(input(request.payload)?),
         "definitions" => definitions(input(request.payload)?),
         "implementations" => implementations(input(request.payload)?),
+        "check-dependencies" => check_dependencies(input(request.payload)?),
+        "dependents" => dependents(input(request.payload)?),
         _ => Err("Unsupported catalog operation"),
     }
 }
@@ -428,6 +575,109 @@ mod tests {
             serde_json::from_value::<Request>(
                 json!({"version":1,"operation":"list","payload":{},"path":"bad"})
             )
+            .is_err()
+        );
+    }
+    fn dep(id: &str, optional: bool) -> Dependency {
+        Dependency {
+            id: id.into(),
+            optional,
+        }
+    }
+    fn node(id: &str, enabled: bool, requires: Vec<Dependency>) -> GraphModule {
+        GraphModule {
+            id: id.into(),
+            enabled,
+            requires,
+        }
+    }
+    #[test]
+    fn dependencies_missing_order_before_cycle_and_optional_semantics() {
+        let modules = vec![
+            node("a", true, vec![]),
+            node("b", false, vec![dep("a", true)]),
+        ];
+        let result = check_dependencies(DependencyCheck {
+            module_id: "a".into(),
+            requires: vec![
+                dep("z", false),
+                dep("b", false),
+                dep("a", true),
+                dep("absent", true),
+            ],
+            require_enabled: true,
+            modules: modules.clone(),
+        })
+        .unwrap();
+        assert_eq!(result, json!({"kind":"missing","ids":["z","b"]}));
+        let result = check_dependencies(DependencyCheck {
+            module_id: "a".into(),
+            requires: vec![dep("b", true)],
+            require_enabled: false,
+            modules,
+        })
+        .unwrap();
+        assert_eq!(result, json!({"kind":"cycle","dep":"a"}));
+    }
+    #[test]
+    fn dependencies_replacement_reachability_and_sorted_dependents() {
+        let modules = vec![
+            node("z", true, vec![dep("a", false)]),
+            node("q", false, vec![dep("a", false)]),
+            node("b", true, vec![dep("a", false)]),
+            node("a", true, vec![dep("a", true)]),
+            node("o", true, vec![dep("a", true)]),
+            node("u", true, vec![dep("u", true)]),
+        ];
+        assert_eq!(
+            dependents(DependentsQuery {
+                module_id: "a".into(),
+                modules: modules.clone()
+            })
+            .unwrap(),
+            json!(["b", "z"])
+        );
+        assert_eq!(
+            check_dependencies(DependencyCheck {
+                module_id: "a".into(),
+                requires: vec![dep("missing", true)],
+                require_enabled: true,
+                modules
+            })
+            .unwrap(),
+            json!({"kind":"ok"})
+        );
+    }
+    #[test]
+    fn dependencies_duplicate_and_depth_bounds_fail_closed() {
+        let modules = vec![node("a", true, vec![dep("b", false), dep("b", true)])];
+        assert!(
+            dependents(DependentsQuery {
+                module_id: "b".into(),
+                modules
+            })
+            .is_err()
+        );
+        let modules = (0..=MAX_GRAPH_DEPTH)
+            .map(|n| {
+                node(
+                    &n.to_string(),
+                    true,
+                    if n == MAX_GRAPH_DEPTH {
+                        vec![]
+                    } else {
+                        vec![dep(&(n + 1).to_string(), true)]
+                    },
+                )
+            })
+            .collect();
+        assert!(
+            check_dependencies(DependencyCheck {
+                module_id: "0".into(),
+                requires: vec![dep("1", true)],
+                require_enabled: false,
+                modules
+            })
             .is_err()
         );
     }

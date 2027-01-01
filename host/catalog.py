@@ -425,13 +425,33 @@ class Catalog:
         except KeyError:
             raise ContractError("not_found", t("No module {module_id} is installed", module_id=module_id)) from None
 
+    @staticmethod
+    def _dependency_edges(requires: dict) -> list[dict]:
+        # Preserve the original insertion order and Python truthiness of the
+        # optional field. No validation/decision is duplicated here.
+        return [{"id":name,"optional":bool(spec.get("optional"))} for name,spec in requires.items()]
+
+    def _dependency_facts(self) -> list[dict]:
+        return [{"id":item.id,"enabled":item.enabled,"requires":self._dependency_edges(item.requires)}
+                for item in self.modules.values()]
+
     def dependents(self, module_id: str) -> list[str]:
         """Enabled modules that cannot work without ``module_id``."""
+        if self.native is not None:
+            return self.native.dependents(module_id,self._dependency_facts())
         return sorted(other.id for other in self.modules.values() if other.enabled and other.id != module_id
                       and module_id in other.requires and not other.requires[module_id].get("optional"))
 
     def check_dependencies(self, module_id: str, requires: dict, *, require_enabled: bool = True) -> None:
         """Verify required dependencies exist/are enabled and no dependency cycle is introduced."""
+        if self.native is not None:
+            result = self.native.dependency_check(module_id,self._dependency_edges(requires),
+                                                  require_enabled,self._dependency_facts())
+            if result["kind"] == "missing":
+                raise ContractError("unavailable", t("{module_id} requires {value}", module_id=module_id, value=", ".join(result["ids"])))
+            if result["kind"] == "cycle":
+                raise ContractError("conflict", t("{module_id} has a circular dependency on {dep}", module_id=module_id, dep=result["dep"]))
+            return
         if require_enabled:
             missing = [
                 name for name, spec in requires.items()
