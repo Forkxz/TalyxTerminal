@@ -23,3 +23,9 @@ mod fixture_market_preview;
 
 #[cfg(feature = "fixture-quant-preview")]
 mod fixture_quant_preview;
+
+#[cfg(any(feature = "fixture-quant-preview", feature = "fixture-agent-preview"))]
+mod scoped_metadata_preview;
+
+#[cfg(feature = "fixture-agent-preview")]
+mod fixture_agent_preview;

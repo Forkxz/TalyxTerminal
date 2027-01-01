@@ -7,6 +7,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut check_host = false;
     #[cfg(feature = "fixture-quant-preview")]
     let mut disposable_quant = false;
+    #[cfg(feature = "fixture-agent-preview")]
+    let mut disposable_agent = false;
     let mut snapshot = None;
     #[cfg(feature = "fixture-native-editor")]
     let mut disposable_editor = None;
@@ -18,6 +20,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--check-host" => check_host = true,
             #[cfg(feature = "fixture-quant-preview")]
             "--disposable-quant-preview" => disposable_quant = true,
+            #[cfg(feature = "fixture-agent-preview")]
+            "--disposable-agent-preview" => disposable_agent = true,
             #[cfg(feature = "fixture-native-editor")]
             "--disposable-mixed-preview" => disposable_preview = true,
             #[cfg(feature = "fixture-native-editor")]
@@ -67,6 +71,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(feature = "fixture-quant-preview", feature = "fixture-native-editor"))]
     if disposable_quant && (disposable_editor.is_some() || disposable_preview) {
         return Err("Quant and mixed editor fixture modes are mutually exclusive".into());
+    }
+    #[cfg(feature = "fixture-agent-preview")]
+    if disposable_agent
+        && (check_host
+            || host.is_none()
+            || snapshot.is_none()
+            || std::env::var("TALYX_NATIVE_DISPOSABLE_AGENT").as_deref() != Ok("yes"))
+    {
+        return Err("Explicit isolated read-only Agent metadata fixture requires Host, snapshot and disposable opt-in".into());
+    }
+    #[cfg(all(feature = "fixture-agent-preview", feature = "fixture-quant-preview"))]
+    if disposable_agent && disposable_quant {
+        return Err("Agent and Quant fixture modes are mutually exclusive".into());
+    }
+    #[cfg(all(feature = "fixture-agent-preview", feature = "fixture-native-editor"))]
+    if disposable_agent && (disposable_editor.is_some() || disposable_preview) {
+        return Err("Agent and mixed editor fixture modes are mutually exclusive".into());
     }
     if check_host {
         let host = host.ok_or("--check-host requires --host")?;
@@ -119,6 +140,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "fixture-quant-preview")]
     let fixture = if disposable_quant {
         Some(Shell::live_open_quant_preview(
+            Endpoint::new(host.as_deref().unwrap(), &origin)?,
+            snapshot.clone().unwrap(),
+        ))
+    } else {
+        fixture
+    };
+    #[cfg(feature = "fixture-agent-preview")]
+    let fixture = if disposable_agent {
+        Some(Shell::live_open_agent_preview(
             Endpoint::new(host.as_deref().unwrap(), &origin)?,
             snapshot.clone().unwrap(),
         ))

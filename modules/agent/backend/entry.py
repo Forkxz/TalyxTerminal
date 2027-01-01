@@ -396,7 +396,7 @@ async def public_result(value):
 
 
 @module.action(effects=effects(
-    ("read", None, "list search find_files reference"),
+    ("read", None, "list list_metadata search find_files reference"),
     ("write", None, "create"),
     ("read", "conversationId", "read permission_rules"),
     ("write", "conversationId", "export fork update attach_paths"),
@@ -410,6 +410,12 @@ async def chat(input: ChatInput, call: Call) -> OperationResult | ResultFile:
     references, permission rules and child runs. Revert a turn's changes with conversationId, turnId and direction.
     Export writes Markdown in the workspace. Oversized results return a JSON file reference."""
     op = input.operation
+    if op.op == "list_metadata":
+        if call.workspace_id is None:
+            raise ContractError("invalid_target", t("Open a workspace before using a conversation"))
+        # Exact bounded inline metadata. Do not call list/read, describe an
+        # active turn, or publish a result file as a side effect of this read.
+        return {"result": service.store.list_metadata(call.workspace_id, op.offset)}
     value = await conversation(op.op, op.model_dump(exclude={"op"}, exclude_unset=True), call.workspace_id)
     return await public_result(value)
 

@@ -2337,3 +2337,59 @@ union of effects); Developer's document/project reads require separate
 scope/privacy handling, and its original prepare-save flush/checkpoint
 must not be fabricated. Both remain intentionally unmounted and cannot
 be counted as coherent mutable save participants.
+
+### Stage 45: original Agent, metadata-only main Dock
+
+Explicit opt-in `fixture-agent-preview` + `TALYX_NATIVE_DISPOSABLE_AGENT=yes`
++ `--disposable-agent-preview` + loopback Host and exact saved snapshot.
+Only one visible saved `agent.chat` pane and Chats route (with optional exact
+saved conversation ID) is supported; bots, legacy/foreign copied selections,
+message targets and incomplete inventories are refused. Local selection
+displays only metadata and never changes persisted panel state. Default
+binary does not expose this mode; mixed-editor and Quant fixture flags are
+mutually exclusive.
+
+The existing original public Agent `chat.list` returns full conversation
+context/active-turn state and may publish a result file. It remains
+unchanged. A new narrower `chat.operation.op=list_metadata` branch uses
+the same official workspace/chat filtering and 25-row pagination but SQL
+projects **only** id, workspaceId, title, kind, pinned, archived, updatedAt.
+No card/turn/context/model/settings read or result-file publication occurs.
+The operation returns bounded inline data directly. The official generated
+contract/TypeScript type declares the exact read effect branch. The native
+bridge does not expose a generic dynamic action proxy: it hard-codes
+`agent.chat` with exact `list_metadata` and offset zero, verifies the
+original deployed effect branch `operation.op` / `{"effects":["read"]}`,
+non-task/user caller, original official module generation and exact
+saved snapshot/boot before and after. Ordinary window activity is refused
+before the Agent call. The decoder rejects file refs, any extra payload
+(including active-turn data), duplicate/foreign rows and partial pages.
+The shared one-shot metadata scope used by Quant and Agent retires on
+module generation, Host, layout or ordinary scope loss, without remount.
+
+The disposable oracle copies exact original official Agent source, uses
+original public create/update only during synthetic setup, then reads
+actual records without invoking a provider, model, bot, task or message.
+A fresh synthetic exchange-rate cache avoids background rate download;
+a fixture-only Python audit hook, proven loaded by each actual Agent
+worker PID, refuses and records any non-loopback DNS/socket attempt.
+The test asserts zero blocked attempts, genuine original router receives
+of only `list_metadata`, foreign/unsupported/truncated route refusal,
+fresh original Host and worker reopening without reseed, exact unchanged
+Agent logical SQLite records, business files and original saved snapshot
+bytes. A separate original-store test seeds a synthetic active turn and
+private context, then allows SQL reads only of the conversations table
+and denies writes: exact metadata only is returned, not the old list's
+full active turn/context. No conversation content transport, edit,
+automation, provider access, cross-module save or production default
+activation is claimed.
+
+```bash
+cargo build --locked --release --manifest-path crates/talyx_native_shell/Cargo.toml \
+  --features fixture-agent-preview --bin talyx-native-shell
+TALYX_NATIVE_DISPOSABLE_AGENT=yes TALYX_NO_AUTO_LAUNCH=1 \
+TALYX_NATIVE_SHELL_BINARY="$PWD/crates/talyx_native_shell/target/release/talyx-native-shell" \
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_agent_preview.py /tmp/native-agent
+# Original contract generation (uses existing locked web generator):
+PYTHONPATH="$PWD/sdk:$PWD" python scripts/contracts/generate.py --check agent
+```

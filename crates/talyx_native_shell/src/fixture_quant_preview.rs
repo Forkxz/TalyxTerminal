@@ -1,6 +1,7 @@
 //! Narrow, feature-only native Quant panel. The original Quant module owns
 //! research computation and all object/run storage. Only exact existing
 //! public non-task reads; never adopt foreign objects, run code or kernels.
+use crate::scoped_metadata_preview::{Identity, ScopedPreview};
 use crate::{
     bridge::{Endpoint, ModuleRead},
     model::{Module, PanelInfo, SavedInfo},
@@ -8,7 +9,7 @@ use crate::{
 use eframe::egui;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::mpsc, thread};
+use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Route {
@@ -70,23 +71,9 @@ struct Data {
     project_digest: Option<String>,
     runs: Vec<Run>,
 }
-#[derive(Debug, Clone, PartialEq)]
-struct Identity {
-    scope: SavedInfo,
-    boot: String,
-    pid: u32,
-    digest: String,
-    panel: String,
-    state: Value,
-}
 pub struct QuantPreview {
-    pub snapshot: String,
-    mounted: Option<Identity>,
-    pending: Option<mpsc::Receiver<Result<Data, String>>>,
-    data: Option<Data>,
+    inner: ScopedPreview<Data>,
     local: Option<String>,
-    error: Option<String>,
-    retired: bool,
 }
 fn bounded_page(value: &Value) -> Result<&Vec<Value>, String> {
     let rows = value["items"]
@@ -207,24 +194,19 @@ fn load(endpoint: Endpoint, identity: Identity, route: Route) -> Result<Data, St
 impl QuantPreview {
     pub fn new(snapshot: String) -> Self {
         Self {
-            snapshot,
-            mounted: None,
-            pending: None,
-            data: None,
+            inner: ScopedPreview::new(snapshot),
             local: None,
-            error: None,
-            retired: false,
         }
     }
+    pub fn snapshot(&self) -> &str {
+        &self.inner.snapshot
+    }
     pub fn mounted(&self) -> bool {
-        self.mounted.is_some()
+        self.inner.mounted()
     }
     pub fn retire(&mut self) {
-        self.pending = None;
-        self.data = None;
+        self.inner.retire();
         self.local = None;
-        self.retired = true;
-        self.error = Some("Saved Quant scope retired; reopen a fresh read-only preview".into());
     }
     pub fn present(
         &mut self,
@@ -234,67 +216,26 @@ impl QuantPreview {
         panel: &PanelInfo,
         module: &Module,
     ) {
-        if self.retired {
-            return;
-        }
-        let Some(pid) = module.pid else {
-            self.retire();
-            return;
-        };
-        let identity = Identity {
+        if self.inner.present(
+            endpoint,
             scope,
             boot,
-            pid,
-            digest: module.digest.clone(),
-            panel: panel.id.clone(),
-            state: panel.opaque_state.clone(),
-        };
-        if self.mounted.as_ref().is_some_and(|old| old != &identity) {
-            self.retire();
-            return;
+            panel,
+            module,
+            "quant",
+            "workspace",
+            route,
+            load,
+        ) {
+            self.local = self
+                .inner
+                .data
+                .as_ref()
+                .and_then(|d| d.selected.as_ref())
+                .map(|o| o.object_id.clone());
         }
-        if self.mounted.is_none() {
-            let parsed = route(panel);
-            if module.id != "quant"
-                || module.source != "official"
-                || !module.enabled
-                || module.state != "ready"
-                || module.digest.is_empty()
-                || !module.manifest.panels.contains_key("workspace")
-            {
-                self.retire();
-                return;
-            }
-            self.mounted = Some(identity.clone());
-            match parsed {
-                Ok(route) => {
-                    let (tx, rx) = mpsc::sync_channel(1);
-                    self.pending = Some(rx);
-                    thread::spawn(move || {
-                        let _ = tx.send(load(endpoint, identity, route));
-                    });
-                }
-                Err(error) => {
-                    self.error = Some(error);
-                    self.retired = true;
-                }
-            }
-        }
-        if let Some(rx) = &self.pending {
-            match rx.try_recv() {
-                Ok(Ok(data)) => {
-                    self.local = data.selected.as_ref().map(|o| o.object_id.clone());
-                    self.data = Some(data);
-                    self.pending = None;
-                }
-                Ok(Err(error)) => {
-                    self.error = Some(error);
-                    self.pending = None;
-                    self.retired = true;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => self.retire(),
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
+        if self.inner.data.is_none() {
+            self.local = None;
         }
     }
     pub fn ui(&mut self, ui: &mut egui::Ui) {
@@ -302,11 +243,11 @@ impl QuantPreview {
         ui.small(
             "Original official Quant worker · saved scope only · no adoption, execution or editing",
         );
-        if let Some(error) = &self.error {
+        if let Some(error) = &self.inner.error {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
             return;
         }
-        let Some(data) = &self.data else {
+        let Some(data) = &self.inner.data else {
             ui.spinner();
             ui.label("Verifying exact Quant workspace inventory…");
             return;

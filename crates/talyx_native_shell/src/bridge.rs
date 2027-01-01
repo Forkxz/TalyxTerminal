@@ -1246,22 +1246,64 @@ impl Bridge {
         &mut self,
         request: &ModuleRead,
     ) -> Result<ModuleObservation, String> {
+        self.read_module_scoped(request, false)
+    }
+
+    /// Fixed operation, not a dynamic effect-branch bypass or generic Agent proxy.
+    #[cfg(feature = "fixture-agent-preview")]
+    pub(crate) fn read_agent_metadata(
+        &mut self,
+        scope: &SavedInfo,
+    ) -> Result<ModuleObservation, String> {
+        self.read_module_scoped(
+            &ModuleRead {
+                scope: scope.clone(),
+                module: "agent".into(),
+                action: "chat".into(),
+                body: json!({"operation":{"op":"list_metadata","offset":0}}),
+            },
+            true,
+        )
+    }
+
+    fn read_module_scoped(
+        &mut self,
+        request: &ModuleRead,
+        agent_metadata: bool,
+    ) -> Result<ModuleObservation, String> {
         if self.stamp.boot_id.is_empty() {
             return Err("Host boot identity unavailable".into());
         }
         let before = self.verify_scope(&request.scope)?;
+        if agent_metadata && (before.has_window || before.unsaved == Some(true)) {
+            return Err("Ordinary workspace owner takes priority before metadata read".into());
+        }
         let record = self.module_record(&request.module)?;
         let action = record
             .contract
             .get("actions")
             .and_then(|v| v.get(&request.action))
             .ok_or("Action is not declared by the official module")?;
-        if action["effects"] != json!(["read"])
-            || action["task"] != false
-            || action
+        let public_non_task = action["task"] == false
+            && !action
                 .get("callers")
-                .is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().any(|s| s == "user")))
-        {
+                .is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().any(|s| s == "user")));
+        let read_only = if agent_metadata {
+            #[cfg(feature = "fixture-agent-preview")]
+            {
+                request.module == "agent"
+                    && request.action == "chat"
+                    && request.body == json!({"operation":{"op":"list_metadata","offset":0}})
+                    && agent_metadata_contract(action)
+            }
+            #[cfg(not(feature = "fixture-agent-preview"))]
+            {
+                false
+            }
+        } else {
+            action["effects"] == json!(["read"])
+        };
+        if !public_non_task || !read_only {
             return Err(
                 "Native inspection only accepts explicitly declared public non-task read actions"
                     .into(),
@@ -1963,3 +2005,47 @@ mod capability_metadata_tests {
 #[cfg(feature = "fixture-native-editor")]
 #[path = "fixture_editor.rs"]
 pub mod fixture_editor;
+
+#[cfg(feature = "fixture-agent-preview")]
+fn agent_metadata_contract(action: &Value) -> bool {
+    action["task"] == false
+        && !action
+            .get("callers")
+            .is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().any(|s| s == "user")))
+        && action["effectBranches"]["path"] == "operation.op"
+        && action["effectBranches"]["branches"]["list_metadata"] == json!({"effects":["read"]})
+}
+
+#[cfg(all(test, feature = "fixture-agent-preview"))]
+mod agent_metadata_contract_tests {
+    use super::*;
+    #[test]
+    fn only_exact_static_read_branch_is_admitted() {
+        let exact = json!({"task":false,"effects":["read","write","delete"],"effectBranches":{"path":"operation.op","branches":{"list_metadata":{"effects":["read"]},"create":{"effects":["write"]}}}});
+        assert!(agent_metadata_contract(&exact));
+        for (field, value) in [
+            ("task", json!(true)),
+            ("callers", json!(["ai"])),
+            (
+                "effectBranches",
+                json!({"path":"op","branches":{"list_metadata":{"effects":["read"]}}}),
+            ),
+            (
+                "effectBranches",
+                json!({"path":"operation.op","branches":{"list":{"effects":["read"]}}}),
+            ),
+            (
+                "effectBranches",
+                json!({"path":"operation.op","branches":{"list_metadata":{"effects":["read","write"]}}}),
+            ),
+            (
+                "effectBranches",
+                json!({"path":"operation.op","branches":{"list_metadata":{"effects":["read"],"target":"operation.id"}}}),
+            ),
+        ] {
+            let mut changed = exact.clone();
+            changed[field] = value;
+            assert!(!agent_metadata_contract(&changed));
+        }
+    }
+}

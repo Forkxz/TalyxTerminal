@@ -287,6 +287,30 @@ class ConversationStore:
         return {"items": items,
                 "nextOffset": offset + 25 if len(rows) > 25 else None}
 
+    def list_metadata(self, workspace, offset=0):
+        """A bounded, workspace-only chat inventory without cards, turns,
+        context, provider settings, activity or result-file publishing."""
+        rows = self.db.execute(
+            "SELECT id,workspace,updated,json_extract(value,'$.title'),"
+            "COALESCE(json_extract(value,'$.kind'),'chat'),"
+            "COALESCE(json_extract(value,'$.pinned'),0),"
+            "COALESCE(json_extract(value,'$.archived'),0) "
+            "FROM conversations WHERE workspace=? AND COALESCE(json_extract(value,'$.kind'),'chat')='chat' "
+            "ORDER BY json_extract(value,'$.pinned') DESC,updated DESC LIMIT 26 OFFSET ?",
+            (workspace, offset),
+        ).fetchall()
+        items = []
+        for id_, scope, updated, title, kind, pinned, archived in rows[:25]:
+            if (not isinstance(id_, str) or not 1 <= len(id_) <= 128
+                    or scope != workspace or not isinstance(scope, str) or not 1 <= len(scope) <= 128
+                    or not isinstance(title, str) or not 1 <= len(title) <= 160
+                    or kind != "chat" or pinned not in (0, 1) or archived not in (0, 1)
+                    or not isinstance(updated, (int, float)) or not 0 <= updated < 10**12):
+                raise ContractError("invalid_target", t("This conversation is unavailable in this workspace"))
+            items.append({"id": id_, "workspaceId": scope, "updatedAt": updated, "title": title,
+                          "kind": kind, "pinned": bool(pinned), "archived": bool(archived)})
+        return {"items": items, "nextOffset": offset + 25 if len(rows) > 25 else None}
+
     def seen(self, conversation_id):
         """The user has the chat on screen: everything in it so far counts as read."""
         with self.transaction():

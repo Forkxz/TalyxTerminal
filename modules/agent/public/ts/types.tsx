@@ -187,10 +187,14 @@ sha256: string
 bytes: number
 }
 export interface ChatInput {
-operation: (ListChats | SearchChats | CreateChat | ReadChat | ChatById | ForkChat | UpdateChat | RevertTurn | AttachPaths | FindFiles | Reference | ChildRead | ChildStop)
+operation: (ListChats | ListChatMetadata | SearchChats | CreateChat | ReadChat | ChatById | ForkChat | UpdateChat | RevertTurn | AttachPaths | FindFiles | Reference | ChildRead | ChildStop)
 }
 export interface ListChats {
 op: "list"
+offset?: number
+}
+export interface ListChatMetadata {
+op: "list_metadata"
 offset?: number
 }
 export interface SearchChats {

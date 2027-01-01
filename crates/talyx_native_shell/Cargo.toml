@@ -17,6 +17,8 @@ fixture-replay-recording = []
 fixture-native-editor = ["dep:sha2"]
 # Explicit scoped read-only original Quant workspace fixture, default off.
 fixture-quant-preview = []
+# Explicit scoped read-only Agent metadata fixture; default off.
+fixture-agent-preview = []
 
 [dependencies]
 talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "693e876c82f1b8c85438c0e3f62ab059f747f140", default-features = false }
