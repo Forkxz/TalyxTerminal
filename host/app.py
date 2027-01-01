@@ -33,6 +33,7 @@ from . import module_lifecycle
 from .ai import AI, MCP
 from .catalog import Catalog, read_docs, read_guide
 from .native_catalog import NativeCatalog, NativeCatalogUnavailable
+from .native_worker_fixture import NativeWorkerFixture
 from .community import CommunityService
 from .desktop_channel import DesktopChannel
 from .files import PLATFORM_LOCALES, finish_before_cancel, platform_locale_files
@@ -129,6 +130,7 @@ class HostConfig:
     native_catalog_binary: Path | None = None     # explicit local, read-only Rust catalog opt-in
     native_catalog_sha256: str | None = None
     native_catalog_persistent: bool = False        # separate private Linux helper opt-in
+    native_worker_fixture: NativeWorkerFixture | None = field(default=None, repr=False)  # in-process disposable Linux only
 
 
 class PlatformEndpoint(Endpoint):
@@ -344,6 +346,8 @@ class InternalEndpoint(Endpoint):
 class Host:
     def __init__(self, config: HostConfig):
         self.config = config
+        if config.native_worker_fixture is not None:
+            config.native_worker_fixture.bind(config)
         data = config.data_dir
         # Production CLI already holds HostInstance's profile lock. Quarantine
         # unresolved native saves before migration, store initialization or
@@ -508,7 +512,8 @@ class Host:
         self.banner_listeners: set[asyncio.Queue] = set()
         self.supervisor = Supervisor(self.router, config.platform_root, self.check_workspace, self.process_changed,
                                      self.module_frame, on_connected=self.on_module_connected,
-                                     redactor=self.redact_log_text, native_catalog=self.native_catalog)
+                                     redactor=self.redact_log_text, native_catalog=self.native_catalog,
+                                     native_worker_fixture=config.native_worker_fixture)
         # Shared by every module: request-limit domains and cooldowns of remote APIs several modules call.
         self.supervisor.environment["TALYX_SHARED_DIR"] = str(data / "shared")
         self.supervisor.module_data = data / "modules"

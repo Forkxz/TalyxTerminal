@@ -248,7 +248,10 @@ async def route_added(input: Empty, call: Call) -> dict[str, Any]:
             # fails activation. A stale ready endpoint must not be reused.
             await window.call("platform.modules.reload",{"id":"echo"})
             deadline=time.monotonic()+15
-            while p.process("echo").state!="failed" and time.monotonic()<deadline:
+            # Original _ready marks failure before its asynchronous stop
+            # retires the endpoint. Wait for both observations, never admit
+            # a failed-but-still-connected worker as a completed stop.
+            while (p.process("echo").state!="failed" or p.process("echo").endpoint is not None) and time.monotonic()<deadline:
                 await asyncio.sleep(.05)
             assert p.process("echo").state=="failed" and p.process("echo").endpoint is None
             results.append(await rejected(window,"echo.whoami",{},"unavailable"))

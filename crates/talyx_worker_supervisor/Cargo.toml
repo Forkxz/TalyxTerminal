@@ -1,0 +1,10 @@
+[package]
+name = "talyx-worker-supervisor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Explicit disposable Linux SDK worker launcher and reaper"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.192"

@@ -1,0 +1,121 @@
+# Stage 63: actual Rust SDK worker launcher/reaper (disposable Linux only)
+
+This is the first execution-owning component of the native Host
+migration, separate from the read-only catalog binary. The original
+Host's default Python launch path remains identical. No production
+CLI/flag/environment switch or remote launch endpoint is added.
+
+## Boundary
+
+`host.native_worker_fixture.NativeWorkerFixture` hashes an explicit
+local native executable and allocates **its own new private temporary
+root**. It only binds once to exact generated data/user/official
+directories, the repository platform root, MemorySecrets, loopback
+fixture Host and allowed test module names. It refuses an existing/
+foreign profile and does not permit Market, Chart or any real provider
+worker. Only the original authenticated Host's recorded one-time
+module launch, current interpreter, and fixed `-B -X utf8 -m
+talyx_sdk.process` command can enter this selected path. Launch replay
+or unsupported module is unavailable, never Python fallback.
+
+Original Python Host still owns the existing one-time SDK hello
+authentication/token, routing and endpoint admission, job/session
+creation and original lifecycle/watch/backoff/start-stop/reload/
+transaction rollback. The native wrapper receives its original
+worker environment by inheritance and never reads or serializes it,
+nor forwards any value to catalog IPC. It cannot be used as a generic
+command runner. It checks the executable is the exact inherited
+sealed memfd itself, verifies its real parent and its own session/
+group leadership, and launches and waits for the real SDK child.
+Original stdout/stderr are inherited; Host remains responsible for
+redaction/log buffering. Normal exit code or signal is propagated
+unchanged to the original Host. The actual authenticated SDK PID
+is distinct from the wrapper's owned Job group PID.
+
+A private CLOEXEC pipe binds a forked guardian to the wrapper. The
+guardian deliberately remains a member of precisely that group
+(while alive the group number cannot be reused), closes all stdio,
+and signals **only its own group**, not any numeric external target,
+if the pipe closes unexpectedly or at actual wrapper exit. Child
+pre-exec also sets Linux parent-death KILL and rechecks parent and
+group. Wrapper verifies parent identity before and after installing
+its own parent-death handler. Guardian death while wrapper is
+waiting drives fail-closed own-group KILL. Native wrapper acts as
+subreaper, waits/reaps the actual SDK and any already-exited adopted
+children. After the SDK was created the guardian is **always armed**
+until wrapper exit; no racy `/proc` child-membership snapshot can
+authorize disarming it. Only pre-SDK-spawn failure can disarm/reap
+the guardian directly. Original Job still owns ordinary Host stop.
+
+This is intentionally a fixture-only execution preview. There is no
+promise to kill an intentionally detached/escaped process, no
+generic external PID/group kill facility, no guarantee for multiple
+simultaneous independent deaths (including both guardian and wrapper
+before the original Host can act), no production init/reaper or
+launch-cancellation stress qualification, no sandbox of arbitrary
+module code, and no Mac/Windows Job Object migration. On actual
+wrapper/Host abrupt death the kernel reparents stopped orphan
+children; the test harness, not production Host, is a subreaper and
+explicitly reaps only its own exact fixture identities. It does not
+claim production init reaping behavior.
+
+## Actual Linux acceptance
+
+The locked native optimized crate builds; its acceptance is the real
+Python/SDK integration below, not Rust unit mocks. In the actual
+original authenticated Host and SDK worker (and direct original
+default comparison):
+- wrong SHA, foreign root, unsealed direct execution, wrong parent,
+  non-owned group, extra argv, consumed launch replay and unsupported
+  module refused without launching an unauthorized worker;
+- real authenticated SDK identity, exact wrapper/worker/guardian
+  session/PGID, actual sealed guardian executable, one private
+  guardian pipe and no inheritance into the SDK, explicit original
+  output delivered through the authenticated module log;
+- seven distinct fault cases, each with a **real same-group
+  TERM-resistant descendant**, observed fresh parent/descendant
+  stdout, old exact status and all prior identities gone/reaped
+  (including harness-adopted zombies), actual fresh authenticated
+  restart, independent consumer and unrelated sentinel unaffected:
+  SDK normal exit 0, normal exit 7, SDK TERM -15, SDK KILL -9,
+  wrapper TERM -15, wrapper KILL -9, guardian KILL -9;
+- original reload/group stop/normal Host shutdown and independent
+  worker preservation; original installed fixture startup failure
+  retried with exact code 3 and rolled back from 1.1.0 to 1.0.0 with
+  preserved fixture note/version; allowlist refusal has no Python
+  fallback or live endpoint;
+- genuine separate original Host process SIGKILL after both native
+  groups and a TERM-resistant descendant were observed alive; all
+  seven exact owned process identities absent/reaped and unrelated
+  sentinel unaffected.
+
+No real profile, provider, business module, external process or
+Mac/Windows was tested.
+
+```sh
+cd crates/talyx_worker_supervisor
+cargo build --locked --release
+cd ../..
+# Also use the existing locked native catalog binary for imported
+# fixture package helper; no catalog IPC carries worker env/token.
+export PYTHONPATH="$PWD/sdk:$PWD"
+export TALYX_NO_AUTO_LAUNCH=1
+export TALYX_HOST_CATALOG_TEST_BINARY="$PWD/crates/talyx_host_catalog/target/release/talyx-host-catalog"
+export TALYX_WORKER_SUPERVISOR_BINARY="$PWD/crates/talyx_worker_supervisor/target/release/talyx-worker-supervisor"
+python -B crates/talyx_worker_supervisor/tests/live_worker.py
+```
+
+Next larger lifecycle boundary: original restart/stop orchestration
+and asynchronous worker generation state, preserving existing Host
+authorization and admission. Do not broaden this isolated launcher
+to actual user/provider modules before cancellation, reaper and
+platform acceptance.
+
+One prior route-fixture observation could race the original asynchronous
+stop: `_ready` marks the process failed before the scheduled stop has
+cleared its endpoint. The fixture now waits for **both** failed state
+and endpoint absence within the same existing 15-second deadline;
+its final assertion is unchanged. Stage62 parent and this stage's
+`_ready`, `_watch`, `_gone`, `_disconnected` and `stop` method
+sources were compared exactly and are unchanged. No production
+admission or stop rule is modified.

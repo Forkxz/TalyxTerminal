@@ -28,6 +28,7 @@ from talyx_sdk.jobs import Job, spawn
 
 from kernel.router import Endpoint, Router
 from .native_catalog import NativeCatalog, NativeCatalogUnavailable
+from .native_worker_fixture import NativeWorkerFixture, NativeWorkerUnavailable
 
 log = logging.getLogger("talyx.modules")
 FAILURES = 3
@@ -135,9 +136,23 @@ class ModuleProcess:
                "TALYX_MODULE_DATA": str(self.supervisor.module_data / self.module_id),
                i18n.LANGUAGE_ENV: i18n.language(), **self.supervisor.environment}
         self.started_at = time.monotonic()
-        self.process, self.job = await spawn(
-            [self.python, "-B", "-X", "utf8", "-m", "talyx_sdk.process"], allow_breakaway=True, env=env, cwd=str(root),
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        fixture = self.supervisor.native_worker_fixture
+        if fixture is None:
+            self.process, self.job = await spawn(
+                [self.python, "-B", "-X", "utf8", "-m", "talyx_sdk.process"], allow_breakaway=True, env=env, cwd=str(root),
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        else:
+            try:
+                self.process, self.job = await fixture.launch(self, env=env, cwd=str(root),
+                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            except NativeWorkerUnavailable as exc:
+                self.supervisor.tokens.pop(self.token, None)
+                self.token = None
+                self.wanted = False
+                self.state, self.problem = "failed", exc.message
+                self.supervisor.router.provider_failed(self.module_id, exc)
+                self.supervisor.changed(self)
+                return
         self.watcher = asyncio.create_task(self._watch(self.process))
 
     async def _watch(self, process: asyncio.subprocess.Process) -> None:
@@ -341,11 +356,13 @@ class Supervisor:
                  on_change: Callable[[ModuleProcess], None], on_module_frame: Callable,
                  on_connected: Callable[[ModuleProcess], None] | None = None,
                  redactor: Callable[[str, str], str] | None = None,
-                 native_catalog: NativeCatalog | None = None):
+                 native_catalog: NativeCatalog | None = None,
+                 native_worker_fixture: NativeWorkerFixture | None = None):
         self.router, self.platform_root, self.check_workspace = router, platform_root, check_workspace
         self.changed, self.on_module_frame, self.on_connected = on_change, on_module_frame, on_connected
         self._redactor = redactor
         self.native_catalog = native_catalog
+        self.native_worker_fixture = native_worker_fixture
         self.processes: dict[str, ModuleProcess] = {}
         self.log_buffers: dict[str, ModuleLogBuffer] = {}
         self.tokens: dict[str, ModuleProcess] = {}
