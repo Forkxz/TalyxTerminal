@@ -1408,3 +1408,68 @@ cargo test --release --locked --manifest-path crates/talyx_chart_native/Cargo.to
 cargo test --release --locked --manifest-path crates/talyx_chart_native/Cargo.toml \
   --test native_paint_benchmark actual_ordered_close_and_next_forming_one_or_split_drains -- --ignored --nocapture
 ```
+
+### Ordered close and next forming in one UI drain
+
+The subsequent guarded extension handles one strictly newer validated
+closed candle followed by the next live forming observation in the
+**same** FeedBatch. Its opening time must be strictly after the new
+closed open and at or beyond its closeTime, with a valid non-overlapping
+interval. If a newer forming row was already present, the incoming tick
+must match its open; subsequent ticks at that same open may extend the
+same batch. A changed update before the close, another closed append,
+a different/overlapping forming time, a malformed row, a document or
+price-format change, replay/reset/splice/replace, and any other changed
+frame still invalidate the reuse path. The original pre-batch closed
+windowRows guard, plain candle and indicator/comparison restrictions,
+exact per-row validation, and full widget set_data and overlay/
+crosshair retirement semantics remain unchanged. No extra data is
+invented and no provider or backend route changes.
+
+The existing Python source generator now also runs the original Outbox
+using its real default budget. The generated synthetic recording has
+four items: complete replacement, previous forming, close, and last
+same-time forming after the close; an earlier same-time queued tick
+is genuinely replaced by Outbox. Its fixture SHA256 is
+7a8cd4d37fb87c12ebef9bc57ec83eb5e098cf8c2a6e7f2b51e9ac59c5f42ba7.
+The earlier fragmented replacement fixture remains byte-identical.
+Actual Rust scene tests exercise the recorded coalesced pair,
+repeated same-slot updates at 1k and saturated 50k, retained Arc
+identity, exact full-conversion independent reference, live/oldest/
+backscroll native logical and UTC ranges, and all guarded fallback
+cases. A real two-scene physical pointer sample is retired after the
+coalesced close, with stale dispatch cleared. Original standalone and
+split-drain regressions remain in the same suite.
+
+Paired CPU measurements from the exact Stage 34 release test binary
+versus the Stage 35 candidate release binary, same synthetic inputs,
+viewport and 40 samples per condition, sequential A/B/A/B on the cloud.
+The separate-row workloads are unchanged and timing is subject to
+other cloud work and scheduling jitter. All runs produce exactly 527
+shapes and seven tessellated primitives, and check canonical rows and
+retention outside the measured timers. Times are ms, p50/p95:
+
+| History | Run | Prior coalesced reducer+scene | Reuse coalesced reducer+scene | Prior paint+tess | Reuse paint+tess |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 10,000 | A/B 1 | 4.830 / 6.334 | 2.042 / 3.189 | 1.073 / 1.435 | 1.075 / 1.482 |
+| 10,000 | A/B 2 | 5.823 / 9.741 | 2.065 / 2.657 | 1.109 / 2.858 | 1.071 / 1.359 |
+| 50,000 | A/B 1 | 24.085 / 34.355 | 10.265 / 16.333 | 2.594 / 4.045 | 2.968 / 4.852 |
+| 50,000 | A/B 2 | 25.850 / 33.485 | 9.689 / 15.561 | 2.997 / 4.269 | 2.809 / 4.452 |
+
+Coalesced 50k reducer+scene medians decreased by 57.4% and 62.5% in
+the respective pairings; p95 was also lower in both. For completeness,
+the same benchmark's split-drain reducer+scene measurements were:
+
+| History | Run | Prior split close | Reuse split close | Prior split forming | Reuse split forming |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 10,000 | A/B 1 | 1.702 / 2.170 | 1.777 / 2.694 | 0.061 / 0.091 | 0.194 / 0.408 |
+| 10,000 | A/B 2 | 1.901 / 2.639 | 2.346 / 3.579 | 0.067 / 0.147 | 0.320 / 0.468 |
+| 50,000 | A/B 1 | 8.570 / 11.814 | 9.899 / 13.080 | 0.436 / 1.538 | 0.414 / 0.610 |
+| 50,000 | A/B 2 | 10.170 / 12.271 | 9.273 / 18.538 | 0.445 / 0.747 | 1.500 / 2.250 |
+
+The standalone forming widget fast path is not changed; measured
+non-coalesced numbers are noisy and no speedup or controlled precision
+claim is made for them. This is still linear canonical vector
+replacement, not constant time, a GPU comparison, or real market
+throughput. The source-backed mixed benchmark above is the same
+command used for both executable versions.

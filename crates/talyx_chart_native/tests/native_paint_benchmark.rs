@@ -607,3 +607,206 @@ fn actual_ordered_close_and_next_forming_one_or_split_drains() {
         }
     }
 }
+
+fn forming(i: usize, delta: f64) -> Frame {
+    Frame::Update {
+        bar: row(i, delta),
+        replay: false,
+    }
+}
+fn install_forming(f: &mut Feed, s: &mut ChartScene, frame: Frame) {
+    let mut batch = FeedBatch::new(f);
+    assert!(batch.apply(f, frame).unwrap());
+    assert_eq!(s.sync_batch(f, batch), SceneUpdate::Incremental);
+}
+
+#[test]
+fn actual_outbox_close_then_forming_coalesced_matches_full_conversion() {
+    use std::sync::Arc;
+    let frames: Vec<Frame> = include_str!("fixtures/closed_append_order_golden.ndjson")
+        .lines()
+        .map(|line| match wire::parse(line.as_bytes()).unwrap() {
+            Message::Frame(frame) => frame,
+            _ => panic!("actual Outbox item"),
+        })
+        .collect();
+    assert_eq!(frames.len(), 4);
+    let (mut a, mut fa, ca) = (ChartScene::new(), Feed::default(), egui::Context::default());
+    let (mut b, mut fb, cb) = (ChartScene::new(), Feed::default(), egui::Context::default());
+    for (f, s) in [(&mut fa, &mut a), (&mut fb, &mut b)] {
+        install(f, s, vec![document(), frames[0].clone()]);
+        install_forming(f, s, frames[1].clone());
+    }
+    for _ in 0..3 {
+        actual_frame(&fa, &mut a, &ca);
+        actual_frame(&fb, &mut b, &cb);
+    }
+    let prior = payload(&a, 0);
+    let generation = a.crosshair_member(&fa, true).unwrap();
+    install(&mut fa, &mut a, frames[2..].to_vec());
+    let mut reference = vec![document()];
+    reference.extend_from_slice(&frames[2..]);
+    install(&mut fb, &mut b, reference);
+    assert!(Arc::ptr_eq(&prior, &payload(&a, 0)));
+    assert_ne!(generation, a.crosshair_member(&fa, true).unwrap());
+    assert_eq!(fa.closed().len(), 102);
+    assert_eq!(fa.forming().unwrap(), &row(102, 0.05));
+    assert_eq!(
+        actual_frame(&fa, &mut a, &ca),
+        actual_frame(&fb, &mut b, &cb)
+    );
+    compare(&a, &fa, &b, &fb);
+}
+
+#[test]
+fn ordered_close_reuse_matches_full_reference_at_cap_and_repeated_same_forming() {
+    use egui_charts::widget::{SeriesId, VisibleTimeRange};
+    use std::sync::Arc;
+    for n in [1000, MAX_BARS] {
+        let (mut a, mut fa, ca) = (ChartScene::new(), Feed::default(), egui::Context::default());
+        let (mut b, mut fb, cb) = (ChartScene::new(), Feed::default(), egui::Context::default());
+        for (f, s) in [(&mut fa, &mut a), (&mut fb, &mut b)] {
+            install(f, s, vec![document(), rows(Operation::Replace, 0, n)]);
+            install_forming(f, s, forming(n, 0.05));
+        }
+        for _ in 0..3 {
+            actual_frame(&fa, &mut a, &ca);
+            actual_frame(&fb, &mut b, &cb);
+        }
+        for (i, view) in [None, Some(2), Some(n / 2)].into_iter().enumerate() {
+            if let Some(index) = view {
+                let range = VisibleTimeRange::new(
+                    chrono::DateTime::from_timestamp_millis(fa.closed()[index].time).unwrap(),
+                    chrono::DateTime::from_timestamp_millis(fa.closed()[index + 80].time).unwrap(),
+                );
+                assert!(a.chart.set_visible_time_range(range));
+                assert!(b.chart.set_visible_time_range(range));
+            } else {
+                a.chart.scroll_to_real_time(false);
+                b.chart.scroll_to_real_time(false);
+            }
+            for _ in 0..2 {
+                actual_frame(&fa, &mut a, &ca);
+                actual_frame(&fb, &mut b, &cb);
+            }
+            compare(&a, &fa, &b, &fb);
+            let prior = payload(&a, if n == MAX_BARS { 1 } else { 0 });
+            let ref_prior = payload(&b, if n == MAX_BARS { 1 } else { 0 });
+            let old_forming = payload(&a, a.chart.bars(SeriesId::MAIN).len() - 1);
+            let current = n + i;
+            let series = vec![
+                rows(Operation::Append, current, current + 1),
+                forming(current + 1, 0.03),
+                forming(current + 1, 0.05),
+            ];
+            install(&mut fa, &mut a, series.clone());
+            let mut reference = vec![document()];
+            reference.extend(series);
+            install(&mut fb, &mut b, reference);
+            assert!(Arc::ptr_eq(&prior, &payload(&a, 0)));
+            assert!(!Arc::ptr_eq(&ref_prior, &payload(&b, 0)));
+            assert!(!Arc::ptr_eq(
+                &old_forming,
+                &payload(&a, a.chart.bars(SeriesId::MAIN).len() - 2)
+            ));
+            assert_eq!(fa.closed().len(), (current + 1).min(MAX_BARS));
+            assert_eq!(fa.forming().unwrap(), &row(current + 1, 0.05));
+            assert_eq!(
+                actual_frame(&fa, &mut a, &ca),
+                actual_frame(&fb, &mut b, &cb)
+            );
+            compare(&a, &fa, &b, &fb);
+        }
+    }
+}
+
+#[test]
+fn unrelated_or_invalid_coalesced_frames_never_extend_closed_reuse() {
+    use egui_charts::widget::SeriesId;
+    use std::sync::Arc;
+    let mut overlap = row(201, 0.05);
+    overlap.time -= 1; // strictly later than close open but before its closeTime
+    let cases = [
+        vec![
+            forming(200, 0.05),
+            rows(Operation::Append, 200, 201),
+            forming(201, 0.05),
+        ],
+        vec![
+            rows(Operation::Append, 200, 201),
+            rows(Operation::Append, 201, 202),
+            forming(202, 0.05),
+        ],
+        vec![
+            rows(Operation::Append, 200, 201),
+            forming(201, 0.05),
+            forming(202, 0.05),
+        ],
+        vec![
+            rows(Operation::Append, 200, 201),
+            Frame::Update {
+                bar: overlap,
+                replay: false,
+            },
+        ],
+        vec![
+            rows(Operation::Append, 200, 201),
+            document(),
+            forming(201, 0.05),
+        ],
+        vec![
+            rows(Operation::Append, 200, 201),
+            Frame::PriceFormat {
+                price_format: talyx_chart_native::wire::PriceFormat {
+                    precision: 3,
+                    min_move: 0.001,
+                },
+            },
+            forming(201, 0.05),
+        ],
+    ];
+    for frames in cases {
+        let (mut a, mut fa) = (ChartScene::new(), Feed::default());
+        let (mut b, mut fb) = (ChartScene::new(), Feed::default());
+        for (f, s) in [(&mut fa, &mut a), (&mut fb, &mut b)] {
+            install(f, s, vec![document(), rows(Operation::Replace, 0, 200)]);
+        }
+        let prior = payload(&a, 0);
+        install(&mut fa, &mut a, frames.clone());
+        let mut reference = vec![document()];
+        reference.extend(frames);
+        install(&mut fb, &mut b, reference);
+        assert!(!Arc::ptr_eq(&prior, &payload(&a, 0)));
+        assert_eq!(a.chart.bars(SeriesId::MAIN), b.chart.bars(SeriesId::MAIN));
+    }
+    let (mut a, mut fa) = (ChartScene::new(), Feed::default());
+    install(
+        &mut fa,
+        &mut a,
+        vec![document(), rows(Operation::Replace, 0, 200)],
+    );
+    let prior = payload(&a, 0);
+    let mut broken = row(201, 0.05);
+    broken.volume = Some(-1.);
+    let mut batch = FeedBatch::new(&fa);
+    assert!(
+        batch
+            .apply(&mut fa, rows(Operation::Append, 200, 201))
+            .unwrap()
+    );
+    assert!(
+        batch
+            .apply(
+                &mut fa,
+                Frame::Update {
+                    bar: broken,
+                    replay: false
+                }
+            )
+            .is_err()
+    );
+    assert!(batch.apply(&mut fa, forming(201, 0.05)).unwrap());
+    assert_eq!(a.sync_batch(&fa, batch), SceneUpdate::Rebuilt);
+    assert!(!Arc::ptr_eq(&prior, &payload(&a, 0)));
+    assert!(a.main_series_matches_feed(&fa));
+}

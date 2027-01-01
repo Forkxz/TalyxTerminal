@@ -58,7 +58,7 @@ pub struct FeedBatch {
     was_loaded: bool,
     old_forming: Option<i64>,
     reset: bool,
-    single_closed_append: bool,
+    closed_append_reuse: bool,
 }
 impl FeedBatch {
     pub fn new(feed: &Feed) -> Self {
@@ -68,14 +68,16 @@ impl FeedBatch {
             was_loaded: feed.loaded,
             old_forming: feed.forming().map(|b| b.time),
             reset: false,
-            single_closed_append: false,
+            closed_append_reuse: false,
         }
     }
     pub fn apply(&mut self, feed: &mut Feed, frame: Frame) -> Result<bool, WireError> {
         let is_update = matches!(&frame, Frame::Update { .. });
         // Only consider one strictly newer closed row in an already coherent
-        // live batch. Corrections, replay, coalesced changes, splice and
-        // replacement retain the full conversion path. The original
+        // live batch, optionally followed by a valid forming observation
+        // at one strictly later, non-overlapping open time. Corrections,
+        // replay, other coalesced changes, splice and replacement retain
+        // the full conversion path. The original
         // Outbox.split windowRows counts closed replacement rows, not a
         // possible forming tick: require the complete closed prefix before
         // applying the append, not merely a complete resulting window.
@@ -88,9 +90,28 @@ impl FeedBatch {
             && matches!(&frame, Frame::Bars(b)
                 if b.op == Operation::Append && !b.replay && b.columns.time.len() == 1
                 && feed.closed().last().is_some_and(|old| old.time < b.columns.time[0]));
-        let changed = feed.apply(frame)?;
+        // The original Outbox puts a close before the next forming tick,
+        // and may coalesce ticks at the same open time. Only extend an
+        // already eligible append by that one forming slot. A different
+        // forming timestamp, overlap, update before the close, or any
+        // other changed frame irrevocably falls back for this drain.
+        let following_forming = self.closed_append_reuse
+            && feed.presentation_current()
+            && !feed.replay
+            && matches!(&frame, Frame::Update { bar, replay: false }
+                if feed.closed().last().is_some_and(|closed|
+                    closed.close_time >= closed.time && bar.time > closed.time
+                    && bar.time >= closed.close_time && bar.close_time >= bar.time)
+                && feed.forming().is_none_or(|current| current.time == bar.time));
+        let changed = match feed.apply(frame) {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.closed_append_reuse = false;
+                return Err(error);
+            }
+        };
         if changed {
-            self.single_closed_append = append;
+            self.closed_append_reuse = append || following_forming;
         }
         self.dirty |= changed;
         if changed && !is_update {
@@ -102,7 +123,7 @@ impl FeedBatch {
         self.dirty = true;
         self.updates_only = false;
         self.reset = true;
-        self.single_closed_append = false;
+        self.closed_append_reuse = false;
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -426,12 +447,12 @@ impl ChartScene {
                     p.precision.min(16) as usize,
                 )) as _
             }));
-        self.install_main_bars(feed, batch.single_closed_append)
+        self.install_main_bars(feed, batch.closed_append_reuse)
     }
     fn rebuild_main_bars(&mut self, feed: &Feed) -> SceneUpdate {
         self.install_main_bars(feed, false)
     }
-    fn install_main_bars(&mut self, feed: &Feed, single_closed_append: bool) -> SceneUpdate {
+    fn install_main_bars(&mut self, feed: &Feed, closed_append_reuse: bool) -> SceneUpdate {
         self.presentation_pending = feed.loaded && !feed.presentation_current();
         let empty = Feed::default();
         let feed = if feed.presentation_current() {
@@ -447,7 +468,7 @@ impl ChartScene {
             // semantics on those APIs. Every reused payload is independently
             // checked against the *current* reducer, including exact cap
             // rollover and a formerly forming row.
-            let reuse = single_closed_append
+            let reuse = closed_append_reuse
                 && !special
                 && !feed.replay
                 && self.visual.is_none()

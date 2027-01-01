@@ -426,3 +426,75 @@ fn retained_payload_single_close_still_retires_actual_linked_pointer_generation(
     assert_eq!(cleared.placements, [None, None]);
     assert_eq!(pair.render(&ctx, vec![]).placements, [None, None]);
 }
+
+#[test]
+fn same_drain_close_next_forming_reuse_retires_linked_pointer() {
+    use egui_charts::widget::SeriesId;
+    use std::sync::Arc;
+    let ctx = egui::Context::default();
+    let mut pair = Pair::new(None, None);
+    warm(&mut pair, &ctx);
+    let sample = point_sample(&mut pair, &ctx, 146);
+    assert!(pair.render(&ctx, vec![]).placements[1].is_some());
+    let old = pair
+        .left
+        .scene
+        .crosshair_member(&pair.left.feed, true)
+        .unwrap();
+    let retained = pair.left.scene.chart.bars(SeriesId::MAIN)[0]
+        .payload
+        .clone()
+        .unwrap();
+    let last = pair.left.feed.closed().last().unwrap();
+    let time = last.time + 60_000;
+    let price = last.close;
+    let mut batch = FeedBatch::new(&pair.left.feed);
+    assert!(batch.apply(&mut pair.left.feed,frame(json!({
+      "type":"bars","op":"append","replay":false,"time":[time],"closeTime":[time+60_000],
+      "open":[price],"high":[price+1.],"low":[price-1.],"close":[price],"volume":[null]
+    }))).unwrap());
+    assert!(
+        batch
+            .apply(
+                &mut pair.left.feed,
+                frame(json!({
+                  "type":"update","replay":false,"bar":{"time":time+60_000,"closeTime":time+120_000,
+                    "open":price,"high":price+1.,"low":price-1.,"close":price+0.5,"volume":null}
+                }))
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        pair.left.scene.sync_batch(&pair.left.feed, batch),
+        SceneUpdate::Rebuilt
+    );
+    assert!(pair.left.scene.main_series_matches_feed(&pair.left.feed));
+    assert!(Arc::ptr_eq(
+        &retained,
+        pair.left.scene.chart.bars(SeriesId::MAIN)[0]
+            .payload
+            .as_ref()
+            .unwrap()
+    ));
+    let now = pair
+        .left
+        .scene
+        .crosshair_member(&pair.left.feed, true)
+        .unwrap();
+    let peer = pair
+        .right
+        .scene
+        .crosshair_member(&pair.right.feed, true)
+        .unwrap();
+    assert_ne!(old, now);
+    pair.layout.configure(true, [now, peer.clone()]);
+    pair.layout.publish_frame([sample]);
+    assert!(pair.layout.for_peer(&peer).is_none());
+    assert_eq!(
+        pair.render(&ctx, vec![egui::Event::PointerGone]).placements,
+        [None, None]
+    );
+    let next = pair.render(&ctx, vec![]);
+    assert_eq!(next.placements, [None, None]);
+    assert!(!next.repaint);
+}
