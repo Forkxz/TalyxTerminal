@@ -25,8 +25,8 @@ ROOT=Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/"tests/platform"))
 from harness import prepare,running,route,window_state
 
-PIN="1984ef4d4a3531afb1e93cb4925b82d807956789"
-PARENT="cb5e16de7b584da34c54bca03c1256ffa59f771e"
+PIN="d2329c15dbcb82a8f69f0c2c2d8d087aa716ca95"
+PARENT="ba77a183fc187179024d22214ec6667a68e7efe1"
 FAMILIES={"curves":"pine_curve","offset":"pine_offset","offset-fill":"pine_fill_offset","markers":"pine_marker","liquidation":None,
           "annotations":"pine_annotation","ohlc":"pine_ohlc","colors":"pine_color"}
 EXPECTED={

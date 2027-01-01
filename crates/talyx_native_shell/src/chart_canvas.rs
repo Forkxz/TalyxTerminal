@@ -23,9 +23,10 @@ use std::{
     time::{Duration, Instant},
 };
 use talyx_chart_native::{
-    adapter::{document_renderer, render_bar},
+    adapter::document_renderer,
     drawing_view::StoredDrawings,
     feed::{Feed, MAX_BARS},
+    projection_view::{self, ProjectionMode, ProjectionView},
     series_view::ExternalView,
     transport::{self, Event, Source},
     wire::{Document, Frame, Message},
@@ -223,6 +224,7 @@ pub struct Canvas {
     feed: Feed,
     chart: Chart,
     external: ExternalView,
+    projection: ProjectionView,
     drawings: StoredDrawings,
     last_document: Option<Document>,
     visual: Option<ChartType>,
@@ -246,6 +248,7 @@ impl Canvas {
             feed: Feed::default(),
             chart: empty_chart(),
             external: ExternalView::default(),
+            projection: ProjectionView::default(),
             drawings: StoredDrawings::default(),
             last_document: None,
             visual: None,
@@ -259,6 +262,7 @@ impl Canvas {
         self.feed = Feed::default();
         self.chart = empty_chart();
         self.external = ExternalView::default();
+        self.projection = ProjectionView::default();
         self.drawings = StoredDrawings::default();
         self.last_document = None;
         self.visual = None;
@@ -269,6 +273,37 @@ impl Canvas {
     }
     pub fn backend_plots(&self) -> usize {
         self.external.count()
+    }
+    pub fn script_objects(&self) -> usize {
+        self.external.scripts.count
+    }
+    pub fn special_projection_active(&self) -> bool {
+        self.projection.active()
+    }
+    /// Integration diagnostic: the shared adapter rows actually installed
+    /// in the widget must agree with the canonical backend window. Ignore
+    /// regular Pine recoloring, which is a rendering-only adapter effect.
+    pub fn main_series_matches_feed(&self) -> bool {
+        let special = projection_view::mode(&self.feed, self.visual.is_none()).is_some();
+        let expected: Vec<_> = self
+            .feed
+            .bars()
+            .filter_map(|b| projection_view::main_bar(b, special))
+            .collect();
+        let actual = self.chart.bars(SeriesId::MAIN);
+        self.feed.loaded
+            && !expected.is_empty()
+            && actual.len() == expected.len()
+            && actual.iter().zip(expected).all(|(a, e)| {
+                a.time == e.time
+                    && a.open == e.open
+                    && a.high == e.high
+                    && a.low == e.low
+                    && a.close == e.close
+                    && a.volume == e.volume
+                    && a.payload == e.payload
+                    && (!special || a.colors == e.colors)
+            })
     }
     pub fn closed_bars(&self) -> usize {
         if self.feed.loaded {
@@ -353,11 +388,19 @@ impl Canvas {
         // Canonical provider bars, not local reprojection. Only same-time forming ticks
         // can use the incremental update path; a new generation always rebuilds.
         if updates_only
+            && !self.external.colors.active()
+            && !talyx_chart_native::color_view::has_colors(&self.feed)
+            && !self.feed.indicators.values().any(|data| {
+                data.script_drawings.snapshot.is_some() || data.script_drawings.missing_snapshot
+            })
             && was_loaded
             && self.feed.loaded
             && let Some(forming) = self.feed.forming()
             && old_forming.is_none_or(|time| time == forming.time)
-            && let Some(bar) = render_bar(forming)
+            && let Some(bar) = projection_view::main_bar(
+                forming,
+                projection_view::mode(&self.feed, self.visual.is_none()).is_some(),
+            )
         {
             self.chart.update(SeriesId::MAIN, bar);
             return;
@@ -392,8 +435,20 @@ impl Canvas {
                     p.precision.min(16) as usize,
                 )) as _
             }));
+        self.rebuild_main_bars();
+        // Local canvas never reports view ranges or executes incoming navigation.
+        // Its own pan/zoom remains independent of backend chart view commands.
+        self.feed.navigation = None;
+    }
+    fn rebuild_main_bars(&mut self) {
+        // Shared Chart crate owns the projected-bar host and all script
+        // object/indicator rendering. No second projection or Shell painter.
+        let special = projection_view::mode(&self.feed, self.visual.is_none()).is_some();
         let bars = if self.feed.loaded {
-            self.feed.bars().filter_map(render_bar).collect()
+            self.feed
+                .bars()
+                .filter_map(|bar| projection_view::main_bar(bar, special))
+                .collect()
         } else {
             Vec::new()
         };
@@ -401,9 +456,6 @@ impl Canvas {
         self.external.sync(&mut self.chart, &self.feed);
         self.drawings
             .sync(&mut self.chart, &self.feed, &self.external);
-        // Local canvas never reports view ranges or executes incoming navigation.
-        // Its own pan/zoom remains independent of backend chart view commands.
-        self.feed.navigation = None;
     }
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         self.drain();
@@ -429,9 +481,10 @@ impl Canvas {
                 ));
             }
             ui.label(format!(
-                "{} closed bars · {} backend plots · {} drawings",
+                "{} closed bars · {} backend outputs · {} Pine objects · {} stored drawings",
                 self.closed_bars(),
                 self.external.count(),
+                self.script_objects(),
                 self.drawings.count()
             ));
         });
@@ -491,8 +544,28 @@ impl Canvas {
                                 .unwrap_or("candles"),
                         )
                     }));
+                    self.rebuild_main_bars();
+                }
+                match projection_view::mode(&self.feed, self.visual.is_none()) {
+                    Some(ProjectionMode::Kagi) => {
+                        ui.label("Backend Kagi geometry");
+                    }
+                    Some(ProjectionMode::PointFigure(Some(box_size))) => {
+                        ui.label(format!("Backend P&F · box {box_size}"));
+                    }
+                    Some(ProjectionMode::PointFigure(None)) => {
+                        ui.label("Waiting for backend P&F box size");
+                    }
+                    None => {}
                 }
             });
+            let theme = if dark {
+                egui_charts::theme::Theme::dark()
+            } else {
+                egui_charts::theme::Theme::light()
+            };
+            self.projection
+                .sync(&mut self.chart, &self.feed, self.visual.is_none(), &theme);
             if ui.available_height() > 45. && ui.available_width() > 60. {
                 self.chart.show(ui);
                 for _ in self.chart.drain_events() {}

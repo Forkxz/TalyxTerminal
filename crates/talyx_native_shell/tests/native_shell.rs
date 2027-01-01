@@ -1193,3 +1193,94 @@ fn actual_native_save_lifecycle() {
     let workspace = NativeWorkspace::from_loaded(after).unwrap();
     assert!(workspace.save_request("Blocked overwrite").is_err());
 }
+
+#[test]
+#[ignore = "Run only with live_native_chart_embed_pin.py on actual isolated original Host"]
+fn actual_embedded_chart_pin() {
+    use std::time::{Duration, Instant};
+    use talyx_native_shell::chart_canvas::{Canvas, CanvasRequest};
+    assert_eq!(
+        std::env::var("TALYX_NATIVE_DISPOSABLE_HOST").unwrap(),
+        "yes"
+    );
+    let endpoint = Endpoint::new(
+        &std::env::var("TALYX_NATIVE_TEST_HOST").unwrap(),
+        &std::env::var("TALYX_NATIVE_TEST_ORIGIN").unwrap(),
+    )
+    .unwrap();
+    let mut bridge = endpoint.connect().unwrap();
+    let snapshot = std::env::var("TALYX_NATIVE_TEST_SAVE_SNAPSHOT").unwrap();
+    let chart = std::env::var("TALYX_NATIVE_TEST_SAVE_CHART").unwrap();
+    let expected = std::env::var("TALYX_NATIVE_TEST_SCRIPT_COUNT")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let projected = std::env::var("TALYX_NATIVE_TEST_SPECIAL_PROJECTION").unwrap() == "yes";
+    let original = bridge.open_saved(&snapshot).unwrap();
+    let module = bridge
+        .catalog()
+        .unwrap()
+        .modules
+        .into_iter()
+        .find(|m| m.id == "chart")
+        .unwrap();
+    let request = CanvasRequest {
+        scope: original.info.clone(),
+        chart_id: chart.clone(),
+        boot_id: bridge.stamp().boot_id.clone(),
+        pid: module.pid.unwrap(),
+        digest: module.digest.clone(),
+    };
+    let mut canvas = Canvas::new(endpoint, request);
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120., 650.))),
+                ..Default::default()
+            },
+            |ui| canvas.ui(ui),
+        );
+        output.textures_delta.clear();
+        assert!(canvas.error.is_none(), "{:?}", canvas.error);
+        if canvas.loaded()
+            && canvas.closed_bars() > 0
+            && canvas.main_series_matches_feed()
+            && canvas.script_objects() >= expected
+            && canvas.special_projection_active() == projected
+        {
+            assert_eq!(canvas.document_id(), Some(chart.as_str()));
+            assert!(output.shapes.len() > 30);
+            println!(
+                "Embedded shared Chart adapter: chart {chart}, {} canonical closed bars, {} attached Pine objects, special projection {projected}",
+                canvas.closed_bars(),
+                canvas.script_objects()
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Actual embedded adapter not ready: bars {}, scripts {} expected {}, projection {}, pending status {}",
+            canvas.closed_bars(),
+            canvas.script_objects(),
+            expected,
+            canvas.special_projection_active(),
+            canvas.status
+        );
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    drop(canvas);
+    let after = bridge.load(&snapshot).unwrap();
+    assert_eq!(after.info, original.info);
+    assert_eq!(
+        after.workspace.panels[0].opaque_state,
+        original.workspace.panels[0].opaque_state
+    );
+    assert!(
+        NativeWorkspace::from_loaded(after)
+            .unwrap()
+            .save_request("Refused existing save")
+            .is_err()
+    );
+}

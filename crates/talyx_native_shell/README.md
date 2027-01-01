@@ -1183,3 +1183,57 @@ manifest, real write authorization with scope/operation/confirmation,
 durable coordinated ordinary reader/writer admission, atomic visibility,
 online terminal recovery/release and full target-platform qualification.
 No production editing, overwrite-save or startup release is enabled.
+
+### Stage 20: exact independent Chart pin and native Shell integration
+
+The embedded Shell explicitly pins standalone Chart commit
+`d2329c15dbcb82a8f69f0c2c2d8d087aa716ca95` (tree
+`d15ac9f277fd1f5dbf55b7ba8f12cc5a77623684`). The lock adds only the
+shared crate's lyon tessellation dependency family. No standalone Chart
+branch, production backend, protocol, drawing reducer/painter, projection
+algorithm or indicator implementation is copied or changed by Shell.
+
+The embedded canvas delegates all Pine script drawing families (line, box,
+linefill, polyline, label and table) to the shared `ExternalView` and its
+existing script object primitives; their count is shown separately from
+stored editable drawings. Kagi and point-and-figure delegate main row
+presentation to the shared `projection_view::main_bar` and shared
+`ProjectionView::sync`. The main widget retains the backend's canonical
+display rows and transparent special-geometry host; local style switching
+rebuilds those same rows and never runs a second projection. On reconnect
+or disposal all shared views reset. The forming-bar shortcut yields to
+shared dynamic color and script-object synchronization, rather than
+accumulating stale rendering objects. No new alert, drawing or other
+editing operation is exposed.
+
+`live_native_chart_embed_pin.py` is an integration-only harness: read the
+exact independent Chart's fixture SOURCE literals and synthetic pivot
+prices as input, install them in a fresh isolated original Shell backend
+and Market profile, and exercise the **actual** Rust embedded Canvas on
+the scoped Host-origin observer route. Validate that the shared object
+attachments or ProjectionView are active, widget main rows equal the
+shared canonical adapter's rows (including payload and special transparency),
+real egui painting occurs, and saved snapshot/Chart raw rows remain unchanged.
+With `--gui`, open the actual native eframe workspace with genuine Host
+ownership, click its real inspect/open-canvas controls via XTEST, and
+capture actual window pixels from private authenticated Linux Xvfb.
+This is native Shell integration evidence, not a repeated test of the
+standalone Chart drawing/projection algorithms. Fixture prices are
+synthetic, not live financial data. Standard saved preview and ordinary
+Host priority/lease/transaction tests remain in place.
+
+```sh
+cargo test --locked --manifest-path crates/talyx_native_shell/Cargo.toml
+# With a private authenticated X display and TALYX_NATIVE_GUI_BINARY
+# pointing to the just-built native shell binary:
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_chart_embed_pin.py \
+  /path/to/exact-chart-checkout /path/to/capture-output --gui
+```
+
+Stage 19 read-only save lifecycle stays intact. Production editing,
+existing-workspace overwrite, automatic terminal recovery/release,
+native alert editing and any new Footprint behaviour remain disabled or
+delegated to independently developed Chart features; no user profile is
+used by the harness. Future Chart visual/features should be implemented
+once in the independent shared Chart crate, then pinned and integrated
+by Shell. Real macOS/Windows acceptance remains separate.
