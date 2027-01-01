@@ -143,7 +143,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .chart
                     .set_visible_bars((app.feed.closed().len() + 2).clamp(8, 30));
             }
-            if projection_view::mode(&app.feed, true).is_some() {
+            if projection_view::mode(&app.feed, true).is_some()
+                || app.scene.estimated_heatmaps() > 0
+            {
                 app.scene
                     .chart
                     .set_visible_bars((app.feed.closed().len() + 4).clamp(8, 80));

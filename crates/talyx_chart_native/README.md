@@ -765,3 +765,57 @@ of completed native GUI acceptance.
    benchmark sustained 50k×8 charts and package macOS/Windows/Linux. Shell consumes
    the shared crate rather than reimplementing Chart algorithms. Keep Electron
    fallback until the parity checklist passes.
+
+## Estimated liquidation heatmap (Chart-private native indicator)
+
+This is **estimated USD-equivalent liquidation clusters**, not realized
+liquidation trades or Market order-book depth. The original
+`NativeDerivativesManager` / `LiquidationHeatmapInstance` computes
+quantity-space ΔOI model output on the backend. The Rust client accepts the
+original `IndicatorBinding` replace frames with empty time/value arrays
+and the compact `heatmapGrid` (colorMode, priceStep, columns, longQty,
+shortQty). The fixture generator uses actual original ChartDocument
+validation, bars_item, native derivative manager and binding, with
+explicit synthetic OI/OHLC data; it captures both color modes, live bar
+append followed by backend grid replacement, and replay with future
+underlying OI but only revealed backend grid columns.
+
+The shared ChartScene's owned price-pane primitive renders the actual
+received grid beneath candles. It uses original web 256-bin log2 P95
+normalization (total and separate long/short channels), bipolar
+warm/cool or intensity color/opacity and the min-2px display peak
+per price/channel aggregation when zoomed out. No new liquidation
+quantity, transaction or interpolation of quantity is invented; time
+position uses the native canonical time map within the bar window.
+The y band is centered on the received price and priceStep; the base
+price scale and candle data are unchanged. A visible label explicitly
+identifies the estimated backend model.
+
+Validation bounds match the backend 2500 columns and 120 levels/column,
+with a combined 300000-cell cap across received grids. Non-finite,
+negative quantity, unordered or duplicate time/price, invalid price step
+or overflowing channels fail before replacing valid state. Only the
+current document's builtin liquidation_heatmap ID and matching replay
+scope are accepted. Grid is retired on chart identity/series change,
+bars replace/splice, replay transitions, removed/reconfigured indicator,
+error and transport reset. Hidden/unsupported non-price placement
+detaches only its owned primitive; separate-pane placement and
+non-time-based projections are pending (not rendered on the wrong
+scale). Replay is additionally bounded to the received chart clock,
+and no live snapshot can be reused in replay. Existing profileRows
+remain explicitly pending. This is distinct from Market liquidity
+heatmap/DOM, which still needs an authorized shared read-only bridge.
+
+Actual original TS HeatmapPrimitive, heatColor/bipolarHeatColor and
+buildHeatmapColumns produce reference P95, colors and dense pixel-column
+cases; pure isDarkHex import resolves to its original re-export source.
+Native tests compare 3 P95 grids, 98 color cases and 6 pixel-column
+cases and check actual native paint, exact received backend replacement
+and scope/error/reset safety.
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_liquidation_heatmap_golden.py
+node --experimental-transform-types crates/talyx_chart_native/tests/generate_heatmap_render_reference.mjs
+cargo run --locked --manifest-path crates/talyx_chart_native/Cargo.toml -- --headless-fixture crates/talyx_chart_native/tests/fixtures/liquidation_heatmap_bipolar_golden.ndjson
+cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- --capture-fixture crates/talyx_chart_native/tests/fixtures/liquidation_heatmap_bipolar_golden.ndjson liquidation-heatmap.png
+```

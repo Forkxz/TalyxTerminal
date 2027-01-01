@@ -33,3 +33,5 @@ pub mod projection_view;
 pub mod footprint_view;
 
 pub mod scene;
+
+pub mod heatmap_view;

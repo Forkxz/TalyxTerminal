@@ -110,6 +110,11 @@ impl Feed {
                 }
                 // A removed or reconfigured ID must not resurrect rows of its old computation.
                 if let Some(old) = self.document.as_ref() {
+                    if old.id != document.id {
+                        for data in self.indicators.values_mut() {
+                            data.heatmap = None;
+                        }
+                    }
                     self.indicators.retain(|id, _| {
                         unchanged_item(
                             &old.indicators,
@@ -179,11 +184,21 @@ impl Feed {
                 Ok(false)
             }
             Frame::Replay { active, at, end } => {
+                let mut retired = false;
+                for data in self.indicators.values_mut() {
+                    if data.heatmap.is_some()
+                        && (data.heatmap_replay != active
+                            || active && self.replay_at.zip(at).is_some_and(|(old, new)| new < old))
+                    {
+                        data.heatmap = None;
+                        retired = true;
+                    }
+                }
                 self.replay = active;
                 self.replay_known = true;
                 self.replay_at = at;
                 self.replay_end = end;
-                Ok(false)
+                Ok(retired)
             }
             Frame::Navigate(nav) => {
                 self.navigation = Some(nav);
@@ -194,6 +209,40 @@ impl Feed {
                     return Ok(false);
                 }
                 let id = frame.instance_id.clone();
+                if let Some(raw) = &frame.heatmap_grid {
+                    let known = self.document.as_ref().is_some_and(|doc| {
+                        doc.indicators.iter().any(|i| {
+                            i.get("id").and_then(serde_json::Value::as_str) == Some(id.as_str())
+                                && crate::heatmap_view::is_definition(i)
+                        })
+                    });
+                    if !known || frame.replay != Some(self.replay) {
+                        return Ok(false);
+                    }
+                    let cells = raw
+                        .get("columns")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|cols| {
+                            cols.iter()
+                                .map(|c| {
+                                    c.get("levels")
+                                        .and_then(serde_json::Value::as_array)
+                                        .map_or(0, Vec::len)
+                                })
+                                .sum::<usize>()
+                        })
+                        .unwrap_or(0);
+                    let old_cells = self
+                        .indicators
+                        .iter()
+                        .filter(|(k, _)| *k != &id)
+                        .filter_map(|(_, d)| d.heatmap.as_ref())
+                        .map(|g| g.cells())
+                        .sum::<usize>();
+                    if cells.saturating_add(old_cells) > crate::heatmap_view::MAX_CELLS {
+                        return Err(WireError::InvalidHeatmap);
+                    }
+                }
                 if frame.op != RowOp::Replace && !self.indicators.contains_key(&id) {
                     return Ok(false);
                 }
@@ -265,6 +314,7 @@ impl Feed {
                 // window until their own new worker replace arrives.
                 for data in self.indicators.values_mut() {
                     data.script_drawings.reset();
+                    data.heatmap = None;
                 }
                 self.closed = rows;
                 self.forming = None;
@@ -289,6 +339,9 @@ impl Feed {
                         .is_some_and(|first| first.time < self.closed[start - 1].time)
                 {
                     return Err(WireError::Unordered);
+                }
+                for data in self.indicators.values_mut() {
+                    data.heatmap = None;
                 }
                 self.closed.truncate(start);
                 self.forming = None;

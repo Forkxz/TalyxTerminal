@@ -82,6 +82,7 @@ pub struct ChartScene {
     footprint_cache: FootprintCache,
     footprint: FootprintView,
     workspace_lines: AlertLineView,
+    heatmaps: crate::heatmap_view::HeatmapView,
 }
 impl Default for ChartScene {
     fn default() -> Self {
@@ -103,6 +104,7 @@ impl ChartScene {
             footprint_cache: FootprintCache::default(),
             footprint: FootprintView::default(),
             workspace_lines: AlertLineView::default(),
+            heatmaps: crate::heatmap_view::HeatmapView::default(),
         }
     }
     /// Shell session invalidation can retire the entire widget. Standalone
@@ -114,7 +116,7 @@ impl ChartScene {
         self.visual
     }
     pub fn backend_plots(&self) -> usize {
-        self.external.count()
+        self.external.count() + self.heatmaps.count()
     }
     pub fn script_objects(&self) -> usize {
         self.external.scripts.count
@@ -126,7 +128,10 @@ impl ChartScene {
         self.drawings.pending
     }
     pub fn pending_outputs(&self) -> usize {
-        self.external.pending_outputs
+        self.external.pending_outputs + self.heatmaps.pending
+    }
+    pub fn estimated_heatmaps(&self) -> usize {
+        self.heatmaps.count()
     }
     pub fn alert_lines(&self) -> usize {
         self.workspace_lines.count()
@@ -208,6 +213,8 @@ impl ChartScene {
             let empty = Feed::default();
             self.drawings.sync(&mut self.chart, &empty, &self.external);
             self.external.sync(&mut self.chart, &empty);
+            self.heatmaps
+                .sync(&mut self.chart, &empty, &Theme::dark(), false);
             // Invalidate owned overlays even when new rows follow the reset
             // in the same caller drain. No stale scope cache is reused.
             self.projection
@@ -295,6 +302,8 @@ impl ChartScene {
             return SceneUpdate::Rejected;
         }
         self.external.sync(&mut self.chart, feed);
+        self.heatmaps
+            .sync(&mut self.chart, feed, &Theme::dark(), true);
         self.drawings.sync(&mut self.chart, feed, &self.external);
         SceneUpdate::Rebuilt
     }
@@ -318,6 +327,8 @@ impl ChartScene {
             self.visual.is_none(),
             theme,
         );
+        self.heatmaps
+            .sync(&mut self.chart, feed, theme, chart_stream_available);
         if let Some(w) = workspace {
             self.workspace_lines.sync(
                 &mut self.chart,

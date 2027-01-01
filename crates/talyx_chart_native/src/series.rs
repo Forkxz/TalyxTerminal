@@ -70,16 +70,32 @@ pub struct IndicatorData {
     pub behind_chart: bool,
     pub no_scale: bool,
     pub rich_outputs_pending: bool,
+    pub heatmap: Option<std::sync::Arc<crate::heatmap_view::Grid>>,
+    pub heatmap_replay: bool,
     pub status_text: Option<String>,
 }
 impl IndicatorData {
     pub fn apply(
         &mut self,
-        frame: IndicatorFrame,
+        mut frame: IndicatorFrame,
         from: Option<i64>,
         allowed: &BTreeSet<i64>,
     ) -> Result<(), WireError> {
         let rebuild = frame.op == RowOp::Replace || frame.meta.is_some();
+        let next_heatmap = if let Some(raw) = frame.heatmap_grid.take() {
+            if frame.op != RowOp::Replace
+                || !frame.time.is_empty()
+                || !frame.values.is_empty()
+                || frame.replay.is_none()
+            {
+                return Err(WireError::InvalidHeatmap);
+            }
+            Some(std::sync::Arc::new(crate::heatmap_view::Grid::parse(
+                raw.clone(),
+            )?))
+        } else {
+            None
+        };
         if frame
             .colors
             .values()
@@ -108,6 +124,8 @@ impl IndicatorData {
             self.dynamic_colors.clear();
             self.color_rows.clear();
             self.rich_outputs_pending = false;
+            self.heatmap = next_heatmap;
+            self.heatmap_replay = frame.replay.unwrap_or(false);
         }
         if let Some(meta) = frame.meta {
             self.meta = meta;
@@ -141,9 +159,7 @@ impl IndicatorData {
         if rebuild {
             self.presentation_revision = self.presentation_revision.wrapping_add(1);
         }
-        self.rich_outputs_pending |= [frame.profile_rows, frame.heatmap_grid]
-            .into_iter()
-            .any(|value| value.is_some_and(|v| !v.is_null()));
+        self.rich_outputs_pending |= frame.profile_rows.is_some_and(|v| !v.is_null());
         Ok(())
     }
     pub fn retain(&mut self, allowed: &BTreeSet<i64>) {

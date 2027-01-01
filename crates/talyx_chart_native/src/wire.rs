@@ -21,6 +21,8 @@ pub enum WireError {
     InvalidWorkspace,
     #[error("invalid or over-limit Pine script drawing data")]
     InvalidScriptDrawing,
+    #[error("invalid or over-limit estimated liquidation heatmap")]
+    InvalidHeatmap,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -227,6 +229,7 @@ pub struct IndicatorFrame {
     pub bar_index_offset: Option<i64>,
     pub profile_rows: Option<Value>,
     pub heatmap_grid: Option<Value>,
+    pub replay: Option<bool>,
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
