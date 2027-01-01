@@ -9,9 +9,11 @@ description = "Native egui implementation of the TALYX home and workspace shell"
 [features]
 # Explicit disposable lab example only; default binary has no Market transport.
 fixture-recorded-market = []
+# Explicit immutable two-scene layout lab; production one-observer unchanged.
+fixture-layout-link = []
 
 [dependencies]
-talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "76b210a2190f4f523dc48aed73775dcc338093e4", default-features = false }
+talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "a4991249b6628ad3d67c57a57487770af3a1c8eb", default-features = false }
 egui-charts = { git = "https://github.com/userFRM/egui-charts.git", rev = "125bae96e92a5720a72c5bd3d6ee35f0c781bd62", default-features = false, features = ["widget", "studies", "drawings", "timezones"] }
 eframe = { version = "=0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -37,3 +39,8 @@ path = "examples/capture_shell.rs"
 name = "recorded_market_fixture"
 path = "examples/recorded_market_fixture.rs"
 required-features = ["fixture-recorded-market"]
+
+[[example]]
+name = "layout_link_fixture"
+path = "examples/layout_link_fixture.rs"
+required-features = ["fixture-layout-link"]

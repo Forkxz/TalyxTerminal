@@ -1530,3 +1530,56 @@ and exact calculation-window contract without a native display. It does not
 rerun independent Chart algorithms. The production Shell branch stays on its
 original backend, so this is safe read-only integration/pin compatibility,
 not release of realized profile display for an untagged deployed worker.
+
+### Stage 27: stopped recorded-layout shared link dispatcher fixture
+
+Pin shared Chart exactly to `a4991249b6628ad3d67c57a57487770af3a1c8eb`
+(tree `5eeb4b58190fad7e0dab82ef632cfaf3e9d1e857`), including shared
+crosshair and date/time navigation. The production Registry still admits
+**one** Chart observer per workspace; no second real production stream,
+permission, Market source, write, alert operation or Host route is enabled.
+
+The explicit `fixture-layout-link` example consumes only an owner-private,
+bounded immutable recording in a fresh disposable directory. The actual
+original isolated Host/Chart worker and synthetic platform Market fixture
+create two distinct saved Chart documents in one saved v6 Dock layout.
+Each is recorded through its exact ordinary-priority native-preview lease
+in sequence, never concurrently; both leases and actual Host/worker
+processes stop before launching the independent native UI. Exact saved
+snapshot/Chart rows are checked before/after, and the actual frame payload
+stays unchanged. This is an offline two-scene Shell compatibility lab,
+not simultaneous live production panels or linked unrelated placeholders.
+
+The native eframe example uses Shell's real NativeWorkspace/Dock parsing,
+explicit visible saved group membership, two shared ChartScenes fed by
+the unmodified actual recorded Document/bars frames, and the shared
+LayoutCrosshair and LayoutNavigation only. All synchronization identity,
+placement, date/time range mapping, replay/gap handling and painter logic
+remain shared Chart policy. For each real event-loop frame, apply previously
+dispatched peer state, capture one navigation baseline, accumulate widget
+events across discarded egui passes, and publish final accepted physical
+responses only. Request **one** follow-up repaint on changed membership or
+physical dispatch/one-shot navigation, without an app timer or ongoing
+Market/Host stream. Report only fixture event/paint counters and geometry
+for XTEST verification. The test sends a single physical pointer motion and
+then one departure, waits without extra input/data, checks actual peer
+price-pane pixels and frame/counter transitions. X11 can first deliver the
+known pre-launch outside position followed by duplicate notifications of the
+single intended in-window coordinate; the fixture records every raw position
+and asserts no other motion. It separately exercises a single real wheel
+date-range gesture. It does not duplicate standalone
+Chart algorithm tests.
+
+```sh
+cargo build --release --locked --manifest-path crates/talyx_native_shell/Cargo.toml \
+  --features fixture-layout-link --example layout_link_fixture
+TALYX_NATIVE_DISPOSABLE_LAYOUT=yes TALYX_NO_AUTO_LAUNCH=1 \
+ TALYX_LAYOUT_FIXTURE_GUI="$PWD/crates/talyx_native_shell/target/release/examples/layout_link_fixture" \
+ PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_layout_link.py OUTPUT
+```
+
+Use a private Xvfb screen at least 1380×870. `--recording-only` checks actual
+sequential authorization/worker teardown without a display. Synthetic
+recorded only; no user workspace or live exchange, and no macOS/Windows
+native GUI acceptance. Shell's existing read-only and durable write fences
+are unchanged.
