@@ -2456,3 +2456,19 @@ TALYX_NATIVE_SHELL_BINARY="$PWD/crates/talyx_native_shell/target/release/talyx-n
 PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_developer_preview.py /tmp/native-developer
 PYTHONPATH="$PWD/sdk:$PWD" python scripts/contracts/generate.py --check developer
 ```
+
+### Stage 47: one-command disposable module demos and second-round handoff
+
+See [second-round acceptance matrix and source-preview recipes](SECOND_ROUND_HANDOFF.md).
+The original catalog-only Linux launcher remains the default. Explicit
+`--demo chart-market|quant|agent|developer` selects one original-worker
+synthetic read-only view in a fresh private profile, never an actual user
+workspace or native editor ticket. The launcher builds a locked offline
+release executable and uses the original Host with exact reserved loopback
+socket, private Host/worker/snapshot identity and normal Origin/session.
+Linux owned-worker pidfd cleanup, Python local-only audit and the exact
+per-mode scopes are verified by the actual launcher acceptance oracle:
+`TALYX_NATIVE_DISPOSABLE_LAUNCHER=yes python crates/talyx_native_shell/tests/live_native_preview_demo_launcher.py NEW_OUTPUT_DIR`
+inside a dedicated Linux X11/Xvfb display. The historical
+`live_native_preview_launcher.py` tests the default catalog path.
+No production package or macOS/Windows GUI acceptance is implied.

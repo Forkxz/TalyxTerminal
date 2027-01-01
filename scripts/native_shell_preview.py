@@ -13,6 +13,8 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
+import re
 import signal
 import socket
 import subprocess
@@ -26,6 +28,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 CRATE = ROOT / "crates" / "talyx_native_shell"
 SCRIPT = Path(__file__).resolve()
+from native_shell_demo import MODES
 
 
 def hash_file(path: Path) -> str:
@@ -51,7 +54,7 @@ def child_environment(profile: Path) -> dict[str, str]:
     return env
 
 
-def host_child(profile: Path, socket_fd: int, identity_fd: int) -> int:
+def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None = None) -> int:
     """Internal child entry, accepts only parent's private profile and bound fd."""
     from host.app import Host, HostConfig
     from host.instance import HostInstance
@@ -72,10 +75,38 @@ def host_child(profile: Path, socket_fd: int, identity_fd: int) -> int:
         # handshake and Host-assigned bridge session are unchanged.
         instance.acquire({"port": port, "uiUrl": origin})
         try:
+            if mode:
+                from native_shell_demo import prepare, seed
+                official = prepare(profile, data, mode)
+                only = set(MODES[mode][0])
+            else:
+                official = ROOT / "modules"
+                only = set()
             host = Host(HostConfig(data_dir=data, user_dir=data, port=port, ui_url=origin,
-                                   only=set(), desktop=False, desktop_token=None,
+                                   official_root=official, only=only, desktop=False, desktop_token=None,
                                    secrets_store=MemorySecrets(), signal_port=-1))
-            server = HostServer(create_app(host), port, origin)
+            def write_identity(extra=None):
+                with os.fdopen(identity_fd, "wb") as identity:
+                    payload={"pid":os.getpid(),"instance":host.instance,"port":port}
+                    if extra is not None: payload.update(extra)
+                    identity.write(json.dumps(payload).encode()+b"\n")
+            if mode:
+                class DemoServer(HostServer):
+                    seeded=False
+                    async def main_loop(self):
+                        try:
+                            result=await seed(host,profile,data,mode)
+                            write_identity({"demo":mode,**result})
+                            self.seeded=True
+                        except Exception as exc:
+                            # The caller gets no ready identity. Keep only a
+                            # bounded local log; never put route secrets on pipe.
+                            print(f"Disposable demo setup failed: {type(exc).__name__}: {str(exc)[:500]}",flush=True)
+                            self.should_exit=True
+                        await super().main_loop()
+                server=DemoServer(create_app(host),port,origin)
+            else:
+                server=HostServer(create_app(host),port,origin)
             # Parent death/close is fail-closed for the Host even if the
             # launcher disappears. Original HostServer handles graceful exit.
             def watch_parent():
@@ -83,11 +114,10 @@ def host_child(profile: Path, socket_fd: int, identity_fd: int) -> int:
                     pass
                 server.should_exit = True
             threading.Thread(target=watch_parent, daemon=True).start()
-            with os.fdopen(identity_fd, "wb") as identity:
-                identity.write(json.dumps({"pid": os.getpid(), "instance": host.instance,
-                                           "port": port}).encode() + b"\n")
+            if not mode:
+                write_identity()
             server.run(sockets=[reserved])
-            return 0 if server.started else 1
+            return 0 if server.started and (not mode or server.seeded) else 1
         finally:
             instance.close()
 
@@ -113,7 +143,78 @@ def stop(child: subprocess.Popen | None) -> int | None:
     return child.returncode
 
 
-def read_identity(fd: int, child: subprocess.Popen, deadline: float) -> dict:
+class OwnedWorkers:
+    """Linux pidfd handles of descendants of our actual Host child only.
+
+    Original workers are in their own process groups and normally stop on
+    Host EOF. If needed, a pidfd can stop the exact still-live descendant
+    without targeting a reused PID or another user's process.
+    """
+    def __init__(self, child):
+        import psutil
+        self.root=psutil.Process(child.pid)
+        self._psutil=psutil
+        self.handles={}
+        self.lock=threading.Lock()
+        self.done=threading.Event()
+        self.thread=threading.Thread(target=self.watch,daemon=True)
+        self.thread.start()
+
+    def collect(self):
+        with self.lock:
+            try:
+                children=self.root.children(recursive=True) if self.root.is_running() else []
+            except self._psutil.Error:
+                children=[]
+            for process in children:
+                fd=None
+                try:
+                    created=process.create_time()
+                    identity=(process.pid,created)
+                    if identity in self.handles:
+                        continue
+                    fd=os.pidfd_open(process.pid)
+                    if self._psutil.Process(process.pid).create_time()!=created:
+                        os.close(fd);continue
+                    self.handles[identity]=fd
+                except (OSError,self._psutil.Error):
+                    if fd is not None:os.close(fd)
+
+    def watch(self):
+        while not self.done.wait(.04):
+            self.collect()
+
+    def verified(self, pids):
+        self.collect()
+        with self.lock:
+            live={pid for (pid,_),fd in self.handles.items() if not select.select([fd],[],[],0)[0]}
+            return set(pids)<=live
+
+    def finish(self):
+        self.done.set()
+        self.thread.join(timeout=2)
+        with self.lock:
+            handles=dict(self.handles)
+        def alive(fd):
+            return not select.select([fd],[],[],0)[0]
+        def wait(seconds):
+            deadline=time.monotonic()+seconds
+            while any(alive(fd) for fd in handles.values()) and time.monotonic()<deadline:
+                time.sleep(.05)
+        try:
+            wait(2)
+            for signum in (signal.SIGTERM,signal.SIGKILL):
+                for fd in handles.values():
+                    if alive(fd):
+                        with contextlib.suppress(ProcessLookupError):
+                            signal.pidfd_send_signal(fd,signum)
+                wait(3)
+            return {"trackedPids":sorted({pid for pid,_ in handles}),"allExited":all(not alive(fd) for fd in handles.values())}
+        finally:
+            for fd in handles.values():os.close(fd)
+
+
+def read_identity(fd: int, child: subprocess.Popen, deadline: float, mode: str | None = None) -> dict:
     data = bytearray()
     while b"\n" not in data:
         if child.poll() is not None:
@@ -127,12 +228,20 @@ def read_identity(fd: int, child: subprocess.Popen, deadline: float) -> dict:
                 raise RuntimeError("Invalid private Host identity")
             data.extend(chunk)
     identity = json.loads(data)
-    if set(identity) != {"pid", "instance", "port"} or identity["pid"] != child.pid:
+    expected={"pid","instance","port"}
+    if mode: expected|={"demo","snapshot","revision","workers"}
+    if set(identity)!=expected or identity["pid"]!=child.pid:
         raise RuntimeError("Private Host identity mismatch")
+    if mode and (identity["demo"]!=mode
+        or not isinstance(identity["snapshot"],str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}",identity["snapshot"])
+        or not isinstance(identity["revision"],str) or not re.fullmatch(r"[0-9a-f]{64}",identity["revision"])
+        or not isinstance(identity["workers"],dict) or set(identity["workers"])!=set(MODES[mode][0])
+        or any(type(pid) is not int or pid<=0 for pid in identity["workers"].values())):
+        raise RuntimeError("Private demo scope/worker identity mismatch")
     return identity
 
 
-def await_health(identity: dict, child: subprocess.Popen, deadline: float) -> dict:
+def await_health(identity: dict, child: subprocess.Popen, deadline: float, mode: str | None = None) -> dict:
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
@@ -152,7 +261,11 @@ def await_health(identity: dict, child: subprocess.Popen, deadline: float) -> di
         if health.get("instance") != identity["instance"]:
             raise RuntimeError("Health response belongs to another Host")
         modules = health["modules"]
-        if any(item.get("state") == "ready" or item.get("pid") is not None for item in modules):
+        if mode:
+            actual={item["id"]:item["pid"] for item in modules if item.get("state")=="ready" and item.get("pid") is not None}
+            if actual!=identity["workers"] or any(item.get("pid") is not None and item["id"] not in actual for item in modules):
+                raise RuntimeError("Disposable demo worker identity changed")
+        elif any(item.get("state") == "ready" or item.get("pid") is not None for item in modules):
             raise RuntimeError("Disposable preview unexpectedly started a module")
         return health
     raise TimeoutError("Host readiness deadline expired")
@@ -170,6 +283,8 @@ def run_preview(args, report: dict) -> int:
         command = ["cargo", "build", "--release", "--locked", "--offline",
                    "--no-default-features", "--bin", "talyx-native-shell",
                    "--manifest-path", str(CRATE / "Cargo.toml"), "--target-dir", str(target)]
+        if args.demo:
+            command.extend(["--features",MODES[args.demo][1],"--jobs","1"])
         subprocess.run(command, cwd=ROOT, check=True)
         binary = target / "release" / "talyx-native-shell"
         report.update(binarySha256=hash_file(binary), cargoLockSha256=hash_file(CRATE / "Cargo.lock"),
@@ -177,27 +292,49 @@ def run_preview(args, report: dict) -> int:
                       pythonDistributions=sorted(f"{d.metadata['Name']}=={d.version}" for d in importlib.metadata.distributions()
                                                  if d.metadata.get("Name")),
                       build="cargo build --release --locked --offline --no-default-features --bin talyx-native-shell")
-        with tempfile.TemporaryDirectory(prefix="talyx-native-preview-") as folder:
-            profile = Path(folder)
+        if args.demo:
+            report["build"] += f" --features {MODES[args.demo][1]} --jobs 1"
+        prefix="talyx-native-market-preview-" if args.demo in ("chart-market","quant") else "talyx-native-preview-"
+        with tempfile.TemporaryDirectory(prefix=prefix) as folder:
+            profile=Path(folder)
+            if args.demo:
+                # Keep the exact executable used for this disposable view
+                # independent of later builds of other lab features.
+                frozen=profile/"talyx-native-shell"
+                shutil.copy2(binary,frozen)
+                if hash_file(frozen)!=report["binarySha256"]:
+                    raise RuntimeError("Demo executable changed while freezing")
+                binary=frozen
             report["profile"] = str(profile)
             env = child_environment(profile)
             host = shell = None
+            workers = None
+            if args.demo:
+                env[MODES[args.demo][3]]="yes"
             read_fd, write_fd = os.pipe()
             try:
                 with (profile / "host.log").open("wb") as log:
-                    host = subprocess.Popen([sys.executable, str(SCRIPT), "--internal-host",
-                                            str(profile), str(reserved.fileno()), str(write_fd)],
+                    inner=[sys.executable,str(SCRIPT)]
+                    inner.extend(["--internal-demo",args.demo] if args.demo else ["--internal-host"])
+                    inner.extend([str(profile),str(reserved.fileno()),str(write_fd)])
+                    host = subprocess.Popen(inner,
                                             cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=log,
                                             stderr=subprocess.STDOUT, pass_fds=(reserved.fileno(), write_fd),
                                             start_new_session=True)
                     report["hostPid"] = host.pid
+                    if args.demo:
+                        workers=OwnedWorkers(host)
                     os.close(write_fd); write_fd = -1
                     reserved.close()
                     deadline = time.monotonic() + args.startup_timeout
-                    identity = read_identity(read_fd, host, deadline)
+                    identity=read_identity(read_fd,host,deadline,args.demo)
+                    if args.demo:
+                        report["demoIdentity"]={k:identity[k] for k in ("demo","snapshot","revision","workers")}
+                        if not workers.verified(identity["workers"].values()):
+                            raise RuntimeError("Could not acquire exact owned demo worker identities")
                     if identity["port"] != port:
                         raise RuntimeError("Reserved port mismatch")
-                    health = await_health(identity, host, deadline)
+                    health=await_health(identity,host,deadline,args.demo)
                     report.update(ready=True, healthModuleStates=[
                         {"id": item["id"], "state": item["state"], "pid": item.get("pid")}
                         for item in health["modules"]])
@@ -211,7 +348,10 @@ def run_preview(args, report: dict) -> int:
                     print(report["nativeCatalog"], flush=True)
                     if args.check_only:
                         return 0
-                    shell = subprocess.Popen([str(binary), *endpoint], cwd=ROOT, env=env,
+                    launch=[str(binary),*endpoint]
+                    if args.demo:
+                        launch.extend(["--open-snapshot",identity["snapshot"],MODES[args.demo][2]])
+                    shell=subprocess.Popen(launch, cwd=ROOT, env=env,
                                              stdin=subprocess.DEVNULL, start_new_session=True)
                     report["shellPid"] = shell.pid
                     print(f"Native preview ready on loopback port {port}; close its window to stop.", flush=True)
@@ -229,24 +369,47 @@ def run_preview(args, report: dict) -> int:
                     os.close(write_fd)
                 os.close(read_fd)
                 report["shellExit"] = stop(shell)
-                report["hostExit"] = stop(host)
+                report["hostExit"]=stop(host)
+                if workers is not None:
+                    report["ownedWorkerCleanup"]=workers.finish()
+                    if not report["ownedWorkerCleanup"]["allExited"]:
+                        raise RuntimeError("An owned disposable worker did not exit")
+                if args.demo:
+                    audit=profile/"worker-audit.log"
+                    if audit.exists():
+                        lines=audit.read_text().splitlines()
+                        report["workerAudit"]=lines
+                        if any(line.startswith("blocked ") for line in lines):
+                            raise RuntimeError("Disposable preview attempted a forbidden network/file operation")
 
 
 def main() -> int:
     if sys.platform != "linux":
         raise SystemExit("Linux developer preview only; Electron installers are unchanged")
-    if len(sys.argv) == 5 and sys.argv[1] == "--internal-host":
-        return host_child(Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
+    if len(sys.argv)==5 and sys.argv[1]=="--internal-host":
+        return host_child(Path(sys.argv[2]),int(sys.argv[3]),int(sys.argv[4]))
+    if len(sys.argv)==6 and sys.argv[1]=="--internal-demo" and sys.argv[2] in MODES:
+        return host_child(Path(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5]),sys.argv[2])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--confirm-disposable", action="store_true", required=True)
     parser.add_argument("--port", type=int, default=0, help="Loopback port; default kernel-selected")
-    parser.add_argument("--startup-timeout", type=float, default=30)
+    parser.add_argument("--startup-timeout",type=float,default=None)
+    parser.add_argument("--demo",choices=tuple(MODES),help="Explicit synthetic read-only module demo; default is catalog only")
     parser.add_argument("--check-only", action="store_true", help="Read-only native catalog probe, then stop")
     parser.add_argument("--report", type=Path, help="Optional new JSON evidence file (refuses overwrite)")
     args = parser.parse_args()
+    if args.startup_timeout is None:args.startup_timeout=75 if args.demo else 30
+    if args.demo:
+        if not hasattr(os,"pidfd_open") or not hasattr(signal,"pidfd_send_signal"):
+            parser.error("Linux pidfd support is required for owned demo worker cleanup")
+        try:
+            import psutil
+        except ImportError:
+            parser.error("The disposable demo requires developer-installed psutil")
     if not 0 <= args.port <= 65535 or not 0 < args.startup_timeout <= 120:
         parser.error("Invalid port or startup timeout")
-    report = {"mode": "disposable-linux-developer-preview", "ready": False}
+    report={"mode":"disposable-linux-developer-preview","ready":False}
+    if args.demo:report["demo"]=args.demo
     stream = args.report.open("x", encoding="utf-8") if args.report else None
     def interrupted(_signum, _frame):
         raise KeyboardInterrupt
