@@ -341,10 +341,16 @@ class Host:
     def __init__(self, config: HostConfig):
         self.config = config
         data = config.data_dir
+        # Production CLI already holds HostInstance's profile lock. Quarantine
+        # unresolved native saves before migration, store initialization or
+        # workspace/worker startup. No recovery writes or cleanup here.
+        from talyx_sdk.native_save_fence import require_clear
+        require_clear(data, "Host")
         self._restart_requested = False
         self._restart_trigger = None
         self._closing = False
         recovered_report = recover_interrupted_swap(data)
+        require_clear(data, "Host")
         if recovered_report is not None:
             from talyx_sdk.atomic import write_json_atomic
             write_json_atomic(data / "platform" / LAST_REPORT_NAME, recovered_report)
@@ -747,6 +753,8 @@ class Host:
     # ── starting and stopping ────────────────────────────────────────────
 
     async def start(self) -> None:
+        from talyx_sdk.native_save_fence import require_clear
+        require_clear(self.config.data_dir, "Host")
         self.stall = stall.watch("host")
         await asyncio.to_thread(self.calls.sweep)
         await self.notifications.start()

@@ -1012,9 +1012,17 @@ async def main() -> None:
     language.add_done_callback(lambda task: task.cancelled() or task.exception() is None or log.error(
         "Following the language setting stopped\n%s", "".join(traceback.format_exception(task.exception()))))
     try:
+        # A Chart restart must independently quarantine unresolved durable
+        # identities even if the older Host is still alive. This is startup
+        # admission only, not a live writer lease or recovery operation.
+        if module.id == "chart":
+            from .native_save_fence import require_clear
+            require_clear(Path(os.environ["TALYX_MODULE_DATA"]).parent.parent, "Chart")
         await _upgrade_data(module, process.ctx)
         for starter in module.starters:
             await starter(process.ctx)
+        if module.id == "chart":
+            require_clear(Path(os.environ["TALYX_MODULE_DATA"]).parent.parent, "Chart")
         routes = await _run_routes(module, process.ctx)
         process.send({"t": "ready"}, wire.encode({
             "deleteWorkspace": module.workspace_deleter is not None,

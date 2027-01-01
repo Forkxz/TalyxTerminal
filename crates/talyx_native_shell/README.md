@@ -631,3 +631,85 @@ and enable actual native edits or overwrite. Current module write commits remain
 forbidden. The separate Mac Apple Silicon CPython 3.13 locked Host + actual
 native GUI acceptance remains future work; no user Mac, paid runner or
 cross-platform GUI result is implied.
+
+### Stage 13: actual Host and Chart startup quarantine
+
+Native writes remain disabled. A new shared SDK reader
+`talyx_sdk.native_save_fence` recognizes two independent, bounded durable
+**startup fence markers**: `platform/native-save-fence.json` in the data root
+and the Chart-specific `modules/chart/native-save-fence.sqlite3` ledger.
+Each checksummed marker binds transaction ID, SHA-256 of the exact stage-12
+intent payload, workspace and snapshot IDs, historical Host boot, worker PID
+and digest, and native presentation/module generation. It does not persist
+session tokens or route secrets and does not treat current matching image
+bytes as proof of transaction authorship. The ledger is queried read-only in one
+SQLite read transaction (including committed WAL frames, never immutable mode);
+unknown, oversized, corrupt, ambiguous or orphaned ledger/sidecar state fails
+closed. The marker checksum is not cryptographic authentication.
+
+This is **quarantine**, not a commit protocol or recovery authorization:
+
+| Marker status | Startup result |
+| --- | --- |
+| both absent, no orphan ledger sidecars | ordinary startup unchanged; no marker/ledger created |
+| Host-only or Chart-only | refuse |
+| matching pending identity | refuse |
+| mismatched transaction, intent hash, scope, owner or phase | refuse |
+| matching committed or aborted marker | refuse until a future verified reconciliation and release |
+| malformed/corrupt/ambiguous marker | refuse |
+
+The actual Host constructor checks before interrupted profile-swap recovery and
+platform store initialization, rechecks after that existing recovery step and
+before runtime services/Chart launch. Production `python -m host` has already
+acquired the existing profile-specific HostInstance lock, exits nonzero on
+refusal, and releases its instance lock. The original official Chart worker
+checks independently in SDK process startup before `_upgrade_data` (so no
+Chart format migration or ChartApp startup), checks again before route readiness,
+and follows the supervisor's normal failed-start behavior if refused. Normal
+profiles have no fence files and receive no new database/schema or write. The
+original Electron save logic and stage-11 operation fences are unchanged.
+
+`tests/live_native_startup_fence.py` is Linux-only and creates an actual
+disposable Host process with the normal single-profile lock, official Chart
+worker and deterministic Market. It captures actual ordinary states via
+original APIs and historical real read-only owner/module receipts. The parent
+fixture alone writes a marker using fsync + atomic file replacement or a FULL
+synchronous WAL SQLite ledger transaction. It injects the Host-only marker
+while the actual Host runs and sends SIGKILL to the Host, verifies its workers
+exit, and attempts real production CLI restarts with one-sided, matching,
+conflicting, terminal and corrupt markers. It also sends SIGKILL to the official
+Chart worker while the earlier real Host still runs, verifies the restarted
+worker exits with code 3 before data-format migration/readiness on Chart-only
+and mismatched transaction markers. A concurrent profile-lock attempt is
+refused. An actual later ordinary Host rename survives repeated startup
+refusals; snapshots, complete scoped Chart rows and format file are checked
+exactly. Only the disposable test resets its own markers, after stopping
+Host/worker and taking the profile lock, then verifies a subsequent genuine
+startup. It does not implement or demonstrate a production recovery action.
+
+**Recovery participant/ordering remaining:** a future coordinated recovery
+participant must first acquire the same canonical HostInstance profile lock,
+prove all previous Chart workers have terminated (including when a killed Host
+released its lock before the worker exited), validate both durable identities
+against the complete journal, and reconcile using actual same-transaction
+Chart mutation marker, snapshot CAS and durable terminal decision. No automatic
+deletion, admission on a terminal marker, or compensation on unknown/newer data
+is permitted. This stage's test ledger is a separate SQLite file, **not** a
+transactional marker inside `chart.db`; it can prevent startup but cannot
+prove a Chart mutation and identity committed atomically. There is no live
+transaction writer, no shared lock with ordinary running Electron/Chart writes,
+no startup recovery repair, and no automatic reconciliation. An already-running
+old Host can still perform ordinary operations; exact newer values are preserved
+because admission performs no repair. The startup checks are not a live lease
+and cannot prevent a marker appearing between checks. A future writer must
+install durable intent under actual participant fencing before any live
+mutation, keep migration/profile replacement behind admission, integrate the
+Chart row marker into the same SQLite commit, verify module flush/confirmation
+and crash/restart recovery/visibility, and define safe terminal retention and
+release. No actual live user operation or existing workspace overwrite is
+enabled. Linux verification only; separate authorized Apple Silicon CPython
+3.13 locked Host/real GUI acceptance and Windows remain untested.
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_startup_fence.py
+```
