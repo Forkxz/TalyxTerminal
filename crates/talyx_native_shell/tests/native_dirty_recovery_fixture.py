@@ -17,10 +17,11 @@ import stat
 import orjson
 import psutil
 from host.instance import HostInstance
-from host.native_dirty_save import (read_journal,write_journal,read_rows,read_edit,
-    raw_rows,edit_receipt,durable_bytes,durable_json,sync_parent,compare_rows,
+from host.native_dirty_save import (read_journal,DirtyJournal,JOURNAL,canonical,read_rows,read_edit,
+    raw_rows,edit_receipt,sync_parent,compare_rows,
     require,DECISION)
 from native_recovery_rust_adapter import classify_fixture
+from native_recovery_persist_adapter import check_persistence_fixture,persist_fixture
 from talyx_sdk.native_save_fence import (HOST_MARKER, CHART_LEDGER, CHART_DATABASE,
     CHART_RECEIPT_TABLE,_host_marker,_chart_marker,database_receipt,admission_state)
 from native_editor_save_worker_fixture import ledger
@@ -100,6 +101,8 @@ def recovery(root,token):
         os.replace(root/AUTH,root/USED);sync_parent(root/USED)
         action=classify_fixture(*e)
         if action=="conflict":return action
+        check_persistence_fixture(root,lock)
+        journal_bytes=j.encode()
         commit=action in ("finalize-commit","retain-commit")
         phase="committed" if commit else "aborted"
         final=i.marker(phase)
@@ -108,11 +111,13 @@ def recovery(root,token):
         # Establish durable proof before any intended compensation. The new
         # snapshot is never modified, even for an ambiguous partial commit.
         if action=="abort-unapplied":
-            durable_json(root/PLAN,{"transaction":m.transaction,"intentHash":m.intent_hash,"sourcePhase":"prepared","kind":action})
+            persist_fixture(root,PLAN,canonical({"transaction":m.transaction,"intentHash":m.intent_hash,"sourcePhase":"prepared","kind":action}),None if p is None else canonical(p),lock)
         if not commit and j.phase!="aborted":
-            if h is None:durable_bytes(root/HOST_MARKER,m.encode())
+            if h is None:persist_fixture(root,HOST_MARKER,m.encode(),None,lock)
             if l is None:ledger(root,m,initial=True)
-            write_journal(root,i,"abort-requested")
+            next_journal=DirtyJournal(i,"abort-requested").encode()
+            persist_fixture(root,JOURNAL,next_journal,journal_bytes,lock)
+            journal_bytes=next_journal
         if r!=final:
             with closing(sqlite3.connect(root/CHART_DATABASE,isolation_level=None)) as db:
                 db.execute("PRAGMA synchronous=FULL")
@@ -136,9 +141,9 @@ def recovery(root,token):
         current_host=_host_marker(root/HOST_MARKER)
         if current_host!=final:
             require(current_host==m,"Host marker changed")
-            durable_bytes(root/HOST_MARKER,final.encode())
-        if not commit:write_journal(root,i,"aborted")
-        durable_json(root/DECISION,{"transaction":m.transaction,"intentHash":m.intent_hash,"decision":"commit" if commit else "abort"})
+            persist_fixture(root,HOST_MARKER,final.encode(),m.encode(),lock)
+        if not commit:persist_fixture(root,JOURNAL,DirtyJournal(i,"aborted").encode(),journal_bytes,lock)
+        persist_fixture(root,DECISION,canonical({"transaction":m.transaction,"intentHash":m.intent_hash,"decision":"commit" if commit else "abort"}),None if d is None else canonical(d),lock)
         assert admission_state(root)=="terminal"
         assert read_rows(root,i.scope["workspace"])==(i.after_rows if commit else i.before_rows)
         assert evidence(root)[4]==s and read_edit(root,i.scope["workspace"])==i.edit

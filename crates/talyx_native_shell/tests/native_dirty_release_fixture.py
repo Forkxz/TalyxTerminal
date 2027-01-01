@@ -19,8 +19,9 @@ import stat
 import orjson
 from host.instance import HostInstance
 from host.native_dirty_save import (read_journal,raw_rows,edit_receipt,canonical,digest,
-    durable_bytes,sync_parent,require,DECISION)
+    sync_parent,require,DECISION)
 from native_recovery_rust_adapter import classify_fixture
+from native_recovery_persist_adapter import persist_fixture
 from talyx_sdk.native_save_fence import (HOST_MARKER,CHART_LEDGER,CHART_DATABASE,
     CHART_RECEIPT_TABLE,_host_marker,_chart_marker,database_receipt,admission_state)
 from native_dirty_recovery_fixture import (private_disposable,stopped,evidence,optional,USED)
@@ -96,7 +97,7 @@ def release(root,token,hold=lambda _:None):
         else:
             e=evidence(root);expected_class="retain-commit" if j.phase=="committed" else "retain-abort"
             require(h==l==r==final and classify_fixture(*e)==expected_class,"All exact terminal receipts required")
-            durable_bytes(archive_path,archive);hold("archive")
+            persist_fixture(root,ARCHIVE,archive,None,lock);hold("archive")
         # Only these precise monotonic deletion prefixes are recognized.
         require((h,l,r) in ((final,final,final),(final,final,None),(final,None,None)),
                 "Unrecognized partial release; quarantine")

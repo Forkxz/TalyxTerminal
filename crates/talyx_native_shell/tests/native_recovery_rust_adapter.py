@@ -61,12 +61,12 @@ def request(journal, host, ledger, receipt, snapshot, rows, edit, decision=None,
         "plan": plan,
     }
 
-def rust_binary():
+def verified_binary(binary_key,sha_key):
     # This is a fixture executor configuration, never an authentication token.
     if os.environ.get("TALYX_NATIVE_DISPOSABLE_EDITOR") != "yes":
         raise ValueError("Rust recovery requires explicit disposable fixture")
-    configured = os.environ.get(BINARY)
-    expected = os.environ.get(BINARY_SHA, "")
+    configured = os.environ.get(binary_key)
+    expected = os.environ.get(sha_key, "")
     if not configured or not re.fullmatch(r"[0-9a-f]{64}", expected):
         raise ValueError("Exact Rust recovery executable SHA256 required")
     p = Path(configured)
@@ -83,12 +83,10 @@ def rust_binary():
         raise ValueError("Rust recovery executable SHA256 differs")
     return raw,expected
 
-def rust_decide(value,*,log=True):
-    binary,digest = rust_binary()
-    raw = canonical(value)
-    if not 0 < len(raw) <= MAX_REQUEST:
-        raise ValueError("Rust recovery request too large")
-    request_hash = hashlib.sha256(raw).hexdigest()
+def rust_binary():
+    return verified_binary(BINARY,BINARY_SHA)
+
+def sealed_run(binary,raw,*,extra_fds=(),timeout=4):
     # Execute the exact SHA-verified bytes, not a re-opened mutable path.
     # Linux-only disposable original executor; absence of sealed memory
     # execution is a hard refusal rather than a less strict fallback.
@@ -115,13 +113,22 @@ def rust_decide(value,*,log=True):
         if fcntl.fcntl(fd,get)&seals!=seals:
             raise ValueError("Rust recovery executable was not sealed")
         result = subprocess.run([f"/proc/self/fd/{fd}"], input=raw, capture_output=True,
-                                pass_fds=(fd,), timeout=4, cwd="/tmp",
+                                pass_fds=(fd,*extra_fds), timeout=timeout, cwd="/tmp",
                                 env={"LANG":"C.UTF-8"}, check=False)
     except (ImportError,AttributeError,OSError,subprocess.TimeoutExpired) as exc:
         raise ValueError("Rust recovery decision unavailable; no fallback") from exc
     finally:
         if fd is not None:
             os.close(fd)
+    return result
+
+def rust_decide(value,*,log=True):
+    binary,digest = rust_binary()
+    raw = canonical(value)
+    if not 0 < len(raw) <= MAX_REQUEST:
+        raise ValueError("Rust recovery request too large")
+    request_hash = hashlib.sha256(raw).hexdigest()
+    result = sealed_run(binary,raw)
     if result.returncode or not 0 < len(result.stdout) <= 1024:
         raise ValueError("Rust recovery decision refused; no fallback")
     try:

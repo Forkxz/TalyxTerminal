@@ -141,6 +141,18 @@ def case(committed):
                 assert evidence(root)==before_release and not (root/ARCHIVE).exists() and admission_state(root)=="terminal"
                 print("PASS actual terminal release wrong Rust binary SHA refused; exact durable evidence and fence unchanged",flush=True)
                 token=authorize_release(root)
+            if os.environ.get("TALYX_NATIVE_RECOVERY_PERSISTENCE")=="rust":
+                before_release=evidence(root)
+                key="TALYX_NATIVE_PERSIST_BINARY_SHA256";original_sha=os.environ[key]
+                try:
+                    os.environ[key]="0"*64
+                    try:release(root,token)
+                    except ValueError:pass
+                    else:raise AssertionError("Wrong persistence binary released actual profile")
+                finally:os.environ[key]=original_sha
+                assert evidence(root)==before_release and not (root/ARCHIVE).exists() and admission_state(root)=="terminal"
+                print("PASS actual terminal release wrong Rust persistence SHA refused; exact durable evidence and fence unchanged",flush=True)
+                token=authorize_release(root)
             # Use the already granted token for the first process-kill gate.
             for phase,status in (("archive","terminal"),("receipt","terminal"),("ledger","host-only"),("host","clear")):
                 assert kill_release(root,phase,token if phase=="archive" else None)==status

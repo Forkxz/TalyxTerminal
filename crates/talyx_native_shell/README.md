@@ -2557,3 +2557,15 @@ startup gate, and ordinary/default Python mode unchanged. No Chart or
 Market implementation change and no new production authority. This is
 the first replacement of a concrete common workspace recovery protocol
 decision, separate from native rendering.
+
+### Stage 50 — actual Rust recovery metadata persistence
+
+See [the Rust persistence boundary](../talyx_workspace_recovery/README.md).
+The opt-in original stopped-profile recovery/release executor now invokes
+the Rust atomic writer for five authorized metadata file kinds, retains
+exact original HostInstance flock ownership even across Python-owner death,
+and verifies exact old/new bytes and file + parent-directory fsync. Original
+Python continues to own SQLite recovery transactions, snapshot validation,
+release deletion prefixes and production/default behavior. This is a real
+execution boundary, not merely a parallel diagnostic. No Market, Chart or
+production authority change.
