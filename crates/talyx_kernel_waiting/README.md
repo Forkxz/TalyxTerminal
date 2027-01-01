@@ -59,3 +59,39 @@ window scopes, real SDK deferred and ordinary cancellation, duplicate
 SDK wire result, foreign/stale reply, actual worker SIGKILL/restart,
 origin disconnect, and malformed native result after real synthetic
 effect are exercised without real profiles or providers.
+
+## Stage 69: active native stream subscriptions
+
+Separate explicit `NativeWorkerFixture(..., streams=True)` with the same
+sealed library; prior waiting-only/in-flight options remain independent.
+Only active streams, not event publication/subscriptions, move to native
+ownership. Fixed owner-thread opaque ticket/provider/origin/sub-ID ABI,
+4,096 active stream cap and 65,536 non-evicting admitted host correlation
+IDs per disposable lifetime. Simultaneous duplicate stream origin+sub
+is refused before dispatch; distinct authenticated origins with the same
+client sub-ID are independent. A retired host correlation ID cannot
+be reused. These are intentionally stricter selected bounds than the
+original unbounded map.
+
+Rust admits before original SDK subscribe, selects exact current provider
+for item/end, retains on item, retires on end, selects origin unsubscribe
+and endpoint closure (provider first), and removes exact authorized
+internal shutdown entry. Original Python retains actual endpoint, auth,
+body/cursor, original callback, error and delivery. Repeated valid
+items/cursors are forwarded untouched; only stale/foreign identities and
+duplicate terminals are refused, no content-based dedup. Original Python
+event set and publication remain untouched.
+
+Native response/order/post-state mismatch poisons only active stream
+ledger, ends admitted sent streams with unavailable/unknown and
+may_have_occurred, refuses fresh pre-send stream as not_started/none.
+Failure before the origin's acknowledgement returns one error, not a
+fake successful subscription; after acknowledgement one terminal end.
+Exact original owned provider unsubscribe is sent once on explicit
+unsubscribe/origin disconnect or failure cleanup only after verifying
+the original live current endpoint; no stale provider, re-subscribe,
+retry, or generalized cancellation. Provider closure terminal remains
+original error. No process isolation or platform qualification. Tests
+use only original disposable Host/SDK and two authenticated windows,
+synthetic cursors and effects, real task cancel markers and SDK duplicate
+terminal stdout, true restart and unchanged event path.

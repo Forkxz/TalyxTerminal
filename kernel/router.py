@@ -60,6 +60,11 @@ class _Subscription:
     capability: str
     caller: dict
     event: bool = False
+    request_id: str | None = None  # selected stream initial response
+    sent: bool = False
+    acked: bool = False
+    terminal: bool = False
+    cleanup_sent: bool = False
 
 
 @dataclass(eq=False)
@@ -87,7 +92,7 @@ class Route:
 
 class Router:
     def __init__(self, resolve: Callable[[str, dict, str], Route], authorize: Callable[[dict, str, str], None],
-                 record: Callable[[dict, str, bytes, str], Any] | None = None, *, native_waiting=None, native_calls=None):
+                 record: Callable[[dict, str, bytes, str], Any] | None = None, *, native_waiting=None, native_calls=None, native_streams=None):
         """``resolve(capability, caller, kind)`` finds where a call (``kind`` "call") or subscription ("sub") goes
         or raises ``ContractError``; ``authorize(caller, capability, kind)`` refuses what this caller may not do;
         ``record`` is told of calls whose caller is AI or code (the call log)."""
@@ -98,6 +103,8 @@ class Router:
         self.native_calls = native_calls
         if native_calls is not None:native_calls.bind(self.calls,self._native_uncertain)
         self.subscriptions: dict[str, _Subscription] = {}
+        self.native_streams = native_streams
+        if native_streams is not None:native_streams.bind(self.subscriptions,self._native_stream_uncertain)
         self.events: dict[str, set[str]] = {}
         self.native_waiting = native_waiting
         self.waiting: list[_Waiting] = [] if native_waiting is None else native_waiting
@@ -197,13 +204,29 @@ class Router:
                     call.provider.deliver({"t": "cancel", "id": host_id})
                     self._ended(call, None, ContractError("cancelled", t("Caller disconnected"), execution="unknown",
                                                            effects="may_have_occurred").to_dict())
-        for host_id, subscription in list(self.subscriptions.items()):
-            if subscription.provider is endpoint and not subscription.event:
-                del self.subscriptions[host_id]
-                error = provider_error or provider_restarted(subscription.capability)
-                subscription.origin.deliver({"t": "end", "sub": subscription.origin_id, "err": error.to_dict()})
-            elif subscription.origin is endpoint:
-                self._drop_subscription(host_id)
+        if self.native_streams is not None:
+            # Retain original iteration order across untouched event entries
+            # and the independently validated native stream retirement.
+            snapshot=list(self.subscriptions.items())
+            self.native_streams.closing.append(endpoint)
+            try:
+                retired={h:(sub,role) for h,sub,role in self.native_streams.endpoint(endpoint)}
+                for host_id,subscription in snapshot:
+                    if subscription.event:
+                        if subscription.origin is endpoint:self._drop_subscription(host_id)
+                    elif host_id in retired:
+                        sub,role=retired[host_id]
+                        if role==1:self._native_stream_end(sub,provider_error or provider_restarted(sub.capability))
+                        else:self._native_stream_cancel(host_id,sub)
+            finally:self.native_streams.closing.pop()
+        else:
+            for host_id, subscription in list(self.subscriptions.items()):
+                if subscription.provider is endpoint and not subscription.event:
+                    del self.subscriptions[host_id]
+                    error = provider_error or provider_restarted(subscription.capability)
+                    subscription.origin.deliver({"t": "end", "sub": subscription.origin_id, "err": error.to_dict()})
+                elif subscription.origin is endpoint:
+                    self._drop_subscription(host_id)
 
     # ── frames arriving from an endpoint ─────────────────────────────────
 
@@ -226,9 +249,17 @@ class Router:
             else:
                 for item in pending:
                     item.fail(ContractError("cancelled", t("Cancelled before it was sent"), execution="not_started"))
-            for host_id, subscription in list(self.subscriptions.items()):
-                if subscription.origin is endpoint and subscription.origin_id == envelope["sub"]:
-                    self._drop_subscription(host_id)
+            if self.native_streams is not None:
+                snapshot=list(self.subscriptions.items())
+                retired={h:sub for h,sub,_ in self.native_streams.unsubscribe(endpoint,envelope["sub"])}
+                for host_id,subscription in snapshot:
+                    if subscription.event:
+                        if subscription.origin is endpoint and subscription.origin_id==envelope["sub"]:self._drop_subscription(host_id)
+                    elif host_id in retired:self._native_stream_cancel(host_id,retired[host_id])
+            else:
+                for host_id, subscription in list(self.subscriptions.items()):
+                    if subscription.origin is endpoint and subscription.origin_id == envelope["sub"]:
+                        self._drop_subscription(host_id)
         elif kind == "cancel":
             pending = self._unwait(endpoint, envelope["id"], "call")
             if self.native_waiting is not None:
@@ -401,17 +432,44 @@ class Router:
         def send(endpoint: Endpoint) -> None:
             if origin_id is None:
                 return
-            self.subscriptions[host_id] = _Subscription(origin, origin_id, endpoint, capability, caller)
+            subscription=_Subscription(origin,origin_id,endpoint,capability,caller,request_id=envelope.get("id",origin_id))
             forwarded = {"t": "sub", "sub": host_id, "cap": capability, "from": caller}
             if "cursor" in envelope:
                 forwarded["cursor"] = envelope["cursor"]
-            endpoint.deliver(forwarded, body)
-            origin.deliver({"t": "result", "id": envelope.get("id", origin_id)}, b"null")
+            if self.native_streams is not None:
+                from .native_streams import StreamUnavailable
+                if not self._native_stream_current(endpoint) or not self.native_streams.add(host_id,subscription):
+                    self._native_stream_failure(host_id,subscription,StreamUnavailable(False))
+                    return
+                try:
+                    subscription.sent=True
+                    endpoint.deliver(forwarded,body)
+                    if self.subscriptions.get(host_id) is subscription:self._native_stream_ack(subscription)
+                except Exception:self.native_streams.poison()
+            else:
+                self.subscriptions[host_id]=subscription
+                endpoint.deliver(forwarded, body)
+                origin.deliver({"t": "result", "id": envelope.get("id", origin_id)}, b"null")
 
         self._when_ready(route, send, lambda error: origin.deliver(
             {"t": "error", "id": envelope.get("id", origin_id), "err": error.to_dict()}), origin, origin_id, "sub")
 
     def item(self, provider: Endpoint, envelope: dict, body: bytes) -> None:
+        if self.native_streams is not None:
+            subscription=self.native_streams.provider_frame(envelope["sub"],provider)
+            if subscription is None:return
+            if not self._native_stream_current(provider):
+                retired=self.native_streams.drop(envelope["sub"],subscription)
+                if retired is not None:self._native_stream_uncertain(envelope["sub"],retired)
+                return
+            try:
+                self._native_stream_ack(subscription)
+                if self.subscriptions.get(envelope["sub"]) is not subscription:return
+                forwarded={"t":"item","sub":subscription.origin_id}
+                if "cursor" in envelope:forwarded["cursor"]=envelope["cursor"]
+                subscription.origin.deliver(forwarded,body)
+            except Exception:self.native_streams.poison()
+            return
         subscription = self.subscriptions.get(envelope["sub"])
         if subscription is None or subscription.provider is not provider:
             return
@@ -421,6 +479,12 @@ class Router:
         subscription.origin.deliver(forwarded, body)
 
     def end(self, provider: Endpoint, envelope: dict) -> None:
+        if self.native_streams is not None:
+            subscription=self.native_streams.provider_frame(envelope["sub"],provider,end=True)
+            if subscription is not None:
+                if self._native_stream_current(provider):self._native_stream_end(subscription,raw_error=envelope.get("err"))
+                else:self._native_stream_uncertain(envelope["sub"],subscription)
+            return
         subscription = self.subscriptions.get(envelope["sub"])
         if subscription is None or subscription.provider is not provider:
             return
@@ -428,7 +492,66 @@ class Router:
         subscription.origin.deliver({"t": "end", "sub": subscription.origin_id,
                                      **({"err": envelope["err"]} if envelope.get("err") else {})})
 
+    def _native_stream_current(self,provider):
+        # Exact original live route owner; no re-resolve, role or numeric PID.
+        if provider is None:return False
+        module=provider.module
+        if module=="platform":
+            host=getattr(provider,"host",None)
+            return host is not None and host.router is self and host.platform is provider
+        process=getattr(provider,"process",None)
+        return (module is not None and self.ready.get(module) is provider and process is not None
+                and process.endpoint is provider and process.supervisor.processes.get(module) is process
+                and process.wanted and process.state=="ready")
+
+    def _native_stream_ack(self,subscription):
+        if subscription.acked or subscription.terminal:return
+        subscription.acked=True
+        subscription.origin.deliver({"t":"result","id":subscription.request_id},b"null")
+
+    def _native_stream_cleanup(self,host_id,subscription):
+        if not subscription.sent or subscription.cleanup_sent:return
+        subscription.cleanup_sent=True
+        if not self._native_stream_current(subscription.provider):return
+        try:subscription.provider.deliver({"t":"unsub","sub":host_id})
+        except Exception:log.warning("Native stream exact unsubscribe cleanup failed; no retry")
+
+    def _native_stream_cancel(self,host_id,subscription):
+        if subscription.terminal:return
+        subscription.terminal=True
+        self._native_stream_cleanup(host_id,subscription)
+
+    def _native_stream_end(self,subscription,error=None,raw_error=None):
+        if subscription.terminal:return
+        try:
+            self._native_stream_ack(subscription)
+            if subscription.terminal:return
+            subscription.terminal=True
+            err=error.to_dict() if error is not None else raw_error
+            subscription.origin.deliver({"t":"end","sub":subscription.origin_id,**({"err":err} if err else {})})
+        except Exception:
+            subscription.terminal=True
+            log.warning("Native stream terminal delivery failed; no retry")
+
+    def _native_stream_failure(self,host_id,subscription,error):
+        if subscription.terminal:return
+        subscription.terminal=True
+        try:
+            envelope={"t":"end","sub":subscription.origin_id} if subscription.acked else {"t":"error","id":subscription.request_id}
+            subscription.origin.deliver({**envelope,"err":error.to_dict()})
+        except Exception:log.warning("Native stream failure delivery failed; no retry")
+        finally:self._native_stream_cleanup(host_id,subscription)
+
+    def _native_stream_uncertain(self,host_id,subscription):
+        from .native_streams import StreamUnavailable
+        self._native_stream_failure(host_id,subscription,StreamUnavailable(subscription.sent))
+
     def _drop_subscription(self, host_id: str) -> None:
+        existing=self.subscriptions.get(host_id)
+        if self.native_streams is not None and existing is not None and not existing.event:
+            retired=self.native_streams.drop(host_id,existing)
+            if retired is not None:self._native_stream_cancel(host_id,retired)
+            return
         subscription = self.subscriptions.pop(host_id, None)
         if subscription is None:
             return
@@ -450,5 +573,9 @@ class Router:
         """End the platform's own streams (``platform.``) on its side, e.g. at shutdown."""
         for host_id, subscription in list(self.subscriptions.items()):
             if subscription.capability.startswith(capability_prefix):
-                del self.subscriptions[host_id]
-                subscription.origin.deliver({"t": "end", "sub": subscription.origin_id, "err": error.to_dict()})
+                if self.native_streams is not None and not subscription.event:
+                    retired=self.native_streams.drop(host_id,subscription)
+                    if retired is not None:self._native_stream_end(retired,error)
+                else:
+                    del self.subscriptions[host_id]
+                    subscription.origin.deliver({"t": "end", "sub": subscription.origin_id, "err": error.to_dict()})
