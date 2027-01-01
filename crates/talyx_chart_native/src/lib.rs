@@ -19,3 +19,5 @@ pub mod rich_view;
 pub mod curve_view;
 
 pub mod marker_view;
+
+pub mod ohlc_view;

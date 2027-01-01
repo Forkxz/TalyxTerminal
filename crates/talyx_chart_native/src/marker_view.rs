@@ -73,14 +73,15 @@ pub struct MarkerOutput {
     pub markers: Vec<(usize, usize, Marker)>, // source logical, output index, marker
 }
 /// Exact subset of web attachTarget: main price bars and first visible local
-/// native histogram/columns. Other local plot/candle/custom/fallback hosts
+/// native histogram/columns or OHLC. Other local custom/fallback hosts
 /// remain pending rather than attaching to a different series or fake bars.
 fn local_anchor(instance: &str, data: &IndicatorData, item: &Value) -> Option<Anchor> {
     let first = data.meta.iter().find(|m| {
         shown(m, item) && !forced(m) && matches!(text(m, "kind"), Some("plot" | "candle" | "bar"))
     })?;
-    if text(first, "kind") != Some("plot")
-        || !matches!(text(first, "style"), Some("histogram" | "columns"))
+    if !crate::ohlc_view::is_ohlc(first)
+        && !(text(first, "kind") == Some("plot")
+            && matches!(text(first, "style"), Some("histogram" | "columns")))
     {
         return None;
     }

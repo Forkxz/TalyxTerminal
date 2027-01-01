@@ -2175,3 +2175,277 @@ fn annotations_do_not_fallback_to_wrong_local_series_or_invent_time() {
     assert_eq!(p[0].markers[0].2.time.timestamp_millis(), 300000);
     assert!(p[1..].iter().all(|p| p.markers.is_empty()));
 }
+
+#[test]
+fn actual_pyne_ohlc_preserves_four_columns_and_independent_color_channels() {
+    use eframe::egui::Color32;
+    use egui_charts::{
+        ChartType,
+        model::{BarData, SeriesFormat},
+        widget::{Chart, SeriesId},
+    };
+    use talyx_chart_native::series_view::ExternalView;
+    let fixture = include_str!("fixtures/pine_ohlc_golden.ndjson");
+    let mut f = Feed::default();
+    for line in fixture.lines() {
+        frame(&mut f, serde_json::from_str(line).unwrap()).unwrap();
+    }
+    let times = f.bars().map(|b| b.time).collect::<Vec<_>>();
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.count(), 9); // 8 OHLC series + 1 local signal; data_window not mounted
+    assert_eq!(view.pending_outputs, 1); // one mark has no valued local OHLC host
+    let id = |chart: &Chart, name: &str| chart.series().find(|(_, o)| o.name == name).unwrap().0;
+    let d = id(&chart, "Dynamic Candles");
+    let wick = id(&chart, "Wick Only");
+    let all_na = id(&chart, "All NA");
+    let unnamed = id(&chart, "Unnamed Body");
+    let forced = id(&chart, "Forced Candles");
+    let dynamic_bar = id(&chart, "Dynamic Bars");
+    let static_bar = id(&chart, "Static Bars");
+    let hidden = id(&chart, "Hidden Bars");
+    assert_eq!(chart.series_pane(d), view.pane("candles"));
+    assert_eq!(chart.series_pane(dynamic_bar), view.pane("bars"));
+    assert_eq!(
+        chart.series_pane(forced),
+        Some(egui_charts::widget::PaneId::MAIN)
+    );
+    assert!(chart.series_order(forced).unwrap() < chart.series_order(SeriesId::MAIN).unwrap());
+    let options = |chart: &Chart, id| chart.series().find(|(s, _)| *s == id).unwrap().1.clone();
+    let o = options(&chart, d);
+    assert_eq!(o.chart_type, ChartType::Candles);
+    assert_eq!(o.candle_border_width, 1.);
+    assert!(!o.style.price_line_visible);
+    assert_eq!(options(&chart, dynamic_bar).chart_type, ChartType::Bars);
+    assert_eq!(
+        options(&chart, dynamic_bar)
+            .style
+            .display_format
+            .unwrap()
+            .kind,
+        SeriesFormat::Percentage
+    );
+    assert_eq!(
+        options(&chart, dynamic_bar)
+            .style
+            .display_format
+            .unwrap()
+            .precision,
+        1
+    );
+    assert_eq!(
+        options(&chart, static_bar)
+            .style
+            .display_format
+            .unwrap()
+            .kind,
+        SeriesFormat::Volume
+    );
+
+    let data = &f.indicators["candles"];
+    let bars = chart.bars(d);
+    assert_eq!(bars.len(), 72);
+    assert_eq!(bars[0].time.timestamp_millis(), times[88]);
+    assert!(bars[0].is_whitespace()); // all channels explicitly NA, real numeric columns
+    let b = &bars[1]; // source89
+    let raw = |part: &str, i: usize| {
+        data.rows
+            .value(&format!("Dynamic Candles ({part})"), times[i])
+            .unwrap()
+    };
+    assert_eq!(
+        (b.open, b.high, b.low, b.close),
+        (
+            raw("open", 89),
+            raw("high", 89),
+            raw("low", 89),
+            raw("close", 89)
+        )
+    );
+    let colors = b.colors.as_ref().unwrap();
+    assert_eq!(
+        (colors.color, colors.wick, colors.border),
+        (
+            Some(Color32::from_rgb(242, 54, 69)),
+            Some(Color32::from_rgb(255, 152, 0)),
+            Some(Color32::from_rgb(41, 98, 255))
+        )
+    );
+    let b = &bars[4]; // source92: NA body, colored wick+border, not whitespace
+    assert!(!b.is_whitespace());
+    assert_eq!(b.close, raw("close", 92));
+    let c = b.colors.as_ref().unwrap();
+    assert_eq!(
+        (c.color, c.wick, c.border),
+        (
+            Some(Color32::TRANSPARENT),
+            Some(Color32::from_rgb(255, 152, 0)),
+            Some(Color32::from_rgb(41, 98, 255))
+        )
+    );
+    assert!(bars[91 - 88].is_whitespace()); // missing close at source91
+    assert!(bars[96 - 88].is_whitespace());
+    let wb = &chart.bars(wick)[0];
+    assert!(!wb.is_whitespace());
+    let c = wb.colors.as_ref().unwrap();
+    assert_eq!(
+        (c.color, c.wick, c.border),
+        (
+            Some(Color32::TRANSPARENT),
+            Some(Color32::from_rgb(156, 39, 176)),
+            Some(Color32::TRANSPARENT)
+        )
+    );
+    assert!(chart.bars(all_na).iter().all(|b| b.is_whitespace()));
+    let un = &chart.bars(unnamed)[0];
+    assert_eq!(un.time.timestamp_millis(), times[144]);
+    assert!(!un.is_whitespace());
+    let c = un.colors.as_ref().unwrap();
+    // Dynamic unnamed body is clear, while its unnamed border falls back to
+    // the series color rather than the transparent body actually painted.
+    assert_eq!(
+        (c.color, c.wick, c.border),
+        (
+            Some(Color32::TRANSPARENT),
+            Some(Color32::from_rgb(8, 153, 129)),
+            Some(options(&chart, unnamed).color)
+        )
+    );
+    assert!(chart.bars(forced)[0].is_whitespace());
+    let b = &chart.bars(forced)[2];
+    assert!(!b.is_whitespace());
+    assert_eq!(
+        b.close,
+        data.rows
+            .value("Forced Candles (close)", times[102])
+            .unwrap()
+    );
+    let db = chart.bars(dynamic_bar);
+    assert_eq!(db.len(), 80);
+    assert!(db[0].is_whitespace());
+    assert_eq!(
+        db[1].colors.as_ref().unwrap().color,
+        Some(Color32::from_rgb(0, 188, 212))
+    );
+    assert!(db[8].is_whitespace()); // source88 has absent close
+    assert!(chart.bars(hidden).iter().all(|b| b.is_whitespace()));
+    assert_eq!(chart.markers(d).len(), 2);
+    assert!(
+        chart
+            .markers(d)
+            .iter()
+            .all(|m| m.time.timestamp_millis() != times[144])
+    );
+    assert!(chart.markers(SeriesId::MAIN).is_empty());
+
+    // A color override never exposes any script-NA channel. Each visible
+    // channel changes independently rather than using a single body color.
+    let mut docframe: Value = serde_json::from_str(fixture.lines().next().unwrap()).unwrap();
+    docframe["revision"] = json!(2);
+    docframe["document"]["display"]["scales"] = json!({"indicatorLabels":false});
+    docframe["document"]["indicators"][0]["styles"] =
+        json!({"Dynamic Candles":{"color":"#123456"},"Wick Only":{"color":"#FEDCBA"}});
+    frame(&mut f, docframe.clone()).unwrap();
+    view.sync(&mut chart, &f);
+    let c = chart.bars(d)[4].colors.as_ref().unwrap();
+    let override_color = Color32::from_rgb(18, 52, 86);
+    assert_eq!(
+        (c.color, c.wick, c.border),
+        (
+            Some(Color32::TRANSPARENT),
+            Some(override_color),
+            Some(override_color)
+        )
+    );
+    assert!(chart.bars(d)[0].is_whitespace());
+    let c = chart.bars(wick)[0].colors.as_ref().unwrap();
+    assert_eq!(
+        (c.color, c.wick, c.border),
+        (
+            Some(Color32::TRANSPARENT),
+            Some(Color32::from_rgb(254, 220, 186)),
+            Some(Color32::TRANSPARENT)
+        )
+    );
+    assert!(!options(&chart, d).style.last_value_visible);
+    frame(&mut f,json!({"type":"indicator","instanceId":"candles","op":"append","time":[times[159]],"values":{},"behindChart":false})).unwrap();
+    view.sync(&mut chart, &f);
+    assert!(chart.series_order(forced).unwrap() > chart.series_order(SeriesId::MAIN).unwrap());
+    // Force-overlay no-scale is an unsupported independent scale, not a
+    // silent price-pane substitution or invented price.
+    frame(&mut f,json!({"type":"indicator","instanceId":"candles","op":"append","time":[times[159]],"values":{},"noScale":true})).unwrap();
+    view.sync(&mut chart, &f);
+    assert!(chart.series().all(|(_, o)| o.name != "Forced Candles"));
+    assert!(view.pending_outputs >= 2);
+    docframe["revision"] = json!(3);
+    docframe["document"]["indicators"][0]["visible"] = json!(false);
+    frame(&mut f, docframe).unwrap();
+    view.sync(&mut chart, &f);
+    assert!(chart.series().all(|(_, o)| o.name != "Dynamic Candles"));
+    assert!(chart.markers(d).is_empty());
+    f.await_replace();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.count(), 0);
+}
+
+#[test]
+fn ohlc_wire_offsets_and_missing_or_invalid_rows_never_invent_prices() {
+    use eframe::egui::Color32;
+    use talyx_chart_native::ohlc_view::plan;
+    let mut f = Feed::default();
+    let times = vec![60000, 120000, 300000, 360000, 420000];
+    frame(&mut f, doc(1, "BTC", "candles")).unwrap();
+    frame(
+        &mut f,
+        bars(
+            "replace",
+            times.iter().map(|t| bar(*t, 10.)).collect(),
+            json!({}),
+        ),
+    )
+    .unwrap();
+    let meta = json!({"id":"ohlc","kind":"candle","show_last":4,"offset":1,"color":"#112233"});
+    frame(
+        &mut f,
+        json!({"type":"indicator","instanceId":"i","op":"replace","time":times,
+        "meta":[meta.clone()],
+        "values":{"ohlc (open)":[1.,2.,3.,4.,5.],"ohlc (high)":[2.,4.,null,3.,7.],
+                  "ohlc (low)":[0.,1.,2.,3.,4.],"ohlc (close)":[2.,3.,4.,5.,6.]}}),
+    )
+    .unwrap();
+    let p = plan(&f, &f.indicators["i"], &meta, None, Color32::WHITE);
+    assert!(p.pending);
+    assert_eq!(p.bars.len(), 3);
+    assert_eq!(p.bars[0].time.timestamp_millis(), times[2]);
+    assert_eq!(
+        (
+            p.bars[0].open,
+            p.bars[0].high,
+            p.bars[0].low,
+            p.bars[0].close
+        ),
+        (2., 4., 1., 3.)
+    );
+    assert_eq!(p.bars[1].time.timestamp_millis(), times[3]);
+    assert!(p.bars[1].is_whitespace()); // absent high
+    assert_eq!(p.bars[2].time.timestamp_millis(), times[4]);
+    assert!(p.bars[2].is_whitespace()); // invalid high, no auto repair or dropped logical slot
+    assert!(!p.terminal_label);
+    frame(&mut f, bars("append", vec![bar(600000, 11.)], json!({}))).unwrap();
+    let p = plan(&f, &f.indicators["i"], &meta, None, Color32::WHITE);
+    assert_eq!(p.bars.len(), 3);
+    assert_eq!(p.bars[2].time.timestamp_millis(), 600000);
+    assert_eq!(
+        (
+            p.bars[2].open,
+            p.bars[2].high,
+            p.bars[2].low,
+            p.bars[2].close
+        ),
+        (5., 7., 4., 6.)
+    );
+    assert!(p.pending); // malformed host row and still-unreceived future logical slot
+}

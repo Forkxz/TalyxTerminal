@@ -2,6 +2,7 @@
 use crate::{
     feed::Feed,
     marker_view::{Anchor, MarkerView, is_marker},
+    ohlc_view::{is_ohlc, plan as ohlc_plan},
     rich_view::{RichView, is_curve, plan as rich_plan},
     series::{IndicatorData, RowData, plot_rows, plotted_value, stack_source},
 };
@@ -46,6 +47,7 @@ struct PlannedSeries {
     options: SeriesOptions,
     formatter: Option<SeriesFormatter>,
     stack_peer: Option<Key>,
+    main_layer: Option<bool>, // OHLC overlay behind/on top of chart bars
     bars: Vec<Bar>,
 }
 
@@ -157,6 +159,90 @@ impl ExternalView {
                         str_at(item, "paneId").unwrap_or("price")
                     };
                     if pane != "price" && !pane_order.iter().any(|(id, _)| id == pane) {
+                        continue;
+                    }
+                    if is_ohlc(meta) {
+                        // Web shown() only includes pane/all or an unspecified display.
+                        if !matches!(str_at(meta, "display"), None | Some("all" | "pane")) {
+                            continue;
+                        }
+                        if data.no_scale && pane == "price" {
+                            pending += 1;
+                            continue;
+                        }
+                        let user = str_at(style, "color");
+                        let script = str_at(meta, "color");
+                        let fallback = palette(index + missing_colors);
+                        if user.and_then(parse_color).is_none()
+                            && script.and_then(parse_color).is_none()
+                        {
+                            missing_colors += 1;
+                        }
+                        let plan = ohlc_plan(feed, data, meta, user, fallback);
+                        pending += usize::from(plan.pending);
+                        let candle = str_at(meta, "kind") == Some("candle");
+                        let mut options = SeriesOptions {
+                            name: str_at(meta, "title").unwrap_or(plot).into(),
+                            chart_type: if candle {
+                                ChartType::Candles
+                            } else {
+                                ChartType::Bars
+                            },
+                            color: plan.legend_color,
+                            up_color: plan.legend_color,
+                            down_color: plan.legend_color,
+                            candle_border_width: if candle { 1. } else { 0. },
+                            scale: if pane == "price" {
+                                main_scale
+                            } else {
+                                SeriesScale::Right
+                            },
+                            ..Default::default()
+                        };
+                        options.style.price_line_visible = false;
+                        options.style.last_value_visible = plan.terminal_label
+                            && doc
+                                .display
+                                .pointer("/scales/indicatorLabels")
+                                .and_then(Value::as_bool)
+                                != Some(false);
+                        let precision = meta
+                            .get("precision")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .or_else(|| {
+                                if pane == "price" {
+                                    feed.price_format.as_ref().map(|f| f.precision)
+                                } else {
+                                    None
+                                }
+                            });
+                        let mut formatter = precision.map(SeriesFormatter::Decimal);
+                        if let Some(kind) = match str_at(meta, "format") {
+                            Some("volume") => Some(SeriesFormat::Volume),
+                            Some("percent") => Some(SeriesFormat::Percentage),
+                            _ => None,
+                        } {
+                            let mut format = SeriesDisplayFormat::default();
+                            format.kind = kind;
+                            format.precision = if kind == SeriesFormat::Volume {
+                                2
+                            } else {
+                                precision.unwrap_or(2).min(12) as u8
+                            };
+                            format.min_move = 10f64.powi(-i32::from(format.precision));
+                            options.style.display_format = Some(format);
+                            formatter = None;
+                        }
+                        desired.push(PlannedSeries {
+                            key: Key::Indicator(id.into(), plot.into()),
+                            pane: pane.into(),
+                            options,
+                            formatter,
+                            stack_peer: None,
+                            main_layer: (pane == "price").then_some(data.behind_chart),
+                            bars: plan.bars,
+                        });
                         continue;
                     }
                     let columns = matches!(str_at(meta, "style"), Some("histogram" | "columns"));
@@ -274,6 +360,7 @@ impl ExternalView {
                         pane: pane.into(),
                         formatter,
                         stack_peer: stack.map(|peer| Key::Indicator(id.into(), peer.into())),
+                        main_layer: None,
                         options,
                         bars,
                     });
@@ -314,6 +401,7 @@ impl ExternalView {
                     key: Key::Comparison(id.into()),
                     pane: "price".into(),
                     stack_peer: None,
+                    main_layer: None,
                     formatter: data
                         .price_format
                         .as_ref()
@@ -396,6 +484,13 @@ impl ExternalView {
                 *old_formatter = s.formatter;
             }
             chart.set_data(*id, s.bars);
+            if let Some(behind) = s.main_layer
+                && let (Some(at), Some(main)) =
+                    (chart.series_order(*id), chart.series_order(SeriesId::MAIN))
+                && (behind && at > main || !behind && at < main)
+            {
+                chart.set_series_order(*id, main);
+            }
         }
         for (sum, peer) in stack_pairs {
             if let (Some((sum, _, _, _)), Some((peer, _, _, _))) =
