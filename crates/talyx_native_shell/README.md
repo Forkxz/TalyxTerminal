@@ -2287,3 +2287,53 @@ counts, and rejects
 any other data, source, watchlist or SQLite mutation. This is distinct from
 the mixed save itself, which retains the strict original Market storage
 comparison; no external source or provider is used.
+
+### Stage 44: original Quant, read-only main Dock
+
+The separate feature `fixture-quant-preview` restores one actual visible
+saved `quant.workspace` Dock pane using the existing original Host bridge
+and official Quant worker. It requires the explicit loopback Host,
+`--open-snapshot`, `--disposable-quant-preview` and
+`TALYX_NATIVE_DISPOSABLE_QUANT=yes`. No editor ticket, native window
+ownership or Chart observer is created. Default build does not accept
+this flag.
+
+Original Quant owns all research computation and persisted objects/runs.
+The native pane displays complete bounded workspace-only object inventory
+(up to 40 rows). For an existing selected object it requires that exact
+ID in the workspace inventory **before** invoking the original
+`read_object` summary: that original action resolves by ID, so a foreign
+saved reference may not become authority to read or adopt. It checks the
+row version, original persisted project digest and complete bounded run
+list, then rechecks the same summary. Local list selection is explicitly
+not persisted. Unsupported saved run/code/library routes, missing or
+foreign objects, incomplete lists, worker/scope changes and ordinary
+window precedence fail closed. This is a read-only point-in-time view, not
+a mutable Quant workbench, live research kernel or new adoption protocol.
+
+The acceptance fixture uses the original Quant create/update actions only
+during explicit disposable setup, then observes the real original Host
+router receives during the native view. It expects workspace list,
+selected summary, scoped run list, summary recheck, and no extra Quant
+calls. Foreign saved references may only list their own workspace;
+unsupported route makes no Quant calls. Fresh original Host+Quant reopen
+must restore the same saved selection without reseeding or adoption; all
+Quant SQLite logical rows, project files and saved snapshot bytes are
+compared. There are no provider calls, research runs or user files.
+
+```bash
+cargo build --locked --release --manifest-path crates/talyx_native_shell/Cargo.toml \
+  --features fixture-quant-preview --bin talyx-native-shell
+# Explicit disposable original Host + worker and real X11 native window:
+TALYX_NATIVE_DISPOSABLE_QUANT=yes TALYX_NO_AUTO_LAUNCH=1 \
+TALYX_NATIVE_SHELL_BINARY="$PWD/crates/talyx_native_shell/target/release/talyx-native-shell" \
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_quant_preview.py /tmp/native-quant
+```
+
+Quant's original frontend also uses adoption and kernel/leave lifecycle;
+no write/save adapter is registered here. Agent's dynamic action branches
+need exact original effect-branch authorization (not the broad action's
+union of effects); Developer's document/project reads require separate
+scope/privacy handling, and its original prepare-save flush/checkpoint
+must not be fabricated. Both remain intentionally unmounted and cannot
+be counted as coherent mutable save participants.

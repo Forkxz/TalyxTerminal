@@ -15,6 +15,8 @@ fixture-layout-link = []
 fixture-replay-recording = []
 # Explicit actual disposable authenticated editor; default application cannot mount.
 fixture-native-editor = ["dep:sha2"]
+# Explicit scoped read-only original Quant workspace fixture, default off.
+fixture-quant-preview = []
 
 [dependencies]
 talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "693e876c82f1b8c85438c0e3f62ab059f747f140", default-features = false }

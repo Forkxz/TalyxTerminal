@@ -20,3 +20,6 @@ pub mod fixture_workspace;
 
 #[cfg(feature = "fixture-native-editor")]
 mod fixture_market_preview;
+
+#[cfg(feature = "fixture-quant-preview")]
+mod fixture_quant_preview;

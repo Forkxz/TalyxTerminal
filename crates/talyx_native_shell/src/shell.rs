@@ -109,6 +109,8 @@ pub struct Shell {
     mixed_fixture: Option<MixedFixture>,
     #[cfg(feature = "fixture-native-editor")]
     market_preview: Option<crate::fixture_market_preview::MarketPreview>,
+    #[cfg(feature = "fixture-quant-preview")]
+    quant_preview: Option<crate::fixture_quant_preview::QuantPreview>,
     preflight: Option<WorkspacePreflight>,
     inventory_review: Option<InventoryReview>,
     #[cfg(test)]
@@ -161,15 +163,58 @@ impl Shell {
         shell.market_preview = Some(crate::fixture_market_preview::MarketPreview::new(snapshot));
         shell
     }
+    #[cfg(feature = "fixture-quant-preview")]
+    pub fn live_open_quant_preview(endpoint: Endpoint, snapshot: String) -> Self {
+        let mut shell = Self::live_open(endpoint, snapshot.clone());
+        shell.quant_preview = Some(crate::fixture_quant_preview::QuantPreview::new(snapshot));
+        shell
+    }
     fn fixture_mode(&self) -> bool {
         #[cfg(feature = "fixture-native-editor")]
-        {
-            self.mixed_fixture.is_some() || self.market_preview.is_some()
-        }
+        let mixed = self.mixed_fixture.is_some() || self.market_preview.is_some();
         #[cfg(not(feature = "fixture-native-editor"))]
+        let mixed = false;
+        #[cfg(feature = "fixture-quant-preview")]
+        let quant = self.quant_preview.is_some();
+        #[cfg(not(feature = "fixture-quant-preview"))]
+        let quant = false;
+        mixed || quant
+    }
+    #[cfg(feature = "fixture-quant-preview")]
+    fn quant_scope(&self) -> Option<SavedInfo> {
+        let preview = self.quant_preview.as_ref()?;
+        if self.screen != Screen::Workspace
+            || !matches!(
+                self.active_preview_state(),
+                Some(PreviewState::Current {
+                    ordinary_busy: false
+                })
+            )
         {
-            false
+            return None;
         }
+        let w = self
+            .workspaces
+            .iter()
+            .find(|w| Some(&w.id) == self.active.as_ref())?;
+        let info = w.info.as_ref()?;
+        let [panel] = w.panels.as_slice() else {
+            return None;
+        };
+        if info.snapshot_id != preview.snapshot
+            || panel.kind != "module:quant"
+            || panel.panel_type() != Some("quant.workspace")
+            || w.dock_error.is_some()
+        {
+            return None;
+        }
+        let grid = w.grid()?;
+        let groups = grid.groups();
+        if groups.len() != 1 || groups[0].active != panel.id || groups[0].tabs != [panel.id.clone()]
+        {
+            return None;
+        }
+        Some(info.clone())
     }
     #[cfg(feature = "fixture-native-editor")]
     fn mixed_scope(&self) -> Option<SavedInfo> {
@@ -266,6 +311,8 @@ impl Shell {
             mixed_fixture: None,
             #[cfg(feature = "fixture-native-editor")]
             market_preview: None,
+            #[cfg(feature = "fixture-quant-preview")]
+            quant_preview: None,
             preflight: None,
             inventory_review: None,
             #[cfg(test)]
@@ -302,6 +349,14 @@ impl Shell {
     }
 
     fn open_saved(&mut self, info: &SavedInfo) {
+        #[cfg(feature = "fixture-quant-preview")]
+        if self
+            .quant_preview
+            .as_ref()
+            .is_some_and(|p| p.snapshot != info.snapshot_id)
+        {
+            return;
+        }
         #[cfg(feature = "fixture-native-editor")]
         if self
             .mixed_fixture
@@ -1535,6 +1590,10 @@ impl Shell {
 
     fn workspace(&mut self, ui: &mut egui::Ui, p: Palette) {
         let fixture_mode = self.fixture_mode();
+        #[cfg(feature = "fixture-quant-preview")]
+        let quant_mode = self.quant_preview.is_some();
+        #[cfg(not(feature = "fixture-quant-preview"))]
+        let quant_mode = false;
         #[cfg(feature = "fixture-native-editor")]
         let editor_mode = self.mixed_fixture.is_some();
         #[cfg(not(feature = "fixture-native-editor"))]
@@ -1614,6 +1673,8 @@ impl Shell {
             ui.label(
                 RichText::new(if editor_mode {
                     "Explicit disposable mixed editor"
+                } else if quant_mode {
+                    "Explicit saved Quant preview · read-only"
                 } else if fixture_mode {
                     "Explicit restored mixed preview · read-only"
                 } else if w.saved {
@@ -1894,7 +1955,8 @@ Worker digest {}",proof.boot,proof.presentation,proof.module_generation,proof.wo
                     "Another Host window or unsaved session is active · saved layout only",
                 );
             }
-            ui.label(RichText::new(if fixture_mode {"Saved v6 Dock · exact Chart + Market fixture · local divider resize only"}
+            ui.label(RichText::new(if quant_mode {"Saved v6 Dock · exact Quant scope · read-only local selection"}
+                else if fixture_mode {"Saved v6 Dock · exact Chart + Market fixture · local divider resize only"}
                 else {"Native layout preview · drag dividers to resize locally; saved workspace remains untouched."}).small().color(p.muted));
             if let Some(err) = &w.dock_error {
                 ui.label(
@@ -2075,6 +2137,24 @@ Worker digest {}",proof.boot,proof.presentation,proof.module_generation,proof.wo
             );
             let content = Rect::from_min_max(bar.left_bottom(), r.max);
             if let Some(panel) = w.panels.iter().find(|p| p.id == g.active) {
+                #[cfg(feature = "fixture-quant-preview")]
+                if let Some(preview) = &mut self.quant_preview {
+                    let rect = content.shrink(12.);
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt((&w.id, &panel.id, "quant-read-only"))
+                            .max_rect(rect),
+                        |child| {
+                            child.set_clip_rect(rect);
+                            if panel.kind == "module:quant" {
+                                preview.ui(child);
+                            } else {
+                                child.label("Unsupported Quant fixture panel");
+                            }
+                        },
+                    );
+                    continue; // no Chart registry/owner or mixed editor
+                }
                 #[cfg(feature = "fixture-native-editor")]
                 if let Some(fixture) = &mut self.mixed_fixture {
                     let rect = content.shrink(10.);
@@ -2403,7 +2483,50 @@ impl eframe::App for Shell {
             }
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
+        #[cfg(feature = "fixture-quant-preview")]
+        if self.quant_preview.is_some() {
+            let claim = self.quant_scope().and_then(|scope| {
+                let w = self
+                    .workspaces
+                    .iter()
+                    .find(|w| Some(&w.id) == self.active.as_ref())?;
+                let panel = w.panels.first()?.clone();
+                let module = self
+                    .catalog
+                    .modules
+                    .iter()
+                    .find(|m| m.id == "quant")?
+                    .clone();
+                Some((
+                    scope,
+                    self.catalog.boot_id.clone(),
+                    panel,
+                    module,
+                    self.endpoint.clone()?,
+                ))
+            });
+            let preview = self.quant_preview.as_mut().unwrap();
+            if let Some((scope, boot, panel, module, endpoint)) =
+                claim.filter(|_| !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false)))
+            {
+                preview.present(endpoint, scope, boot, &panel, &module);
+            } else if preview.mounted() {
+                preview.retire();
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
         self.render(ui);
+        #[cfg(feature = "fixture-quant-preview")]
+        if self.quant_preview.is_some() {
+            let valid = self.quant_scope().is_some();
+            let preview = self.quant_preview.as_mut().unwrap();
+            if !valid && preview.mounted() {
+                preview.retire();
+            }
+            self.registry.dispose_all();
+            self.native_owner = None;
+            return;
+        }
         #[cfg(feature = "fixture-native-editor")]
         if self.market_preview.is_some() && self.mixed_scope().is_none() {
             let preview = self.market_preview.as_mut().unwrap();

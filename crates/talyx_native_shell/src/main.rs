@@ -5,6 +5,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut host = None;
     let mut check_host = false;
+    #[cfg(feature = "fixture-quant-preview")]
+    let mut disposable_quant = false;
     let mut snapshot = None;
     #[cfg(feature = "fixture-native-editor")]
     let mut disposable_editor = None;
@@ -14,6 +16,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--check-host" => check_host = true,
+            #[cfg(feature = "fixture-quant-preview")]
+            "--disposable-quant-preview" => disposable_quant = true,
             #[cfg(feature = "fixture-native-editor")]
             "--disposable-mixed-preview" => disposable_preview = true,
             #[cfg(feature = "fixture-native-editor")]
@@ -50,6 +54,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             || std::env::var("TALYX_NATIVE_DISPOSABLE_EDITOR").as_deref() != Ok("yes"))
     {
         return Err("Explicit isolated mixed fixture requires Host, snapshot, drawing, disposable opt-in and private pipe".into());
+    }
+    #[cfg(feature = "fixture-quant-preview")]
+    if disposable_quant
+        && (check_host
+            || host.is_none()
+            || snapshot.is_none()
+            || std::env::var("TALYX_NATIVE_DISPOSABLE_QUANT").as_deref() != Ok("yes"))
+    {
+        return Err("Explicit isolated read-only Quant fixture requires Host, snapshot and disposable opt-in".into());
+    }
+    #[cfg(all(feature = "fixture-quant-preview", feature = "fixture-native-editor"))]
+    if disposable_quant && (disposable_editor.is_some() || disposable_preview) {
+        return Err("Quant and mixed editor fixture modes are mutually exclusive".into());
     }
     if check_host {
         let host = host.ok_or("--check-host requires --host")?;
@@ -99,6 +116,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     #[cfg(not(feature = "fixture-native-editor"))]
     let fixture: Option<Shell> = None;
+    #[cfg(feature = "fixture-quant-preview")]
+    let fixture = if disposable_quant {
+        Some(Shell::live_open_quant_preview(
+            Endpoint::new(host.as_deref().unwrap(), &origin)?,
+            snapshot.clone().unwrap(),
+        ))
+    } else {
+        fixture
+    };
     let shell = if let Some(fixture) = fixture {
         fixture
     } else {
