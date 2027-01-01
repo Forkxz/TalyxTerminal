@@ -44,6 +44,8 @@ class NativeChartPreview:
     snapshot_id: str
     revision: str
     module_valid: Callable[[], bool] = field(repr=False)
+    # Observer path identity only; no new admission or Market permission.
+    chart_id: str | None = None
     revoked: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     reason: str = ""
 
@@ -350,7 +352,8 @@ class Workspaces:
     # ── native Chart observer admission (Host event-loop transaction) ──
 
     async def acquire_native_chart_preview(self, workspace_id: str, session: str, snapshot_id: str,
-                                           revision: str, module_valid: Callable[[], bool]) -> NativeChartPreview:
+                                           revision: str, module_valid: Callable[[], bool],
+                                           *, chart_id: str | None = None) -> NativeChartPreview:
         """Read snapshot under the same lock as save/rename; no await between final
         window/module checks and reservation. Existing window admissions never wait
         for or fail because of an observer. Revoked generations cannot be reused."""
@@ -372,7 +375,7 @@ class Workspaces:
             if (record["hasWindow"] or record["unsaved"] is True or self.chart_window_streams.get(workspace_id)
                     or (previous is not None and not previous.revoked.is_set())):
                 raise ContractError("conflict", "Another window or native Chart preview is active")
-            lease = NativeChartPreview(workspace_id, session, snapshot_id, revision, module_valid)
+            lease = NativeChartPreview(workspace_id, session, snapshot_id, revision, module_valid, chart_id=chart_id)
             self.native_chart_previews[workspace_id] = lease
             return lease
 

@@ -843,7 +843,7 @@ def create_app(host: Host) -> FastAPI:
 
                     lease = await host.workspaces.acquire_native_chart_preview(
                         workspace_id, session, supplied["talyx-preview-snapshot"],
-                        supplied["talyx-preview-revision"], module_valid)
+                        supplied["talyx-preview-revision"], module_valid, chart_id=path.rsplit("/", 1)[1])
                 elif ordinary_chart and workspace_id:
                     # Ordinary Electron/Chart streams retain precedence even while their
                     # window is mounting and has not yet called workspace.shown.

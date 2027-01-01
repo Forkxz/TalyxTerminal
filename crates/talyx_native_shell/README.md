@@ -1356,3 +1356,62 @@ an explicit authorized credential handoff or narrower Host admission
 would be required before connecting a native Market client. No credential
 was loaded/copied, no Origin policy changed, no Market call/subscribe sent,
 and no Chart parsing, reducers or rendering duplicated in this stage.
+
+### Stage 24: actual disposable narrow Market transport lab (not enabled)
+
+The original native Chart observer lease now retains its actual admitted
+socket path's chart ID as metadata only; the existing admission checks,
+ordinary-window priority, writer restrictions, and release semantics are
+unchanged. This is **not** a Market grant. The real desktop Bearer token
+authorizes the broader desktop bridge, and the preview's web UI Origin
+is not a native Market credential. The original `read_footprint` action
+can backfill trades/sub-bars, and Market subscriptions can start live
+sources; the lab intentionally excludes both as well as recording/trading.
+
+`tests/live_native_market_history.py` explicitly constructs a fresh
+disposable Host app and injects a test-only HTTP POST route into that app
+object. Neither original Host's `create_app` nor the native executable
+registers the route. A fresh, one-use, 90-second test capability is issued
+only by the harness after the original official Chart preview returns a
+real saved Document. The native Rust test-only client uses a loopback
+exact path, no proxy/redirect or Origin, and the explicit ephemeral
+fixture capability (not a desktop token). The fixture endpoint denies
+every Origin header, arbitrary operation, extra field, wrong token,
+workspace/snapshot/revision/boot/bridge/owner, chart/instrument/series,
+Market/Chart PID/digest, range, limit and fill mismatch. It checks an
+exact saved single-chart manifest and original public Chart read,
+derives the actual calling identity from the live admitted Host bridge,
+checks Chart's Market dependency and original Host authorize/resolve
+contract, then calls the original router with **only** a fixed
+`market.read_series` request: recorded 1m order_book, exact instrument
+and series, fixed closed two-minute range, limit 2, `fill:none`. No
+generic forwarding, source credentials, desktop control hello, ordinary
+window registration, trade/recording calls, or production feature flag.
+
+The original Market worker uses its real declarations, storage writer,
+read_series and public result schema, with a copied synthetic mock
+source fixture; no external source/paid fetch/live order-book provider
+or Chart DTO/reducer/render duplication. Validate actual bounded
+result identity, no forming row, actual fill response `{state:skipped,problem:null}`, and withhold publication after revocation. A controlled
+fixture-only hold **after** the second real provider result proves actual
+ordinary Chart stream priority before delivery; it is not evidence of
+atomic cross-process transaction/cancellation in production. A fresh
+unused grant after revocation must be refused without dispatch. Original
+saved snapshot bytes, scoped Chart rows, and original recorded Market book pointer/Parquet file hashes must remain exact.
+
+Run only on a fresh disposable Linux fixture, with original Market
+runtime dependencies in addition to Shell's existing Host/Chart
+dependencies:
+
+```sh
+TALYX_NATIVE_DISPOSABLE_MARKET=yes PYTHONPATH="$PWD/sdk:$PWD" \
+ python crates/talyx_native_shell/tests/live_native_market_history.py
+```
+
+Production Market transport remains unavailable. The lab capability
+issuer is not a deployed credential service; a production path would
+need separately reviewed scoped admission/credential issuance, actual
+Market permissions/source cost policy, scope/window/replay validation,
+real cancellation and reconnect protocol. No live Market access or
+production writer/overwrite/recovery is enabled; the shared Chart pin
+and UI are unchanged.
