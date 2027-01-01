@@ -1685,3 +1685,64 @@ macOS Apple Silicon/locked CPython3.13 and Windows GUI acceptance, native
 module parity, existing-workspace save/flush/recovery and shared settings/
 community actions remain separate prerequisites; no packaged replacement
 is implied by this isolated fixture.
+
+### Linux developer preview launcher (Stage 30, optional, source-only)
+
+Existing Electron installers, Host production entry point and module data paths remain unchanged.
+For a developer with the repository's ordinary **Host Python dependencies already installed** and
+Cargo/Rust (crate minimum 1.95; verified 1.101), warm dependency caches, X11/Wayland and OpenGL:
+
+```sh
+# From the repo root, using the chosen developer Python environment:
+python scripts/native_shell_preview.py --confirm-disposable
+# Headless read-only existing bridge/catalog verification and teardown:
+python scripts/native_shell_preview.py --confirm-disposable --check-only
+# Optional new evidence file (will not overwrite):
+python scripts/native_shell_preview.py --confirm-disposable --report preview-result.json
+```
+
+This always builds the **default native binary** using Cargo's checked-in lock, release,
+offline, no default/fixture features. It does not download/install anything or use a previous
+unverified binary. The upstream Python uv lock only declares Windows AMD64/Apple Silicon
+CPython 3.13; the Linux Python 3.12 Host verification used a separate pre-existing developer
+environment. The optional evidence records actual Python package versions plus the binary,
+Cargo.lock and uv.lock hashes, not a claim that Linux Python matches a supported locked
+distribution. No released installer or portable bundled Python distribution is produced.
+
+The launcher creates a new owner-private disposable directory, including separate HOME/XDG
+configuration/cache/data and an in-memory secret store. It never reads an existing TALYX data
+root or desktop token, launches with desktop updates disabled, signal listener disabled and
+no auto-started business modules; genuine installed-module manifest/catalog entries are visible
+but workers remain stopped. It passes only a small OS/display environment allowlist (including
+the selected X11/Wayland display access) instead of inheriting API keys/proxy settings. This
+does not provide a general OS network sandbox, nor support live Market/provider access.
+The original HostServer and bridge remain in use; a kernel-reserved IPv4 loopback socket is
+inherited by the child directly (no free-port race or connection to an existing Host). A private
+pipe identifies the actual Host process and instance; the launcher waits for exact matching
+health, then executes the native binary's real existing Origin/session catalog handshake before
+launching the window. No new route, no fake registration, no broad desktop bearer, and no
+production write or recovery activation. An explicit scratch workspace action affects only the
+throwaway profile.
+
+Close the native window to stop the launcher. Host and UI are owned child processes; startup
+deadline, invalid display, unexpected child exit, Ctrl-C/SIGTERM trigger bounded shutdown
+(owned process groups only, terminate/kill fallback), then the temporary profile is removed.
+An EOF watcher stops the Host if the launcher pipe disappears. A hard SIGKILL or machine loss
+of the launcher itself cannot guarantee GUI teardown or temp-directory deletion; this is not
+installation-grade crash recovery. No existing external Host is contacted or stopped, including
+when an explicit `--port` is already occupied.
+
+Actual isolated Linux/Xvfb acceptance:
+`TALYX_NATIVE_DISPOSABLE_LAUNCHER=yes python crates/talyx_native_shell/tests/live_native_preview_launcher.py NEW_OUTPUT_DIR`
+requires the developer Python environment plus Xlib, psutil, Pillow and websockets, and
+a dedicated mapped X11/Xvfb display (not the user's normal desktop). Tests covered actual
+occupied listener refusal without any connection; startup timeout cleanup; genuine headless
+catalog; absent/wrong Origin 403 plus exact allowed Origin Host-issued session; actual
+1180x760 native Home window WM_DELETE normal shutdown; real Host SIGKILL while UI is running
+and owned UI teardown; invalid display failure and Host teardown; all owned PIDs, bound
+ports and disposable profiles retired. The native catalog reported 0 saved workspaces,
+6 modules (including platform), 0 open and 0 unreadable; all five official business module
+workers remained stopped. No Chart code is duplicated, no pin changes, no user profile,
+live account, market source or production installer is accessed. Actual macOS/Windows
+packaging and GUI, native production editing/transaction recovery, business module migration
+and real licensed Market connections remain separate work.
