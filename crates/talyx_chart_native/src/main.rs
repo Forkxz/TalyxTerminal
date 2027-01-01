@@ -5,28 +5,21 @@ mod capture;
 use egui_charts::{
     ChartType,
     drawings::DrawingToolType,
-    model::{BarData, Timeframe},
     studies::{BollingerBands, EMA, RSI, SMA},
     theme::Theme,
-    widget::{Chart, SeriesId},
+    widget::SeriesId,
 };
-use std::{
-    num::{NonZeroU64, NonZeroUsize},
-    path::PathBuf,
-    time::Duration,
-};
+use std::{path::PathBuf, time::Duration};
 use talyx_chart_native::{
-    adapter::document_renderer as renderer,
     controls::{Action, Controls},
     drawing_commit::{Draft, StoredDraft, eligible, record, stored_candidates},
-    drawing_view::StoredDrawings,
-    feed::{Feed, MAX_BARS},
-    footprint_view::{self, FootprintCache, FootprintView},
-    projection_view::{self, ProjectionView},
-    series_view::ExternalView,
+    feed::Feed,
+    footprint_view::{self, FootprintCache},
+    projection_view,
+    scene::{ChartScene, FeedBatch, SceneUpdate},
     transport::{Event, Source, Worker},
     wire::Message,
-    workspace_alerts::{Alert, AlertLineView, AlertPriceUpdate, WorkspaceAlerts},
+    workspace_alerts::{Alert, AlertPriceUpdate, WorkspaceAlerts},
 };
 
 const USAGE: &str = "talyx-chart-native --fixture <ndjson> | --headless-fixture <ndjson> | --footprint-fixture <chart.ndjson> <market.ndjson> | --headless-footprint-fixture <chart.ndjson> <market.ndjson> | --live <loopback-host-origin> <workspace-id> <chart-id>\nLive mode requires TALYX_WINDOW_SESSION in the environment; never put a session in argv.";
@@ -50,7 +43,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if flag == "--headless-footprint-fixture" {
                 app.load_footprint_fixture(std::path::Path::new(&extra[0]))?;
-                app.chart
+                app.scene
+                    .chart
                     .set_visible_bars((app.feed.closed().len() + 2).clamp(8, 30));
             }
             let context = egui::Context::default();
@@ -66,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             let shapes = output.shapes.len();
             output.textures_delta.clear();
-            let rows = app.chart.bars(SeriesId::MAIN).len();
+            let rows = app.scene.chart.bars(SeriesId::MAIN).len();
             if rows == 0 || shapes == 0 {
                 return Err("No chart bars or render shapes".into());
             }
@@ -145,11 +139,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if theme.len() == 2 && theme[0] == "footprint" {
                 app.load_footprint_fixture(std::path::Path::new(&theme[1]))?;
-                app.chart
+                app.scene
+                    .chart
                     .set_visible_bars((app.feed.closed().len() + 2).clamp(8, 30));
             }
             if projection_view::mode(&app.feed, true).is_some() {
-                app.chart
+                app.scene
+                    .chart
                     .set_visible_bars((app.feed.closed().len() + 4).clamp(8, 80));
             }
             let (width, height) = (1440, 900);
@@ -317,14 +313,10 @@ struct PendingAlert {
     sent_at: std::time::Instant,
 }
 struct NativeChart {
-    chart: Chart,
+    scene: ChartScene,
     worker: Worker,
     workspace_worker: Option<Worker>,
     workspace: WorkspaceAlerts,
-    workspace_lines: AlertLineView,
-    projection_view: ProjectionView,
-    footprint_cache: FootprintCache,
-    footprint_view: FootprintView,
     pending_footprint: Option<PathBuf>,
     footprint_error: Option<String>,
     workspace_transport: &'static str,
@@ -339,11 +331,7 @@ struct NativeChart {
     fixture: bool,
     transport: &'static str,
     error: Option<String>,
-    selected: Option<ChartType>,
-    last_document: Option<talyx_chart_native::wire::Document>,
     studies: [Option<SeriesId>; 4],
-    external: ExternalView,
-    drawings: StoredDrawings,
     controls: Option<Controls>,
     control_shared: bool,
     enable_drawing_add: bool,
@@ -362,18 +350,11 @@ struct NativeChart {
 }
 impl NativeChart {
     fn new(source: Source, fixture: bool) -> Self {
-        let mut chart = Chart::new(BarData::from_bars(Vec::new()));
-        chart.set_visible_bars(120);
-        chart.set_bar_limit(SeriesId::MAIN, NonZeroUsize::new(MAX_BARS + 1));
         Self {
-            chart,
+            scene: ChartScene::new(),
             worker: talyx_chart_native::transport::spawn(source),
             workspace_worker: None,
             workspace: WorkspaceAlerts::default(),
-            workspace_lines: AlertLineView::default(),
-            projection_view: ProjectionView::default(),
-            footprint_cache: FootprintCache::default(),
-            footprint_view: FootprintView::default(),
             pending_footprint: None,
             footprint_error: None,
             workspace_transport: "Workspace unavailable",
@@ -388,11 +369,7 @@ impl NativeChart {
             fixture,
             transport: "Connecting",
             error: None,
-            selected: None,
-            last_document: None,
             studies: [None; 4],
-            external: ExternalView::default(),
-            drawings: StoredDrawings::default(),
             controls: None,
             control_shared: false,
             enable_drawing_add: false,
@@ -718,7 +695,7 @@ impl NativeChart {
                 ui.label(format!(
                     "{} alerts · {} price levels on current chart",
                     self.workspace.alerts.len(),
-                    self.workspace_lines.count()
+                    self.scene.alert_lines()
                 ));
                 ui.separator();
                 self.show_alert_editor(ui);
@@ -780,11 +757,7 @@ impl NativeChart {
             });
     }
     fn drain(&mut self) {
-        let mut dirty = false;
-        let mut updates_only = true;
-        let was_loaded = self.feed.loaded;
-        let old_forming = self.feed.forming().map(|bar| bar.time);
-        // Coalesce multiple binary/text frames in arrival order into one renderer update.
+        let mut batch = FeedBatch::new(&self.feed);
         for _ in 0..128 {
             let Ok(event) = self.worker.rx.try_recv() else {
                 break;
@@ -794,8 +767,7 @@ impl NativeChart {
                     self.transport = "Connecting";
                     self.invalidate_drawing_reviews();
                     self.feed.await_replace();
-                    dirty = true;
-                    updates_only = false;
+                    batch.mark_reset();
                 }
                 Event::Connected => {
                     self.transport = "Receiving";
@@ -805,8 +777,7 @@ impl NativeChart {
                     self.transport = "Disconnected; retrying";
                     self.invalidate_drawing_reviews();
                     self.feed.await_replace();
-                    dirty = true;
-                    updates_only = false;
+                    batch.mark_reset();
                 }
                 Event::Finished => {
                     self.invalidate_drawing_reviews();
@@ -821,120 +792,28 @@ impl NativeChart {
                     self.transport = "Data error";
                     self.invalidate_drawing_reviews();
                     self.feed.await_replace();
-                    dirty = true;
-                    updates_only = false;
+                    batch.mark_reset();
                 }
                 Event::Data(message) => {
                     if let Message::Frame(frame) = *message {
-                        let is_update =
-                            matches!(&frame, talyx_chart_native::wire::Frame::Update { .. });
-                        match self.feed.apply(frame) {
-                            Ok(changed) => {
-                                dirty |= changed;
-                                if changed && !is_update {
-                                    updates_only = false;
-                                }
-                            }
+                        match batch.apply(&mut self.feed, frame) {
+                            Ok(_) => {}
                             Err(error) => {
                                 self.error = Some(error.to_string());
                                 self.invalidate_drawing_reviews();
                                 self.feed.await_replace();
-                                dirty = true;
-                                updates_only = false;
+                                batch.mark_reset();
                             }
                         }
                     }
                 }
             }
         }
-        if !dirty {
-            self.apply_navigation();
-            return;
+        if self.scene.sync_batch(&self.feed, batch) == SceneUpdate::Rejected {
+            self.error = Some("Native widget rejected canonical bar presentation".into());
+            self.invalidate_drawing_reviews();
         }
-        // A same-time forming tick may update one bar without copying 50,000 history rows.
-        // A new forming time that replaces an unclosed provisional bar must replace the window.
-        if updates_only
-            && !self.external.colors.active()
-            && !self.feed.indicators.values().any(|data| {
-                data.script_drawings.snapshot.is_some() || data.script_drawings.missing_snapshot
-            })
-            && !talyx_chart_native::color_view::has_colors(&self.feed)
-            && was_loaded
-            && self.feed.loaded
-            && let Some(forming) = self.feed.forming()
-            && old_forming.is_none_or(|time| time == forming.time)
-            && let Some(bar) = projection_view::main_bar(
-                forming,
-                projection_view::mode(&self.feed, self.selected.is_none()).is_some()
-                    || self
-                        .footprint_cache
-                        .active_for(&self.feed, self.selected.is_none()),
-            )
-        {
-            self.chart.update(SeriesId::MAIN, bar);
-            self.apply_navigation();
-            return;
-        }
-        if let Some(document) = &self.feed.document {
-            let changed = self
-                .last_document
-                .as_ref()
-                .is_none_or(|old| !old.same_series(document));
-            if self
-                .last_document
-                .as_ref()
-                .is_none_or(|old| old.symbol() != document.symbol())
-            {
-                self.chart.set_symbol(document.symbol());
-            }
-            if changed {
-                self.chart.drawings_mut().clear_all();
-                if let Some(interval) = timeframe(document.timeframe()) {
-                    self.chart.set_timeframe(interval);
-                }
-                self.selected = None;
-                self.last_document = Some(document.clone());
-            }
-        }
-        let kind = self.selected.unwrap_or_else(|| {
-            renderer(
-                self.feed
-                    .document
-                    .as_ref()
-                    .map(|d| d.chart_type.as_str())
-                    .unwrap_or("candles"),
-            )
-        });
-        self.chart.set_chart_type(kind);
-        if let Some(format) = &self.feed.price_format {
-            self.chart.set_price_formatter(Some(std::sync::Arc::new(
-                egui_charts::scales::DefaultPriceFormatter::with_precision(
-                    format.precision.min(16) as usize,
-                ),
-            )));
-        } else {
-            self.chart.set_price_formatter(None);
-        }
-        self.rebuild_main_bars();
         self.apply_navigation();
-    }
-    fn rebuild_main_bars(&mut self) {
-        let special = projection_view::mode(&self.feed, self.selected.is_none()).is_some()
-            || self
-                .footprint_cache
-                .active_for(&self.feed, self.selected.is_none());
-        let bars = if self.feed.loaded {
-            self.feed
-                .bars()
-                .filter_map(|bar| projection_view::main_bar(bar, special))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        self.chart.set_data(SeriesId::MAIN, bars);
-        self.external.sync(&mut self.chart, &self.feed);
-        self.drawings
-            .sync(&mut self.chart, &self.feed, &self.external);
     }
     fn load_footprint_fixture(
         &mut self,
@@ -949,8 +828,9 @@ impl NativeChart {
             .as_ref()
             .ok_or(footprint_view::FootprintError)?;
         let cache = FootprintCache::from_fixture(doc, footprint_view::read_fixture(path)?)?;
-        self.footprint_cache = cache;
-        self.rebuild_main_bars();
+        if self.scene.set_footprint_cache(&self.feed, cache) == SceneUpdate::Rejected {
+            return Err(footprint_view::FootprintError);
+        }
         Ok(())
     }
     fn apply_navigation(&mut self) {
@@ -964,7 +844,7 @@ impl NativeChart {
         match nav.op.as_str() {
             "goto_time" => {
                 if let Some(at) = date(nav.at) {
-                    self.chart.scroll_to_time(at);
+                    self.scene.chart.scroll_to_time(at);
                 }
             }
             "goto_range" => {
@@ -973,19 +853,19 @@ impl NativeChart {
                         && from < to
                     {
                         let range = egui_charts::widget::VisibleTimeRange::new(from, to);
-                        if !self.chart.set_visible_time_range(range) {
-                            self.chart.scroll_to_time(from);
+                        if !self.scene.chart.set_visible_time_range(range) {
+                            self.scene.chart.scroll_to_time(from);
                         }
                     } else {
-                        self.chart.scroll_to_time(from);
+                        self.scene.chart.scroll_to_time(from);
                     }
                 }
             }
-            "jump_latest" => self.chart.scroll_to_real_time(false),
-            "reset_view" => self.chart.reset_chart_view(),
+            "jump_latest" => self.scene.chart.scroll_to_real_time(false),
+            "reset_view" => self.scene.chart.reset_chart_view(),
             "set_auto_scale" => {
                 if let Some(auto) = nav.auto_scale {
-                    let scale = self.chart.price_scale_mut();
+                    let scale = self.scene.chart.price_scale_mut();
                     if auto {
                         scale.reset();
                     } else {
@@ -1082,7 +962,7 @@ impl NativeChart {
                     ));
                 }
                 Action::JumpLatest => {
-                    self.chart.scroll_to_real_time(false);
+                    self.scene.chart.scroll_to_real_time(false);
                     self.control_status = Some("Host latest requested; waiting for stream.".into());
                 }
                 Action::AddDrawing { .. } => {
@@ -1125,8 +1005,13 @@ impl NativeChart {
             return;
         }
         let (draft, _) = self.reviewed_drawing.take().expect("confirmed draft");
-        if record(&self.chart, draft.local_id, &draft.record_id).is_ok_and(|r| r == draft.record) {
-            self.chart.drawings_mut().delete_drawing(draft.local_id);
+        if record(&self.scene.chart, draft.local_id, &draft.record_id)
+            .is_ok_and(|r| r == draft.record)
+        {
+            self.scene
+                .chart
+                .drawings_mut()
+                .delete_drawing(draft.local_id);
         }
         self.draft_selection = None;
         self.control_status = Some(
@@ -1150,11 +1035,14 @@ impl NativeChart {
                 "Appends local price-pane drawings only; existing edits use a separate review.",
             );
             let candidates = self
+                .scene
                 .chart
                 .drawings()
                 .drawings
                 .iter()
-                .filter(|d| eligible(&self.chart, d.id) && !self.sent_drawings.contains(&d.id))
+                .filter(|d| {
+                    eligible(&self.scene.chart, d.id) && !self.sent_drawings.contains(&d.id)
+                })
                 .map(|d| (d.id, format!("{:?} #{}", d.tool_type, d.id)))
                 .collect::<Vec<_>>();
             if self
@@ -1188,7 +1076,7 @@ impl NativeChart {
                 .clicked()
                 && let Some(id) = self.draft_selection
             {
-                match Draft::review(&self.chart, &self.feed, id) {
+                match Draft::review(&self.scene.chart, &self.feed, id) {
                     Ok(d) => {
                         self.reviewed_drawing = Some((d, false));
                         self.control_status = None;
@@ -1222,7 +1110,7 @@ impl NativeChart {
                 let valid = self.enable_drawing_add
                     && self.transport == "Receiving"
                     && !self.controls_busy()
-                    && draft.matches_current(&self.chart, &self.feed);
+                    && draft.matches_current(&self.scene.chart, &self.feed);
                 if !valid {
                     ui.label("Chart revision, group, drawing, or connection changed. Cancel and review again.");
                 }
@@ -1435,7 +1323,7 @@ impl NativeChart {
         }
     }
     fn view_action(&self) -> Option<Action> {
-        let range = self.chart.visible_time_range()?;
+        let range = self.scene.chart.visible_time_range()?;
         let mut visible = self.feed.bars().filter(|bar| {
             bar.time >= range.from.timestamp_millis() && bar.time <= range.to.timestamp_millis()
         });
@@ -1533,7 +1421,7 @@ impl NativeChart {
             {
                 self.send_action(Action::JumpLatest);
             }
-            let at = self.chart.visible_time_range().and_then(|r| {
+            let at = self.scene.chart.visible_time_range().and_then(|r| {
                 self.feed
                     .bars()
                     .find(|b| b.time >= r.from.timestamp_millis())
@@ -1580,9 +1468,9 @@ impl NativeChart {
                     2 => Box::new(RSI::new(14)),
                     _ => Box::new(BollingerBands::new(20, 2.0)),
                 };
-                self.studies[i] = Some(self.chart.add_indicator(indicator));
+                self.studies[i] = Some(self.scene.chart.add_indicator(indicator));
             } else if let Some(id) = self.studies[i].take() {
-                self.chart.remove_series(id);
+                self.scene.chart.remove_series(id);
             }
         }
     }
@@ -1597,6 +1485,7 @@ impl NativeChart {
         {
             match self.load_footprint_fixture(&path) {
                 Ok(()) => self
+                    .scene
                     .chart
                     .set_visible_bars((self.feed.closed().len() + 2).clamp(8, 30)),
                 Err(e) => self.footprint_error = Some(e.to_string()),
@@ -1612,15 +1501,11 @@ impl NativeChart {
             Theme::light()
         };
         egui_charts::theme::apply_to_egui(ui.ctx(), &theme);
-        self.workspace_lines.sync(
-            &mut self.chart,
-            self.feed.document.as_ref().filter(|_| {
-                self.feed.loaded
-                    && !self.feed.replay
-                    && (self.fixture || self.transport != "Stream ended")
-            }),
-            &self.workspace,
-            theme.ui.accent,
+        self.scene.prepare_paint(
+            &self.feed,
+            &theme,
+            Some(&self.workspace),
+            self.fixture || self.transport != "Stream ended",
         );
         ui.set_style(ui.ctx().global_style());
         egui::Panel::top("chart-controls").show(ui, |ui| {
@@ -1646,7 +1531,7 @@ impl NativeChart {
                 if self.feed.forming().is_some() { ui.label("forming bar"); }
                 if self.feed.bars().last().is_some_and(|bar| bar.volume.is_none()) { ui.label("Latest volume unavailable"); }
                 ui.separator();
-                let mut visual = self.selected;
+                let mut visual = self.scene.visual();
                 egui::ComboBox::from_id_salt("visual").selected_text(visual.map_or("Document".into(), |v| format!("{v:?}"))).show_ui(ui, |ui| {
                     ui.selectable_value(&mut visual, None, "Document style");
                     for (label, value) in [("Candles", ChartType::Candles), ("OHLC", ChartType::Bars),
@@ -1655,41 +1540,41 @@ impl NativeChart {
                         ui.selectable_value(&mut visual, Some(value), label);
                     }
                 });
-                if visual != self.selected {
-                    self.selected = visual;
-                    self.chart.set_chart_type(visual.unwrap_or_else(|| renderer(self.feed.document.as_ref().map(|d|d.chart_type.as_str()).unwrap_or("candles"))));
-                    self.rebuild_main_bars();
+                if visual != self.scene.visual(){
+                    if self.scene.set_visual(&self.feed,visual)==SceneUpdate::Rejected {
+                        self.error=Some("Unsupported local chart visual style".into());
+                    }
                 }
-                if ui.button("Latest / 120").clicked() { self.chart.set_visible_bars(120); self.chart.scroll_to_real_time(false); }
+                if ui.button("Latest / 120").clicked() { self.scene.chart.set_visible_bars(120); self.scene.chart.scroll_to_real_time(false); }
                 ui.separator();
-                ui.label(format!("Backend plots: {}", self.external.count()));
+                ui.label(format!("Backend plots: {}", self.scene.backend_plots()));
                 ui.label("Local studies:");
                 for (i, label) in ["SMA20", "EMA50", "RSI14", "BB20"].iter().enumerate() { self.toggle_study(ui, i, label); }
             });
             self.show_host_controls(ui);
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Stored drawings: {} (canvas preview)",self.drawings.count()));
-                if self.drawings.pending>0 {ui.label(format!("{} drawing tools pending",self.drawings.pending));}
+                ui.label(format!("Stored drawings: {} (canvas preview)",self.scene.stored_drawings()));
+                if self.scene.pending_drawings()>0 {ui.label(format!("{} drawing tools pending",self.scene.pending_drawings()));}
                 ui.label("Local drawings:");
                 for (name, tool) in [("Cursor", None), ("Trend", Some(DrawingToolType::TrendLine)), ("H-line",Some(DrawingToolType::HorizontalLine)), ("V-line",Some(DrawingToolType::VerticalLine)), ("Fib", Some(DrawingToolType::FibonacciRetracement))] {
-                    if ui.button(name).clicked() { self.chart.drawings_mut().set_active_tool(tool); }
+                    if ui.button(name).clicked() { self.scene.chart.drawings_mut().set_active_tool(tool); }
                 }
-                if ui.button("Clear local drawings").clicked() { self.chart.drawings_mut().clear_all(); }
+                if ui.button("Clear local drawings").clicked() { self.scene.chart.drawings_mut().clear_all(); }
                 if self.feed.unsupported_frames > 0 { ui.label(format!("{} event frames not yet rendered", self.feed.unsupported_frames)); }
-                if self.external.pending_outputs > 0 { ui.label(format!("{} rich/unsupported plots pending", self.external.pending_outputs)); }
+                if self.scene.pending_outputs() > 0 { ui.label(format!("{} rich/unsupported plots pending", self.scene.pending_outputs())); }
             });
             self.show_drawing_add(ui);
             self.show_stored_edit(ui);
             if let Some(doc) = &self.feed.document && matches!(doc.chart_type.as_str(), "renko" | "kagi" | "point_figure" | "line_break" | "range" | "heikin_ashi" | "footprint") {
                 if doc.chart_type=="footprint"{
-                    if self.footprint_cache.active_for(&self.feed,self.selected.is_none()){
-                        let (count,inferred)=self.footprint_cache.counts();
+                    if self.scene.footprint_active(&self.feed){
+                        let (count,inferred)=self.scene.footprint_counts();
                         ui.label(format!("OFFLINE Market clusters · {} scoped rows · {} inferred (~) · bid / ask · Delta / volume",count,inferred));
                     }else{
                         ui.label("Market footprint fixture unavailable or style overridden; candle fallback. Live Market bridge not connected.");
                     }
                 }else{
-                match projection_view::mode(&self.feed,self.selected.is_none()) {
+                match self.scene.projection_mode(&self.feed) {
                     Some(projection_view::ProjectionMode::Kagi)=>{ui.label("Backend-projected Kagi · native yang/yin geometry");}
                     Some(projection_view::ProjectionMode::PointFigure(Some(b)))=>{ui.label(format!("Backend-projected Point & Figure · box {b}"));},
                     Some(projection_view::ProjectionMode::PointFigure(None))=>{ui.label("Point & Figure waiting for a valid backend box size");},
@@ -1704,23 +1589,20 @@ impl NativeChart {
                 if let Some(message) = problem.get("message").and_then(|v| v.as_str()) { ui.label(message); }
             }
         });
-        self.projection_view
-            .sync(&mut self.chart, &self.feed, self.selected.is_none(), &theme);
-        self.footprint_view.sync(
-            &mut self.chart,
-            &self.footprint_cache,
+        self.scene.prepare_paint(
             &self.feed,
-            self.selected.is_none(),
             &theme,
+            Some(&self.workspace),
+            self.fixture || self.transport != "Stream ended",
         );
         self.show_workspace_alerts(ui);
         egui::CentralPanel::default().show(ui, |ui| {
             if !self.feed.loaded {
                 ui.label("Waiting for a complete initial price stream; no stale data are shown.");
             }
-            self.chart.show(ui);
+            self.scene.show(ui);
             // Consume widget events even when this read-only preview does not act on them.
-            for _ in self.chart.drain_events() {}
+            for _ in self.scene.chart.drain_events() {}
         });
         self.report_visible_range();
         if !self.fixture || self.transport != "Fixture complete (offline)" {
@@ -1733,33 +1615,6 @@ impl eframe::App for NativeChart {
         self.render_ui(ui);
     }
 }
-fn timeframe(s: &str) -> Option<Timeframe> {
-    match s {
-        "1m" => Some(Timeframe::Min1),
-        "5m" => Some(Timeframe::Min5),
-        "15m" => Some(Timeframe::Min15),
-        "30m" => Some(Timeframe::Min30),
-        "1h" => Some(Timeframe::Hour1),
-        "4h" => Some(Timeframe::Hour4),
-        "1d" => Some(Timeframe::Day1),
-        "1w" => Some(Timeframe::Week1),
-        "1M" => Some(Timeframe::Month1),
-        _ => {
-            let (index, _) = s.char_indices().last()?;
-            let (n, unit) = s.split_at(index);
-            let n: u64 = n.parse().ok()?;
-            let factor = match unit {
-                "s" => 1,
-                "m" => 60,
-                "h" => 3600,
-                "d" => 86400,
-                _ => return None,
-            };
-            NonZeroU64::new(n.checked_mul(factor)?).map(Timeframe::Custom)
-        }
-    }
-}
-
 #[cfg(test)]
 mod stored_editor_tests {
     use super::*;

@@ -1,0 +1,393 @@
+//! Shared presentation coordinator for standalone and embedded Chart clients.
+//! One chart widget, canonical rows and owned render views. The outer client
+//! retains transport, session/authorization, Feed ownership, Host navigation,
+//! workspace lifecycle and explicit edit controls; this module makes no calls.
+use crate::{
+    adapter::document_renderer,
+    color_view,
+    drawing_view::StoredDrawings,
+    feed::{Feed, MAX_BARS},
+    footprint_view::{FootprintCache, FootprintView},
+    projection_view::{self, ProjectionMode, ProjectionView},
+    series_view::ExternalView,
+    wire::{Document, Frame, WireError},
+    workspace_alerts::{AlertLineView, WorkspaceAlerts},
+};
+use egui_charts::{
+    ChartType,
+    model::{BarData, Timeframe},
+    theme::Theme,
+    widget::{Chart, SeriesId},
+};
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    sync::Arc,
+};
+
+/// Coalesce one outer UI drain. Call mark_reset on transport invalidation,
+/// even if a new valid replacement arrives in the same drain.
+#[derive(Debug, Clone, Copy)]
+pub struct FeedBatch {
+    dirty: bool,
+    updates_only: bool,
+    was_loaded: bool,
+    old_forming: Option<i64>,
+    reset: bool,
+}
+impl FeedBatch {
+    pub fn new(feed: &Feed) -> Self {
+        Self {
+            dirty: false,
+            updates_only: true,
+            was_loaded: feed.loaded,
+            old_forming: feed.forming().map(|b| b.time),
+            reset: false,
+        }
+    }
+    pub fn apply(&mut self, feed: &mut Feed, frame: Frame) -> Result<bool, WireError> {
+        let is_update = matches!(&frame, Frame::Update { .. });
+        let changed = feed.apply(frame)?;
+        self.dirty |= changed;
+        if changed && !is_update {
+            self.updates_only = false;
+        }
+        Ok(changed)
+    }
+    pub fn mark_reset(&mut self) {
+        self.dirty = true;
+        self.updates_only = false;
+        self.reset = true;
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneUpdate {
+    Unchanged,
+    Incremental,
+    Rebuilt,
+    Rejected,
+}
+
+/// The shared render-only scene. The widget is exposed for the *local* UI
+/// (pan/zoom, local drawing and studies), not for Host communication.
+/// All canonical-data installs and render view ownership go through this
+/// coordinator. Both consumers must keep the same series identity and
+/// visible-style policy rather than invoking a second native projection.
+pub struct ChartScene {
+    pub chart: Chart,
+    visual: Option<ChartType>,
+    last_document: Option<Document>,
+    external: ExternalView,
+    drawings: StoredDrawings,
+    projection: ProjectionView,
+    footprint_cache: FootprintCache,
+    footprint: FootprintView,
+    workspace_lines: AlertLineView,
+}
+impl Default for ChartScene {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl ChartScene {
+    pub fn new() -> Self {
+        let mut chart = Chart::new(BarData::from_bars(Vec::new()));
+        chart.set_visible_bars(120);
+        chart.set_bar_limit(SeriesId::MAIN, NonZeroUsize::new(MAX_BARS + 1));
+        Self {
+            chart,
+            visual: None,
+            last_document: None,
+            external: ExternalView::default(),
+            drawings: StoredDrawings::default(),
+            projection: ProjectionView::default(),
+            footprint_cache: FootprintCache::default(),
+            footprint: FootprintView::default(),
+            workspace_lines: AlertLineView::default(),
+        }
+    }
+    /// Shell session invalidation can retire the entire widget. Standalone
+    /// may retain local controls and use Feed::await_replace / mark_reset.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+    pub fn visual(&self) -> Option<ChartType> {
+        self.visual
+    }
+    pub fn backend_plots(&self) -> usize {
+        self.external.count()
+    }
+    pub fn script_objects(&self) -> usize {
+        self.external.scripts.count
+    }
+    pub fn stored_drawings(&self) -> usize {
+        self.drawings.count()
+    }
+    pub fn pending_drawings(&self) -> usize {
+        self.drawings.pending
+    }
+    pub fn pending_outputs(&self) -> usize {
+        self.external.pending_outputs
+    }
+    pub fn alert_lines(&self) -> usize {
+        self.workspace_lines.count()
+    }
+    pub fn projection_active(&self) -> bool {
+        self.projection.active()
+    }
+    pub fn footprint_active(&self, feed: &Feed) -> bool {
+        self.footprint_cache.active_for(feed, self.visual.is_none())
+    }
+    pub fn footprint_counts(&self) -> (usize, usize) {
+        self.footprint_cache.counts()
+    }
+    pub fn projection_mode(&self, feed: &Feed) -> Option<ProjectionMode> {
+        projection_view::mode(feed, self.visual.is_none())
+    }
+    fn transparent_host(&self, feed: &Feed) -> bool {
+        self.projection_mode(feed).is_some() || self.footprint_active(feed)
+    }
+    fn document_type(&self, feed: &Feed) -> ChartType {
+        self.visual.unwrap_or_else(|| {
+            document_renderer(
+                feed.document
+                    .as_ref()
+                    .map(|d| d.chart_type.as_str())
+                    .unwrap_or("candles"),
+            )
+        })
+    }
+    /// True only for non-projecting local visual styles. Native Renko/Kagi,
+    /// Heikin/P&F/etc. would re-project already canonical backend rows.
+    pub fn valid_visual(visual: Option<ChartType>) -> bool {
+        visual.is_none_or(|v| {
+            matches!(
+                v,
+                ChartType::Candles
+                    | ChartType::Bars
+                    | ChartType::HollowCandles
+                    | ChartType::Line
+                    | ChartType::LineWithMarkers
+                    | ChartType::StepLine
+                    | ChartType::Area
+                    | ChartType::HlcArea
+                    | ChartType::Baseline
+                    | ChartType::Columns
+                    | ChartType::HighLow
+                    | ChartType::VolumeCandles
+            )
+        })
+    }
+    pub fn set_visual(&mut self, feed: &Feed, visual: Option<ChartType>) -> SceneUpdate {
+        if !Self::valid_visual(visual) {
+            return SceneUpdate::Rejected;
+        }
+        if visual == self.visual {
+            return SceneUpdate::Unchanged;
+        }
+        self.visual = visual;
+        self.chart.set_chart_type(self.document_type(feed));
+        self.rebuild_main_bars(feed)
+    }
+    /// Accept a prevalidated cache (fixture or a future authorized outer
+    /// Market subscription). Scope mismatch always falls back to candles.
+    /// This method never opens Market or assumes credentials.
+    pub fn set_footprint_cache(&mut self, feed: &Feed, cache: FootprintCache) -> SceneUpdate {
+        self.footprint_cache = cache;
+        self.rebuild_main_bars(feed)
+    }
+    /// Fast append/update only for a forming bar in the existing generation
+    /// with no dependent row-indexed script/color repaint.
+    pub fn sync_batch(&mut self, feed: &Feed, batch: FeedBatch) -> SceneUpdate {
+        if !batch.dirty {
+            return SceneUpdate::Unchanged;
+        }
+        if batch.reset {
+            self.footprint_cache = FootprintCache::default();
+            // Retire the previous feed's owned indicator/plot/drawing handles
+            // before a coalesced fresh replacement, even at equal revision.
+            let empty = Feed::default();
+            self.drawings.sync(&mut self.chart, &empty, &self.external);
+            self.external.sync(&mut self.chart, &empty);
+            // Invalidate owned overlays even when new rows follow the reset
+            // in the same caller drain. No stale scope cache is reused.
+            self.projection
+                .sync(&mut self.chart, feed, false, &Theme::dark());
+            self.footprint.sync(
+                &mut self.chart,
+                &self.footprint_cache,
+                feed,
+                false,
+                &Theme::dark(),
+            );
+            self.workspace_lines.sync(
+                &mut self.chart,
+                None,
+                &WorkspaceAlerts::default(),
+                Theme::dark().ui.accent,
+            );
+        }
+        if batch.updates_only
+            && !self.external.colors.active()
+            && !color_view::has_colors(feed)
+            && !feed.indicators.values().any(|data| {
+                data.script_drawings.snapshot.is_some() || data.script_drawings.missing_snapshot
+            })
+            && batch.was_loaded
+            && feed.loaded
+            && let Some(forming) = feed.forming()
+            && batch.old_forming.is_none_or(|time| time == forming.time)
+            && let Some(bar) = projection_view::main_bar(forming, self.transparent_host(feed))
+            && self.chart.update(SeriesId::MAIN, bar)
+        {
+            return SceneUpdate::Incremental;
+        }
+        if let Some(doc) = feed.document.as_ref() {
+            let changed = self
+                .last_document
+                .as_ref()
+                .is_none_or(|old| old.id != doc.id || !old.same_series(doc));
+            if self
+                .last_document
+                .as_ref()
+                .is_none_or(|old| old.symbol() != doc.symbol())
+            {
+                self.chart.set_symbol(doc.symbol());
+            }
+            if changed {
+                self.chart.drawings_mut().clear_all();
+                if let Some(interval) = timeframe(doc.timeframe()) {
+                    self.chart.set_timeframe(interval);
+                }
+                self.visual = None;
+            }
+            // Mode/step/cluster scope may change without changing the
+            // underlying chart series. Do not resurrect a retired cache
+            // if that setting is later switched back.
+            if self
+                .footprint_cache
+                .scope
+                .as_ref()
+                .is_some_and(|scope| !scope.matches(doc))
+            {
+                self.footprint_cache = FootprintCache::default();
+            }
+            self.last_document = Some(doc.clone());
+        }
+        self.chart.set_chart_type(self.document_type(feed));
+        self.chart
+            .set_price_formatter(feed.price_format.as_ref().map(|p| {
+                Arc::new(egui_charts::scales::DefaultPriceFormatter::with_precision(
+                    p.precision.min(16) as usize,
+                )) as _
+            }));
+        self.rebuild_main_bars(feed)
+    }
+    fn rebuild_main_bars(&mut self, feed: &Feed) -> SceneUpdate {
+        let special = self.transparent_host(feed);
+        let bars = if feed.loaded {
+            feed.bars()
+                .filter_map(|b| projection_view::main_bar(b, special))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !self.chart.set_data(SeriesId::MAIN, bars) {
+            return SceneUpdate::Rejected;
+        }
+        self.external.sync(&mut self.chart, feed);
+        self.drawings.sync(&mut self.chart, feed, &self.external);
+        SceneUpdate::Rebuilt
+    }
+    /// Paint preparation is idempotent and independent of any feed command.
+    /// The outer client supplies workspace alert state only if it has
+    /// validated the corresponding read-only scope. A missing source,
+    /// denied stream, unloaded window or replay removes alert lines.
+    pub fn prepare_paint(
+        &mut self,
+        feed: &Feed,
+        theme: &Theme,
+        workspace: Option<&WorkspaceAlerts>,
+        chart_stream_available: bool,
+    ) {
+        self.projection
+            .sync(&mut self.chart, feed, self.visual.is_none(), theme);
+        self.footprint.sync(
+            &mut self.chart,
+            &self.footprint_cache,
+            feed,
+            self.visual.is_none(),
+            theme,
+        );
+        if let Some(w) = workspace {
+            self.workspace_lines.sync(
+                &mut self.chart,
+                feed.document
+                    .as_ref()
+                    .filter(|_| feed.loaded && !feed.replay && chart_stream_available),
+                w,
+                theme.ui.accent,
+            );
+        } else {
+            self.workspace_lines.sync(
+                &mut self.chart,
+                None,
+                &WorkspaceAlerts::default(),
+                theme.ui.accent,
+            );
+        }
+    }
+    /// Read-only render diagnostics use the original canonical row payloads
+    /// and special transparent host colors; ordinary Pine recoloring is not
+    /// counted as a change to provider data.
+    pub fn main_series_matches_feed(&self, feed: &Feed) -> bool {
+        let special = self.transparent_host(feed);
+        let actual = self.chart.bars(SeriesId::MAIN);
+        if !feed.loaded {
+            return actual.is_empty();
+        }
+        let expected = feed
+            .bars()
+            .filter_map(|b| projection_view::main_bar(b, special))
+            .collect::<Vec<_>>();
+        expected.len() == actual.len()
+            && actual.iter().zip(expected).all(|(a, e)| {
+                a.time == e.time
+                    && a.open == e.open
+                    && a.high == e.high
+                    && a.low == e.low
+                    && a.close == e.close
+                    && a.volume == e.volume
+                    && a.payload == e.payload
+                    && (!special || a.colors == e.colors)
+            })
+    }
+    pub fn show(&mut self, ui: &mut eframe::egui::Ui) -> eframe::egui::Response {
+        self.chart.show(ui)
+    }
+}
+pub fn timeframe(s: &str) -> Option<Timeframe> {
+    match s {
+        "1m" => Some(Timeframe::Min1),
+        "5m" => Some(Timeframe::Min5),
+        "15m" => Some(Timeframe::Min15),
+        "30m" => Some(Timeframe::Min30),
+        "1h" => Some(Timeframe::Hour1),
+        "4h" => Some(Timeframe::Hour4),
+        "1d" => Some(Timeframe::Day1),
+        "1w" => Some(Timeframe::Week1),
+        "1M" => Some(Timeframe::Month1),
+        _ => {
+            let (index, _) = s.char_indices().last()?;
+            let (n, unit) = s.split_at(index);
+            let n: u64 = n.parse().ok()?;
+            let factor = match unit {
+                "s" => 1,
+                "m" => 60,
+                "h" => 3600,
+                "d" => 86400,
+                _ => return None,
+            };
+            NonZeroU64::new(n.checked_mul(factor)?).map(Timeframe::Custom)
+        }
+    }
+}
