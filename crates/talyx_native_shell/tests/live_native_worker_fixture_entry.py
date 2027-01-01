@@ -3,7 +3,8 @@
 Not imported by the shipped Chart module. No HTTP/WS/action registration.
 The original module and its real ChartApp/Store/flows run in the worker.
 A local test-owned control directory admits one explicitly confirmed hline
-checkpoint with actual owner identity and exits the process after commit.
+checkpoint with actual owner identity and exits the process after the
+selected bounded storage phase. No live cache publication.
 """
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ from talyx_sdk.native_save_fence import (
 )
 
 module = entry.module
-FAULTS = {"before-begin", "receipt-uncommitted", "rows-uncommitted", "database-committed"}
+FAULTS = {"before-begin", "receipt-uncommitted", "rows-uncommitted", "database-committed", "dual-store", "dual-terminal"}
 
 
 def _require(test, reason):
@@ -120,6 +121,7 @@ def _commit(app,root,control,journal,owner,fault):
     _require(not db.in_transaction,"Store transaction already active")
     db.execute("PRAGMA synchronous=FULL")
     _checkpoint(control,intent,"before-begin",fault)
+    applied=False
     try:
         db.execute("BEGIN IMMEDIATE")
         current,old,new=_verify(app,root,intent,owner)
@@ -136,13 +138,46 @@ def _commit(app,root,control,journal,owner,fault):
         _require(changed==1 and _rows(db,intent.workspace)==intent.after.rows,"Scoped Chart CAS failed")
         _checkpoint(control,intent,"rows-uncommitted",fault)
         db.execute("COMMIT")
+        applied=True
         _checkpoint(control,intent,"database-committed",fault)
-        # Only a disposable live storage participant exists here. A real
-        # onSaved/cache/publication/Host-dual-store transaction does not.
+        if fault in ("dual-store","dual-terminal"):
+            # Keep the actual worker event loop stopped: no stale, newly
+            # committed cache can serve ordinary operations before the Host
+            # decision, and no other event handler can mutate its live Store.
+            # No worker endpoint or production path invokes this controller.
+            deadline=time.monotonic()+15
+            while time.monotonic()<deadline:
+                persisted=Journal.decode((root/"platform/native-save-live-fixture-journal.json").read_bytes())
+                _require(persisted.intent==intent and persisted.phase in ("prepared","database","snapshot","committed"),
+                         "Host journal identity/ordering changed")
+                if persisted.phase=="committed" and (control/"decision.json").exists():
+                    _require(json.loads((control/"decision.json").read_bytes())=={"transaction":intent.txn,
+                             "identity":marker.intent_hash,"decision":"committed"},"Host decision acknowledgement mismatch")
+                    break
+                time.sleep(.02)
+            else:
+                os._exit(87)
+            _require((root/"platform/snapshots"/(intent.snapshot_id+".json")).read_bytes()==intent.after.snapshot
+                     and _host_marker(root/HOST_MARKER)==marker and _chart_marker(root/CHART_LEDGER)==marker,
+                     "No exact durable Host decision")
+            db.execute("BEGIN IMMEDIATE")
+            _require(_rows(db,intent.workspace)==intent.after.rows,"Chart changed before terminal receipt")
+            changed=db.execute(f"UPDATE {CHART_RECEIPT_TABLE} SET marker=? WHERE singleton=1 AND marker=?",
+                               (identity(intent,"committed").encode(),marker.encode())).rowcount
+            _require(changed==1,"Receipt CAS failed")
+            db.execute("COMMIT")
+            _checkpoint(control,intent,"dual-terminal",fault)
+        # No onSaved/cache publication or production release; terminate this
+        # isolated actual worker instead of reusing the stale in-memory Entry.
         os._exit(86)
     except BaseException:
         if db.in_transaction:
             db.execute("ROLLBACK")
+        if applied:
+            # The committed Store and stale in-memory Entry must never be
+            # exposed after *any* follow-up failure, including malformed,
+            # mismatched or absent Host decision acknowledgement.
+            os._exit(88)
         raise
 
 
@@ -184,14 +219,21 @@ async def _control(app,root,control,token):
                 _require(request["prepared"] is None and request["confirm"] is False and request["fault"] is None
                          and admission_state(root)=="clear","Prepare context refused")
                 owner,_,_=_verify(app,root,intent,None)
-                prepared=(uuid4().hex,journal,owner)
+                prepared=(uuid4().hex,journal,owner,time.monotonic()+5)
                 result={"ok":True,"prepareId":prepared[0],"identity":identity(intent).intent_hash,
                         "pid":os.getpid(),"writeAuthorized":False}
+            elif request["op"]=="cancel":
+                candidate=prepared
+                prepared=None
+                _require(candidate is not None and request["prepared"]==candidate[0]
+                         and journal==candidate[1] and request["confirm"] is False and request["fault"] is None,
+                         "Exact cancel identity required")
+                result={"ok":True,"writeAuthorized":False}
             elif request["op"]=="commit":
                 candidate=prepared
                 prepared=None  # one-shot even on failed confirmation
                 _require(candidate is not None and request["prepared"]==candidate[0]
-                         and journal==candidate[1] and request["confirm"] is True
+                         and journal==candidate[1] and time.monotonic()<candidate[3] and request["confirm"] is True
                          and request["fault"] in FAULTS,"Explicit exact fixture confirmation required")
                 _commit(app,root,control,journal,candidate[2],request["fault"])
             else:

@@ -4,7 +4,7 @@ Production worker routes and write fence are unmodified. A test-only entry is
 copied into a temporary official module catalog, starts the original ChartApp,
 and adds a local fixture controller. Actual Host snapshot lock + module owner
 identity fence the one synthetic candidate. Parent SIGKILLs the actual worker
-or Host at the live SQL boundary. No user profile or production writer.
+or Host at live SQL and Host snapshot/decision boundaries. No user profile or production writer.
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from host.instance import HostInstance, HostAlreadyRunning
 from host.native_journal import Image, Journal
 from host.native_transaction import decide, identity
 from live_native_chart_module import bridge, claim, heartbeat, identity as host_identity
-from live_native_durability import connect, durable, install_fixture, observed, write_rows
+from live_native_durability import connect, durable, fsync_dir, install_fixture, observed, write_rows
 from live_native_startup_fence import (
     exited, launch, stop, read_profile, refuse_cli, mark_host, mark_chart, reset_fixture_only, with_offline_lock,
 )
@@ -116,6 +116,17 @@ async def host_case(root,pipe,template,fault,ordinary,orphan):
             assert not (await reply(root,request(root,j,"commit",r["prepareId"],True,"before-begin")))["ok"]
             r=await reply(root,request(root,j,"prepare"))
             assert r["ok"]
+            # Cancel consumes the exact preparation; no durable state changes.
+            assert (await reply(root,request(root,j,"cancel",r["prepareId"])))["ok"]
+            assert not (await reply(root,request(root,j,"commit",r["prepareId"],True,"before-begin")))["ok"]
+            r=await reply(root,request(root,j,"prepare"))
+            assert r["ok"]
+            if fault=="dual-success":
+                await asyncio.sleep(5.1)
+                assert not (await reply(root,request(root,j,"commit",r["prepareId"],True,"before-begin")))["ok"]
+                r=await reply(root,request(root,j,"prepare"))
+                assert r["ok"]
+            assert read_profile(data,intent)==intent.before and admission_state(data)=="clear"
 
             if ordinary:
                 # Genuine earlier ordinary operation revokes the original
@@ -152,12 +163,46 @@ async def host_case(root,pipe,template,fault,ordinary,orphan):
                     durable(data/JOURNAL,j.encode())
                     mark_chart(data,identity(intent))
                     assert admission_state(data)=="pending"
-                    key=request(root,j,"commit",r["prepareId"],True,fault)
+                    dual=fault.startswith("host-") or fault.startswith("dual-")
+                    worker_fault=("dual-terminal" if fault=="dual-terminal" else "dual-store") if dual else fault
+                    key=request(root,j,"commit",r["prepareId"],True,worker_fault)
                     pipe.send(("armed",{"intent":intent,"worker":intent.pid,"host":os.getpid(),
                                          "pids":list(pids),"created":created,"requestId":key}))
                     # Hold the actual Host snapshot lock through the live
                     # worker boundary. Parent kills actual worker or Host.
                     old=process.process
+                    if dual:
+                        # Actual worker's synchronous event loop remains
+                        # stopped between SQL commit and Host decision. Scope
+                        # and exact current snapshot checked under the genuine
+                        # Host Workspaces lock; no public native writer route.
+                        async with asyncio.timeout(10):
+                            while database_receipt(data/CHART_DATABASE)!=identity(intent):
+                                assert old.returncode is None
+                                await asyncio.sleep(.02)
+                        assert read_profile(data,intent)==Image(intent.before.snapshot,intent.after.rows)
+                        durable(data/JOURNAL,Journal(intent,"database").encode())
+                        await host_boundary(root,intent,"host-before-replace",fault)
+                        # Original Host snapshot write helper (not public save
+                        # API); the fixture has already performed the exact raw
+                        # CAS and workspace revision check under its real lock.
+                        target=host.workspaces._snapshot_path(intent.snapshot_id)
+                        assert target.read_bytes()==intent.before.snapshot
+                        assert await host.workspaces.load(intent.snapshot_id)==orjson.loads(intent.before.snapshot)
+                        record=orjson.loads(intent.after.snapshot)
+                        assert orjson.dumps(record)==intent.after.snapshot
+                        await host.workspaces._write_snapshot(record)
+                        with target.open("rb") as stream:
+                            os.fsync(stream.fileno())
+                        fsync_dir(target.parent)
+                        assert target.read_bytes()==intent.after.snapshot
+                        await host_boundary(root,intent,"host-after-replace",fault)
+                        durable(data/JOURNAL,Journal(intent,"snapshot").encode())
+                        assert read_profile(data,intent)==intent.after
+                        durable(data/JOURNAL,Journal(intent,"committed").encode())
+                        await host_boundary(root,intent,"host-after-decision",fault)
+                        durable(control(root)/"decision.json",json.dumps({"transaction":intent.txn,
+                                 "identity":"0"*64 if fault=="dual-bad-ack" else identity(intent).intent_hash,"decision":"committed"}).encode())
                     async with asyncio.timeout(18):
                         while old.returncode is None:
                             if (control(root)/f"reply-{key}.json").exists():
@@ -170,7 +215,11 @@ async def host_case(root,pipe,template,fault,ordinary,orphan):
                         await asyncio.sleep(.05)
                 assert process.process.pid!=intent.pid and process.process.returncode==3
                 logs="\n".join(process.output)
-                status="chart-db-only" if orphan else "pending"
+                if fault=="dual-bad-ack":
+                    assert old.returncode==88,"Worker did not fail closed after rejected ack"
+                if fault=="dual-success":
+                    assert old.returncode==86
+                status="chart-db-only" if orphan else "conflict" if dual and fault!="dual-bad-ack" else "pending"
                 assert f"Native save recovery required ({status}); Chart startup refused" in logs,logs
                 replacements=actual_worker_pids(p)
                 pipe.send(("quarantined",{"replacement":process.process.pid,"pids":list(replacements),
@@ -180,6 +229,13 @@ async def host_case(root,pipe,template,fault,ordinary,orphan):
             await mod[0].close();await owner[0].close();await b.close()
     finally:
         lock.close()
+
+
+async def host_boundary(root,intent,phase,fault):
+    durable(control(root)/"host-checkpoint.json",json.dumps({"transaction":intent.txn,"phase":phase,"pid":os.getpid()}).encode())
+    if phase==fault:
+        await asyncio.sleep(15)
+        os._exit(87)
 
 
 def child_main(root,pipe,template,fault,ordinary=False,orphan=False):
@@ -208,13 +264,14 @@ def start_case(root,template,fault,ordinary=False,orphan=False):
 
 
 def checkpoint(root,info,fault):
-    path=control(root)/"checkpoint.json"
+    host=fault.startswith("host-")
+    path=control(root)/("host-checkpoint.json" if host else "checkpoint.json")
     deadline=time.monotonic()+12
     while time.monotonic()<deadline:
         if path.exists():
             value=json.loads(path.read_bytes())
             if value["phase"]==fault:
-                assert value=={"transaction":info["intent"].txn,"phase":fault,"pid":info["worker"]}
+                assert value=={"transaction":info["intent"].txn,"phase":fault,"pid":info["host"] if host else info["worker"]}
                 return
         time.sleep(.03)
     raise AssertionError(f"Actual worker did not reach {fault}")
@@ -322,15 +379,16 @@ def offline_compensation(root,intent):
     assert admission_state(data)=="clear"
 
 
-def verify_reopen(root,original_modules,intent):
+def verify_reopen(root,original_modules,intent,expected=None):
     data=root/"data"
+    expected=expected or intent.before
     lock=HostInstance(data);lock.acquire({"port":0})
     async def run():
         async with running(root,official_root=original_modules,wait=("market","chart")) as p:
             saved=await p.host.workspaces.load(intent.snapshot_id)
-            assert saved==orjson.loads(intent.before.snapshot)
+            assert saved==orjson.loads(expected.snapshot)
             rows=await p.call("chart.read_chart",{"view":"list"},workspace=intent.workspace)
-            assert rows["charts"][0]["revision"]==intent.before.rows[0][2]
+            assert rows["charts"][0]["revision"]==expected.rows[0][2]
             return process_identities(actual_worker_pids(p))
     try:
         created=asyncio.run(run())
@@ -346,6 +404,43 @@ def verify_reopen(root,original_modules,intent):
                 assert wait_exact_exit(pid,created)
     finally:
         lock.close()
+
+
+def offline_finalize_and_release(root,intent,expected_receipt):
+    """Only a stopped disposable profile; prove explicit decision and
+    exact same-DB receipt, then reconcile and release fixture-owned guards.
+    No automatic production path or after-image-only authorship assumption.
+    """
+    data=root/"data"
+    def finalize():
+        j=Journal.decode((data/JOURNAL).read_bytes())
+        assert j==Journal(intent,"committed")
+        with closing(connect(data/CHART_DATABASE)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            current=observed(data/"platform/snapshots"/(intent.snapshot_id+".json"),db,intent.workspace)
+            receipt=database_receipt(data/CHART_DATABASE)
+            assert receipt==expected_receipt and current==intent.after
+            decision=decide(j,receipt,current)
+            if decision=="finalize-commit":
+                assert db.execute(f"UPDATE {CHART_RECEIPT_TABLE} SET marker=? WHERE singleton=1 AND marker=?",
+                                  (identity(intent,"committed").encode(),receipt.encode())).rowcount==1
+            else:
+                assert decision=="retain-commit"
+            db.execute("COMMIT")
+        assert decide(j,database_receipt(data/CHART_DATABASE),read_profile(data,intent))=="retain-commit"
+        mark_host(data,identity(intent,"committed"));mark_chart(data,identity(intent,"committed"))
+    with_offline_lock(data,finalize)
+    refuse_cli(root,"terminal")
+    def release():
+        assert decide(Journal.decode((data/JOURNAL).read_bytes()),database_receipt(data/CHART_DATABASE),
+                      read_profile(data,intent))=="retain-commit"
+        with closing(connect(data/CHART_DATABASE)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(f"DROP TABLE {CHART_RECEIPT_TABLE}")
+            db.execute("COMMIT")
+        reset_fixture_only(data)
+    with_offline_lock(data,release)
+    assert admission_state(data)=="clear"
 
 
 def main():
@@ -439,6 +534,63 @@ def main():
             finally:
                 cleanup_process(proc,pipe,info["created"] if info else None)
 
+        # Genuine live two-store checkpoint, with real Host replacement
+        # and worker receipt finalization. The fixture never resumes a worker
+        # with stale caches or allows live native editing.
+        for fault in ("host-before-replace","host-after-replace","host-after-decision","dual-terminal","dual-bad-ack","dual-success"):
+            sub=trial(fault)
+            proc,pipe=start_case(sub,template,fault)
+            info=None
+            try:
+                info=receive(pipe,"armed")
+                intent=info["intent"];data=sub/"data"
+                if fault.startswith("host-"):
+                    checkpoint(sub,info,fault)
+                    assert proc.pid==info["host"]
+                    os.kill(proc.pid,signal.SIGKILL)
+                    proc.join(15);assert proc.exitcode==-signal.SIGKILL
+                    if not wait_exact_exit(info["worker"],info["created"],1):
+                        kill_exact(info["worker"],info["created"])
+                else:
+                    if fault=="dual-terminal":
+                        checkpoint(sub,info,fault)
+                        kill_exact(info["worker"],info["created"])
+                    quarantine=receive(pipe,"quarantined",45)
+                    assert quarantine["replacement"]!=info["worker"]
+                    proc.join(25);assert proc.exitcode==0
+                    assert all(wait_exact_exit(pid,quarantine["created"]) for pid in quarantine["pids"])
+                assert all(wait_exact_exit(pid,info["created"]) for pid in info["pids"])
+                current=read_profile(data,intent)
+                receipt=database_receipt(data/CHART_DATABASE)
+                j=Journal.decode((data/JOURNAL).read_bytes())
+                if fault=="host-before-replace":
+                    assert j.phase=="database" and current==Image(intent.before.snapshot,intent.after.rows)
+                    assert receipt==identity(intent) and decide(j,receipt,current)=="compensate-database"
+                    refuse_cli(sub,"pending")
+                elif fault=="host-after-replace":
+                    assert j.phase=="database" and current==intent.after and receipt==identity(intent)
+                    # Ambiguous snapshot authorship: no automatic compensation
+                    # merely because matching after bytes are observed.
+                    refuse_cli(sub,"pending")
+                elif fault in ("host-after-decision","dual-bad-ack"):
+                    assert j.phase=="committed" and current==intent.after and receipt==identity(intent)
+                    assert decide(j,receipt,current)=="finalize-commit"
+                    refuse_cli(sub,"pending")
+                else:
+                    assert j.phase=="committed" and current==intent.after and receipt==identity(intent,"committed")
+                    assert decide(j,receipt,current)=="retain-commit"
+                    refuse_cli(sub,"conflict")
+                    with_offline_lock(data,lambda:(mark_host(data,receipt),mark_chart(data,receipt)))
+                    refuse_cli(sub,"terminal")
+                if fault in ("host-after-decision","dual-success","dual-bad-ack"):
+                    offline_finalize_and_release(sub,intent,receipt)
+                    verify_reopen(sub,original,intent,expected=intent.after)
+                    assert read_profile(data,intent)==intent.after
+                assert read_other(sub,other_ws,other_sid)==other_image
+                print("Actual live dual-store",fault,"snapshot/receipt/journal and startup quarantine verified",flush=True)
+            finally:
+                cleanup_process(proc,pipe,info["created"] if info else None)
+
         sub=trial("ordinary-wins")
         proc,pipe=start_case(sub,template,"before-begin",True)
         info=None
@@ -453,7 +605,7 @@ def main():
             cleanup_process(proc,pipe,info["created"] if info else None)
         print("Verified 5 actual live worker SIGKILL trials (including orphan same-DB restart) + actual Host SIGKILL with worker death barrier, "
               "two offline compensated real worker checkpoints/reopens, owner/module/PID/digest mismatch, explicit confirmation/replay refusal, "
-              "ordinary newer edit wins, unrelated raw rows and snapshot retained; no shipped native writer.",flush=True)
+              "6 actual live dual-store cases, 3 offline fixture terminal reconciliations/reopens, ordinary newer edit wins, unrelated raw rows and snapshot retained; no shipped native writer.",flush=True)
 
 
 if __name__=="__main__":

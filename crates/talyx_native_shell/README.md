@@ -957,3 +957,67 @@ including terminal release; no native production mutation or existing
 workspace overwrite enabled. Chart pin unchanged; no UI changes.
 Linux process experiment only, macOS/Windows actual GUI and filesystem
 power-loss guarantees are separate.
+
+### Stage 17: isolated live dual-store checkpoint
+
+The preceding test now also has a **fixture-only** continuation through a
+genuine live Host snapshot replacement and durable terminal Chart receipt.
+No production module, Host route, RPC contract, Rust UI, or dependency changes
+are part of this checkpoint. The same strict startup gate remains in force.
+The temporary worker controller is not part of the installed module manifest.
+
+The exact candidate still describes one hline in one complete, previously
+saved Chart inventory, not arbitrary edits. A read-only preparation is
+single-use, cancellable, expires after five seconds, and does not grant
+write authorization. Wrong identity, cancellation, expiry, replay, and
+earlier ordinary edits cannot install a transaction. In the explicit test
+commit, the real Host instance and workspace lock are held across the
+worker transaction and snapshot CAS. The worker commits its scoped rows
+and pending receipt using its original Store connection and remains
+synchronously blocked, so its stale cached Chart entry cannot accept
+another event on that worker. The Host verifies the exact before snapshot
+and pending after rows, fsyncs the database-phase journal, then invokes the
+original Host **private** snapshot-writing helper under the real lock.
+It verifies the exact candidate bytes and fsyncs the replaced file and parent
+directory before persisting the snapshot and committed journal phases.
+Only the exact transaction acknowledgment plus the durable committed
+journal, exact snapshot and pending participant markers allows the worker
+to CAS its receipt to committed in a second FULL SQLite transaction.
+The worker exits without reusing its stale caches. Startup quarantine is
+deliberately not released online.
+
+The parent SIGKILLs the actual Host before replacement, after replacement
+and fsync but before snapshot phase, and after durable commit decision
+before worker acknowledgement; it also kills the real worker at terminal
+receipt and runs an uninterrupted disposable two-store checkpoint. Actual
+process identity and death barriers, raw file/row/receipt/journal assertions,
+unrelated workspace preservation and genuine replacement/CLI quarantine
+are required. The after-replace/before-decision state remains quarantined:
+an after-image match alone is not proof of snapshot authorship and this
+fixture does not automatically compensate it. Pending receipt + committed
+decision is distinguished from a terminal receipt. Neither terminal receipt
+nor matching independent terminal markers authorize startup release.
+
+This is a bounded storage protocol experiment, not a working native editor.
+It is not the public Host save API, real frontend `prepareSave`/settleCharts
+or `onSaved`, nor a general cross-module transaction. Current admission
+does not block reads of the Host snapshot between stores, or prove atomic
+publication to all live clients; the worker is intentionally stopped and
+exited rather than publishing/reloading its cache. Worker/Host crash and
+file fsync evidence are Linux process tests, not simulated power-loss or
+macOS/Windows qualification. Complete live cache/stream visibility,
+production-safe module flush/onSaved, operation fencing across ordinary
+writers, durable recovery ownership and terminal release remain separate
+required stages. Native edit and existing workspace overwrite-save are
+still disabled; never install the fixture in a user's profile.
+
+A deliberately mismatched decision acknowledgment after the durable Host
+decision is also tested: the actual worker exits fail-closed without serving
+stale state or finalizing its pending receipt. Three **offline fixture-only**
+reconciliations (Host killed after decision, rejected acknowledgment, and
+uninterrupted commit) use the exact durable decision/receipt under the actual
+profile lock, verify terminal quarantine, discard only their own proved
+fixture markers/receipt, and genuinely reopen the original Host and official
+Chart with the exact after snapshot and persisted revision. This is not live
+production reconciliation or release; the ambiguous pre-decision replacement
+remains quarantined.
