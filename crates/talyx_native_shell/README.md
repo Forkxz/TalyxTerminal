@@ -1772,3 +1772,27 @@ entries differ from the definitions, native exact attention and detail are inspe
 failed launch is disabled, ready PID is actual, and Host shutdown retires current status.
 The test only reads actual Host workspace lists before/after. No user profile,
 unverified authorization, native module management writes or Chart logic changes.
+
+### Panels and declared capabilities (Stage 32)
+
+The original Electron Installed detail's Panels & capabilities tab now has a native
+read-only counterpart. Explicit selection queries only the existing
+`platform.modules.definitions {module: exact-id}` over the normal loopback Origin
+and Host-assigned user session. The verified catalog's Host boot, module ID, source,
+version and digest must match the response and the still-selected detail. Async
+stale replies, changed identity and lost catalog verification retire the view; an
+unreadable manifest cannot query metadata. Static panels and action names,
+descriptions, declared effects/callers/task flags are projected with bounded labels;
+input/output schemas, examples, runtime payloads and logs are not retained or shown.
+These are declarations, not authorization, invocation controls or a claim that a
+failed worker can run them. Logs are intentionally deferred: original Host redacts
+known secrets but arbitrary module output can still include sensitive user content.
+
+Actual isolated Linux/Xvfb acceptance:
+`TALYX_NATIVE_DISPOSABLE_CAPABILITIES=yes TALYX_NATIVE_GUI_BINARY=/path/to/default/release/talyx-native-shell python crates/talyx_native_shell/tests/live_native_capabilities.py NEW_OUTPUT_DIR`.
+Original Host and Chart definition (missing Market dependency, no worker/provider),
+an actual ready Echo fixture and unreadable installed manifest; real native UI and
+original router ingress observe exact selected-definition requests only, no module
+actions called, no saved/open workspace mutations. Actual Host shutdown clears
+the diagnostic view. This is a native metadata inspection slice, not module
+management, raw log access or actual trading/data-provider permissions.

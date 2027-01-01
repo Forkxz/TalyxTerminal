@@ -1,7 +1,7 @@
 //! Home, Workspaces, installed Community catalog and native workspace previews.
 //! Chart inventory uses a read-only native adapter; other module content remains explicit placeholders.
 use crate::{
-    bridge::{self, Endpoint, Reply},
+    bridge::{self, CapabilityScope, Endpoint, ModuleCapabilities, Reply},
     dock::{Axis, DropZone},
     model::{
         Catalog, LayoutMode, NativeWorkspace, PreviewState, SavedInfo, Summary, Tile, validate_name,
@@ -61,6 +61,13 @@ pub struct Shell {
     query: String,
     community_attention: bool,
     community_detail: Option<String>,
+    capability_view: bool,
+    capability_request: u64,
+    capabilities: Option<(
+        u64,
+        CapabilityScope,
+        Option<Result<ModuleCapabilities, String>>,
+    )>,
     workspaces: Vec<NativeWorkspace>,
     active: Option<String>,
     serial: u64,
@@ -132,6 +139,9 @@ impl Shell {
             query: String::new(),
             community_attention: false,
             community_detail: None,
+            capability_view: false,
+            capability_request: 0,
+            capabilities: None,
             workspaces: vec![],
             active: None,
             serial: 0,
@@ -191,6 +201,42 @@ impl Shell {
         self.screen = Screen::Workspace;
     }
 
+    fn capability_scope_current(&self, scope: &CapabilityScope) -> bool {
+        self.catalog_valid
+            && self.screen == Screen::Community
+            && self.capability_view
+            && self.community_detail.as_deref() == Some(scope.id())
+            && self
+                .catalog
+                .modules
+                .iter()
+                .any(|m| scope.matches(&self.catalog.boot_id, m))
+    }
+    fn invalidate_capabilities(&mut self) {
+        if self
+            .capabilities
+            .as_ref()
+            .is_some_and(|(_, scope, _)| !self.capability_scope_current(scope))
+        {
+            self.capabilities = None;
+        }
+    }
+    fn load_capabilities(&mut self) {
+        let scope = self
+            .community_detail
+            .as_ref()
+            .and_then(|id| self.catalog.modules.iter().find(|m| &m.id == id))
+            .and_then(|m| CapabilityScope::new(&self.catalog.boot_id, m));
+        if let Some(scope) = scope.filter(|scope| self.capability_scope_current(scope))
+            && let Some(endpoint) = self.endpoint.clone()
+        {
+            self.capability_request = self.capability_request.wrapping_add(1);
+            let request = self.capability_request;
+            self.capabilities = Some((request, scope.clone(), None));
+            bridge::fetch_capabilities(endpoint, request, scope, self.tx.clone());
+        }
+    }
+
     fn drain(&mut self) {
         while let Ok(reply) = self.rx.try_recv() {
             match reply {
@@ -223,9 +269,19 @@ impl Shell {
                             self.registry.dispose_all();
                         }
                     }
+                    self.invalidate_capabilities();
                     if self.refresh_pending {
                         self.refresh_pending = false;
                         self.refresh_catalog(false);
+                    }
+                }
+                Reply::Capabilities(request, scope, result) => {
+                    if self.capability_scope_current(&scope)
+                        && let Some((expected, expected_scope, slot)) = self.capabilities.as_mut()
+                        && *expected == request
+                        && *expected_scope == scope
+                    {
+                        *slot = Some(result);
                     }
                 }
                 Reply::Loaded(result) | Reply::Saved(result) => {
@@ -331,6 +387,7 @@ impl Shell {
         if self.screen != Screen::Workspace {
             self.registry.dispose_all();
         }
+        self.invalidate_capabilities();
         self.show_name_dialog(&ctx);
         if self.settings {
             let mut open = self.settings;
@@ -446,6 +503,8 @@ impl Shell {
         self.screen = Screen::Community;
         self.community_attention = attention;
         self.community_detail = None;
+        self.capability_view = false;
+        self.capabilities = None;
         self.query.clear();
     }
 
@@ -1042,6 +1101,36 @@ impl Shell {
                 || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
             {
                 self.community_detail = None;
+                self.capability_view = false;
+                self.capabilities = None;
+                return;
+            }
+            let available = self.catalog_valid
+                && self.catalog.modules.iter().any(|m| {
+                    m.id == id && CapabilityScope::new(&self.catalog.boot_id, m).is_some()
+                });
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(!self.capability_view, "Overview")
+                    .clicked()
+                {
+                    self.capability_view = false;
+                    self.capabilities = None;
+                }
+                if ui
+                    .add_enabled(
+                        available,
+                        egui::Button::new("Panels & capabilities").selected(self.capability_view),
+                    )
+                    .clicked()
+                {
+                    self.capability_view = true;
+                    self.load_capabilities();
+                }
+            });
+            if self.capability_view {
+                ui.heading(format!("{id} · Panels & capabilities"));
+                self.show_capabilities(ui, p, available);
                 return;
             }
             if let Some(module) = self.catalog.module_rows().find(|m| m.id == id) {
@@ -1197,6 +1286,8 @@ impl Shell {
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 if ui.button("Details").clicked() {
                                     self.community_detail = Some(module.id.clone());
+                                    self.capability_view = false;
+                                    self.capabilities = None;
                                 }
                                 if ui
                                     .add_enabled(
@@ -1217,6 +1308,91 @@ impl Shell {
                     });
             }
         });
+    }
+
+    fn show_capabilities(&mut self, ui: &mut egui::Ui, p: Palette, available: bool) {
+        ui.label(
+            RichText::new("Declared metadata only · not a permission grant or executable action.")
+                .small()
+                .color(p.muted),
+        );
+        if !available {
+            ui.colored_label(
+                p.danger,
+                "Capabilities unavailable until the exact Host definition is verified.",
+            );
+            return;
+        }
+        if self.capabilities.is_none() {
+            ui.label("Definition changed · reload to inspect its current metadata.");
+            if ui.button("Reload capabilities").clicked() {
+                self.load_capabilities();
+            }
+            return;
+        }
+        let Some((_, _, value)) = self.capabilities.as_ref() else {
+            return;
+        };
+        match value {
+            None => {
+                ui.spinner();
+                ui.label("Reading exact Host definition…");
+            }
+            Some(Err(error)) => {
+                ui.colored_label(p.danger, error);
+                if ui.button("Retry metadata").clicked() {
+                    self.load_capabilities();
+                }
+            }
+            Some(Ok(data)) => {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading(format!("Workspace panels ({})", data.panels.len()));
+                    if data.panels.is_empty() {
+                        ui.label("None");
+                    }
+                    for panel in &data.panels {
+                        ui.label(format!(
+                            "{} · {}{}",
+                            panel.name,
+                            panel.title,
+                            if panel.launcher { " · launcher" } else { "" }
+                        ));
+                    }
+                    ui.separator();
+                    ui.heading(format!("Declared actions ({})", data.actions.len()));
+                    if data.actions.is_empty() {
+                        ui.label("None");
+                    }
+                    for action in &data.actions {
+                        egui::Frame::new()
+                            .fill(p.card)
+                            .stroke(Stroke::new(1., p.edge))
+                            .corner_radius(8)
+                            .inner_margin(12)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(&action.name).monospace().strong());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Effects: {} · Task: {} · Callers: {}",
+                                        action.effects.join(", "),
+                                        if action.task { "yes" } else { "no" },
+                                        action
+                                            .callers
+                                            .as_ref()
+                                            .map(|v| v.join(", "))
+                                            .unwrap_or_else(|| "not declared".into())
+                                    ))
+                                    .small()
+                                    .color(p.muted),
+                                );
+                                if !action.description.is_empty() {
+                                    ui.label(&action.description);
+                                }
+                            });
+                    }
+                });
+            }
+        }
     }
 
     fn workspace(&mut self, ui: &mut egui::Ui, p: Palette) {

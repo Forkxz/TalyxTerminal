@@ -929,6 +929,25 @@ impl Bridge {
         })
     }
 
+    /// Exact installed-module static definition only. No log, data, action
+    /// invocation, settings or module lifecycle operation is exposed.
+    pub fn module_capabilities(
+        &mut self,
+        scope: &CapabilityScope,
+    ) -> Result<ModuleCapabilities, String> {
+        if scope.boot_id != self.stamp.boot_id {
+            return Err("Host changed before capability inspection".into());
+        }
+        let rows: Vec<Definition> = self.query(Query::Definition(scope.id.clone()))?;
+        let [record] = rows.as_slice() else {
+            return Err("Host did not return the exact module definition".into());
+        };
+        if !scope.matches(&self.stamp.boot_id, &record.module) {
+            return Err("Module definition changed before capability inspection".into());
+        }
+        project_capabilities(record)
+    }
+
     pub fn catalog(&mut self) -> Result<Catalog, String> {
         let mut catalog = Catalog {
             boot_id: self.stamp.boot_id.clone(),
@@ -1154,6 +1173,7 @@ pub enum Reply {
     Loaded(Result<LoadedWorkspace, String>),
     Saved(Result<LoadedWorkspace, String>),
     Renamed(Result<LoadedWorkspace, String>),
+    Capabilities(u64, CapabilityScope, Result<ModuleCapabilities, String>),
 }
 
 /// Network calls execute on worker threads; no socket operation on the GUI thread.
@@ -1162,6 +1182,20 @@ pub fn fetch_catalog(endpoint: Endpoint, sender: mpsc::Sender<Reply>) {
         let _ = sender.send(Reply::Catalog(
             endpoint.connect().and_then(|mut b| b.catalog()),
         ));
+    });
+}
+
+pub fn fetch_capabilities(
+    endpoint: Endpoint,
+    request: u64,
+    scope: CapabilityScope,
+    sender: mpsc::Sender<Reply>,
+) {
+    thread::spawn(move || {
+        let result = endpoint
+            .connect()
+            .and_then(|mut b| b.module_capabilities(&scope));
+        let _ = sender.send(Reply::Capabilities(request, scope, result));
     });
 }
 
@@ -1221,6 +1255,132 @@ struct Definition {
     #[serde(flatten)]
     module: Module,
     contract: Value,
+}
+
+/// Identity of the already verified catalog definition. Static metadata is
+/// independent of a worker's running PID, but never survives a Host boot or
+/// module digest/version/source change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityScope {
+    boot_id: String,
+    id: String,
+    version: String,
+    source: String,
+    digest: String,
+}
+impl CapabilityScope {
+    pub fn new(boot_id: &str, module: &Module) -> Option<Self> {
+        if boot_id.is_empty()
+            || module.id == "platform"
+            || module.id.is_empty()
+            || !module
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            || module.digest.is_empty()
+            || module.version.is_empty()
+            || !matches!(module.source.as_str(), "official" | "installed")
+            || module.unreadable()
+        {
+            return None;
+        }
+        Some(Self {
+            boot_id: boot_id.into(),
+            id: module.id.clone(),
+            version: module.version.clone(),
+            source: module.source.clone(),
+            digest: module.digest.clone(),
+        })
+    }
+    pub fn matches(&self, boot_id: &str, module: &Module) -> bool {
+        Self::new(boot_id, module).as_ref() == Some(self)
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+#[derive(Debug)]
+pub struct DeclaredPanel {
+    pub name: String,
+    pub title: String,
+    pub launcher: bool,
+}
+#[derive(Debug)]
+pub struct DeclaredAction {
+    pub name: String,
+    pub description: String,
+    pub effects: Vec<String>,
+    pub callers: Option<Vec<String>>,
+    pub task: bool,
+}
+#[derive(Debug)]
+pub struct ModuleCapabilities {
+    pub panels: Vec<DeclaredPanel>,
+    pub actions: Vec<DeclaredAction>,
+}
+fn metadata_text(value: &str, max: usize) -> String {
+    value
+        .chars()
+        .take(max)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+fn metadata_words(value: &Value) -> Result<Vec<String>, String> {
+    let rows = value
+        .as_array()
+        .filter(|v| v.len() <= 32)
+        .ok_or("Invalid declared capability labels")?;
+    rows.iter()
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 80)
+                .map(|s| metadata_text(s, 80))
+                .ok_or_else(|| "Invalid declared label".into())
+        })
+        .collect()
+}
+fn project_capabilities(record: &Definition) -> Result<ModuleCapabilities, String> {
+    // Never retain action input schemas, output, examples or runtime payloads.
+    // Only static descriptions the original Electron detail page exposes.
+    if record.contract["module"] != record.module.id || record.module.manifest.panels.len() > 128 {
+        return Err("Invalid module capability definition".into());
+    }
+    let actions = record.contract["actions"]
+        .as_object()
+        .filter(|v| v.len() <= 1024)
+        .ok_or("Invalid declared action list")?;
+    let mut projected = Vec::with_capacity(actions.len());
+    for (id, action) in actions {
+        if id.is_empty() || id.len() > 160 || id.chars().any(char::is_control) {
+            return Err("Invalid declared action name".into());
+        }
+        projected.push(DeclaredAction {
+            name: id.clone(),
+            description: metadata_text(action["description"].as_str().unwrap_or(""), 600),
+            effects: metadata_words(&action["effects"])?,
+            callers: action.get("callers").map(metadata_words).transpose()?,
+            task: action["task"]
+                .as_bool()
+                .ok_or("Invalid declared task flag")?,
+        });
+    }
+    projected.sort_by(|a, b| a.name.cmp(&b.name));
+    let panels = record
+        .module
+        .manifest
+        .panels
+        .iter()
+        .map(|(id, panel)| DeclaredPanel {
+            name: metadata_text(id, 160),
+            title: metadata_text(&panel.title, 200),
+            launcher: panel.launcher,
+        })
+        .collect();
+    Ok(ModuleCapabilities {
+        panels,
+        actions: projected,
+    })
 }
 
 /// Read-only adapter query, never a module-origin or private route call. The Host stamps the real user origin.
@@ -1339,5 +1499,98 @@ mod save_ack_tests {
         let mut missing = good;
         missing.as_object_mut().unwrap().remove("data");
         assert!(verify_module_receipt(body, missing, "chart-a", 7).is_err());
+    }
+}
+
+#[cfg(test)]
+mod capability_metadata_tests {
+    use super::*;
+    fn record() -> Definition {
+        serde_json::from_value(json!({"id":"demo","name":"Demo","version":"1.0","description":"fixture",
+            "source":"official","enabled":true,"state":"failed","problem":"dependency unavailable","digest":"d1",
+            "manifest":{"panels":{"main":{"title":"Main","launcher":true}}},
+            "contract":{"module":"demo","actions":{"inspect":{"description":"Static description","effects":["read"],
+                "callers":["user"],"task":false,"examples":[{"secret":"DO_NOT_PROJECT"}],
+                "input":{"secret":"DO_NOT_PROJECT"},"output":{"secret":"DO_NOT_PROJECT"}}}}})).unwrap()
+    }
+    #[test]
+    fn capability_projection_and_exact_scope() {
+        let mut definition = record();
+        let key = CapabilityScope::new("boot", &definition.module).unwrap();
+        assert!(key.matches("boot", &definition.module));
+        assert!(!key.matches("restarted", &definition.module));
+        definition.module.digest = "changed".into();
+        assert!(!key.matches("boot", &definition.module));
+        definition.module.digest = "d1".into();
+        definition.module.version = "2.0".into();
+        assert!(!key.matches("boot", &definition.module));
+        definition.module.version = "1.0".into();
+        definition.module.id = "installed:broken".into();
+        assert!(CapabilityScope::new("boot", &definition.module).is_none());
+        let definition = record();
+        let data = project_capabilities(&definition).unwrap();
+        assert_eq!(data.panels[0].name, "main");
+        assert!(data.panels[0].launcher);
+        assert_eq!(data.actions[0].name, "inspect");
+        assert_eq!(data.actions[0].effects, vec!["read"]);
+        assert_eq!(data.actions[0].callers, Some(vec!["user".into()]));
+        assert!(!format!("{data:?}").contains("DO_NOT_PROJECT"));
+        let mut bad = record();
+        bad.contract["module"] = json!("foreign");
+        assert!(project_capabilities(&bad).is_err());
+        let mut bad = record();
+        bad.contract["actions"]["inspect"]["task"] = json!("false");
+        assert!(project_capabilities(&bad).is_err());
+    }
+
+    #[test]
+    fn existing_bridge_exact_definition_rejects_wrong_digest_and_boot() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            ws.send(Message::Text(
+                format!(
+                    "{}\n",
+                    json!({"t":"welcome","session":"s_fixture","bootId":"boot"})
+                )
+                .into(),
+            ))
+            .unwrap();
+            for digest in ["d1", "foreign"] {
+                let request = ws.read().unwrap().into_data();
+                let (header, body) = decode(&request).unwrap();
+                assert_eq!(header["cap"], "platform.modules.definitions");
+                assert_eq!(body, json!({"module":"demo"}));
+                let mut response = json!({"id":"demo","name":"Demo","version":"1.0","description":"fixture",
+                    "source":"official","enabled":true,"state":"failed","problem":"fixture","digest":digest,
+                    "manifest":{"panels":{}},"contract":{"module":"demo","actions":{}}});
+                response["pid"] = Value::Null;
+                ws.send(Message::Text(
+                    format!(
+                        "{}\n{}",
+                        json!({"t":"result","id":header["id"]}),
+                        json!([response])
+                    )
+                    .into(),
+                ))
+                .unwrap();
+            }
+        });
+        let mut bridge = Endpoint::new(
+            &format!("ws://{address}/ws/bridge"),
+            "http://127.0.0.1:5173/",
+        )
+        .unwrap()
+        .connect()
+        .unwrap();
+        let scope = CapabilityScope::new("boot", &record().module).unwrap();
+        let wrong_boot = CapabilityScope::new("wrong-boot", &record().module).unwrap();
+        assert!(bridge.module_capabilities(&wrong_boot).is_err()); // no request
+        assert!(bridge.module_capabilities(&scope).is_ok());
+        assert!(bridge.module_capabilities(&scope).is_err());
+        server.join().unwrap();
     }
 }
