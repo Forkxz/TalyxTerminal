@@ -235,8 +235,7 @@ class RealizedLiquidationsInstance(BaseDerivativeInstance):
             self._seen_tuples = {(rec[0], rec[5], round(rec[2], 8), round(rec[3], 8)) for rec in self._liq_ticks}
         return added
 
-    def _compute_profile_rows(self) -> list[dict]:
-        win = self._realized_profile_window()
+    def _compute_profile_rows(self, win: tuple[int, int] | None, cutoff_ms: int | None) -> list[dict]:
         if win is None:
             return []
         start_ms, end_ms = win
@@ -250,11 +249,15 @@ class RealizedLiquidationsInstance(BaseDerivativeInstance):
             end_ms=end_ms,
             row_count=self._row_count,
             price_increment=float(min_move) if isinstance(min_move, (int, float)) and min_move > 0 else None,
-            cutoff_ms=self._cutoff_ms(),
+            cutoff_ms=cutoff_ms,
         )
 
     def emit_replace(self) -> None:
-        profile_rows = self._compute_profile_rows()
+        # Additive scope metadata: the exact same window/cutoff used for rows.
+        # Native previews can withhold a stale viewport result without guessing.
+        win = self._realized_profile_window()
+        cutoff = self._cutoff_ms()
+        profile_rows = self._compute_profile_rows(win, cutoff)
         self._emitted_replace = True
         # CH-H7: Emit compact empty time/values alongside ONLY the ~60 profileRows (never 50k timestamps!).
         self._broadcast({
@@ -268,6 +271,7 @@ class RealizedLiquidationsInstance(BaseDerivativeInstance):
             "profileRows": profile_rows,
             "profileDock": self._dock,
             "profileColors": self._profile_colors(),
+            "profileWindow": ({"startMs": win[0], "endMs": win[1], "cutoffMs": cutoff, "mode": self._range_mode} if win is not None else None),
             **self._status_fields_for_rows(profile_rows),
         })
 

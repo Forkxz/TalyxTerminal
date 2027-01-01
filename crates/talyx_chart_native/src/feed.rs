@@ -113,6 +113,7 @@ impl Feed {
                     if old.id != document.id {
                         for data in self.indicators.values_mut() {
                             data.heatmap = None;
+                            data.profile = None;
                         }
                     }
                     self.indicators.retain(|id, _| {
@@ -186,6 +187,12 @@ impl Feed {
             Frame::Replay { active, at, end } => {
                 let mut retired = false;
                 for data in self.indicators.values_mut() {
+                    if data.profile.is_some()
+                        && (data.profile_replay != active || active && self.replay_at != at)
+                    {
+                        data.profile = None;
+                        retired = true;
+                    }
                     if data.heatmap.is_some()
                         && (data.heatmap_replay != active
                             || active && self.replay_at.zip(at).is_some_and(|(old, new)| new < old))
@@ -209,6 +216,17 @@ impl Feed {
                     return Ok(false);
                 }
                 let id = frame.instance_id.clone();
+                if frame.profile_rows.is_some() {
+                    let known = self.document.as_ref().is_some_and(|doc| {
+                        doc.indicators.iter().any(|i| {
+                            i.get("id").and_then(serde_json::Value::as_str) == Some(id.as_str())
+                                && crate::realized_profile::is_definition(i)
+                        })
+                    });
+                    if !known || frame.replay != Some(self.replay) {
+                        return Ok(false);
+                    }
+                }
                 if let Some(raw) = &frame.heatmap_grid {
                     let known = self.document.as_ref().is_some_and(|doc| {
                         doc.indicators.iter().any(|i| {
@@ -315,6 +333,7 @@ impl Feed {
                 for data in self.indicators.values_mut() {
                     data.script_drawings.reset();
                     data.heatmap = None;
+                    data.profile = None;
                 }
                 self.closed = rows;
                 self.forming = None;
@@ -342,12 +361,18 @@ impl Feed {
                 }
                 for data in self.indicators.values_mut() {
                     data.heatmap = None;
+                    data.profile = None;
                 }
                 self.closed.truncate(start);
                 self.forming = None;
                 self.append(rows);
             }
             Operation::Append => {
+                if !rows.is_empty() {
+                    for data in self.indicators.values_mut() {
+                        data.profile = None;
+                    }
+                }
                 // A closed bar can arrive after a newer forming tick. Do not duplicate or lose it.
                 self.append(rows);
                 if self

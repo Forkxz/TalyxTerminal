@@ -23,6 +23,8 @@ pub enum WireError {
     InvalidScriptDrawing,
     #[error("invalid or over-limit estimated liquidation heatmap")]
     InvalidHeatmap,
+    #[error("invalid realized liquidation profile")]
+    InvalidProfile,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -228,6 +230,9 @@ pub struct IndicatorFrame {
     pub drawing_changes: Option<Value>,
     pub bar_index_offset: Option<i64>,
     pub profile_rows: Option<Value>,
+    pub profile_dock: Option<String>,
+    pub profile_colors: Option<Value>,
+    pub profile_window: Option<Value>,
     pub heatmap_grid: Option<Value>,
     pub replay: Option<bool>,
 }

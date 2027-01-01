@@ -938,3 +938,55 @@ node --experimental-transform-types crates/talyx_chart_native/tests/generate_dom
 cargo run --locked --manifest-path crates/talyx_chart_native/Cargo.toml -- --dom-fixture crates/talyx_chart_native/tests/fixtures/orderbook_chart_fixture.ndjson crates/talyx_chart_native/tests/fixtures/dom_market_golden.ndjson
 cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- --capture-fixture crates/talyx_chart_native/tests/fixtures/orderbook_chart_fixture.ndjson dom.png dom crates/talyx_chart_native/tests/fixtures/dom_market_golden.ndjson
 ```
+
+## Realized liquidation price profile
+
+This is the original **tick-only realized liquidation USD profile** from
+the private Chart stream, not the estimated liquidation heatmap, order-book
+depth or liquidation-flow columns. The actual source is
+`RealizedLiquidationsInstance` with compact `profileRows`, `profileDock`
+and `profileColors` (empty time/value arrays); the Rust client does not
+invent, aggregate or forward-fill events. Synthetic deterministic ticks
+and candles through the real native derivatives manager, ChartDocument,
+bars_item and IndicatorBinding generate both docks, actual override
+colors, visible-range replacement, and bounded replay fixtures. Duplicate
+tick IDs and future replay ticks are handled by the **original backend**
+and totals verified independently against the synthetic source events.
+
+A small backwards-compatible optional `profileWindow` field is added to
+the original backend/wire: exact start/end/cutoff/mode from the *same*
+calculation, forwarded through the existing generic indicator binding.
+The original frontend remains compatible. Unlike a time-series plot a
+price profile has no row timestamps, so the native visible-range primitive
+only draws when the received scope matches the actual canonical viewport;
+if the viewport changes before a matching backend response it withholds
+the old bars instead of recomputing from OHLC or guessing the new scope.
+Older Hosts without this additive field remain unavailable/pending for
+window-scoped profiles: an untagged delayed result cannot be proven current.
+Replay is conservatively confined to the latest revealed closed raw bar
+and the backend's actual cutoff; future/forming partial results without
+sufficient clock identity are not displayed. Actual backend replacement
+after view/append remains authoritative; bar replacement/splice/append,
+series/identity/indicator removal/reconfiguration, replay change, error
+and transport reset retire stale scope. Unsupported non-price panes and
+price-based brick views remain pending rather than plotting on a wrong
+scale. No production edits or orders.
+
+The shared series-owned primitive matches original web geometry:
+viewport width ratio 0.22 (bounded 24–200px), per-row total normalized to
+the largest received total; independent long/short widths, left long
+then short / right short then long, exact clipped price interval geometry
+and minimum heights, default theme down/up at 70% alpha or backend
+explicit RGBA colors. Typed validation checks sorted nonoverlapping
+bounded rows (max 256), finite prices/USD and proper price intervals,
+dock, colors and scope. The canonical candle arrays and price scale are
+unchanged. Direct original frontend `computeRealizedProfileBars`
+reference gives 26 dock/viewport/edge cases; native paint checks both
+docks, colors, replay, hide and visible-window invalidation, and raw
+fixture totals are never interpreted as actual market records.
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_realized_profile_golden.py
+node --experimental-transform-types crates/talyx_chart_native/tests/generate_realized_profile_reference.mjs
+cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- --capture-fixture crates/talyx_chart_native/tests/fixtures/realized_profile_left_golden.ndjson profile.png
+```

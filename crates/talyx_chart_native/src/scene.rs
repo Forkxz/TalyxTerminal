@@ -83,6 +83,7 @@ pub struct ChartScene {
     footprint: FootprintView,
     workspace_lines: AlertLineView,
     heatmaps: crate::heatmap_view::HeatmapView,
+    realized_profiles: crate::realized_profile::View,
     orderbook_cache: crate::orderbook_view::Cache,
     liquidity: crate::orderbook_view::View,
     dom: crate::dom_view::DomView,
@@ -108,6 +109,7 @@ impl ChartScene {
             footprint: FootprintView::default(),
             workspace_lines: AlertLineView::default(),
             heatmaps: crate::heatmap_view::HeatmapView::default(),
+            realized_profiles: Default::default(),
             orderbook_cache: Default::default(),
             liquidity: Default::default(),
             dom: Default::default(),
@@ -122,7 +124,7 @@ impl ChartScene {
         self.visual
     }
     pub fn backend_plots(&self) -> usize {
-        self.external.count() + self.heatmaps.count()
+        self.external.count() + self.heatmaps.count() + self.realized_profiles.count()
     }
     pub fn script_objects(&self) -> usize {
         self.external.scripts.count
@@ -134,7 +136,7 @@ impl ChartScene {
         self.drawings.pending
     }
     pub fn pending_outputs(&self) -> usize {
-        self.external.pending_outputs + self.heatmaps.pending
+        self.external.pending_outputs + self.heatmaps.pending + self.realized_profiles.pending
     }
     pub fn orderbook(&self) -> &crate::orderbook_view::Cache {
         &self.orderbook_cache
@@ -178,6 +180,9 @@ impl ChartScene {
             true,
         );
         SceneUpdate::Rebuilt
+    }
+    pub fn realized_profiles(&self) -> usize {
+        self.realized_profiles.count()
     }
     pub fn estimated_heatmaps(&self) -> usize {
         self.heatmaps.count()
@@ -271,6 +276,8 @@ impl ChartScene {
             self.drawings.sync(&mut self.chart, &empty, &self.external);
             self.external.sync(&mut self.chart, &empty);
             self.heatmaps
+                .sync(&mut self.chart, &empty, &Theme::dark(), false);
+            self.realized_profiles
                 .sync(&mut self.chart, &empty, &Theme::dark(), false);
             // Invalidate owned overlays even when new rows follow the reset
             // in the same caller drain. No stale scope cache is reused.
@@ -369,6 +376,8 @@ impl ChartScene {
         self.external.sync(&mut self.chart, feed);
         self.heatmaps
             .sync(&mut self.chart, feed, &Theme::dark(), true);
+        self.realized_profiles
+            .sync(&mut self.chart, feed, &Theme::dark(), true);
         self.drawings.sync(&mut self.chart, feed, &self.external);
         SceneUpdate::Rebuilt
     }
@@ -408,6 +417,8 @@ impl ChartScene {
             chart_stream_available,
         );
         self.heatmaps
+            .sync(&mut self.chart, feed, theme, chart_stream_available);
+        self.realized_profiles
             .sync(&mut self.chart, feed, theme, chart_stream_available);
         if let Some(w) = workspace {
             self.workspace_lines.sync(

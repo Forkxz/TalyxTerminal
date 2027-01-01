@@ -72,6 +72,8 @@ pub struct IndicatorData {
     pub rich_outputs_pending: bool,
     pub heatmap: Option<std::sync::Arc<crate::heatmap_view::Grid>>,
     pub heatmap_replay: bool,
+    pub profile: Option<std::sync::Arc<crate::realized_profile::Profile>>,
+    pub profile_replay: bool,
     pub status_text: Option<String>,
 }
 impl IndicatorData {
@@ -93,6 +95,25 @@ impl IndicatorData {
             Some(std::sync::Arc::new(crate::heatmap_view::Grid::parse(
                 raw.clone(),
             )?))
+        } else {
+            None
+        };
+        let next_profile = if let Some(raw) = frame.profile_rows.take() {
+            if frame.op != RowOp::Replace
+                || !frame.time.is_empty()
+                || !frame.values.is_empty()
+                || frame.replay.is_none()
+            {
+                return Err(WireError::InvalidProfile);
+            }
+            Some(std::sync::Arc::new(
+                crate::realized_profile::Profile::parse(
+                    raw,
+                    frame.profile_dock.take(),
+                    frame.profile_colors.take(),
+                    frame.profile_window.take(),
+                )?,
+            ))
         } else {
             None
         };
@@ -126,6 +147,8 @@ impl IndicatorData {
             self.rich_outputs_pending = false;
             self.heatmap = next_heatmap;
             self.heatmap_replay = frame.replay.unwrap_or(false);
+            self.profile = next_profile;
+            self.profile_replay = frame.replay.unwrap_or(false);
         }
         if let Some(meta) = frame.meta {
             self.meta = meta;
@@ -159,7 +182,7 @@ impl IndicatorData {
         if rebuild {
             self.presentation_revision = self.presentation_revision.wrapping_add(1);
         }
-        self.rich_outputs_pending |= frame.profile_rows.is_some_and(|v| !v.is_null());
+
         Ok(())
     }
     pub fn retain(&mut self, allowed: &BTreeSet<i64>) {

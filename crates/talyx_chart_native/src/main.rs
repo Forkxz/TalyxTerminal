@@ -170,6 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if projection_view::mode(&app.feed, true).is_some()
                 || app.scene.estimated_heatmaps() > 0
+                || app.scene.realized_profiles() > 0
             {
                 app.scene
                     .chart

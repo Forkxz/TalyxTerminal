@@ -40,6 +40,7 @@ GENERIC_INDICATOR_EXTRA_KEYS: tuple[str, ...] = (
     "profileRows",
     "profileDock",
     "profileColors",
+    "profileWindow",
     "heatmapGrid",
 )
 
@@ -726,6 +727,7 @@ class IndicatorItem(TypedDict):
     profileRows: NotRequired[list[dict] | None]
     profileDock: NotRequired[Literal["left", "right"]]
     profileColors: NotRequired[dict | None]
+    profileWindow: NotRequired[dict | None]
     heatmapGrid: NotRequired[dict | None]
 
 
