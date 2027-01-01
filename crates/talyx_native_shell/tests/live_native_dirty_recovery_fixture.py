@@ -21,8 +21,8 @@ from live_native_dirty_save_fixture import coherent_edit
 from live_native_startup_fence import refuse_cli,recv
 from native_dirty_recovery_fixture import (authorize,recovery,evidence,process_identity,stopped,AUTH)
 
-async def child(root,phase,pipe,mixed=False):
-    async with fixture(multi=True,save=True,save_fault="hold_"+phase,root=root,lock_profile=True,mixed=mixed) as (p,d,authority,approved,saved,before,record):
+async def child(root,phase,pipe,mixed=False,main_dock=False):
+    async with fixture(multi=True,save=True,save_fault="hold_"+phase,root=root,lock_profile=True,mixed=mixed,main_dock=main_dock) as (p,d,authority,approved,saved,before,record):
         b,stamp,owner,beat,body,connect=await mount(p,authority,approved,saved)
         sock=await connect(body);scope=json.loads(await sock.recv())["scope"]
         if mixed:
@@ -45,8 +45,8 @@ async def child(root,phase,pipe,mixed=False):
         await sock.send(json.dumps({"kind":"save","scope":scope,"capture":capture,"confirmed":True}))
         await asyncio.Event().wait()
 
-def worker(root,phase,pipe,mixed=False):
-    try:asyncio.run(child(root,phase,pipe,mixed))
+def worker(root,phase,pipe,mixed=False,main_dock=False):
+    try:asyncio.run(child(root,phase,pipe,mixed,main_dock))
     except BaseException as exc:
         pipe.send(("error",repr(exc)))
         raise

@@ -12,7 +12,7 @@ use std::{
     net::{IpAddr, SocketAddr, TcpStream},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tungstenite::{Message, WebSocket, client::IntoClientRequest};
 use url::{Host, Url};
@@ -353,6 +353,27 @@ pub struct NativeOwnerSession {
     sequence: u64,
 }
 
+/// Control frames are not authorization receipts. Tungstenite queues the
+/// automatic Pong on a real Ping; flush it, then continue to the exact text
+/// JSON response without changing the owner sequence. Bound the number of
+/// control frames and elapsed wait; no retry or acceptance of binary payload.
+fn native_receipt(ws: &mut WebSocket<TcpStream>) -> Result<Value, String> {
+    let started = Instant::now();
+    for _ in 0..8 {
+        if started.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+        match ws.read().map_err(|e| e.to_string())? {
+            Message::Text(text) => return serde_json::from_str(&text).map_err(|e| e.to_string()),
+            Message::Ping(_) | Message::Pong(_) => {
+                ws.flush().map_err(|e| e.to_string())?;
+            }
+            _ => return Err("Native scope closed or returned a non-text receipt".into()),
+        }
+    }
+    Err("Native scope control frame bound exceeded".into())
+}
+
 impl NativeOwnerSession {
     pub fn generation(&self) -> &str {
         &self.generation
@@ -370,9 +391,7 @@ impl NativeOwnerSession {
                 .into(),
             ))
             .map_err(|e| e.to_string())?;
-        let receipt = self.ws.read().map_err(|e| e.to_string())?;
-        let value: Value = serde_json::from_str(receipt.to_text().map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+        let value = native_receipt(&mut self.ws)?;
         if value
             != json!({"generation":self.generation,"sequence":sequence,"writeAuthorized":false})
         {
@@ -922,9 +941,7 @@ impl NativeChartModule<'_> {
         self.ws
             .send(Message::Text(body.to_string().into()))
             .map_err(|e| e.to_string())?;
-        let receipt = self.ws.read().map_err(|e| e.to_string())?;
-        let value: Value = serde_json::from_str(receipt.to_text().map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+        let value = native_receipt(&mut self.ws)?;
         let data = verify_module_receipt(body, value, &self.chart_id, self.revision)?;
         self.sequence = sequence;
         self.failed = false;

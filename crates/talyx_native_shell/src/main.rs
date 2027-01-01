@@ -6,10 +6,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut host = None;
     let mut check_host = false;
     let mut snapshot = None;
+    #[cfg(feature = "fixture-native-editor")]
+    let mut disposable_editor = None;
+    #[cfg(feature = "fixture-native-editor")]
+    let mut disposable_preview = false;
     let mut origin = String::from("http://127.0.0.1:5173/");
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--check-host" => check_host = true,
+            #[cfg(feature = "fixture-native-editor")]
+            "--disposable-mixed-preview" => disposable_preview = true,
+            #[cfg(feature = "fixture-native-editor")]
+            "--disposable-mixed-editor" => {
+                disposable_editor = Some(args.next().ok_or("Actual scoped drawing ID required")?)
+            }
             "--open-snapshot" => {
                 snapshot = Some(
                     args.next()
@@ -30,6 +40,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => return Err(format!("Unknown argument: {arg}").into()),
         }
+    }
+    #[cfg(feature = "fixture-native-editor")]
+    if (disposable_editor.is_some() || disposable_preview)
+        && (check_host
+            || (disposable_editor.is_some() && disposable_preview)
+            || host.is_none()
+            || snapshot.is_none()
+            || std::env::var("TALYX_NATIVE_DISPOSABLE_EDITOR").as_deref() != Ok("yes"))
+    {
+        return Err("Explicit isolated mixed fixture requires Host, snapshot, drawing, disposable opt-in and private pipe".into());
     }
     if check_host {
         let host = host.ok_or("--check-host requires --host")?;
@@ -52,11 +72,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    let shell = match (host, snapshot) {
-        (Some(url), Some(id)) => Shell::live_open(Endpoint::new(&url, &origin)?, id),
-        (Some(url), None) => Shell::live(Endpoint::new(&url, &origin)?),
-        (None, Some(_)) => return Err("--open-snapshot requires --host".into()),
-        (None, None) => Shell::offline(),
+    #[cfg(feature = "fixture-native-editor")]
+    let fixture = if let Some(drawing) = disposable_editor {
+        use std::io::BufRead;
+        let mut ticket = String::new();
+        std::io::stdin().lock().read_line(&mut ticket)?;
+        let ticket = ticket.trim().to_owned();
+        if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Explicit private fixture ticket refused".into());
+        }
+        Some(Shell::live_open_mixed_fixture(
+            talyx_native_shell::bridge::fixture_editor::Launch {
+                endpoint: Endpoint::new(host.as_deref().unwrap(), &origin)?,
+                snapshot: snapshot.clone().unwrap(),
+                drawing,
+                ticket,
+            },
+        ))
+    } else if disposable_preview {
+        Some(Shell::live_open_mixed_preview(
+            Endpoint::new(host.as_deref().unwrap(), &origin)?,
+            snapshot.clone().unwrap(),
+        ))
+    } else {
+        None
+    };
+    #[cfg(not(feature = "fixture-native-editor"))]
+    let fixture: Option<Shell> = None;
+    let shell = if let Some(fixture) = fixture {
+        fixture
+    } else {
+        match (host, snapshot) {
+            (Some(url), Some(id)) => Shell::live_open(Endpoint::new(&url, &origin)?, id),
+            (Some(url), None) => Shell::live(Endpoint::new(&url, &origin)?),
+            (None, Some(_)) => return Err("--open-snapshot requires --host".into()),
+            (None, None) => Shell::offline(),
+        }
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

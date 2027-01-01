@@ -14,3 +14,9 @@ pub mod save_lifecycle;
 
 #[cfg(feature = "fixture-recorded-market")]
 pub mod recorded_fixture;
+
+#[cfg(feature = "fixture-native-editor")]
+pub mod fixture_workspace;
+
+#[cfg(feature = "fixture-native-editor")]
+mod fixture_market_preview;

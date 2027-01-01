@@ -41,7 +41,7 @@ def receipts(data,ws):
         return [json.loads(row[0]) for row in db.execute(f"SELECT receipt FROM {TABLE} WHERE workspace=?",(ws,))]
 
 @asynccontextmanager
-async def fixture(fault=None,multi=False,save=False,save_fault=None,root=None,lock_profile=False,mixed=False):
+async def fixture(fault=None,multi=False,save=False,save_fault=None,root=None,lock_profile=False,mixed=False,main_dock=False):
     # All edits only in this fresh temporary profile, never a user workspace.
     with (tempfile.TemporaryDirectory(prefix="talyx-native-market-editor-" if mixed else "talyx-native-editor-fixture-") if root is None else nullcontext(root)) as name:
         d=Path(name);authority=Authority(d);authority.save_fault=save_fault
@@ -72,6 +72,11 @@ async def fixture(fault=None,multi=False,save=False,save_fault=None,root=None,lo
     return routes
 '''))
         make_app=harness.create_app
+        old_server_options=harness.server_options
+        if main_dock:
+            # Actual Uvicorn-generated Ping/Pong (random binary payload);
+            # exercise long-lived owner checks repeatedly without waiting 60 seconds.
+            harness.server_options=lambda port:dict(old_server_options(port),ws_ping_interval=5.0)
         def wrapped(host):
             app=make_app(host);install(app,host,authority);return app
         harness.create_app=wrapped
@@ -109,7 +114,16 @@ async def fixture(fault=None,multi=False,save=False,save_fault=None,root=None,lo
                     panels.append({"id":"market-panel","kind":"module:market","state":{"panelType":"market.main",
                         "state":{"area":"data","market":"a-shares","page":"overview","list":"mine","mode":"conditions",
                                  "data":"sources","getTab":"history"}}})
-                saved=await p.host.workspaces.save({"name":"Disposable native editor","workspace":window_state(*panels)},ws)
+                layout=window_state(*panels)
+                if main_dock:
+                    assert mixed
+                    # Genuine saved v6 Dockview geometry: two simultaneously
+                    # visible groups, Chart wider than the local Market view.
+                    chart_leaf,market_leaf=layout["layout"]["grid"]["root"]["data"]
+                    chart_leaf["size"]=780;market_leaf["size"]=220
+                    layout["layout"]["panels"]["chart-panel"]["title"]="Charts"
+                    layout["layout"]["panels"]["market-panel"]["title"]="Market"
+                saved=await p.host.workspaces.save({"name":"Disposable native editor","workspace":layout},ws)
                 item=next(m for m in p.host.definitions() if m["id"]=="chart")
                 approved={"workspace":ws,"snapshot":saved["snapshotId"],"snapshotRevision":saved["revision"],"boot":p.host.boot_id,
                           "pid":item["pid"],"workerDigest":item["digest"],"panel":"chart-panel","chart":cid,"baseRevision":rev,"drawing":record["id"],"epoch":1}
@@ -126,6 +140,7 @@ async def fixture(fault=None,multi=False,save=False,save_fault=None,root=None,lo
                 yield p,d,authority,approved,saved,before,record
         finally:
             harness.create_app=make_app
+            harness.server_options=old_server_options
             if instance is not None:instance.close()
 
 async def mount(p,authority,approved,saved):

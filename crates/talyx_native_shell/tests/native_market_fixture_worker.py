@@ -51,6 +51,7 @@ class FixtureMarket(app.Market):
         if scope_path.exists() and any(part.startswith("talyx-native-dirty-recovery-market-") for part in self.root.parts):
             seed=json.loads(scope_path.read_text())
             assert self.identity.record(seed["instrumentId"])
+            self.synthetic_bars=self.store.read(SeriesKey(seed["instrumentId"],"ohlcv","last","continuous","1m"))
             return
         iid=self.identity.upsert_contracts("mockbook",[{"venueId":"mockbook","symbol":"BTC/USDT",
             "displaySymbol":"BTC/USDT","base":"BTC","quote":"USDT","marketType":"spot",

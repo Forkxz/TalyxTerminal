@@ -2213,3 +2213,77 @@ TALYX_NATIVE_DISPOSABLE_EDITOR=yes TALYX_NO_AUTO_LAUNCH=1 TALYX_RECORDED_DOM_FIX
 TALYX_NATIVE_EDITOR_BINARY="$PWD/crates/talyx_native_shell/target/release/examples/native_editor_fixture" \
 PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_mixed_save_gui.py /tmp/native-mixed-save-ui
 ```
+
+### Main native Shell Dock mixed editor and restored preview (explicit fixtures)
+
+The same verified disposable editor controller and Market/Chart presenters
+are now shared between the original feature example and the actual native
+Shell window. The main Shell opens the real saved v6 workspace through
+the original Host, uses the ordinary native Dock grid plus dividers, and
+mounts the two module panes at their actual saved geometry. The explicit
+editor scope replaces (never competes with) the normal Shell observer and
+native owner in that one window. Both Chart slots use the shared Chart
+crate; the Market pane uses the exact original read-only list and navigation
+capture from the preceding stage.
+
+The feature-only main executable accepts the explicit
+`--disposable-mixed-editor DRAWING_ID` only with
+`TALYX_NATIVE_DISPOSABLE_EDITOR=yes`, a Host URL, saved snapshot ID, and
+the separate fixture's privately piped single-use ticket. The default
+binary has no such flag. The Host fixture still owns authority; an actual
+ordinary Host will reject the private route. Existing saved scope, actual
+visible ordered Chart/Market panels, catalog boot, snapshot revision and
+ordinary-window priority are required; leaving/closing the Dock or losing
+that scope retires the one-shot controller without remount/retry. The
+actual eframe callback, not headless render, starts/presents the actor.
+In-flight outcomes without exact receipt remain unknown, and the actual
+Host/worker recovery restrictions remain as before.
+
+A newly reopened original Host session instead uses the separate
+feature-only `--disposable-mixed-preview` with the same explicit disposable
+environment, **no editor ticket**. It restores the exact saved Market
+navigation and lists using the existing scoped public non-task read-only
+bridge requests to the original Market worker, double-checking snapshot,
+boot, PID/digest, ordinary-session state and complete bounded result. It
+does not mount an editor, dispatch a write, fetch a provider, or use a stale
+saved receipt as authorization. The Chart pane uses the existing original
+read-only inventory/one-observer mechanism. The read-only restored Market
+pane cannot alter the persisted navigation. No default/main branch writer,
+production release, general Market UI parity, or other business-module
+save adapter is enabled.
+
+Build the exact feature-only main executable and standalone regression
+harness:
+```bash
+cargo build --locked --release --manifest-path crates/talyx_native_shell/Cargo.toml \
+  --features fixture-native-editor --bin talyx-native-shell --example native_editor_fixture
+# Actual Host + Xvfb fixture creates saved v6 two-pane layout/private ticket:
+TALYX_NATIVE_DISPOSABLE_EDITOR=yes TALYX_NO_AUTO_LAUNCH=1 TALYX_RECORDED_DOM_FIXTURE=yes \
+TALYX_NATIVE_SHELL_BINARY="$PWD/crates/talyx_native_shell/target/release/talyx-native-shell" \
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_mixed_save_gui.py /tmp/main-mixed-dock --main-dock
+TALYX_NATIVE_DISPOSABLE_EDITOR=yes TALYX_NO_AUTO_LAUNCH=1 TALYX_RECORDED_DOM_FIXTURE=yes \
+TALYX_NATIVE_SHELL_BINARY="$PWD/crates/talyx_native_shell/target/release/talyx-native-shell" \
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_mixed_reopen_fixture.py /tmp/main-mixed-reopen
+```
+
+The long-lived owner receipt reader now accepts only exact JSON text
+receipts, skipping a bounded number of real WebSocket Ping/Pong control
+frames and flushing the automatic Pong without advancing owner/module
+sequence or retrying an operation. The main Dock oracle exercises actual
+Uvicorn-generated Pings every five seconds (fixture-only; production
+interval unchanged). A bound/timeout/foreign receipt still retires scope.
+A fresh original Market boot can create/rebuild its derived exchange
+calendar schedule cache; the reopen oracle identifies and validates only
+those original calendar-cache arrays separately, while demanding exact
+unchanged Market business files and SQLite rows (including actual
+watchlist/source/series data).
+The restored Chart observer also uses the original local synthetic history
+path, which may update the exact target series pointer's fetched
+coverage metadata. The reopen oracle compares the actual before/after
+pointer, permits only bounded monotonic expansion of successful fetched
+coverage (original `have` denotes a fetched interval, not necessarily data
+rows), keeps the exact series revision and immutable Parquet parts/hash/row
+counts, and rejects
+any other data, source, watchlist or SQLite mutation. This is distinct from
+the mixed save itself, which retains the strict original Market storage
+comparison; no external source or provider is used.
