@@ -508,7 +508,7 @@ class Host:
         self.banner_listeners: set[asyncio.Queue] = set()
         self.supervisor = Supervisor(self.router, config.platform_root, self.check_workspace, self.process_changed,
                                      self.module_frame, on_connected=self.on_module_connected,
-                                     redactor=self.redact_log_text)
+                                     redactor=self.redact_log_text, native_catalog=self.native_catalog)
         # Shared by every module: request-limit domains and cooldowns of remote APIs several modules call.
         self.supervisor.environment["TALYX_SHARED_DIR"] = str(data / "shared")
         self.supervisor.module_data = data / "modules"

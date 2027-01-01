@@ -1,5 +1,6 @@
 //! Read-only Host catalog boundary. Never runs module code or authorizes actions.
 mod ai_projection;
+mod ready;
 mod zip_plan;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -614,6 +615,7 @@ fn evaluate(request: Request) -> Result<Value> {
         "ai-output-fields" => ai_projection::detail(input(request.payload)?),
         "zip-member" => Ok(zip_plan::member(input(request.payload)?)),
         "zip-scan" => zip_plan::scan(input(request.payload)?),
+        "check-ready" => Ok(ready::check(input(request.payload)?)),
         _ => Err("Unsupported catalog operation"),
     }
 }

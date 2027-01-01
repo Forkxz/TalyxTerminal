@@ -392,3 +392,31 @@ class NativeCatalog:
         elif len(plans)!=count or (total is not None and (type(total) is not int or total<0)):
             raise NativeCatalogUnavailable()
         return result
+
+    def check_ready(self,contract,ready):
+        # Explicit canonical projection only: no routes, worker implementation
+        # metadata, endpoint/PID, tokens, other body fields or private values.
+        if not isinstance(contract,dict) or not isinstance(ready,dict):
+            raise NativeCatalogUnavailable()
+        def facts(source,declared):
+            result={}
+            for kind in ("actions","streams"):
+                value=source.get(kind,{}) if declared else source.get(kind)
+                if not isinstance(value,dict if declared else list) or any(not isinstance(k,str) for k in value):
+                    raise NativeCatalogUnavailable()
+                result[kind]=sorted(set(value))
+            changes=source.get("changes",False)
+            if type(changes) is not bool:
+                raise NativeCatalogUnavailable()
+            result["changes"]=changes
+            for kind in ("deleteWorkspace","migration"):
+                value=source.get(kind,False)
+                if not declared and type(value) is not bool:
+                    raise NativeCatalogUnavailable()
+                result[kind]=bool(value)
+            return result
+        result=self.request("check-ready",{"declared":facts(contract,True),"served":facts(ready,False)})
+        if (not isinstance(result,dict) or set(result)!={"problems"}
+                or not isinstance(result["problems"],list) or any(not isinstance(v,str) for v in result["problems"])):
+            raise NativeCatalogUnavailable()
+        return result["problems"]

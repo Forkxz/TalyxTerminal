@@ -747,3 +747,59 @@ Existing default-only Stage57 exceptions are unchanged and documented.
 Only scanner/preview/restaging was exercised for migration; no
 configuration apply or actual user profile, Mac/Windows installer,
 external download or provider operation was tested.
+
+### Stage 61 — Worker activation declaration agreement (native opt-in)
+
+The original SDK `check_ready` name/flag agreement is now calculated in
+Rust through `check-ready` using exactly the two ordered inventories
+and three flags: actions, streams, changes, deleteWorkspace, migration.
+The Host projects validated name inventories and canonical booleans.
+Declared migration/deletion objects contribute only the original
+truthiness, never their contents. No routes, handshake token, PID,
+implementation metadata, caller, private body, credentials, or values
+are forwarded. Duplicate names collapse into sets; Unicode code point
+order and original flag/missing/extra diagnostic order are retained.
+Malformed selected declaration shapes (including non-boolean ready flags,
+non-array served inventories and non-object declared inventories) fail
+closed rather than emulate Python's permissive coercions. Original
+default Python behavior stays unchanged.
+
+The original Supervisor authenticates the existing worker connection and
+one-time handshake, verifies the native output independently with the
+SDK check, and exclusively owns ready state, endpoint, process stop,
+routing admission, queued calls, permissions, and rollback. An unavailable,
+incorrect or malformed native result follows normal failed activation
+and stop; it cannot fall back to Python success or leave the process
+waiting indefinitely. This is not replacement of the process supervisor
+or an independent activation/authorization mechanism.
+
+Locked optimized Rust: 17 tests, including exact flags/set/order and
+strict input. Exact SDK differential across all five repository official
+static contracts (without starting their workers), and 2,048 disagreement
+combinations of names, duplicate/order, Unicode, and hook flags: 21
+matching agreements and 2,042 disagreement results per native mode;
+8 noncanonical inputs and 4 malformed responses refused.
+The actual original SDK worker and authenticated window exercised all
+three modes. Clean startup, actual missing/extra agreement on reload
+and upgrade, real malformed authenticated ready, failed process stopped
+and old endpoint unroutable, exact diagnostic parity and recovered fresh
+worker; actual local package upgrade rolled back from 1.1.0 to 1.0.0
+with unchanged old contract, version and fixture note. Both selected
+modes also refused a forged successful native result and unavailable
+native helper on actual worker reload, before restoring the valid
+worker. Each selected run observed eight genuine native agreement
+operations with only the projected facts. No actual Market/Chart workers
+or real user profiles ran.
+
+```sh
+export PYTHONPATH="$PWD/sdk:$PWD"
+export TALYX_HOST_CATALOG_TEST_BINARY="$PWD/crates/talyx_host_catalog/target/release/talyx-host-catalog"
+TALYX_HOST_CATALOG_TEST_PERSISTENT=0 python crates/talyx_host_catalog/tests/ready_parity.py
+TALYX_HOST_CATALOG_TEST_PERSISTENT=1 python crates/talyx_host_catalog/tests/ready_parity.py
+python crates/talyx_host_catalog/tests/live_ready.py
+```
+
+Linux local preview only; no Mac/Windows activation verification, no
+default switch, no production data, no new mutation or execution
+authority. Original Market compatibility/provider sources and standalone
+Chart remain unchanged.

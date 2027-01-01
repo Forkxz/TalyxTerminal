@@ -27,6 +27,7 @@ from talyx_sdk.i18n import t
 from talyx_sdk.jobs import Job, spawn
 
 from kernel.router import Endpoint, Router
+from .native_catalog import NativeCatalog, NativeCatalogUnavailable
 
 log = logging.getLogger("talyx.modules")
 FAILURES = 3
@@ -290,7 +291,19 @@ class ModuleProcess:
                 self._disconnected(stopped=not self.wanted)
 
     def _ready(self, info: dict) -> None:
-        problems = check_ready(self.contract, info)
+        native = self.supervisor.native_catalog
+        if native is None:
+            problems = check_ready(self.contract, info)
+        else:
+            try:
+                problems = native.check_ready(self.contract, info)
+                # Independently reject a false successful or incorrect native
+                # declaration result before process/route admission. Original
+                # SDK remains the final activation guard, not a fallback.
+                if problems != check_ready(self.contract, info):
+                    raise NativeCatalogUnavailable()
+            except (NativeCatalogUnavailable, TypeError, KeyError, ValueError):
+                problems = ["Selected native readiness declaration check unavailable or malformed; no Python fallback"]
         if problems:
             # Activation fails: what runs must be what the contract says.
             self.wanted = False
@@ -327,10 +340,12 @@ class Supervisor:
     def __init__(self, router: Router, platform_root: Path, check_workspace: Callable[[str], None],
                  on_change: Callable[[ModuleProcess], None], on_module_frame: Callable,
                  on_connected: Callable[[ModuleProcess], None] | None = None,
-                 redactor: Callable[[str, str], str] | None = None):
+                 redactor: Callable[[str, str], str] | None = None,
+                 native_catalog: NativeCatalog | None = None):
         self.router, self.platform_root, self.check_workspace = router, platform_root, check_workspace
         self.changed, self.on_module_frame, self.on_connected = on_change, on_module_frame, on_connected
         self._redactor = redactor
+        self.native_catalog = native_catalog
         self.processes: dict[str, ModuleProcess] = {}
         self.log_buffers: dict[str, ModuleLogBuffer] = {}
         self.tokens: dict[str, ModuleProcess] = {}
