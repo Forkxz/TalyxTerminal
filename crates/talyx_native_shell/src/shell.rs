@@ -54,6 +54,8 @@ struct InventoryReview {
     info: SavedInfo,
     inventory: WorkspaceInventory,
     state: InventoryState,
+    mounted: Option<bridge::MountedReadHandle>,
+    mount_error: Option<String>,
 }
 
 struct NameDialog {
@@ -1558,7 +1560,7 @@ impl Shell {
                 {
                     self.registry.dispose_all();
                     self.inventory_review=Some(InventoryReview{info:info.clone(),
-                        inventory:WorkspaceInventory::inspect(w,&self.catalog),state:InventoryState::Review});
+                        inventory:WorkspaceInventory::inspect(w,&self.catalog),state:InventoryState::Review,mounted:None,mount_error:None});
                 }
             }
         });
@@ -1617,6 +1619,7 @@ impl Shell {
                 review.state = InventoryState::Finished(Err(
                     "Native presentation changed; previous inventory expired".into(),
                 ));
+                review.mounted = None;
             }
             let mut dismiss = false;
             egui::Frame::new().fill(p.card).stroke(Stroke::new(1.,p.edge)).corner_radius(10).inner_margin(18).show(ui,|ui|{
@@ -1642,9 +1645,50 @@ impl Shell {
                     InventoryState::Running=>{ui.spinner();ui.label("Checking original Host complete saved Chart inventory…");}
                     InventoryState::Finished(Ok(charts))=>{
                         ui.colored_label(p.success,format!("Complete persisted inventory verified: {} Charts",charts.len()));
-                        for chart in charts{ui.label(format!("{} · revision {}",chart.chart_id,chart.revision));}
+                        for (index, chart) in charts.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{} · revision {}",chart.chart_id,chart.revision));
+                                if ui.add_enabled(ready && review.mounted.is_none(),
+                                    egui::Button::new(format!("Inspect scope {}", index+1))).clicked() {
+                                    match owner.unwrap().mount_read_scope(charts.clone(), chart.clone()) {
+                                        Ok(handle) => { review.mounted = Some(handle); review.mount_error = None; }
+                                        Err(error) => { review.mount_error = Some(error); }
+                                    }
+                                }
+                            });
+                        }
                     }
                     InventoryState::Finished(Err(error))=>{ui.colored_label(p.danger,format!("Inventory refused: {error}"));}
+                }
+                if let Some(error) = &review.mount_error { ui.colored_label(p.danger, error); }
+                if let Some(handle) = &review.mounted {
+                    let mut clear = false;
+                    ui.separator();
+                    ui.label("Actual selected module stream · read-only, not a mounted editor");
+                    match handle.status() {
+                        bridge::MountedReadStatus::Pending => {
+                            ui.spinner();
+                            ui.label("Waiting for exact module fence; previous scope hidden.");
+                            if ui.button("Release scope").clicked() { handle.stop(); }
+                        }
+                        bridge::MountedReadStatus::Active(proof) => {
+                            ui.colored_label(p.success,format!("Read scope mounted · Chart epoch {} · fence {}",proof.epoch,proof.fence_sequence));
+                            ui.label(format!("{} · revision {} · worker PID {}",proof.chart.chart_id,proof.chart.revision,proof.worker_pid));
+                            ui.label(format!("Host {} · presentation {} · module {}",proof.boot.chars().take(8).collect::<String>(),&proof.presentation[..8],&proof.module_generation[..8]))
+                                .on_hover_text(format!("Host {}
+Presentation {}
+Module {}
+Worker digest {}",proof.boot,proof.presentation,proof.module_generation,proof.worker_digest));
+                            ui.label("Exact saved workspace revision verified").on_hover_text(proof.workspace_revision.as_str().unwrap_or("Unsaved"));
+                            ui.label("One confirmed read; cancel-only probes · expires after 2 minutes.");
+                            if ui.button("Release scope").clicked() { handle.stop(); }
+                        }
+                        bridge::MountedReadStatus::Ended(reason) => {
+                            ui.colored_label(p.ember_text,format!("Read scope retired: {reason}"));
+                            if ui.button("Inspect another").clicked() { clear = true; }
+                        }
+                    }
+                    if clear { review.mounted = None; }
                 }
                 ui.label(RichText::new("Write authorization: false. No flush, adoption, onSaved or save.").color(p.ember_text));
                 if !matches!(review.state,InventoryState::Running) && ui.button("Return to saved preview").clicked(){dismiss=true;}

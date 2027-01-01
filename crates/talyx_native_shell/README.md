@@ -1921,3 +1921,25 @@ as simultaneously mounted, settled editable panels. Other module frontend
 state/flush hooks are absent, so mixed workspaces are not a safe no-op.
 The production multi-store save/rollback/recovery and writer admission
 remain disabled.
+
+### Mounted read-only module scope (second-round checkpoint)
+The inventory diagnostic can explicitly inspect one saved Chart scope once all
+persisted participants are verified. It pauses our observer and uses the same
+real eframe presentation and existing `/ws/native-chart-module` authorization.
+A single confirmed `read_chart` verifies the exact document identity/revision.
+The live diagnostic retains that real module stream and probes its operation
+fence using prepare/cancel only (not another committed read), for at most two
+minutes per explicit inspection. Freshness expires
+and the presentation/module scope is retired on dismiss/navigation, ordinary
+window activity, worker or Host loss. Each selected scope has a separate local
+mount epoch in its actual presentation; it cannot lend authority to another
+mount. The shared pinned Chart `WorkspaceRevision` validates the full saved
+Host SHA-256, not a converted numeric revision. It still has **zero** mounted
+editor participants; no Chart mutation queue, editor flush, native write token,
+or existing workspace save is exposed. Sequential module claims are not
+simultaneously mounted editors. The original Host and worker are unchanged.
+
+The opt-in isolated `tests/live_native_mounted_read_scope.py` checks the real
+native UI, original Host/Chart/fixture Market, separate scoped module generations,
+ordinary priority, worker restart and unchanged stored state. Linux/Xvfb only;
+no actual user workspace or external Market provider.

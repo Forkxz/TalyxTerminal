@@ -401,9 +401,66 @@ pub struct ReadOnlyPreflight {
     pub verification_sequence: u64,
 }
 
+/// A single actual, scoped, read-only module stream. This is never an
+/// editor participant, nor a permission to save. UI owns its lifetime.
+#[derive(Clone, Debug)]
+pub(crate) struct MountedReadProof {
+    pub workspace_revision: talyx_chart_native::panel_participant::WorkspaceRevision,
+    pub boot: String,
+    pub presentation: String,
+    pub module_generation: String,
+    pub worker_pid: u32,
+    pub worker_digest: String,
+    pub chart: ChartRevision,
+    pub epoch: u64,
+    pub fence_sequence: u64,
+    verified_at: std::time::Instant,
+}
+#[derive(Clone, Debug)]
+pub(crate) enum MountedReadStatus {
+    Pending,
+    Active(MountedReadProof),
+    Ended(String),
+}
+type MountState = std::sync::Arc<std::sync::Mutex<MountedReadStatus>>;
+pub(crate) struct MountedReadHandle {
+    live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    state: MountState,
+}
+impl MountedReadHandle {
+    pub fn stop(&self) {
+        self.live.store(false, std::sync::atomic::Ordering::Release);
+    }
+    pub fn status(&self) -> MountedReadStatus {
+        let Ok(s) = self.state.lock() else {
+            return MountedReadStatus::Ended("Read scope state unavailable".into());
+        };
+        match &*s {
+            MountedReadStatus::Active(p)
+                if !self.live.load(std::sync::atomic::Ordering::Acquire)
+                    || p.verified_at.elapsed() > Duration::from_secs(3) =>
+            {
+                MountedReadStatus::Pending
+            }
+            other => other.clone(),
+        }
+    }
+}
+impl Drop for MountedReadHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 enum OwnerRequest {
     Preflight,
     Inventory(Vec<ChartRevision>),
+    Mount {
+        chart: ChartRevision,
+        expected: Vec<ChartRevision>,
+        live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        state: MountState,
+    },
 }
 enum OwnerOutcome {
     Preflight(Result<ReadOnlyPreflight, String>),
@@ -439,6 +496,7 @@ impl NativeOwnerWorker {
                     .and_then(|g| *g)
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
             };
+            let mut mount_epoch = 0u64;
             loop {
                 if !live() || owner.check().is_err() {
                     break;
@@ -460,6 +518,42 @@ impl NativeOwnerWorker {
                                 OwnerOutcome::Inventory(run_read_only_inventory(
                                     &endpoint, &info, &mut owner, &live, expected,
                                 ))
+                            }
+                            OwnerRequest::Mount {
+                                chart,
+                                expected,
+                                live: requested,
+                                state,
+                            } => {
+                                let result = match mount_epoch.checked_add(1) {
+                                    Some(epoch) => {
+                                        mount_epoch = epoch;
+                                        run_mounted_read(
+                                            &endpoint,
+                                            &info,
+                                            &mut owner,
+                                            &|| live() && requested.load(Ordering::Acquire),
+                                            expected,
+                                            chart,
+                                            epoch,
+                                            &state,
+                                        )
+                                    }
+                                    None => Err("Read scope epoch exhausted".into()),
+                                };
+                                // Drop the actual module socket before publishing its terminal state.
+                                if let Ok(mut status) = state.lock() {
+                                    *status = MountedReadStatus::Ended(
+                                        result
+                                            .err()
+                                            .unwrap_or_else(|| "Read scope released".into()),
+                                    );
+                                }
+                                if !live() {
+                                    running.store(false, Ordering::Release);
+                                    return;
+                                }
+                                continue;
                             }
                         };
                         if !live() {
@@ -511,6 +605,26 @@ impl NativeOwnerWorker {
             .try_send(OwnerRequest::Inventory(expected))
             .map_err(|_| "Inventory request unavailable".into())
     }
+    pub(crate) fn mount_read_scope(
+        &self,
+        expected: Vec<ChartRevision>,
+        chart: ChartRevision,
+    ) -> Result<MountedReadHandle, String> {
+        if !self.is_ready() || !expected.contains(&chart) {
+            return Err("Exact verified inventory and live presentation required".into());
+        }
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let state = std::sync::Arc::new(std::sync::Mutex::new(MountedReadStatus::Pending));
+        self.request
+            .try_send(OwnerRequest::Mount {
+                chart,
+                expected,
+                live: live.clone(),
+                state: state.clone(),
+            })
+            .map_err(|_| "Read scope request unavailable".to_owned())?;
+        Ok(MountedReadHandle { live, state })
+    }
     pub(crate) fn take_inventory(&self) -> Option<Result<Vec<ChartRevision>, String>> {
         match self.result.try_recv().ok()? {
             OwnerOutcome::Inventory(result) => Some(result),
@@ -541,6 +655,79 @@ fn run_read_only_inventory(
         return Err("Native presentation dismissed".into());
     }
     Ok(complete.charts)
+}
+
+/// Existing official route only. One explicitly confirmed document read; the
+/// subsequent heartbeat prepares then cancels the SAME read intent and never
+/// commits again. Revalidate exact Host + worker scope on both operations.
+fn run_mounted_read(
+    endpoint: &Endpoint,
+    info: &SavedInfo,
+    owner: &mut NativeOwnerSession,
+    live: &impl Fn() -> bool,
+    expected: Vec<ChartRevision>,
+    chart: ChartRevision,
+    epoch: u64,
+    state: &MountState,
+) -> Result<(), String> {
+    use talyx_chart_native::panel_participant::WorkspaceRevision;
+    if !live() {
+        return Err("Read scope dismissed".into());
+    }
+    let revision = WorkspaceRevision::parse(Some(&info.revision)).map_err(str::to_owned)?;
+    let verified = run_read_only_inventory(endpoint, info, owner, live, expected)?;
+    if !verified.contains(&chart) {
+        return Err("Chart not in verified inventory".into());
+    }
+    let mut module = endpoint.claim_chart_module(owner, info, &chart.chart_id, chart.revision)?;
+    if !live() {
+        return Err("Read scope dismissed".into());
+    }
+    module.prepare(NativeChartIntent::ReadDocument)?;
+    if !live() {
+        let _ = module.cancel();
+        return Err("Read scope dismissed".into());
+    }
+    // Exact scope and document identity checked by the existing receipt verifier.
+    let _document = module.commit_read(true)?;
+    drop(_document);
+    let binding = module.save_binding();
+    let mut proof = MountedReadProof {
+        workspace_revision: revision,
+        boot: binding.stamp.boot_id,
+        presentation: binding.presentation,
+        module_generation: binding.module,
+        worker_pid: binding.pid,
+        worker_digest: binding.digest,
+        chart,
+        epoch,
+        fence_sequence: module.save_position().0,
+        verified_at: std::time::Instant::now(),
+    };
+    let started = std::time::Instant::now();
+    while live() {
+        // Explicit diagnostics are bounded. The original operation fence
+        // remembers seen IDs, so do not keep an indefinite idle claim.
+        if started.elapsed() >= Duration::from_secs(120) {
+            return Err("Read scope inspection expired; select again explicitly".into());
+        }
+        proof.fence_sequence = module.save_position().0;
+        proof.verified_at = std::time::Instant::now();
+        *state.lock().map_err(|_| "Read scope status unavailable")? =
+            MountedReadStatus::Active(proof.clone());
+        for _ in 0..8 {
+            if !live() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if !live() {
+            return Ok(());
+        }
+        module.prepare(NativeChartIntent::ReadDocument)?;
+        module.cancel()?;
+    }
+    Ok(())
 }
 
 fn run_read_only_preflight(
