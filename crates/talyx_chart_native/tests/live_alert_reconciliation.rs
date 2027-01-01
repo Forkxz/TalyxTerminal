@@ -13,7 +13,8 @@ use talyx_chart_native::{
     transport::{Event, Source, Worker, chart_url, spawn, workspace_url},
     wire::Message,
     workspace_alerts::{
-        AlertPriceUpdate, AlertReconciliation as R, SentAlertUpdate, WorkspaceAlerts,
+        AlertMutation, AlertPriceUpdate, AlertReconciliation as R, AlertStateUpdate,
+        SentAlertUpdate, WorkspaceAlerts,
     },
 };
 
@@ -109,15 +110,27 @@ fn actual_host_alert_ack_loss_and_snapshot_reconciliation() {
     });
     assert!(!state.alerts.iter().any(|a| a.id == foreign));
     assert!(state.fired.is_empty());
-    let update = AlertPriceUpdate::review(
-        &state,
-        doc,
-        &alert_id,
-        price,
-        chrono::Utc::now().timestamp_millis(),
-    )
-    .expect("actual review eligible");
-    assert_eq!(update.revision(), 1);
+    let now = chrono::Utc::now().timestamp_millis();
+    let transition = std::env::var("TALYX_NATIVE_TEST_STATE").ok();
+    let revision = if transition.as_deref() == Some("active") {
+        2
+    } else {
+        1
+    };
+    let update = match transition.as_deref() {
+        Some(desired @ ("paused" | "active")) => {
+            let update = AlertStateUpdate::review(&state, doc, &alert_id, now)
+                .expect("actual state review eligible");
+            assert_eq!(update.desired().as_str(), desired);
+            AlertMutation::State(update)
+        }
+        None => AlertMutation::Price(
+            AlertPriceUpdate::review(&state, doc, &alert_id, price, now)
+                .expect("actual price review eligible"),
+        ),
+        _ => panic!("unexpected transition"),
+    };
+    assert_eq!(update.revision(), revision);
     let mut sent = SentAlertUpdate::new(update.clone());
     let initial_epoch = state.epoch;
     let before = state.clone();
@@ -129,7 +142,10 @@ fn actual_host_alert_ack_loss_and_snapshot_reconciliation() {
     }
 
     let mut controls = Controls::new(&origin, &workspace, &chart_id, &session).unwrap();
-    let action = Action::UpdateAlertPrice(update.clone());
+    let action = match &update {
+        AlertMutation::Price(u) => Action::UpdateAlertPrice(u.clone()),
+        AlertMutation::State(u) => Action::SetAlertState(u.clone()),
+    };
     assert!(controls.send(action.clone()));
     assert!(!controls.send(action.clone())); // no concurrent duplicate
     assert_eq!(sent.reconcile(&state), R::WaitingHttp);
@@ -192,14 +208,15 @@ fn actual_host_alert_ack_loss_and_snapshot_reconciliation() {
             .find(|a| a.id == alert_id)
             .unwrap()
             .revision,
-        2
+        revision + 1
     );
     // Leave enough time for an accidental automatic resend to be observed by
     // the real Host fixture; no second user action is invoked.
     thread::sleep(Duration::from_millis(250));
     assert!(controls.poll().is_none());
     println!(
-        "native case {mode}: closed bars {}, rev1→2, {expected:?}, one action, no fired events",
-        f.closed().len()
+        "native case {mode} {transition:?}: closed bars {}, rev{revision}→{}, {expected:?}, one action, no fired events",
+        f.closed().len(),
+        revision + 1
     );
 }

@@ -120,9 +120,10 @@ def seed_store(db_path, workspace, foreign, a, b, c, instrument):
         store.close()
 
 
-async def actual_gui(origin, workspace, chart, env, audit, target):
-    """Native eframe surface in isolated Xvfb. Pixel OCR drives only the two
-    read-only buttons; no hidden-widget state or fixture render mock."""
+async def actual_gui(origin, workspace, chart, env, audit, target, drive=None):
+    """Native eframe surface in isolated Xvfb, shared with disposable state
+    test. Pixel OCR and XTEST only; no hidden-widget state or render mock.
+    Default driver exercises only the two history buttons."""
     from Xlib import X, display
     from Xlib.ext import xtest
     from PIL import Image, ImageOps
@@ -214,6 +215,8 @@ async def actual_gui(origin, workspace, chart, env, audit, target):
             xtest.fake_input(conn,X.MotionNotify,x=p.x,y=p.y)
             xtest.fake_input(conn,X.ButtonPress,1); conn.sync(); await asyncio.sleep(.13)
             xtest.fake_input(conn,X.ButtonRelease,1); conn.sync(); await asyncio.sleep(.35)
+        if drive is not None:
+            return await drive(capture, words, wait_word, click)
         history,_,_=await wait_word("History")
         await click(history)
         # A sparse-page OCR pass can miss enabled button text while

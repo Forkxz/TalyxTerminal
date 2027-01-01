@@ -499,3 +499,124 @@ fn dispatched_alert_reconciles_both_ack_orders_and_fresh_snapshot_without_resend
         assert_eq!(rejected.reconcile(&fresh), R::Rejected(status));
     }
 }
+
+#[test]
+fn explicit_state_review_preserves_spec_and_guards_both_transitions() {
+    use talyx_chart_native::workspace_alerts::{
+        AlertPriceUpdate, AlertReconciliation as R, AlertStateUpdate, SentAlertUpdate,
+    };
+    let feed = chart_feed();
+    let now = 1700000000000;
+    let raw: Value = serde_json::from_str(fixture()[0]).unwrap();
+    // Older fixture rewrites the chart's display symbol to SYNTHETIC. State
+    // review deliberately requires full instrument identity; use the exact
+    // original workspace instrument for this synthetic document.
+    let mut exact_doc = feed.document.as_ref().unwrap().clone();
+    exact_doc.instrument = raw["alerts"][2]["target"]["instrument"].clone();
+    let doc = &exact_doc;
+    let id = raw["alerts"][2]["id"].as_str().unwrap();
+    let state_for = |record: Value| {
+        let mut snapshot = raw.clone();
+        snapshot["alerts"][2] = record;
+        let mut state = WorkspaceAlerts::default();
+        state.apply(frame(&snapshot.to_string())).unwrap();
+        state
+    };
+    let initial = state_for(raw["alerts"][2].clone());
+    let pause = AlertStateUpdate::review(&initial, doc, id, now).expect("plain active");
+    assert_eq!(
+        pause.request(),
+        json!({"alertId": id, "revision":1, "state":"paused"})
+    );
+    assert!(pause.matches_current(&initial, doc, now));
+    for i in [0, 1, 4, 5] {
+        assert!(
+            AlertStateUpdate::review(&initial, doc, raw["alerts"][i]["id"].as_str().unwrap(), now)
+                .is_none()
+        );
+    }
+    for (path, invalid) in [
+        ("/state", json!("expired")),
+        ("/state", json!("triggered")),
+        ("/outdated", json!(true)),
+        ("/expiresAt", json!(now)),
+        ("/reason", json!({"code":"error","message":"error"})),
+        ("/source", json!({"code":"error","message":"error"})),
+        ("/target/chartId", json!("foreign")),
+        (
+            "/target/instrument/displaySymbol",
+            json!("different identity"),
+        ),
+        ("/conditions/0/amount", json!(2)),
+        ("/revision", json!(u64::MAX)),
+    ] {
+        let mut x = raw["alerts"][2].clone();
+        *x.pointer_mut(path).unwrap() = invalid;
+        assert!(
+            AlertStateUpdate::review(&state_for(x), doc, id, now).is_none(),
+            "{path}"
+        );
+    }
+    let mut wrong = doc.clone();
+    wrong.id = "another-chart".into();
+    assert!(!pause.matches_current(&initial, &wrong, now));
+    wrong = doc.clone();
+    wrong.series["seriesId"] = json!("another-series");
+    assert!(!pause.matches_current(&initial, &wrong, now));
+    let mut record = raw["alerts"][2].clone();
+    record["state"] = json!("paused");
+    record["revision"] = json!(2);
+    let paused = state_for(record.clone());
+    assert!(!pause.matches_current(&paused, doc, now));
+    assert!(pause.matches_response(record.clone()));
+    assert!(AlertPriceUpdate::review(&paused, doc, id, 120., now).is_none());
+    let resume = AlertStateUpdate::review(&paused, doc, id, now).unwrap();
+    assert_eq!(
+        resume.request(),
+        json!({"alertId":id,"revision":2,"state":"active"})
+    );
+    assert!(resume.matches_current(&paused, doc, now));
+    for (path, bad) in [
+        ("/revision", json!(3)),
+        ("/id", json!("different")),
+        ("/state", json!("active")),
+        (
+            "/channels/toast",
+            json!(!record["channels"]["toast"].as_bool().unwrap()),
+        ),
+        ("/conditions/0/right/value", json!(999.)),
+        ("/message", json!("modified")),
+    ] {
+        let mut r = record.clone();
+        *r.pointer_mut(path).unwrap() = bad;
+        assert!(!pause.matches_response(r), "{path}");
+    }
+    let mut p = SentAlertUpdate::new(pause.clone());
+    assert_eq!(p.reconcile(&paused), R::WaitingHttp);
+    assert!(!p.acknowledge(&resume, Ok(&record), Some(200)));
+    let price = AlertPriceUpdate::review(&initial, doc, id, 120., now).unwrap();
+    assert!(!p.acknowledge(&price, Ok(&record), Some(200)));
+    assert!(p.acknowledge(&pause, Ok(&record), Some(200)));
+    assert_eq!(p.reconcile(&initial), R::AwaitingAuthoritative);
+    assert_eq!(p.reconcile(&paused), R::Confirmed);
+
+    let mut firing = record.clone();
+    firing["fireCount"] = json!(1);
+    assert!(!resume.matches_current(&state_for(firing), doc, now));
+    let mut unhealthy = paused.clone();
+    unhealthy.apply(frame(r#"{"type":"health","pine":{"state":"ok"},"alertStore":{"state":"failing","reason":"failed"}}"#)).unwrap();
+    assert!(!resume.matches_current(&unhealthy, doc, now));
+    unhealthy.reset();
+    unhealthy.apply(frame(fixture()[0])).unwrap();
+    assert!(!resume.matches_current(&unhealthy, doc, now));
+    record["state"] = json!("active");
+    record["revision"] = json!(3);
+    let resumed = state_for(record);
+    let mut s = SentAlertUpdate::new(resume.clone());
+    assert!(s.acknowledge(&resume, Err("lost response"), None));
+    assert_eq!(s.reconcile(&paused), R::OutcomeUnknown);
+    assert_eq!(s.reconcile(&resumed), R::DesiredStateObserved);
+    let mut reject = SentAlertUpdate::new(resume.clone());
+    assert!(reject.acknowledge(&resume, Err("conflict"), Some(409)));
+    assert_eq!(reject.reconcile(&resumed), R::Rejected(409));
+}

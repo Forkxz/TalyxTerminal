@@ -429,9 +429,9 @@ metadata without always incrementing revision. A lower revision is rejected.
 Health, defaults, alert state, removal, and received firing/delivery/clear
 events are represented; the latter are scoped to this connection, not the
 historical log. Unknown/unhandled workspace families are ignored, not
-executed. No alert is evaluated, fired, sounded, created, paused or
-deleted by this adapter. The optional editor described below only changes an
-existing threshold through the original backend.
+executed. No alert is evaluated, fired, sounded, created or deleted by this
+adapter. The explicit review controls described below change an existing
+threshold or pause/resume a single eligible alert through the original backend.
 
 The native level plan follows the original `engine/alertLines.ts`: active
 series targets only, exact instrument ID, price left operand excluding volume,
@@ -499,7 +499,7 @@ requires exact ID, next revision and full spec in the response and
 observed current stream in the same epoch. If disconnected, superseded,
 rejected or ambiguous, show unconfirmed/error and never optimistically
 change the line or retry. A fresh user selection is required for a new
-revision. No generic alert creation, deletion, dragging, pause/resume,
+revision. No generic alert creation, deletion, dragging, bulk state change,
 log clearing, user workspace automation or notification transmission is
 added. The capture below is actual native GUI paint of a disposable
 fixture with a review open and confirmation disabled.
@@ -1570,3 +1570,49 @@ revision-guarded action each, no duplicate/firing). The prior
 performance benchmarks and separate replay live acceptance remain
 opt-in and were not rerun for this read-only feature. Screenshot
 SHA256 417c1c7fe4bb549f7f079d7ad22e3008513e64cf02923cca50d4aaad41a03eb8.
+
+## Explicit pause and resume of a single existing alert
+
+The default Alerts rail stays read-only. A separate Allow pause / resume
+opt-in replaces threshold-edit selection; Review pause/Resume exposes the exact
+alert ID, instrument/series, old revision, state transition, comparison, expiry,
+frequency and notification channels. Confirm sends only the typed original
+private POST `/alerts/state` with `alertId`, `revision`, `state`. It preserves
+the complete seven-field spec. Active→paused stops monitoring; paused→active
+restarts monitoring and the original backend deletes its fired-bar dedup record.
+The review specifically warns that enabled existing channels can deliver new
+alerts after resume. No local evaluation or notifications occur.
+
+Eligibility is deliberately narrower than the original general state route:
+only a current exact instrument and series, compatible chart target, supported
+single plain-price comparison, valid unexpired active/paused record without
+outdated/reason/source flags, verified healthy workspace and coherent live
+non-replay Chart. The entire before record and epoch are bound to the review.
+Any record metadata, document identity, connection or snapshot change cancels
+the unsent review. Price and state share a single dispatched revision ledger
+and reconciliation state machine; history cannot start while an alert mutation
+is pending. No speculative state change, bulk operation, auto-retry, create or
+delete. A matching committed record and exact HTTP acknowledgement are both
+required for causal confirmation; if acknowledgement is lost, matching
+authoritative state is reported as observed, not attributed to this request.
+
+Disposable original Host/Chart acceptance (impossible synthetic price and all
+notification channels disabled), both transition directions under each of the
+five existing delivery fault modes; original stale revision and foreign
+workspace are rejected by actual Host. The prior threshold update test retains
+its original path.
+
+```sh
+cargo test --release --locked --manifest-path crates/talyx_chart_native/Cargo.toml
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_chart_native/tests/verify_live_alert_reconciliation.py
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_chart_native/tests/verify_live_alert_reconciliation.py --state
+```
+
+For actual eframe/Xvfb UI verification, `--state --capture resume.png --proof state-proof.json`
+exercises visible opt-in, review and confirm actions in a disposable workspace
+for both directions. `--gui-only` repeats just this fixture. The native rail
+shows revision 1 active to paused and revision 2 paused to active, threshold
+987654 (synthetic bars at 100), zero notification channels/firings, and the
+resume deduplication warning. Exactly two private state requests are audited;
+the original durable record finishes at revision 3, all spec fields and
+unrelated alert/chart rows unchanged.

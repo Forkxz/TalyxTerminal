@@ -21,7 +21,10 @@ use talyx_chart_native::{
     scene::{ChartScene, FeedBatch, SceneUpdate},
     transport::{Event, Source, Worker},
     wire::Message,
-    workspace_alerts::{Alert, AlertPriceUpdate, SentAlertUpdate, WorkspaceAlerts, WorkspaceFrame},
+    workspace_alerts::{
+        Alert, AlertMutation, AlertPriceUpdate, AlertStateUpdate, SentAlertUpdate, WorkspaceAlerts,
+        WorkspaceFrame,
+    },
 };
 
 const USAGE: &str = "talyx-chart-native --fixture <ndjson> | --headless-fixture <ndjson> | --footprint-fixture <chart.ndjson> <market.ndjson> | --headless-footprint-fixture <chart.ndjson> <market.ndjson> | --orderbook-fixture <chart.ndjson> <market.ndjson> | --dom-fixture <chart.ndjson> <market.ndjson> | --headless-dom-fixture <chart.ndjson> <market.ndjson> | --headless-orderbook-fixture <chart.ndjson> <market.ndjson> | --live <loopback-host-origin> <workspace-id> <chart-id>\nLive mode requires TALYX_WINDOW_SESSION in the environment; never put a session in argv.";
@@ -373,6 +376,8 @@ struct NativeChart {
     alert_history: AlertHistory,
     allow_alert_edit: bool,
     alert_editor: Option<AlertEditor>,
+    allow_alert_state: bool,
+    alert_state_review: Option<AlertStateUpdate>,
     pending_alert: Option<PendingAlert>,
     sent_alerts: std::collections::BTreeSet<(String, u64)>,
     alert_status: Option<String>,
@@ -416,6 +421,8 @@ impl NativeChart {
             alert_history: AlertHistory::default(),
             allow_alert_edit: false,
             alert_editor: None,
+            allow_alert_state: false,
+            alert_state_review: None,
             pending_alert: None,
             sent_alerts: std::collections::BTreeSet::new(),
             alert_status: None,
@@ -519,10 +526,9 @@ impl NativeChart {
         }
         if !self.fixture && old_epoch != self.workspace.epoch {
             self.allow_alert_edit = false;
-            if self.alert_editor.take().is_some() {
-                self.alert_status =
-                    Some("Review invalidated by workspace snapshot/connection change.".into());
-            }
+            self.invalidate_alert_review(
+                "Review invalidated by workspace snapshot/connection change.",
+            );
         }
     }
     fn history_readable(&self) -> bool {
@@ -552,7 +558,10 @@ impl NativeChart {
         }
     }
     fn request_history(&mut self, older: bool) {
-        if !self.history_readable() || self.controls.as_ref().is_none_or(|c| c.pending) {
+        if self.pending_alert.is_some()
+            || !self.history_readable()
+            || self.controls.as_ref().is_none_or(|c| c.pending)
+        {
             return;
         }
         let Some(request) = self.alert_history.begin(older) else {
@@ -597,8 +606,9 @@ impl NativeChart {
                 }
             });
         self.alert_history.select(filter);
-        let available =
-            !self.alert_history.pending() && self.controls.as_ref().is_some_and(|c| !c.pending);
+        let available = self.pending_alert.is_none()
+            && !self.alert_history.pending()
+            && self.controls.as_ref().is_some_and(|c| !c.pending);
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(available, egui::Button::new("Refresh history"))
@@ -695,6 +705,15 @@ impl NativeChart {
                 .as_ref()
                 .is_some_and(|h| h.alert_store.state == "ok")
     }
+    fn invalidate_alert_review(&mut self, message: &str) {
+        let price = self.alert_editor.take().is_some();
+        let state = self.alert_state_review.take().is_some();
+        self.allow_alert_edit = false;
+        self.allow_alert_state = false;
+        if price || state {
+            self.alert_status = Some(message.into());
+        }
+    }
     fn reconcile_alert_edit(&mut self) {
         let now = chrono::Utc::now().timestamp_millis();
         if !self.fixture
@@ -705,13 +724,18 @@ impl NativeChart {
                         .document
                         .as_ref()
                         .is_some_and(|d| e.current(&self.workspace, d, now))
+                })
+                || self.alert_state_review.as_ref().is_some_and(|e| {
+                    !self
+                        .feed
+                        .document
+                        .as_ref()
+                        .is_some_and(|d| e.matches_current(&self.workspace, d, now))
                 }))
         {
-            if self.alert_editor.take().is_some() {
-                self.alert_status =
-                    Some("Review invalidated: current alert, scope or connection changed.".into());
-            }
-            self.allow_alert_edit = false;
+            self.invalidate_alert_review(
+                "Review invalidated: current alert, scope or connection changed.",
+            );
         }
         let Some(p) = self.pending_alert.as_ref() else {
             return;
@@ -721,6 +745,7 @@ impl NativeChart {
         if status.terminal() {
             self.pending_alert = None;
             self.allow_alert_edit = false;
+            self.allow_alert_state = false;
         }
     }
 
@@ -731,12 +756,36 @@ impl NativeChart {
         let writable =
             self.alerts_writable() && self.pending_alert.is_none() && !self.controls_busy();
         if !self.fixture {
-            ui.add_enabled(
-                writable,
-                egui::Checkbox::new(&mut self.allow_alert_edit, "Allow explicit threshold edit"),
-            );
+            if ui
+                .add_enabled(
+                    writable,
+                    egui::Checkbox::new(
+                        &mut self.allow_alert_edit,
+                        "Allow explicit threshold edit",
+                    ),
+                )
+                .changed()
+                && self.allow_alert_edit
+            {
+                self.allow_alert_state = false;
+                self.alert_state_review = None;
+            }
             if !self.allow_alert_edit {
                 self.alert_editor = None;
+            }
+            if ui
+                .add_enabled(
+                    writable,
+                    egui::Checkbox::new(&mut self.allow_alert_state, "Allow pause / resume"),
+                )
+                .changed()
+                && self.allow_alert_state
+            {
+                self.allow_alert_edit = false;
+                self.alert_editor = None;
+            }
+            if !self.allow_alert_state {
+                self.alert_state_review = None;
             }
         }
         if let Some(status) = &self.alert_status {
@@ -753,6 +802,7 @@ impl NativeChart {
             // The user cannot automatically or manually resend this same edit.
             self.pending_alert = None;
             self.allow_alert_edit = false;
+            self.allow_alert_state = false;
             self.alert_status =
                 Some("Stopped waiting; original update outcome unconfirmed. No retry.".into());
         }
@@ -760,6 +810,10 @@ impl NativeChart {
             return;
         };
         let now = chrono::Utc::now().timestamp_millis();
+        if self.allow_alert_state {
+            self.show_alert_state_review(ui, writable, now);
+            return;
+        }
         if self.allow_alert_edit && self.alert_editor.is_none() {
             let mut chosen = None;
             egui::ScrollArea::vertical()
@@ -880,6 +934,122 @@ impl NativeChart {
                 Some("Sent explicit revision-guarded update; awaiting backend.".into());
         }
     }
+    fn show_alert_state_review(&mut self, ui: &mut egui::Ui, writable: bool, now: i64) {
+        let Some(doc) = self.feed.document.as_ref() else {
+            return;
+        };
+        if self.alert_state_review.is_none() {
+            egui::ScrollArea::vertical()
+                .id_salt("eligible-alert-state")
+                .max_height(120.)
+                .show(ui, |ui| {
+                    for a in &self.workspace.alerts {
+                        if let Some(review) =
+                            AlertStateUpdate::review(&self.workspace, doc, &a.id, now)
+                        {
+                            let verb = if review.desired().as_str() == "paused" {
+                                "Pause"
+                            } else {
+                                "Resume"
+                            };
+                            let key = (a.id.clone(), a.revision);
+                            if ui
+                                .add_enabled(
+                                    writable && !self.sent_alerts.contains(&key),
+                                    egui::Button::new(format!(
+                                        "Review {verb} {}",
+                                        a.name.as_deref().unwrap_or(&a.id)
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                self.alert_state_review = Some(review);
+                            }
+                        }
+                    }
+                });
+        }
+        let Some(review) = self.alert_state_review.as_ref() else {
+            return;
+        };
+        let a = review.original();
+        let pause = review.desired().as_str() == "paused";
+        ui.separator();
+        ui.strong(format!(
+            "Review {} {}",
+            if pause { "pause" } else { "resume" },
+            a.name.as_deref().unwrap_or(&a.id)
+        ));
+        ui.label(format!("{} · revision {}", a.target.label(), a.revision));
+        ui.small(&a.id);
+        ui.label(format!(
+            "{} -> {}",
+            a.state.as_str(),
+            review.desired().as_str()
+        ));
+        ui.label(format!(
+            "{} · channels: {}",
+            a.frequency,
+            a.channel_summary()
+        ));
+        if let Some(c) = a.conditions.first() {
+            ui.label(format!(
+                "{} · {} · {}",
+                c.left
+                    .get("field")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("price"),
+                c.op,
+                c.right
+                    .as_ref()
+                    .and_then(|v| v.get("value"))
+                    .map(ToString::to_string)
+                    .unwrap_or_default()
+            ));
+        }
+        ui.label(
+            a.expires_at
+                .map(|t| format!("Expires: {}", history_utc(t)))
+                .unwrap_or_else(|| "No expiration".into()),
+        );
+        ui.label("Full conditions and existing notification settings are retained.");
+        if pause {
+            ui.label("Backend stops monitoring this alert.");
+        } else {
+            ui.label("Backend restarts monitoring and resets fired-bar deduplication. Existing notification channels may deliver new alerts.");
+        }
+        let key = (review.alert_id().to_owned(), review.revision());
+        let confirm = ui
+            .add_enabled(
+                writable
+                    && !self.sent_alerts.contains(&key)
+                    && review.matches_current(&self.workspace, doc, now),
+                egui::Button::new(if pause {
+                    "Confirm pause"
+                } else {
+                    "Confirm resume"
+                }),
+            )
+            .clicked();
+        let cancel = ui.button("Cancel").clicked();
+        if confirm
+            && self
+                .controls
+                .as_mut()
+                .is_some_and(|c| c.send(Action::SetAlertState(review.clone())))
+        {
+            self.sent_alerts.insert(key);
+            self.pending_alert = Some(PendingAlert {
+                sent: SentAlertUpdate::new(review.clone()),
+                sent_at: std::time::Instant::now(),
+            });
+            self.allow_alert_state = false;
+            self.alert_state_review = None;
+            self.alert_status = Some("Sent explicit alert state change; awaiting backend.".into());
+        } else if cancel {
+            self.alert_state_review = None;
+        }
+    }
     fn show_workspace_alerts(&mut self, ui: &mut egui::Ui) {
         if !self.workspace_visible || self.workspace_worker.is_none() {
             return;
@@ -889,6 +1059,8 @@ impl NativeChart {
             .show(ui, |ui| {
                 ui.heading(if self.history_visible {
                     "Alerts · stored history"
+                } else if self.allow_alert_state {
+                    "Alerts · state review"
                 } else if self.allow_alert_edit || self.alert_editor.is_some() {
                     "Alerts · threshold review"
                 } else {
@@ -913,6 +1085,7 @@ impl NativeChart {
                     ui.selectable_value(&mut self.history_visible, true, "History");
                 });
                 if self.history_visible {
+                    self.invalidate_alert_review("Review cancelled when switching to history.");
                     self.show_alert_history(ui);
                     return;
                 }
@@ -1135,10 +1308,7 @@ impl NativeChart {
     fn invalidate_drawing_reviews(&mut self) {
         self.enable_drawing_add = false;
         self.enable_stored_edit = false;
-        self.allow_alert_edit = false;
-        if self.alert_editor.take().is_some() {
-            self.alert_status = Some("Review invalidated by chart connection change.".into());
-        }
+        self.invalidate_alert_review("Review invalidated by chart connection change.");
         self.stored_editor = None;
         if self
             .reviewed_drawing
@@ -1222,15 +1392,21 @@ impl NativeChart {
                 .receive(request, response.result.as_ref().map_err(String::as_str));
             return;
         }
-        if let Action::UpdateAlertPrice(update) = &response.action {
+        let mutation = match &response.action {
+            Action::UpdateAlertPrice(update) => Some(AlertMutation::Price(update.clone())),
+            Action::SetAlertState(update) => Some(AlertMutation::State(update.clone())),
+            _ => None,
+        };
+        if let Some(update) = mutation {
             if let Some(p) = self.pending_alert.as_mut() {
                 p.sent.acknowledge(
-                    update,
+                    &update,
                     response.result.as_ref().map_err(String::as_str),
                     response.http_status,
                 );
             }
             self.allow_alert_edit = false;
+            self.allow_alert_state = false;
             return;
         }
         match response.result {

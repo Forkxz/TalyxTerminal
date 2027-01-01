@@ -476,8 +476,13 @@ impl Alert {
         }
     }
     pub fn threshold(&self, doc: &Document, now: i64) -> Option<f64> {
-        if self.state != AlertStatus::Active
-            || self.outdated
+        if self.state != AlertStatus::Active {
+            return None;
+        }
+        self.plain_price(doc, now)
+    }
+    fn plain_price(&self, doc: &Document, now: i64) -> Option<f64> {
+        if self.outdated
             || self.reason.is_some()
             || self.source.is_some()
             || self.expires_at.is_some_and(|t| t <= now)
@@ -619,6 +624,140 @@ impl AlertPriceUpdate {
     }
 }
 
+/// Single existing plain-price alert state transition, never a bulk action.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlertStateUpdate {
+    before: Alert,
+    spec: Value,
+    epoch: u64,
+    chart_id: String,
+    instrument: Value,
+    series: Value,
+    desired: AlertStatus,
+}
+impl AlertStateUpdate {
+    pub fn review(state: &WorkspaceAlerts, doc: &Document, id: &str, now: i64) -> Option<Self> {
+        if !state.ready
+            || !state
+                .health
+                .as_ref()
+                .is_some_and(|h| h.alert_store.state == "ok")
+        {
+            return None;
+        }
+        let before = state.alerts.iter().find(|a| a.id == id)?;
+        let desired = match before.state {
+            AlertStatus::Active => AlertStatus::Paused,
+            AlertStatus::Paused => AlertStatus::Active,
+            _ => return None,
+        };
+        before.plain_price(doc, now)?;
+        let AlertTarget::Series {
+            instrument, series, ..
+        } = &before.target
+        else {
+            return None;
+        };
+        // State changes may restart evaluation. Require the complete instrument
+        // identity as well as the series and current document, not merely ID.
+        if instrument != &doc.instrument || series != &doc.series {
+            return None;
+        }
+        Some(Self {
+            before: before.clone(),
+            spec: before.spec()?,
+            epoch: state.epoch,
+            chart_id: doc.id.clone(),
+            instrument: doc.instrument.clone(),
+            series: doc.series.clone(),
+            desired,
+        })
+    }
+    pub fn original(&self) -> &Alert {
+        &self.before
+    }
+    pub fn alert_id(&self) -> &str {
+        &self.before.id
+    }
+    pub fn revision(&self) -> u64 {
+        self.before.revision
+    }
+    pub fn desired(&self) -> &AlertStatus {
+        &self.desired
+    }
+    pub fn matches_current(&self, state: &WorkspaceAlerts, doc: &Document, now: i64) -> bool {
+        self.chart_id == doc.id
+            && self.instrument == doc.instrument
+            && self.series == doc.series
+            && self.epoch == state.epoch
+            && Self::review(state, doc, self.alert_id(), now).as_ref() == Some(self)
+    }
+    pub fn request(&self) -> Value {
+        serde_json::json!({"alertId":self.before.id,"revision":self.before.revision,"state":self.desired.as_str()})
+    }
+    pub fn matches_record(&self, a: &Alert) -> bool {
+        a.valid()
+            && a.id == self.before.id
+            && a.revision == self.before.revision + 1
+            && a.state == self.desired
+            && a.spec().as_ref() == Some(&self.spec)
+    }
+    pub fn matches_response(&self, v: Value) -> bool {
+        serde_json::from_value::<Alert>(v).is_ok_and(|a| self.matches_record(&a))
+    }
+    pub fn confirmed_on_stream(&self, state: &WorkspaceAlerts) -> bool {
+        state.ready
+            && state.epoch == self.epoch
+            && state.alerts.iter().any(|a| self.matches_record(a))
+    }
+}
+
+/// Shared dispatched-intent type used by the one in-flight UI slot.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlertMutation {
+    Price(AlertPriceUpdate),
+    State(AlertStateUpdate),
+}
+impl From<AlertPriceUpdate> for AlertMutation {
+    fn from(v: AlertPriceUpdate) -> Self {
+        Self::Price(v)
+    }
+}
+impl From<AlertStateUpdate> for AlertMutation {
+    fn from(v: AlertStateUpdate) -> Self {
+        Self::State(v)
+    }
+}
+impl AlertMutation {
+    pub fn alert_id(&self) -> &str {
+        match self {
+            Self::Price(u) => u.alert_id(),
+            Self::State(u) => u.alert_id(),
+        }
+    }
+    pub fn revision(&self) -> u64 {
+        match self {
+            Self::Price(u) => u.revision(),
+            Self::State(u) => u.revision(),
+        }
+    }
+    pub fn matches_record(&self, a: &Alert) -> bool {
+        match self {
+            Self::Price(u) => u.matches_record(a),
+            Self::State(u) => u.matches_record(a),
+        }
+    }
+    pub fn matches_response(&self, v: Value) -> bool {
+        serde_json::from_value::<Alert>(v).is_ok_and(|a| self.matches_record(&a))
+    }
+    pub fn confirmed_on_stream(&self, state: &WorkspaceAlerts) -> bool {
+        match self {
+            Self::Price(u) => u.confirmed_on_stream(state),
+            Self::State(u) => u.confirmed_on_stream(state),
+        }
+    }
+}
+
 /// A dispatched revision-guarded edit is distinct from an unsent review.
 /// The caller owns one immutable authenticated workspace stream for its whole
 /// lifetime. Invalidate unsent reviews on epoch changes, but do not discard
@@ -669,17 +808,17 @@ impl AlertReconciliation {
 
 #[derive(Debug)]
 pub struct SentAlertUpdate {
-    update: AlertPriceUpdate,
+    update: AlertMutation,
     ack: AlertAck,
 }
 impl SentAlertUpdate {
-    pub fn new(update: AlertPriceUpdate) -> Self {
+    pub fn new(update: impl Into<AlertMutation>) -> Self {
         Self {
-            update,
+            update: update.into(),
             ack: AlertAck::Waiting,
         }
     }
-    pub fn update(&self) -> &AlertPriceUpdate {
+    pub fn update(&self) -> &AlertMutation {
         &self.update
     }
     /// Only the response to the exact dispatched typed action is accepted.
@@ -687,11 +826,11 @@ impl SentAlertUpdate {
     /// malformed body or unexpected successful record is ambiguous.
     pub fn acknowledge(
         &mut self,
-        action: &AlertPriceUpdate,
+        action: &(impl Clone + Into<AlertMutation>),
         result: Result<&Value, &str>,
         status: Option<u16>,
     ) -> bool {
-        if action != &self.update || self.ack != AlertAck::Waiting {
+        if action.clone().into() != self.update || self.ack != AlertAck::Waiting {
             return false;
         }
         self.ack = match (result, status) {
