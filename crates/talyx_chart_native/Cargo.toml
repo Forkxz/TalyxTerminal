@@ -10,6 +10,7 @@ description = "Rust native migration of the Talyx Chart module"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 egui-charts = { git = "https://github.com/userFRM/egui-charts.git", rev = "125bae96e92a5720a72c5bd3d6ee35f0c781bd62", default-features = false, features = ["widget", "studies", "drawings", "timezones"] }
+lyon_tessellation = "1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

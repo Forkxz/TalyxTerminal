@@ -3018,3 +3018,207 @@ fn script_line_extensions_keep_directed_vertical_and_reversed_geometry() {
         Some([pos2(110., 40.), b])
     );
 }
+
+#[test]
+fn actual_worker_linefills_polylines_snapshot_delta_and_native_meshes() {
+    use eframe::egui::{Color32, Shape};
+    use egui_charts::{
+        model::BarData,
+        widget::{Chart, SeriesId},
+    };
+    use talyx_chart_native::{
+        script_drawings::{Extend, ScriptShape, ScriptTarget, Style, plan},
+        series_view::ExternalView,
+    };
+    let frames = include_str!("fixtures/pine_polygon_golden.ndjson")
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    let mut f = Feed::default();
+    for v in &frames[..3] {
+        frame(&mut f, v.clone()).unwrap();
+    }
+    let times = f.bars().map(|b| b.time).collect::<Vec<_>>();
+    let (groups, pending) = plan(&f);
+    assert_eq!(pending, 0);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].target, ScriptTarget::Main);
+    assert!(matches!(
+        groups[0].shapes[0],
+        ScriptShape::Linefill { id: 3, .. }
+    ));
+    assert!(matches!(
+        groups[0].shapes[1],
+        ScriptShape::Line { id: 1, .. }
+    ));
+    assert!(matches!(
+        groups[0].shapes[2],
+        ScriptShape::Line { id: 2, .. }
+    ));
+    assert!(
+        matches!(&groups[0].shapes[3],ScriptShape::Polyline{id:7,points,closed:false,style:Style::Dashed,fill:Some(_),..} if points[0].0.timestamp_millis()==times[122] && points.len()==4)
+    );
+    assert!(
+        matches!(&groups[1].shapes[0],ScriptShape::Linefill{id:6,lines,..} if lines[0].extend==Extend::Right && lines[1].extend==Extend::Right)
+    );
+    assert!(
+        matches!(&groups[1].shapes[3],ScriptShape::Polyline{id:8,points,closed:true,style:Style::Dotted,..} if points[4].0.timestamp_millis()==times[159]-30000)
+    );
+    let mut chart = Chart::new(BarData::from_bars(
+        f.bars().filter_map(render_bar).collect(),
+    ));
+    let mut view = ExternalView::default();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.scripts.count, 8);
+    assert_eq!(view.pending_outputs, 0);
+    for v in &frames[3..] {
+        frame(&mut f, v.clone()).unwrap();
+    }
+    chart.set_data(SeriesId::MAIN, f.bars().filter_map(render_bar).collect());
+    view.sync(&mut chart, &f);
+    let (after, pending) = plan(&f);
+    assert_eq!(pending, 0);
+    assert_eq!(view.scripts.count, 8);
+    assert!(
+        matches!(&after[1].shapes[0],ScriptShape::Linefill{id:6,lines,..} if lines[0].prices[1]==20.784266154690243)
+    );
+    assert!(matches!(
+        &after[1].shapes[3],
+        ScriptShape::Polyline { id: 9, .. }
+    ));
+    assert!(chart.drawings().drawings.is_empty());
+    let ctx = eframe::egui::Context::default();
+    let mut output = ctx.run_ui(
+        eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(1200., 900.),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            chart.show(ui);
+        },
+    );
+    fn mesh_painted(shape: &Shape, c: Color32) -> bool {
+        match shape {
+            Shape::Mesh(m) => !m.indices.is_empty() && m.vertices.iter().all(|v| v.color == c),
+            Shape::Vec(v) => v.iter().any(|s| mesh_painted(s, c)),
+            _ => false,
+        }
+    }
+    for c in [
+        Color32::from_rgba_unmultiplied(255, 152, 0, 0x59),
+        Color32::from_rgba_unmultiplied(8, 153, 129, 0x4d),
+        Color32::from_rgba_unmultiplied(224, 64, 251, 0x33),
+        Color32::from_rgba_unmultiplied(0, 230, 118, 0x2b),
+    ] {
+        assert!(
+            output.shapes.iter().any(|s| mesh_painted(&s.shape, c)),
+            "missing actual worker polygon mesh {c:?}"
+        );
+    }
+    output.textures_delta.clear();
+    f.await_replace();
+    view.sync(&mut chart, &f);
+    assert_eq!(view.scripts.count, 0);
+}
+
+#[test]
+fn polygon_tessellation_nonzero_winding_concave_crossings_and_alpha() {
+    use eframe::egui::{Color32, pos2};
+    use talyx_chart_native::script_drawings::polygon_mesh;
+    let c = Color32::from_rgba_unmultiplied(10, 120, 180, 77);
+    let area = |points: &[(f32, f32)]| {
+        let mesh = polygon_mesh(
+            &points.iter().map(|&(x, y)| pos2(x, y)).collect::<Vec<_>>(),
+            c,
+        )
+        .unwrap();
+        assert!(mesh.vertices.iter().all(|v| v.color == c));
+        mesh.indices
+            .chunks_exact(3)
+            .map(|t| {
+                let a = mesh.vertices[t[0] as usize].pos;
+                let b = mesh.vertices[t[1] as usize].pos;
+                let d = mesh.vertices[t[2] as usize].pos;
+                ((b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x)).abs() * 0.5
+            })
+            .sum::<f32>()
+    };
+    assert!((area(&[(0., 0.), (4., 4.), (4., 0.), (0., 4.)]) - 8.).abs() < 0.001);
+    assert!((area(&[(0., 0.), (4., 0.), (4., 4.), (2., 2.), (0., 4.)]) - 12.).abs() < 0.001);
+    // Same winding drawn twice: nonzero fills once, even-odd would fill nothing.
+    assert!(
+        (area(&[
+            (0., 0.),
+            (4., 0.),
+            (4., 4.),
+            (0., 4.),
+            (0., 0.),
+            (4., 0.),
+            (4., 4.),
+            (0., 4.)
+        ]) - 16.)
+            .abs()
+            < 0.001
+    );
+    assert!(polygon_mesh(&[pos2(0., 0.), pos2(1., 1.), pos2(f32::NAN, 0.)], c).is_none());
+    assert!(polygon_mesh(&vec![pos2(0., 0.); 129], c).is_none());
+}
+
+#[test]
+fn polygon_unknown_anchor_bad_identity_na_and_point_budget_are_not_fabricated() {
+    use talyx_chart_native::script_drawings::{ScriptShape, plan};
+    let frames = include_str!("fixtures/pine_polygon_golden.ndjson")
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    let mut f = Feed::default();
+    for v in &frames[..3] {
+        frame(&mut f, v.clone()).unwrap();
+    }
+    let mut state = f.indicators["drawing"]
+        .script_drawings
+        .snapshot
+        .clone()
+        .unwrap();
+    let mut future = state["polylines"][0].clone();
+    future["id"] = json!(101);
+    future["points"][0]["index"] = json!(190);
+    let mut oversized = state["polylines"][0].clone();
+    oversized["id"] = json!(102);
+    oversized["points"] = json!(vec![oversized["points"][0].clone(); 129]);
+    let mut na = state["polylines"][0].clone();
+    na["id"] = json!(103);
+    na["line_color"] = Value::Null;
+    na["fill_color"] = json!("na");
+    let mut invalid = state["linefills"][0].clone();
+    invalid["id"] = json!(104);
+    invalid["line2"] = json!(99);
+    let mut one_force = state["linefills"][0].clone();
+    one_force["id"] = json!(105);
+    one_force["line1_state"]["force_overlay"] = json!(false);
+    state
+        .get_mut("polylines")
+        .unwrap()
+        .extend([future, oversized, na]);
+    state
+        .get_mut("linefills")
+        .unwrap()
+        .extend([invalid, one_force]);
+    f.indicators
+        .get_mut("drawing")
+        .unwrap()
+        .script_drawings
+        .snapshot = Some(state);
+    let (groups, pending) = plan(&f);
+    assert_eq!(pending, 3);
+    assert!(
+        groups[0]
+            .shapes
+            .iter()
+            .any(|s| matches!(s, ScriptShape::Linefill { id: 105, .. }))
+    );
+    assert_eq!(groups.iter().map(|g| g.shapes.len()).sum::<usize>(), 9);
+}

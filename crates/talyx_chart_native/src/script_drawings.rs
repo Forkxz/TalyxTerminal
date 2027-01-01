@@ -25,6 +25,15 @@ const FAMILIES: [&str; 6] = [
 ];
 const MAX_OBJECTS: usize = 5000;
 const MAX_DOCUMENT_BYTES: usize = 8_000_000;
+// Bound per-object intersections and path processing; oversized polygons remain pending.
+const MAX_FILLED_POINTS: usize = 128;
+const MAX_STROKE_POINTS: usize = 4096;
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineGeometry {
+    pub at: [DateTime<Utc>; 2],
+    pub prices: [f64; 2],
+    pub extend: Extend,
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DrawingState {
@@ -202,6 +211,20 @@ pub enum Style {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptShape {
+    Linefill {
+        id: u64,
+        lines: [LineGeometry; 2],
+        fill: Color32,
+    },
+    Polyline {
+        id: u64,
+        points: Vec<(DateTime<Utc>, f64)>,
+        closed: bool,
+        fill: Option<Color32>,
+        stroke: Option<Color32>,
+        width: f32,
+        style: Style,
+    },
     Line {
         id: u64,
         at: [DateTime<Utc>; 2],
@@ -224,9 +247,11 @@ pub enum ScriptShape {
     },
 }
 impl ScriptShape {
-    fn prices(&self) -> [f64; 2] {
+    fn prices(&self) -> Vec<f64> {
         match self {
-            Self::Line { prices, .. } | Self::Box { prices, .. } => *prices,
+            Self::Line { prices, .. } | Self::Box { prices, .. } => prices.to_vec(),
+            Self::Linefill { lines, .. } => lines.iter().flat_map(|l| l.prices).collect(),
+            Self::Polyline { points, .. } => points.iter().map(|p| p.1).collect(),
         }
     }
 }
@@ -291,10 +316,86 @@ fn width(v: &Value, k: &str) -> f32 {
         .unwrap_or(1.)
         .clamp(0., 32.) as f32
 }
-fn convert(family: &str, v: &Value, state: &DrawingState, times: &[i64]) -> Option<ScriptShape> {
+fn line_geometry(v: &Value, state: &DrawingState, times: &[i64]) -> Option<LineGeometry> {
     let xloc = text(v, "xloc")?;
-    let ext = extend(v)?;
+    Some(LineGeometry {
+        at: [
+            at(v.get("x1")?, xloc, state, times)?,
+            at(v.get("x2")?, xloc, state, times)?,
+        ],
+        prices: [price(v, "y1")?, price(v, "y2")?],
+        extend: extend(v)?,
+    })
+}
+fn force_overlay(v: &Value) -> bool {
+    v.get("force_overlay").and_then(Value::as_bool) == Some(true)
+}
+fn invisible(v: &Value, key: &str) -> bool {
+    v.get(key)
+        .is_none_or(|c| c.is_null() || c.as_str() == Some("na"))
+}
+fn convert(family: &str, v: &Value, state: &DrawingState, times: &[i64]) -> Option<ScriptShape> {
     let i = id(v).ok()?;
+    if family == "linefills" {
+        let a = v.get("line1_state")?;
+        let b = v.get("line2_state")?;
+        if v.get("line1")?.as_u64()? != id(a).ok()? || v.get("line2")?.as_u64()? != id(b).ok()? {
+            return None;
+        }
+        return Some(ScriptShape::Linefill {
+            id: i,
+            lines: [
+                line_geometry(a, state, times)?,
+                line_geometry(b, state, times)?,
+            ],
+            fill: color(v, "color")?,
+        });
+    }
+    let xloc = text(v, "xloc")?;
+    if family == "polylines" {
+        let fill = color(v, "fill_color");
+        let stroke = color(v, "line_color");
+        if (fill.is_none() && !invisible(v, "fill_color"))
+            || (stroke.is_none() && !invisible(v, "line_color"))
+        {
+            return None;
+        }
+        let pts = v.get("points")?.as_array()?;
+        if pts.len() < 2
+            || pts.len()
+                > if fill.is_some() {
+                    MAX_FILLED_POINTS
+                } else {
+                    MAX_STROKE_POINTS
+                }
+        {
+            return None;
+        }
+        let key = match xloc {
+            "bar_time" => "time",
+            "bar_index" => "index",
+            _ => return None,
+        };
+        let points = pts
+            .iter()
+            .map(|p| Some((at(p.get(key)?, xloc, state, times)?, price(p, "price")?)))
+            .collect::<Option<Vec<_>>>()?;
+        // Original web deliberately uses straight segments even when curved=true.
+        return Some(ScriptShape::Polyline {
+            id: i,
+            points,
+            closed: v.get("closed")?.as_bool()?,
+            fill,
+            stroke,
+            width: width(v, "line_width"),
+            style: match style(v, "line_style")? {
+                Style::Dashed => Style::Dashed,
+                Style::Dotted => Style::Dotted,
+                _ => Style::Solid,
+            },
+        });
+    }
+    let ext = extend(v)?;
     if family == "lines" {
         let stroke = color(v, "color")?;
         Some(ScriptShape::Line {
@@ -400,16 +501,20 @@ pub fn plan(feed: &Feed) -> (Vec<ScriptGroup>, usize) {
         } else {
             None
         };
-        pending += ["labels", "polylines", "linefills", "tables"]
+        pending += ["labels", "tables"]
             .iter()
             .map(|family| set.get(*family).map_or(0, Vec::len))
             .sum::<usize>();
         let mut groups: BTreeMap<ScriptTarget, Vec<ScriptShape>> = BTreeMap::new();
-        // The web paints boxes below lines, independent of creation order.
-        for family in ["boxes", "lines"] {
+        // The web paints linefills, boxes, lines, then polylines, independent of creation order.
+        for family in ["linefills", "boxes", "lines", "polylines"] {
             for v in set.get(family).into_iter().flatten() {
                 let target = if pane == "price"
-                    || v.get("force_overlay").and_then(Value::as_bool) == Some(true)
+                    || force_overlay(v)
+                    || (family == "linefills"
+                        && ["line1_state", "line2_state"]
+                            .iter()
+                            .any(|k| v.get(k).is_some_and(force_overlay)))
                 {
                     Some(ScriptTarget::Main)
                 } else {
@@ -420,7 +525,11 @@ pub fn plan(feed: &Feed) -> (Vec<ScriptGroup>, usize) {
                     continue;
                 };
                 // A line in explicit NA is invisible, not unsupported.
-                if family == "lines" && matches!(text(v, "color"), None | Some("na")) {
+                if matches!(family, "lines" | "linefills") && invisible(v, "color") {
+                    continue;
+                }
+                if family == "polylines" && invisible(v, "fill_color") && invisible(v, "line_color")
+                {
                     continue;
                 }
                 if family == "boxes"
@@ -586,6 +695,105 @@ fn stroke(p: &Painter, ends: [Pos2; 2], style: Style, color: Color32, width: f32
         arrow(ends[1], ends[0]);
     }
 }
+/// Canvas' fill() uses non-zero winding, even on an open stroke path.
+/// A tessellated indexed mesh avoids double-blending translucent lobes and
+/// fills concave and crossing paths rather than assuming convexity.
+pub fn polygon_mesh(points: &[Pos2], color: Color32) -> Option<eframe::egui::Mesh> {
+    use lyon_tessellation::{
+        BuffersBuilder, FillOptions, FillRule, FillTessellator, FillVertex, VertexBuffers,
+        math::point, path::Path,
+    };
+    if points.len() < 3
+        || points.len() > MAX_FILLED_POINTS
+        || !points.iter().all(|p| {
+            p.x.is_finite() && p.y.is_finite() && p.x.abs() < 10_000_000. && p.y.abs() < 10_000_000.
+        })
+    {
+        return None;
+    }
+    let mut builder = Path::builder();
+    builder.begin(point(points[0].x, points[0].y));
+    for p in &points[1..] {
+        builder.line_to(point(p.x, p.y));
+    }
+    builder.close();
+    let mut geometry: VertexBuffers<Pos2, u32> = VertexBuffers::new();
+    FillTessellator::new()
+        .tessellate_path(
+            &builder.build(),
+            &FillOptions::default().with_fill_rule(FillRule::NonZero),
+            &mut BuffersBuilder::new(&mut geometry, |v: FillVertex<'_>| {
+                pos2(v.position().x, v.position().y)
+            }),
+        )
+        .ok()?;
+    let mut mesh = eframe::egui::Mesh::default();
+    for p in geometry.vertices {
+        mesh.colored_vertex(p, color);
+    }
+    mesh.indices = geometry.indices;
+    Some(mesh)
+}
+fn polygon_fill(p: &Painter, points: &[Pos2], color: Color32) {
+    if let Some(mesh) = polygon_mesh(points, color) {
+        p.add(Shape::mesh(mesh));
+    }
+}
+/// Preserve dash phase along vertices and across clipped, offscreen segments.
+fn polyline_stroke(
+    p: &Painter,
+    points: &[Pos2],
+    closed: bool,
+    style: Style,
+    color: Color32,
+    width: f32,
+    rect: Rect,
+) {
+    if width <= 0. || points.len() < 2 {
+        return;
+    }
+    let pattern = match style {
+        Style::Dashed => Some((6_f64, 4_f64)),
+        Style::Dotted => Some((1., 3.)),
+        _ => None,
+    };
+    let count = points.len() - 1 + usize::from(closed);
+    let mut phase = 0_f64;
+    let s = Stroke::new(width, color);
+    for i in 0..count {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        let len = (b.x as f64 - a.x as f64).hypot(b.y as f64 - a.y as f64);
+        if !len.is_finite() || len == 0. {
+            continue;
+        }
+        if let Some((dash, gap)) = pattern {
+            let period = dash + gap;
+            if let Some([q, r]) = clipped(a, b, rect) {
+                let clipped_len = (r.x as f64 - q.x as f64).hypot(r.y as f64 - q.y as f64);
+                let start = (q.x as f64 - a.x as f64).hypot(q.y as f64 - a.y as f64);
+                let mut d = -((phase + start).rem_euclid(period));
+                while d < clipped_len {
+                    let lo = d.max(0.);
+                    let hi = (d + dash).min(clipped_len);
+                    if hi > lo && clipped_len > 0. {
+                        p.line_segment(
+                            [
+                                q.lerp(r, (lo / clipped_len) as f32),
+                                q.lerp(r, (hi / clipped_len) as f32),
+                            ],
+                            s,
+                        );
+                    }
+                    d += period;
+                }
+            }
+            phase = (phase + len).rem_euclid(period);
+        } else if let Some(ends) = clipped(a, b, rect) {
+            p.line_segment(ends, s);
+        }
+    }
+}
 struct ScriptPrimitive(Arc<Mutex<ScriptGroup>>);
 impl ScriptPrimitive {
     fn paint(p: &Painter, view: &PrimitiveView<'_>, g: &ScriptGroup) {
@@ -604,6 +812,46 @@ impl ScriptPrimitive {
         };
         for shape in &g.shapes {
             match shape {
+                ScriptShape::Linefill { lines, fill, .. } => {
+                    let ends = |l: &LineGeometry| {
+                        extended_endpoints(
+                            pos2(x(l.at[0])?, view.mapping.price_to_y(l.prices[0])),
+                            pos2(x(l.at[1])?, view.mapping.price_to_y(l.prices[1])),
+                            l.extend,
+                            rect,
+                        )
+                    };
+                    if let (Some(a), Some(b)) = (ends(&lines[0]), ends(&lines[1])) {
+                        polygon_fill(&p, &[a[0], a[1], b[1], b[0]], *fill);
+                    }
+                }
+                ScriptShape::Polyline {
+                    points,
+                    closed,
+                    fill,
+                    stroke,
+                    width,
+                    style,
+                    ..
+                } => {
+                    let Some(points) = points
+                        .iter()
+                        .map(|(at, price)| {
+                            let y = view.mapping.price_to_y(*price);
+                            let x = x(*at)?;
+                            (x.is_finite() && y.is_finite()).then_some(pos2(x, y))
+                        })
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
+                    };
+                    if let Some(c) = fill {
+                        polygon_fill(&p, &points, *c);
+                    }
+                    if let Some(c) = stroke {
+                        polyline_stroke(&p, &points, *closed, *style, *c, *width, rect);
+                    }
+                }
                 ScriptShape::Line {
                     at,
                     prices,
