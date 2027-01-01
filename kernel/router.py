@@ -49,6 +49,7 @@ class _Call:
     caller: dict
     effects: tuple[str, ...]
     on_end: Callable | None = None
+    ended: bool = False  # selected native terminal guard
 
 
 @dataclass
@@ -86,7 +87,7 @@ class Route:
 
 class Router:
     def __init__(self, resolve: Callable[[str, dict, str], Route], authorize: Callable[[dict, str, str], None],
-                 record: Callable[[dict, str, bytes, str], Any] | None = None, *, native_waiting=None):
+                 record: Callable[[dict, str, bytes, str], Any] | None = None, *, native_waiting=None, native_calls=None):
         """``resolve(capability, caller, kind)`` finds where a call (``kind`` "call") or subscription ("sub") goes
         or raises ``ContractError``; ``authorize(caller, capability, kind)`` refuses what this caller may not do;
         ``record`` is told of calls whose caller is AI or code (the call log)."""
@@ -94,6 +95,8 @@ class Router:
         self.ids = itertools.count(1)
         self.instance = uuid4().hex
         self.calls: dict[str, _Call] = {}
+        self.native_calls = native_calls
+        if native_calls is not None:native_calls.bind(self.calls,self._native_uncertain)
         self.subscriptions: dict[str, _Subscription] = {}
         self.events: dict[str, set[str]] = {}
         self.native_waiting = native_waiting
@@ -164,17 +167,36 @@ class Router:
 
     def endpoint_closed(self, endpoint: Endpoint, *, provider_error: ContractError | None = None) -> None:
         self._unwait(endpoint)
-        for host_id, call in list(self.calls.items()):
-            if call.provider is endpoint:
-                del self.calls[host_id]
-                error = provider_error or provider_restarted(call.capability)
-                call.origin.deliver({"t": "error", "id": call.origin_id, "callId": host_id, "err": error.to_dict()})
-                self._ended(call, None, error.to_dict())
-            elif call.origin is endpoint:
-                del self.calls[host_id]
-                call.provider.deliver({"t": "cancel", "id": host_id})
-                self._ended(call, None, ContractError("cancelled", t("Caller disconnected"), execution="unknown",
-                                                       effects="may_have_occurred").to_dict())
+        if self.native_calls is not None:
+            self.native_calls.closing.append(endpoint)
+            try:
+                for host_id,call,role in self.native_calls.endpoint(endpoint):
+                    try:
+                        if role==1:
+                            error=provider_error or provider_restarted(call.capability)
+                            call.origin.deliver({"t":"error","id":call.origin_id,"callId":host_id,"err":error.to_dict()})
+                            self._ended(call,None,error.to_dict())
+                        else:
+                            call.provider.deliver({"t":"cancel","id":host_id})
+                            self._ended(call,None,ContractError("cancelled",t("Caller disconnected"),execution="unknown",
+                                                               effects="may_have_occurred").to_dict())
+                    except Exception:
+                        # Callback/delivery may have already taken effect.
+                        # Terminal once, never replay or send a second reply.
+                        self._native_end_uncertain(call)
+            finally:self.native_calls.closing.pop()
+        else:
+            for host_id, call in list(self.calls.items()):
+                if call.provider is endpoint:
+                    del self.calls[host_id]
+                    error = provider_error or provider_restarted(call.capability)
+                    call.origin.deliver({"t": "error", "id": call.origin_id, "callId": host_id, "err": error.to_dict()})
+                    self._ended(call, None, error.to_dict())
+                elif call.origin is endpoint:
+                    del self.calls[host_id]
+                    call.provider.deliver({"t": "cancel", "id": host_id})
+                    self._ended(call, None, ContractError("cancelled", t("Caller disconnected"), execution="unknown",
+                                                           effects="may_have_occurred").to_dict())
         for host_id, subscription in list(self.subscriptions.items()):
             if subscription.provider is endpoint and not subscription.event:
                 del self.subscriptions[host_id]
@@ -214,9 +236,15 @@ class Router:
             else:
                 for item in pending:
                     item.fail(ContractError("cancelled", t("Cancelled before it was sent"), execution="not_started"))
-            for host_id, call in list(self.calls.items()):
-                if call.origin is endpoint and call.origin_id == envelope["id"]:
-                    call.provider.deliver({"t": "cancel", "id": host_id})
+            if self.native_calls is not None:
+                for host_id,call,_ in self.native_calls.cancel(endpoint,envelope["id"]):
+                    if self.calls.get(host_id) is call:
+                        try:call.provider.deliver({"t":"cancel","id":host_id})
+                        except Exception:self.native_calls.poison()
+            else:
+                for host_id, call in list(self.calls.items()):
+                    if call.origin is endpoint and call.origin_id == envelope["id"]:
+                        call.provider.deliver({"t": "cancel", "id": host_id})
         elif kind == "event":
             self.publish(endpoint.caller(envelope), envelope["cap"], body)
         else:
@@ -240,12 +268,26 @@ class Router:
             return
 
         def send(endpoint: Endpoint) -> None:
-            self.calls[host_id] = _Call(origin, origin_id, endpoint, capability, caller, route.effects, on_end)
-            if self.record is not None and (caller["origin"] in ("ai", "code") or
-                    (caller["origin"] == "module" and route.module != "platform" and
-                     {"write", "delete"}.intersection(route.effects))):
-                self.record(caller, capability, body, host_id)
-            endpoint.deliver({"t": "call", "id": host_id, "cap": capability, "from": caller}, body)
+            call=_Call(origin,origin_id,endpoint,capability,caller,route.effects,on_end)
+            if self.native_calls is not None:
+                if not self.native_calls.add(host_id,call):
+                    from .native_calls import CallUnavailable
+                    self._native_failure(host_id,call,CallUnavailable(False))
+                    return
+            else:
+                self.calls[host_id]=call
+            try:
+                if self.record is not None and (caller["origin"] in ("ai", "code") or
+                        (caller["origin"] == "module" and route.module != "platform" and
+                         {"write", "delete"}.intersection(route.effects))):
+                    self.record(caller, capability, body, host_id)
+                # A synchronous record callback may have retired an exact
+                # native entry; never dispatch it after its terminal error.
+                if self.native_calls is None or self.calls.get(host_id) is call:
+                    endpoint.deliver({"t": "call", "id": host_id, "cap": capability, "from": caller}, body)
+            except Exception:
+                if self.native_calls is None:raise
+                self.native_calls.poison()
 
         self._when_ready(route, send, lambda error: (
             origin.deliver({"t": "error", "id": origin_id, "callId": host_id, "err": error.to_dict()}),
@@ -289,10 +331,19 @@ class Router:
 
     def answer(self, provider: Endpoint, envelope: dict, body: bytes) -> None:
         host_id = envelope["id"]
+        if self.native_calls is not None:
+            call=self.native_calls.reply(host_id,provider)
+            if call is None:return
+            try:self._finish_answer(host_id,call,envelope,body)
+            except Exception:self._native_end_uncertain(call)
+            return
         call = self.calls.get(host_id)
         if call is None or call.provider is not provider:
             return
         del self.calls[host_id]
+        self._finish_answer(host_id,call,envelope,body)
+
+    def _finish_answer(self,host_id,call,envelope,body):
         if envelope["t"] == "result":
             try:
                 call.origin.deliver({"t": "result", "id": call.origin_id, "callId": host_id}, body)
@@ -306,7 +357,27 @@ class Router:
             call.origin.deliver({"t": "error", "id": call.origin_id, "callId": host_id, "err": envelope["err"]})
             self._ended(call, None, envelope["err"])
 
+    def _native_failure(self,host_id,call,error):
+        if call.ended:return
+        try:call.origin.deliver({"t":"error","id":call.origin_id,"callId":host_id,"err":error.to_dict()})
+        except Exception:log.warning("Native in-flight terminal delivery failed; no retry")
+        finally:
+            try:self._ended(call,None,error.to_dict())
+            except Exception:log.warning("Native in-flight terminal callback failed; no retry")
+
+    def _native_uncertain(self,host_id,call):
+        from .native_calls import CallUnavailable
+        self._native_failure(host_id,call,CallUnavailable(True))
+
+    def _native_end_uncertain(self,call):
+        from .native_calls import CallUnavailable
+        try:self._ended(call,None,CallUnavailable(True).to_dict())
+        except Exception:log.warning("Native in-flight terminal callback failed; no retry")
+
     def _ended(self, call: _Call, body: bytes | None, error: dict | None) -> None:
+        if self.native_calls is not None:
+            if call.ended:return
+            call.ended=True
         if call.on_end is not None:
             call.on_end(body, error)
 

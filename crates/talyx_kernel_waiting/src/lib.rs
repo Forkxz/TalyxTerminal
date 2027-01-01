@@ -197,3 +197,5 @@ mod tests {
         assert_eq!(q.apply(1, fact(1001, 7, 9, 4, 2, 300), &mut out), 0);
     }
 }
+
+mod calls;
