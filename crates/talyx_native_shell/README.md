@@ -2121,3 +2121,41 @@ Run the actual original Host/official worker process-boundary oracle
 TALYX_NATIVE_DISPOSABLE_EDITOR=yes TALYX_NO_AUTO_LAUNCH=1 \
 PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_dirty_recovery_fixture.py
 ```
+
+### Explicit terminal release and ordinary reopen (disposable checkpoint)
+
+Terminal recovery and release are separate operations. The independent
+fixture-only release authority does not reuse the recovery/editor token;
+it is consumed once under the same actual HostInstance OS profile lock.
+Release requires the exact stopped historical participants, full terminal
+journal and decision, same-DB receipt and independent matching markers,
+and matching complete raw current/saved state.
+
+The immutable checksum history archive includes the original dirty/save
+journal (both full images), exact terminal receipt and decision, full
+snapshot/row hashes and separate prior edit receipt hash. It is fsynced
+with its parent directory before any active guard is removed. Removal
+proceeds in a strict monotonic order: exact terminal SQLite receipt in a
+transaction; independent ledger with no sidecars and directory sync;
+last Host marker with directory sync. Recovery of a release recognizes
+only those prefixes and revalidates the exact archived identity and raw
+images. Any ambiguous phase or mismatched data remains fenced. Once all
+three guards are absent and the exact archive survives, repeat release
+merely identifies the prior completed release and never rewrites a newer
+ordinary document or snapshot.
+
+The actual Linux oracle kills the release participant at each of those
+four boundaries. Original Host startup remains blocked until the last
+guard is removed. It then reopens a released synthetic profile using the
+unmodified original Chart module, not the copied private editor route,
+checks both Charts and the saved snapshot, and verifies a new ordinary
+edit/save through the original complete-inventory callback. In the aborted
+case it verifies retained dirty-current versus old-saved state on ordinary
+reopen. No production recovery, auto-release route or default native
+writer is authorized; this remains a disposable explicit proof, not
+power-loss or cross-platform acceptance.
+
+```bash
+TALYX_NATIVE_DISPOSABLE_EDITOR=yes TALYX_NO_AUTO_LAUNCH=1 \
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_dirty_release_fixture.py
+```
