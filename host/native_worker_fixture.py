@@ -23,6 +23,8 @@ _MAX_BINARY = 32 * 1024 * 1024
 _RECEIPT = struct.Struct(">4sB3x16sIIIIQQQQ")
 _RECEIPT_SECONDS = 5.0
 _CLEANUP_SECONDS = 5.0
+_STOP_SECONDS = 1.0
+_STOP = struct.Struct(">4sB3x16s")
 
 class NativeWorkerUnavailable(ContractError):
     def __init__(self):
@@ -100,6 +102,55 @@ class NativeLaunch:
         self.restart_slot=None
         self.actor_registered=False
         self.actor_retire_task=None
+        self.stop_write=None
+        self.stop_ack=None
+        self.stop_task=None
+        self.stop_outcome=None
+
+    def close_stop(self):
+        for attr in ("stop_write","stop_ack"):
+            fd=getattr(self,attr)
+            if fd is not None:
+                setattr(self,attr,None)
+                os.close(fd)
+
+    async def stop_owned(self,owner):
+        """Only original committed stop; native acceptance != completion."""
+        if self.stop_task is None:
+            if (not self.committed or owner.wanted or owner.native_launch is not self
+                    or owner.process is not self.process or owner.job is not self.job
+                    or owner.supervisor.processes.get(owner.module_id) not in (None,owner)
+                    or not self.revoked.is_set()):
+                raise NativeWorkerUnavailable()
+            self.stop_task=asyncio.create_task(self._stop_owned())
+        await asyncio.shield(self.stop_task)
+
+    async def _stop_owned(self):
+        process,job=self.process,self.job
+        write,ack=self.stop_write,self.stop_ack
+        self.stop_write=self.stop_ack=None
+        accepted=False
+        try:
+            self.receipt.verify(process,job)
+            if write is None or ack is None:raise NativeWorkerUnavailable()
+            raw=_STOP.pack(b"TWST",1,self.generation)
+            if os.write(write,raw)!=len(raw):raise NativeWorkerUnavailable()
+            os.close(write);write=None
+            reply=await _read_exact(ack,_STOP.size,_STOP_SECONDS)
+            if reply!=_STOP.pack(b"TWSA",1,self.generation):raise NativeWorkerUnavailable()
+            accepted=True
+            await asyncio.wait_for(asyncio.shield(process.wait()),_STOP_SECONDS)
+            if process.returncode!=-9:raise NativeWorkerUnavailable()
+            self.stop_outcome="native-ack-and-exit"
+        except (NativeWorkerUnavailable,OSError,TimeoutError):
+            # Original mandatory safety cleanup, only after original
+            # authorized stop. Never count missing ACK as native success.
+            self.stop_outcome="safety-cleanup-after-ack" if accepted else "safety-cleanup-no-ack"
+            if process.returncode is None:job.terminate()
+            await process.wait()
+        finally:
+            for fd in (write,ack):
+                if fd is not None:os.close(fd)
 
     def begin_retire_actor(self):
         if not self.actor_registered:return
@@ -142,6 +193,7 @@ class NativeLaunch:
         if self.task is not None:
             await asyncio.gather(self.task,return_exceptions=True)
         if self.committed:return
+        self.close_stop()
         if self.process is None:
             await self.retire_actor()
             return
@@ -165,11 +217,14 @@ class NativeLaunch:
         await asyncio.shield(self.cleanup_task)
 
 async def _receive_receipt(fd):
+    return await _read_exact(fd,_RECEIPT.size,_RECEIPT_SECONDS)
+
+async def _read_exact(fd,size,seconds):
     result=bytearray()
-    deadline=asyncio.get_running_loop().time()+_RECEIPT_SECONDS
+    deadline=asyncio.get_running_loop().time()+seconds
     loop=asyncio.get_running_loop()
     while True:
-        try:chunk=os.read(fd,_RECEIPT.size+1-len(result))
+        try:chunk=os.read(fd,size+1-len(result))
         except BlockingIOError:
             ready=loop.create_future()
             def readable():
@@ -185,8 +240,8 @@ async def _receive_receipt(fd):
         except OSError as exc:raise NativeWorkerUnavailable() from exc
         if not chunk:break
         result.extend(chunk)
-        if len(result)>_RECEIPT.size:raise NativeWorkerUnavailable()
-    if len(result)!=_RECEIPT.size:raise NativeWorkerUnavailable()
+        if len(result)>size:raise NativeWorkerUnavailable()
+    if len(result)!=size:raise NativeWorkerUnavailable()
     return bytes(result)
 
 def _verified_binary(binary: Path, digest: str):
@@ -314,17 +369,22 @@ class NativeWorkerFixture:
             if gate.revoked.is_set():raise NativeWorkerUnavailable()
         with self._sealed() as fd:
             read_fd,write_fd=os.pipe2(os.O_CLOEXEC|os.O_NONBLOCK)
+            stop_read=ack_write=None
             try:
+                stop_read,gate.stop_write=os.pipe2(os.O_CLOEXEC|os.O_NONBLOCK)
+                gate.stop_ack,ack_write=os.pipe2(os.O_CLOEXEC|os.O_NONBLOCK)
                 binary=os.fstat(fd);binary_inode=(binary.st_dev,binary.st_ino)
                 try:
                     gate.process,gate.job=await spawn([
                         f"/proc/self/fd/{fd}","--fixture-worker",str(os.getpid()),process.python,
-                        str(write_fd),gate.generation.hex()],allow_breakaway=True,env=env,cwd=cwd,
-                        stdin=stdin,stdout=stdout,stderr=stderr,pass_fds=(fd,write_fd))
+                        str(write_fd),gate.generation.hex(),str(stop_read),str(ack_write)],allow_breakaway=True,env=env,cwd=cwd,
+                        stdin=stdin,stdout=stdout,stderr=stderr,pass_fds=(fd,write_fd,stop_read,ack_write))
                 except OSError as exc:
                     raise NativeWorkerUnavailable() from exc
                 finally:
                     os.close(write_fd);write_fd=None
+                    os.close(stop_read);stop_read=None
+                    os.close(ack_write);ack_write=None
                 if gate.revoked.is_set():raise NativeWorkerUnavailable()
                 receive=asyncio.create_task(_receive_receipt(read_fd))
                 revoked=asyncio.create_task(gate.revoked.wait())
@@ -339,8 +399,8 @@ class NativeWorkerFixture:
                 gate.receipt=NativeLaunchReceipt.decode(raw,gate.generation,binary_inode)
                 gate.receipt.verify(gate.process,gate.job)
             finally:
-                if write_fd is not None:os.close(write_fd)
-                os.close(read_fd)
+                for local_fd in (write_fd,stop_read,ack_write,read_fd):
+                    if local_fd is not None:os.close(local_fd)
 
     def close(self):
         # Caller owns original Host lifecycle; close after it has stopped.

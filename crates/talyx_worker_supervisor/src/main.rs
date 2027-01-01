@@ -85,7 +85,12 @@ mod linux {
     // Guardian is a group witness, not an external kill agent. On
     // abrupt wrapper death its private CLOEXEC pipe closes. Child uses
     // only async-signal-safe syscalls, no logging/env inspection.
-    fn guardian(group: libc::pid_t, receipt_fd: libc::c_int) -> (libc::pid_t, libc::c_int) {
+    fn guardian(
+        group: libc::pid_t,
+        receipt_fd: libc::c_int,
+        stop: libc::c_int,
+        ack: libc::c_int,
+    ) -> (libc::pid_t, libc::c_int) {
         let mut pipe = [-1; 2];
         if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
             refuse()
@@ -95,6 +100,8 @@ mod linux {
             unsafe {
                 libc::close(pipe[1]);
                 libc::close(receipt_fd);
+                libc::close(stop);
+                libc::close(ack);
                 libc::close(0);
                 libc::close(1);
                 libc::close(2);
@@ -144,7 +151,7 @@ mod linux {
             fields.get(19)?.parse().ok()?,
         ))
     }
-    fn receipt_fd(arg: &std::ffi::OsStr) -> libc::c_int {
+    fn pipe_fd(arg: &std::ffi::OsStr, access: libc::c_int) -> libc::c_int {
         let Some(fd) = arg
             .to_str()
             .and_then(|v| v.parse::<libc::c_int>().ok())
@@ -158,7 +165,7 @@ mod linux {
             if libc::fstat(fd, &mut st) != 0
                 || st.st_mode & libc::S_IFMT != libc::S_IFIFO
                 || flags < 0
-                || flags & libc::O_ACCMODE != libc::O_WRONLY
+                || flags & libc::O_ACCMODE != access
                 || flags & libc::O_NONBLOCK == 0
                 || libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) != 0
             {
@@ -239,6 +246,93 @@ mod linux {
         unsafe { libc::close(fd) };
     }
 
+    // One private pipe per generation, exact frame followed by EOF.
+    // Malformed/foreign/duplicate input never signals anything.
+    #[allow(clippy::too_many_arguments)]
+    fn stop_once(
+        read: i32,
+        ack: i32,
+        generation: [u8; 16],
+        parent: i32,
+        group: i32,
+        worker: i32,
+        guard: i32,
+        known: [Option<(i32, i32, i32, u64)>; 4],
+    ) {
+        let mut raw = [0u8; 25];
+        let mut n = 0;
+        loop {
+            let count = unsafe { libc::read(read, raw[n..].as_mut_ptr().cast(), raw.len() - n) };
+            if count == 0 {
+                break;
+            }
+            if count > 0 {
+                n += count as usize;
+                if n == raw.len() {
+                    break;
+                }
+                continue;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if error.kind() == io::ErrorKind::WouldBlock {
+                let mut poll = libc::pollfd {
+                    fd: read,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let result = unsafe { libc::poll(&mut poll, 1, -1) };
+                if result >= 0 || io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+            }
+            n = 0;
+            break;
+        }
+        unsafe {
+            libc::close(read);
+        }
+        let valid = n == 24
+            && &raw[..8] == b"TWST\x01\0\0\0"
+            && raw[8..24] == generation
+            && known.iter().all(Option::is_some)
+            && known
+                == [
+                    identity(parent),
+                    identity(group),
+                    identity(worker),
+                    identity(guard),
+                ]
+            && unsafe {
+                libc::getpid() == group
+                    && libc::getpgrp() == group
+                    && libc::getsid(0) == group
+                    && libc::getppid() == parent
+            };
+        if valid {
+            raw[..4].copy_from_slice(b"TWSA");
+            // ACK means accepted, not physical completion. Explicit owned
+            // stop stays in force even if ACK cannot be delivered.
+            loop {
+                let result = unsafe { libc::write(ack, raw.as_ptr().cast(), 24) };
+                if result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            unsafe {
+                libc::close(ack);
+                libc::kill(0, libc::SIGKILL);
+            }
+            return;
+        }
+        unsafe {
+            libc::close(ack);
+        }
+    }
+
     fn wait_pid(pid: libc::pid_t, options: libc::c_int) -> io::Result<(libc::pid_t, i32)> {
         loop {
             let mut status = 0;
@@ -276,7 +370,7 @@ mod linux {
     }
     pub fn run() -> ! {
         let args = env::args_os().collect::<Vec<_>>();
-        if args.len() != 6 || args[1] != "--fixture-worker" || !Path::new(&args[3]).is_absolute() {
+        if args.len() != 8 || args[1] != "--fixture-worker" || !Path::new(&args[3]).is_absolute() {
             refuse()
         }
         let Some(parent) = args[2].to_str().and_then(|s| s.parse::<libc::pid_t>().ok()) else {
@@ -284,10 +378,15 @@ mod linux {
         };
         let group = own_group();
         verify_sealed(&args[0]);
-        let receipt = receipt_fd(&args[4]);
+        let receipt = pipe_fd(&args[4], libc::O_WRONLY);
+        let stop = pipe_fd(&args[6], libc::O_RDONLY);
+        let ack = pipe_fd(&args[7], libc::O_WRONLY);
+        if receipt == stop || receipt == ack || stop == ack {
+            refuse();
+        }
         let generation = generation(&args[5]);
         guard_parent(parent);
-        let (guard, control) = guardian(group, receipt);
+        let (guard, control) = guardian(group, receipt, stop, ack);
         // Fixed original SDK command. Inherited ordinary worker environment
         // is never read, transmitted over IPC or logged by this executor.
         let mut command = Command::new(&args[3]);
@@ -326,6 +425,16 @@ mod linux {
         let worker = child.id() as libc::pid_t;
         drop(child);
         send_receipt(receipt, generation, parent, group, worker, guard);
+        // Fork/spawn complete before starting a control thread.
+        let known = [
+            identity(parent),
+            identity(group),
+            identity(worker),
+            identity(guard),
+        ];
+        std::thread::spawn(move || {
+            stop_once(stop, ack, generation, parent, group, worker, guard, known)
+        });
         let status = loop {
             let Ok((pid, status)) = wait_pid(-1, 0) else {
                 fatal_group()

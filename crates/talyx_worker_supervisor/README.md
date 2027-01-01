@@ -280,3 +280,38 @@ cd ../..
 export TALYX_RESTART_CONTROLLER_BINARY="$PWD/crates/talyx_worker_supervisor/target/release/talyx-restart-controller"
 python -B crates/talyx_worker_supervisor/tests/live_restart.py
 ```
+
+## Stage 66: scoped committed worker stop
+
+Only the existing disposable Linux native fixture has a second pair of
+private nonblocking control/ack pipes. The wrapper closes their inheritance
+before spawning the official SDK child, and the guardian closes both.
+After the original receipt is sent, a single native control thread accepts
+only a 24-byte versioned stop request for its exact generation followed
+by EOF. Wrong, partial, duplicated or foreign frames do not signal a
+process. It rechecks the original parent/wrapper/SDK/guardian kernel
+identities and its own session/group before ACK and SIGKILL of its own
+group only. There is no generic PID, command or external route.
+
+Original Host stop first clears wanted, revokes the original launch token
+and retires the original restart actor generation. The original committed
+owner (including the just-removed owner during original reload) must
+match the exact process/Job/receipt before dispatch. No pending-launch or
+restart policy is transferred. A native ACK is acceptance, not completion:
+Host requires exact ACK and actual wrapper SIGKILL exit before recording
+native-ack-and-exit. Missing/invalid ACK or deadline goes through original
+already-authorized Job safety cleanup and is not native success. Watcher,
+endpoint removal, original ordinary reload/rollback and guardian remain
+authoritative. Private descriptors are closed on normal exit/failed
+launch as well as stop. No new CLI/default/real profile or production
+write/Market/Chart authority. This is not graceful TERM, general process
+management, detached-process cleanup, simultaneous-fault or portability
+qualification.
+
+Run `tests/live_stop.py` with the same isolated original Host/native
+binary environment as `tests/live_worker.py`. The fixture asserts the
+actual authenticated SDK's original stop/reload/close, native receipt and
+physical exit, exact in-group TERM-resistant child's reap, unchanged peer
+and unrelated sentinel, stale/foreign/truncated/duplicate command refusal,
+actual received ACK truncation/discard fault injection, and actual wrapper
+SIGSTOP causing bounded native timeout and original cleanup.

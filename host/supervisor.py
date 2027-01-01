@@ -328,6 +328,7 @@ class ModuleProcess:
     def _gone(self, *, stopped: bool) -> None:
         if self.native_launch is not None:
             self._revoke_native_launch(self.native_launch)
+            self.native_launch.close_stop()
         if self.token:
             self.supervisor.tokens.pop(self.token, None)
         if self.endpoint is not None:
@@ -347,6 +348,7 @@ class ModuleProcess:
         gate = self.native_launch
         if gate is not None and gate.committed:
             gate.begin_retire_actor()
+            self._revoke_native_launch(gate)
         if gate is not None and not gate.committed:
             self._revoke_native_launch(gate)
             if self.supervisor.processes.get(self.module_id) in (None, self):
@@ -368,8 +370,11 @@ class ModuleProcess:
                 raise
         process = self.process
         if process is not None and process.returncode is None:
-            self.job.terminate() if self.job else process.kill()
-            await process.wait()
+            if gate is not None and gate.committed:
+                await finish_before_cancel(gate.stop_owned(self))
+            else:
+                self.job.terminate() if self.job else process.kill()
+                await process.wait()
         if self.watcher is not None:
             await asyncio.gather(self.watcher, return_exceptions=True)
         if self.endpoint is not None or self.job is not None:
