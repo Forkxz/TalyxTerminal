@@ -19,7 +19,7 @@ use talyx_chart_native::{
     scene::{ChartScene, FeedBatch, SceneUpdate},
     transport::{Event, Source, Worker},
     wire::Message,
-    workspace_alerts::{Alert, AlertPriceUpdate, WorkspaceAlerts},
+    workspace_alerts::{Alert, AlertPriceUpdate, SentAlertUpdate, WorkspaceAlerts},
 };
 
 const USAGE: &str = "talyx-chart-native --fixture <ndjson> | --headless-fixture <ndjson> | --footprint-fixture <chart.ndjson> <market.ndjson> | --headless-footprint-fixture <chart.ndjson> <market.ndjson> | --orderbook-fixture <chart.ndjson> <market.ndjson> | --dom-fixture <chart.ndjson> <market.ndjson> | --headless-dom-fixture <chart.ndjson> <market.ndjson> | --headless-orderbook-fixture <chart.ndjson> <market.ndjson> | --live <loopback-host-origin> <workspace-id> <chart-id>\nLive mode requires TALYX_WINDOW_SESSION in the environment; never put a session in argv.";
@@ -347,8 +347,7 @@ impl AlertEditor {
     }
 }
 struct PendingAlert {
-    update: AlertPriceUpdate,
-    acked: bool,
+    sent: SentAlertUpdate,
     sent_at: std::time::Instant,
 }
 struct NativeChart {
@@ -546,23 +545,14 @@ impl NativeChart {
         let Some(p) = self.pending_alert.as_ref() else {
             return;
         };
-        if p.acked && p.update.confirmed_on_stream(&self.workspace) {
-            self.pending_alert = None;
-            self.alert_status = Some("Confirmed exact updated alert on workspace stream.".into());
-            self.allow_alert_edit = false;
-        } else if !p.update.same_epoch(&self.workspace)
-            || p.sent_at.elapsed() > Duration::from_secs(65)
-            || self
-                .workspace
-                .alerts
-                .iter()
-                .any(|a| a.id == p.update.alert_id() && a.revision > p.update.revision() + 1)
-        {
+        let status = p.sent.reconcile(&self.workspace);
+        self.alert_status = Some(status.label());
+        if status.terminal() {
             self.pending_alert = None;
             self.allow_alert_edit = false;
-            self.alert_status=Some("Update outcome not confirmed on this stream; check current alert. No automatic retry.".into());
         }
     }
+
     fn show_alert_editor(&mut self, ui: &mut egui::Ui) {
         if self.controls.is_none() && self.alert_editor.is_none() {
             return;
@@ -581,8 +571,19 @@ impl NativeChart {
         if let Some(status) = &self.alert_status {
             ui.label(status);
         }
-        if self.pending_alert.is_some() {
-            ui.label("Awaiting HTTP result and matching workspace update…");
+        if self
+            .pending_alert
+            .as_ref()
+            .is_some_and(|p| p.sent_at.elapsed() > Duration::from_secs(65))
+            && !self.controls_busy()
+            && ui.button("Stop waiting (outcome not confirmed)").clicked()
+        {
+            // Only stop tracking; the dispatched revision stays in sent_alerts.
+            // The user cannot automatically or manually resend this same edit.
+            self.pending_alert = None;
+            self.allow_alert_edit = false;
+            self.alert_status =
+                Some("Stopped waiting; original update outcome unconfirmed. No retry.".into());
         }
         let Some(doc) = self.feed.document.as_ref() else {
             return;
@@ -699,8 +700,7 @@ impl NativeChart {
         {
             self.sent_alerts.insert(key);
             self.pending_alert = Some(PendingAlert {
-                update,
-                acked: false,
+                sent: SentAlertUpdate::new(update),
                 sent_at: std::time::Instant::now(),
             });
             self.alert_editor = None;
@@ -979,24 +979,12 @@ impl NativeChart {
             return;
         };
         if let Action::UpdateAlertPrice(update) = &response.action {
-            if let Some(p) = self.pending_alert.as_mut().filter(|p| &p.update == update) {
-                match response.result {
-                    Ok(result) if update.matches_response(result.clone()) => {
-                        p.acked = true;
-                        self.alert_status =
-                            Some("HTTP accepted exact new alert; awaiting matching stream.".into());
-                    }
-                    Ok(_) => {
-                        self.pending_alert = None;
-                        self.alert_status = Some(
-                            "Unexpected alert response; outcome unconfirmed. No retry.".into(),
-                        );
-                    }
-                    Err(error) => {
-                        self.pending_alert = None;
-                        self.alert_status = Some(error);
-                    }
-                }
+            if let Some(p) = self.pending_alert.as_mut() {
+                p.sent.acknowledge(
+                    update,
+                    response.result.as_ref().map_err(String::as_str),
+                    response.http_status,
+                );
             }
             self.allow_alert_edit = false;
             return;

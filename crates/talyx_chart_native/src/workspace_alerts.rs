@@ -615,6 +615,132 @@ impl AlertPriceUpdate {
     }
 }
 
+/// A dispatched revision-guarded edit is distinct from an unsent review.
+/// The caller owns one immutable authenticated workspace stream for its whole
+/// lifetime. Invalidate unsent reviews on epoch changes, but do not discard
+/// dispatched intent: its commit may have survived a lost HTTP reply or delta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlertAck {
+    Waiting,
+    Accepted,
+    Ambiguous,
+    Rejected(u16),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertReconciliation {
+    WaitingHttp,
+    AwaitingAuthoritative,
+    OutcomeUnknown,
+    Confirmed,
+    DesiredStateObserved,
+    CurrentStateDiffers,
+    RecordRemoved,
+    Rejected(u16),
+}
+impl AlertReconciliation {
+    pub fn terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Confirmed
+                | Self::DesiredStateObserved
+                | Self::CurrentStateDiffers
+                | Self::RecordRemoved
+                | Self::Rejected(_)
+        )
+    }
+    pub fn label(self) -> String {
+        match self {
+            Self::WaitingHttp => "Sent explicit revision-guarded update; awaiting HTTP result.".into(),
+            Self::AwaitingAuthoritative => "HTTP accepted exact update; awaiting authoritative workspace record.".into(),
+            Self::OutcomeUnknown => "Update outcome unknown; awaiting authoritative workspace record. No automatic retry.".into(),
+            Self::Confirmed => "HTTP accepted and authoritative workspace record matches exact update.".into(),
+            Self::DesiredStateObserved => "Authoritative workspace record matches desired update; HTTP outcome was unconfirmed. No automatic retry.".into(),
+            Self::CurrentStateDiffers => "Authoritative workspace record differs or has advanced; original update outcome is not confirmed. No automatic retry.".into(),
+            Self::RecordRemoved => "Alert is absent from the authoritative workspace; original update outcome is not confirmed. No automatic retry.".into(),
+            Self::Rejected(status) => format!("Chart Host rejected alert update (HTTP {status}); no automatic retry."),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct SentAlertUpdate {
+    update: AlertPriceUpdate,
+    ack: AlertAck,
+}
+impl SentAlertUpdate {
+    pub fn new(update: AlertPriceUpdate) -> Self {
+        Self {
+            update,
+            ack: AlertAck::Waiting,
+        }
+    }
+    pub fn update(&self) -> &AlertPriceUpdate {
+        &self.update
+    }
+    /// Only the response to the exact dispatched typed action is accepted.
+    /// Route-level contract rejections are known; a failed transport, 5xx,
+    /// malformed body or unexpected successful record is ambiguous.
+    pub fn acknowledge(
+        &mut self,
+        action: &AlertPriceUpdate,
+        result: Result<&Value, &str>,
+        status: Option<u16>,
+    ) -> bool {
+        if action != &self.update || self.ack != AlertAck::Waiting {
+            return false;
+        }
+        self.ack = match (result, status) {
+            (Ok(value), Some(200..=299)) if self.update.matches_response(value.clone()) => {
+                AlertAck::Accepted
+            }
+            (Err(_), Some(status @ (404 | 409 | 422))) => AlertAck::Rejected(status),
+            _ => AlertAck::Ambiguous,
+        };
+        true
+    }
+    /// Reconcile only an authoritative ready/healthy record from the fixed
+    /// workspace subscription, not an unsent review, HTTP body or local guess.
+    /// A match without matching HTTP confirmation proves current desired
+    /// state, not necessarily that this specific requester caused it.
+    pub fn reconcile(&self, state: &WorkspaceAlerts) -> AlertReconciliation {
+        match self.ack {
+            AlertAck::Waiting => return AlertReconciliation::WaitingHttp,
+            AlertAck::Rejected(status) => return AlertReconciliation::Rejected(status),
+            _ => {}
+        }
+        let waiting = if self.ack == AlertAck::Accepted {
+            AlertReconciliation::AwaitingAuthoritative
+        } else {
+            AlertReconciliation::OutcomeUnknown
+        };
+        if !state.ready
+            || !state
+                .health
+                .as_ref()
+                .is_some_and(|h| h.alert_store.state == "ok")
+        {
+            return waiting;
+        }
+        let Some(record) = state.alerts.iter().find(|a| a.id == self.update.alert_id()) else {
+            return AlertReconciliation::RecordRemoved;
+        };
+        if self.update.matches_record(record) {
+            if self.ack == AlertAck::Accepted {
+                AlertReconciliation::Confirmed
+            } else {
+                AlertReconciliation::DesiredStateObserved
+            }
+        } else if record.revision > self.update.revision() {
+            AlertReconciliation::CurrentStateDiffers
+        } else {
+            // Initial record or a pre-commit reconnect snapshot: neither
+            // proves rejection nor authorizes another send.
+            waiting
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlertLine {
     pub alert_id: String,

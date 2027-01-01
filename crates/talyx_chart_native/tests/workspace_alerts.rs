@@ -407,3 +407,95 @@ fn guard_refuses_nonplain_wrong_scope_stale_same_revision_unhealthy_and_expired(
     state.apply(frame(rows[0])).unwrap();
     assert!(!draft.matches_current(&state, doc, now));
 }
+
+#[test]
+fn dispatched_alert_reconciles_both_ack_orders_and_fresh_snapshot_without_resend() {
+    use talyx_chart_native::workspace_alerts::{
+        AlertPriceUpdate, AlertReconciliation as R, SentAlertUpdate,
+    };
+    let rows = fixture();
+    let feed = chart_feed();
+    let doc = feed.document.as_ref().unwrap();
+    let mut initial = WorkspaceAlerts::default();
+    initial.apply(frame(rows[0])).unwrap();
+    let before: Value = serde_json::from_str(rows[0]).unwrap();
+    let id = before["alerts"][2]["id"].as_str().unwrap();
+    let update = AlertPriceUpdate::review(&initial, doc, id, 117.5, 1700000000000).unwrap();
+    let changed: Value = serde_json::from_str(rows[1]).unwrap();
+    let mut delta = initial.clone();
+    delta.apply(frame(rows[1])).unwrap();
+    let mut fresh = initial.clone();
+    fresh.reset();
+    fresh
+        .apply(frame(include_str!(
+            "fixtures/workspace_alerts_reconnect.ndjson"
+        )))
+        .unwrap();
+    assert!(!update.same_epoch(&fresh));
+    assert!(!update.matches_current(&fresh, doc, 1700000000000));
+
+    let mut ack_first = SentAlertUpdate::new(update.clone());
+    assert!(ack_first.acknowledge(&update, Ok(&changed["value"]), Some(200)));
+    assert_eq!(ack_first.reconcile(&initial), R::AwaitingAuthoritative);
+    assert_eq!(ack_first.reconcile(&delta), R::Confirmed);
+    assert_eq!(ack_first.reconcile(&fresh), R::Confirmed);
+
+    let mut stream_first = SentAlertUpdate::new(update.clone());
+    assert_eq!(stream_first.reconcile(&delta), R::WaitingHttp);
+    assert!(stream_first.acknowledge(&update, Ok(&changed["value"]), Some(200)));
+    assert_eq!(stream_first.reconcile(&delta), R::Confirmed);
+    assert!(!stream_first.acknowledge(&update, Err("later duplicate"), None));
+
+    let mut lost = SentAlertUpdate::new(update.clone());
+    let different = AlertPriceUpdate::review(&initial, doc, id, 119.5, 1700000000000).unwrap();
+    assert!(!lost.acknowledge(&different, Err("wrong action"), None));
+    assert!(lost.acknowledge(&update, Err("reply lost"), None));
+    assert_eq!(lost.reconcile(&initial), R::OutcomeUnknown);
+    let mut disconnected = initial.clone();
+    disconnected.reset();
+    assert_eq!(lost.reconcile(&disconnected), R::OutcomeUnknown);
+    disconnected.apply(frame(rows[0])).unwrap(); // snapshot before commit
+    assert_eq!(lost.reconcile(&disconnected), R::OutcomeUnknown);
+    assert_eq!(lost.reconcile(&fresh), R::DesiredStateObserved);
+    assert_eq!(lost.reconcile(&delta), R::DesiredStateObserved);
+    assert_ne!(R::DesiredStateObserved.label(), R::Confirmed.label());
+
+    let mut unhealthy = fresh.clone();
+    unhealthy.apply(frame(r#"{"type":"health","pine":{"state":"ok"},"alertStore":{"state":"failing","reason":"failed"}}"#)).unwrap();
+    assert_eq!(lost.reconcile(&unhealthy), R::OutcomeUnknown);
+    let mut later = fresh.clone();
+    let mut altered = changed["value"].clone();
+    altered["revision"] = json!(3);
+    later
+        .apply(frame(&json!({"type":"alert","value":altered}).to_string()))
+        .unwrap();
+    assert_eq!(lost.reconcile(&later), R::CurrentStateDiffers);
+    let mut ordinary = initial.clone();
+    let mut different_record = changed["value"].clone();
+    different_record["conditions"][0]["right"]["value"] = json!(121.);
+    ordinary
+        .apply(frame(
+            &json!({"type":"alert","value":different_record}).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(lost.reconcile(&ordinary), R::CurrentStateDiffers);
+    ordinary
+        .apply(frame(&json!({"type":"alert_removed","id":id}).to_string()))
+        .unwrap();
+    assert_eq!(lost.reconcile(&ordinary), R::RecordRemoved);
+
+    for status in [None, Some(200), Some(500)] {
+        let mut bad = SentAlertUpdate::new(update.clone());
+        assert!(bad.acknowledge(&update, Err("response unavailable"), status));
+        assert_eq!(bad.reconcile(&initial), R::OutcomeUnknown);
+        assert_eq!(bad.reconcile(&fresh), R::DesiredStateObserved);
+    }
+    let mut wrong_body = SentAlertUpdate::new(update.clone());
+    assert!(wrong_body.acknowledge(&update, Ok(&before["alerts"][2]), Some(200)));
+    assert_eq!(wrong_body.reconcile(&fresh), R::DesiredStateObserved);
+    for status in [404, 409, 422] {
+        let mut rejected = SentAlertUpdate::new(update.clone());
+        assert!(rejected.acknowledge(&update, Err("explicit rejection"), Some(status)));
+        assert_eq!(rejected.reconcile(&fresh), R::Rejected(status));
+    }
+}

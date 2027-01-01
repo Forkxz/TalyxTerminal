@@ -113,6 +113,8 @@ impl Action {
 pub struct Response {
     pub action: Action,
     pub result: Result<Value, String>,
+    /// Known HTTP status, independent of body decoding or transport loss.
+    pub http_status: Option<u16>,
 }
 
 pub struct Controls {
@@ -147,8 +149,15 @@ impl Controls {
             while let Ok(action) = action_rx.recv() {
                 let action: Action = action;
                 let (route, body) = action.request(&chart);
-                let result = post(&agent, &base, route, &workspace, &session, body);
-                if result_tx.send(Response { action, result }).is_err() {
+                let (result, http_status) = post(&agent, &base, route, &workspace, &session, body);
+                if result_tx
+                    .send(Response {
+                        action,
+                        result,
+                        http_status,
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -182,22 +191,33 @@ fn post(
     workspace: &str,
     session: &str,
     body: Value,
-) -> Result<Value, String> {
-    let address = base.join(route).map_err(|_| "Invalid chart action route")?;
-    let mut response = agent
+) -> (Result<Value, String>, Option<u16>) {
+    let Ok(address) = base.join(route) else {
+        return (Err("Invalid chart action route".into()), None);
+    };
+    let Ok(mut response) = agent
         .post(address.as_str())
         .header("x-talyx-workspace", workspace)
         .header("x-talyx-session", session)
         .send_json(&body)
-        .map_err(|_| "Chart Host request failed; its outcome may be unknown".to_owned())?;
+    else {
+        return (
+            Err("Chart Host request failed; its outcome may be unknown".into()),
+            None,
+        );
+    };
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(format!(
-            "Chart Host rejected action (HTTP {status}); no automatic retry"
-        ));
+        return (
+            Err(format!(
+                "Chart Host rejected action (HTTP {status}); no automatic retry"
+            )),
+            Some(status),
+        );
     }
-    response
+    let result = response
         .body_mut()
         .read_json()
-        .map_err(|_| "Chart Host returned an unreadable response".into())
+        .map_err(|_| "Chart Host returned an unreadable response".into());
+    (result, Some(status))
 }

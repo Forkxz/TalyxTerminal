@@ -990,3 +990,56 @@ PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_real
 node --experimental-transform-types crates/talyx_chart_native/tests/generate_realized_profile_reference.mjs
 cargo run --locked --features headless-capture --manifest-path crates/talyx_chart_native/Cargo.toml -- --capture-fixture crates/talyx_chart_native/tests/fixtures/realized_profile_left_golden.ndjson profile.png
 ```
+
+## Alert update delivery and authoritative reconciliation
+
+An explicit, confirmed single-threshold edit still sends the complete
+original specification once, with the exact prior revision. There are
+two distinct lifecycles: an **unsent review** is invalidated whenever the
+chart/workspace connection epoch, scope, health or record changes; a
+**dispatched intent** must not be discarded merely because the response
+or workspace delta was lost. The original loopback Host and immutable
+workspace subscription remain the only authority; no backend routes,
+permissions, evaluation, notification settings, or alert kinds change.
+
+The native controls retain the known HTTP status separately from the
+decoded result. A valid matching 2xx response plus an exact authoritative
+record (ID, base revision + 1, active state and entire specification)
+confirms the update, in either arrival order. The same match after a
+fresh snapshot is acceptable for a sent intent even though an *unsent*
+review cannot cross an epoch. A truncated/missing/unexpected response
+or transport/5xx error leaves the outcome unknown; if the authoritative
+record subsequently matches, the UI distinguishes **desired state
+observed** from HTTP-confirmed attribution. An ordinary identical writer
+could in principle create that same state. An advanced, different or
+removed record cannot confirm the original intent; explicit 404/409/422
+contract rejections remain failures. An initial/pre-commit snapshot,
+unavailable or unhealthy store never proves rejection. No optimistic
+values or automatic resend, and the prior revision remains in the
+existing session-local sent set even if the user explicitly stops
+waiting after 65 seconds. This is not a durable outbox across app exits.
+
+The opt-in real acceptance harness creates a disposable loopback Host,
+original Chart worker, synthetic Market, actual authenticated window,
+and two separate workspaces. The original Chart backend performs each
+real revision-guarded transaction; a test-only ASGI wrapper around
+the Host response holds the HTTP body, or truncates it after the real
+commit. Native Rust uses the existing Controls and chart/workspace
+Worker, not hand-authored wire frames. Five isolated cases cover HTTP
+first, workspace delta first, lost HTTP body, discarded workspace
+connection with fresh snapshot, and both losses. For every case the
+actual SQLite record is read query-only, must advance exactly once to
+revision 2 with the complete expected spec, and every other alert
+(including the foreign workspace) and chart row is byte-identical.
+All notification channels are off; closed fixture bars cannot trigger
+the synthetic threshold, and there must be zero firing records.
+The expected connection-abort logs in the two body-loss cases are
+explicit test faults, not production exceptions. This tests actual
+transport and shared reconciliation code, not cross-platform GUI
+pointer acceptance, actual user alerts, or a Shell write permission.
+
+Run with the project's Host/Chart/Pine worker dependencies installed:
+
+```sh
+PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/verify_live_alert_reconciliation.py
+```
