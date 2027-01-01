@@ -202,6 +202,11 @@ class ChartApp:
         return flows[-1]
 
     async def chart_stream(self, workspace: str, chart_id: str, *, preview: bool = False):
+        module_owner = self.charts.native_module_reservations.get(workspace)
+        if module_owner is not None and not module_owner.is_set():
+            if preview:
+                raise ContractError("conflict", "Native Chart module is owned")
+            module_owner.set()  # Ordinary stream wins before any native operation.
         candidate = self.charts.writer_reservations.get(workspace)
         if candidate is not None and not candidate.is_set():
             if preview:

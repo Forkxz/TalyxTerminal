@@ -35,7 +35,8 @@ from .app import Host
 from .catalog import PREVIEW_FIELDS, validate_preview_file
 from .files import PLATFORM_DIRECTORY, PLATFORM_LOCALES
 from .native_save import chart_manifest
-from .workspaces import NativeWriterReservation, NativeWindowOwner
+from .workspaces import NativeWriterReservation, NativeWindowOwner, NativeChartModuleOwner
+from talyx_sdk.native_module import NativeModuleClaim, NativeModuleOperation, NativeOperationFence
 
 # Ensure standard ES module / stylesheet / bitmap MIME types on Windows regardless of registry overrides.
 mimetypes.add_type("text/javascript", ".js")
@@ -235,6 +236,10 @@ class NativeSaveCheck(BaseModel):
     digest: str = Field(min_length=1, max_length=160)
 
 
+class NativeChartModuleInput(NativeSaveCheck, NativeModuleClaim):
+    """Exact presentation, snapshot and Chart document identity."""
+
+
 def create_app(host: Host) -> FastAPI:
     ui = httpx.URL(host.config.ui_url)
     ui_origin = str(ui.copy_with(path="/", query=None, fragment=None, username=None, password=None)).rstrip("/")
@@ -431,6 +436,144 @@ def create_app(host: Host) -> FastAPI:
             if owner is not None:
                 host.workspaces.release_native_window_owner(owner)
             with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                await socket.close(code=1012)
+
+    @app.websocket("/ws/native-chart-module")
+    async def native_chart_module(socket: WebSocket):
+        """Independent module generation, real worker stream, read-only operations.
+        Presentation ownership alone cannot execute any module action.
+        """
+        import websockets
+        from websockets.exceptions import ConnectionClosed, InvalidHandshake
+        sessions = socket.headers.getlist("x-talyx-session")
+        session = sessions[0] if len(sessions)==1 else None
+        bridge = host.sessions.get(session)
+        if bridge is None:
+            await socket.close(code=4403)
+            return
+        await socket.accept()
+        module_owner = None
+        upstream = None
+        tasks = []
+        try:
+            async with asyncio.timeout(3):
+                input = NativeChartModuleInput.model_validate(await socket.receive_json())
+            presentation = host.workspaces.native_window_owners.get(input.workspaceId)
+            process = host.supervisor.processes.get("chart")
+            item = host.catalog.modules.get("chart")
+            endpoint = process.endpoint if process else None
+            routes = dict((process.ready_info or {}).get("routes") or {}) if process else {}
+
+            def verify():
+                if (presentation is None or presentation.session != session or presentation.generation != input.ownerGeneration
+                        or presentation.snapshot_id != input.snapshotId or presentation.revision != input.revision
+                        or presentation.revoked.is_set()
+                        or host.workspaces.native_window_owners.get(input.workspaceId) is not presentation
+                        or host.sessions.get(session) is not bridge or session in host.shell_sessions
+                        or host.workspaces.session_workspace(session) is not None):
+                    raise ContractError("permission_denied", "Live native presentation required")
+                if (host.boot_id != input.bootId or host.supervisor.processes.get("chart") is not process
+                        or not process or process.state != "ready" or process.endpoint is not endpoint
+                        or not endpoint or endpoint.pid != input.pid or not item
+                        or host.catalog.modules.get("chart") is not item or item.source != "official"
+                        or not item.enabled or item.digest != input.digest or not routes
+                        or (process.ready_info or {}).get("routes") != routes):
+                    raise ContractError("unavailable", "Chart worker identity changed")
+                record = host.workspaces.open_record(input.workspaceId)
+                writer = host.workspaces.native_writer_reservations.get(input.workspaceId)
+                observer = host.workspaces.native_chart_previews.get(input.workspaceId)
+                if (record["snapshotId"] != input.snapshotId or record["hasWindow"] or record["unsaved"] is True
+                        or host.workspaces.chart_window_streams.get(input.workspaceId)
+                        or (writer is not None and not writer.revoked.is_set())
+                        or (observer is not None and not observer.revoked.is_set())):
+                    raise ContractError("conflict", "Ordinary Chart or another native reservation is active")
+                if module_owner is not None and (module_owner.revoked.is_set()
+                        or host.workspaces.native_chart_module_owners.get(input.workspaceId) is not module_owner):
+                    raise ContractError("conflict", "Module generation revoked")
+
+            async def verify_snapshot():
+                saved = await host.workspaces.load(input.snapshotId)
+                verify()
+                if saved["workspaceId"] != input.workspaceId or saved["revision"] != input.revision:
+                    raise ContractError("conflict", "Snapshot changed")
+                manifest=chart_manifest(saved["workspace"])
+                if {"chartId":input.chartId,"revision":input.chartRevision} not in manifest:
+                    raise ContractError("conflict", "Chart is not captured in this exact snapshot")
+
+            async with host.workspaces.lock:
+                await verify_snapshot()
+                owners=host.workspaces.native_chart_module_owners
+                previous=owners.get(input.workspaceId)
+                if previous is not None and not previous.revoked.is_set():
+                    raise ContractError("conflict", "Native Chart module already owned")
+                module_owner=NativeChartModuleOwner(input.workspaceId,session,presentation,input.chartId)
+                owners[input.workspaceId]=module_owner
+            # Do not hold the snapshot lock across provider startup. A real
+            # presentation heartbeat/ordinary operation must still be serviced.
+            async with asyncio.timeout(12):
+                upstream=await websockets.connect(
+                    f"ws://127.0.0.1:{routes['port']}/streams/native-chart-module",
+                    additional_headers={"x-talyx-route-secret":routes["secret"],"x-talyx-module":"chart",
+                                        "x-talyx-workspace":input.workspaceId},proxy=None,close_timeout=1)
+                await upstream.send(orjson.dumps({"ownerGeneration":input.ownerGeneration,"chartId":input.chartId,
+                                                "chartRevision":input.chartRevision}).decode())
+                receipt=orjson.loads(await upstream.recv())
+            generation=receipt.get("generation") if isinstance(receipt,dict) else None
+            if (not isinstance(generation,str) or not re.fullmatch(r"[a-f0-9]{32}",generation)
+                    or receipt!={"generation":generation,"ownerGeneration":input.ownerGeneration,
+                                 "chartId":input.chartId,"chartRevision":input.chartRevision,
+                                 "streamReady":True,"writeAuthorized":False}):
+                raise ContractError("conflict", "Worker module stream not verified")
+            fence=NativeOperationFence(generation,input.chartRevision)
+            async with host.workspaces.lock:
+                await verify_snapshot()
+                await socket.send_json(receipt)
+            revoked=asyncio.create_task(module_owner.revoked.wait())
+            window_revoked=asyncio.create_task(presentation.revoked.wait())
+            worker_closed=asyncio.create_task(upstream.wait_closed())
+            tasks.extend([revoked,window_revoked,worker_closed])
+            while True:
+                reading=asyncio.create_task(socket.receive_json())
+                tasks.append(reading)
+                done,_=await asyncio.wait((reading,revoked,window_revoked,worker_closed),timeout=30,
+                                          return_when=asyncio.FIRST_COMPLETED)
+                if reading not in done or any(t in done for t in (revoked,window_revoked,worker_closed)):
+                    return
+                operation=NativeModuleOperation.model_validate(reading.result())
+                tasks.remove(reading)
+                async with host.workspaces.lock:
+                    await verify_snapshot()
+                    expected=fence.apply(operation)
+                    async with asyncio.timeout(3):
+                        await upstream.send(orjson.dumps(operation.model_dump(exclude_none=True)).decode())
+                        actual=orjson.loads(await upstream.recv())
+                    # Even a read is a specific action, never a generic RPC or
+                    # assertion of future write permission.
+                    if operation.op=="commit":
+                        data=actual.get("data") if isinstance(actual,dict) else None
+                        if (not isinstance(data,dict) or data.get("chartId")!=input.chartId
+                                or data.get("revision")!=input.chartRevision
+                                or not isinstance(data.get("document"),dict)
+                                or data["document"].get("id")!=input.chartId):
+                            raise ContractError("conflict", "Worker read receipt changed scope")
+                        expected["data"]=data
+                    if actual!=expected:
+                        raise ContractError("conflict", "Worker operation fence mismatch")
+                    await verify_snapshot()
+                    await socket.send_json(actual)
+        except (ContractError,ValueError,TimeoutError,WebSocketDisconnect,RuntimeError,ConnectionClosed,InvalidHandshake,OSError):
+            pass
+        finally:
+            for task in tasks:
+                if not task.done():task.cancel()
+            await asyncio.gather(*tasks,return_exceptions=True)
+            if module_owner is not None:
+                module_owner.revoked.set()
+                if host.workspaces.native_chart_module_owners.get(module_owner.workspace_id) is module_owner:
+                    del host.workspaces.native_chart_module_owners[module_owner.workspace_id]
+            if upstream is not None:
+                await upstream.close()
+            with contextlib.suppress(RuntimeError,WebSocketDisconnect):
                 await socket.close(code=1012)
 
     @app.websocket("/ws/native-writer-reservation")
@@ -654,7 +797,7 @@ def create_app(host: Host) -> FastAPI:
         session = socket.query_params.get(WINDOW_SESSION)
         claimed = socket.query_params.get(WINDOW_WORKSPACE)
         # The writer candidate link is strictly Host-to-worker, never proxied to a user bridge.
-        if module_id == "chart" and path.rstrip("/") == "streams/native-writer-reservation":
+        if module_id == "chart" and path.rstrip("/") in {"streams/native-writer-reservation", "streams/native-chart-module"}:
             await socket.close(code=4403)
             return
         native = module_id == "chart" and path.startswith("streams/native-preview/")

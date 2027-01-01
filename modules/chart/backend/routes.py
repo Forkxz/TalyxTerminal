@@ -21,6 +21,7 @@ from talyx_sdk import ContractError, wire
 from talyx_sdk.i18n import t
 
 from .wire import ROUTES, NativeSaveCheck
+from .native_module import serve_native_module
 
 LOG = logging.getLogger(__name__)
 
@@ -151,6 +152,9 @@ def router(app) -> FastAPI:
             if any(key[0] == workspace and flows for registry in (app.flows, app.preview_flows)
                    for key, flows in registry.items()):
                 raise ContractError("conflict", "Chart stream is active")
+            module_owner = app.charts.native_module_reservations.get(workspace)
+            if module_owner is not None and not module_owner.is_set():
+                raise ContractError("conflict", "Native Chart module is owned")
             reservation = app.charts.reserve_native_writer(
                 workspace, [item.model_dump() for item in capture.charts])
             await socket.send_json({"reserved": True, "writeAuthorized": False})
@@ -169,6 +173,9 @@ def router(app) -> FastAPI:
             except (RuntimeError, WebSocketDisconnect):
                 pass
 
+    async def native_chart_module(socket: WebSocket):
+        await serve_native_module(app, socket, _workspace(socket.headers))
+
     async def workspace_stream(socket: WebSocket):
         workspace = _workspace(socket.headers)
 
@@ -183,5 +190,7 @@ def router(app) -> FastAPI:
     routes.add_api_websocket_route("/streams/native-preview/{chart_id}", native_preview_stream)
     native_writer_reservation.__annotations__ = {"socket": WebSocket}
     routes.add_api_websocket_route("/streams/native-writer-reservation", native_writer_reservation)
+    native_chart_module.__annotations__ = {"socket": WebSocket}
+    routes.add_api_websocket_route("/streams/native-chart-module", native_chart_module)
     routes.add_api_websocket_route("/streams/workspace", workspace_stream)
     return routes

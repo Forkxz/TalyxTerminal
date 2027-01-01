@@ -898,3 +898,57 @@ fn actual_native_window_owner() {
     let workspace = NativeWorkspace::from_loaded(bridge.load(&info.snapshot_id).unwrap()).unwrap();
     assert!(workspace.save_request("Native owner fixture").is_err());
 }
+
+#[test]
+#[ignore = "Run only with live_native_chart_module.py on a disposable Host"]
+fn actual_native_chart_module() {
+    use talyx_native_shell::bridge::NativeChartIntent;
+    assert_eq!(
+        std::env::var("TALYX_NATIVE_DISPOSABLE_HOST").unwrap(),
+        "yes"
+    );
+    let endpoint = Endpoint::new(
+        &std::env::var("TALYX_NATIVE_TEST_HOST").unwrap(),
+        &std::env::var("TALYX_NATIVE_TEST_ORIGIN").unwrap(),
+    )
+    .unwrap();
+    let mut bridge = endpoint.connect().unwrap();
+    let info = bridge
+        .catalog()
+        .unwrap()
+        .workspaces
+        .saved
+        .into_iter()
+        .find(|r| r.name == "Native module owner fixture")
+        .unwrap();
+    let original = bridge.load(&info.snapshot_id).unwrap();
+    let state = &original.workspace.panels[0].opaque_state["state"]["revisions"];
+    let (id, revision) = state.as_object().unwrap().iter().next().unwrap();
+    let revision = revision.as_u64().unwrap();
+    let mut owner = endpoint.native_window_owner(&info).unwrap();
+    let mut module = endpoint
+        .claim_chart_module(&mut owner, &info, id, revision)
+        .unwrap();
+    module.prepare(NativeChartIntent::ReadDocument).unwrap();
+    assert!(module.commit_read(false).is_err());
+    let data = module.commit_read(true).unwrap();
+    assert_eq!(data["chartId"], id.as_str());
+    assert_eq!(data["revision"], revision);
+    module.prepare(NativeChartIntent::WritePreflight).unwrap();
+    assert!(module.commit_read(true).is_err());
+    module.cancel().unwrap();
+    drop(module);
+    drop(owner);
+    let after = bridge.load(&info.snapshot_id).unwrap();
+    assert_eq!(after.info, original.info);
+    assert_eq!(
+        after.workspace.panels[0].opaque_state,
+        original.workspace.panels[0].opaque_state
+    );
+    let workspace = NativeWorkspace::from_loaded(after).unwrap();
+    assert!(
+        workspace
+            .save_request("Native module owner fixture")
+            .is_err()
+    );
+}

@@ -260,6 +260,7 @@ class Charts:
         self.module_data = module_data
         self.entries: dict[str, Entry] = {}
         self.writer_reservations: dict[str, asyncio.Event] = {}
+        self.native_module_reservations: dict[str, asyncio.Event] = {}
         self.store.before_write = self.revoke_writer_reservations
         self.listeners: dict[str, list[Callable[[Entry, ChartDocument], None]]] = {}
         self.changed: list[Callable[[str, str, ChartDocument | None], None]] = []  # alerts follow drawings
@@ -736,6 +737,8 @@ class Charts:
                                        "saved": self.is_saved(entry)})
 
     def revoke_writer_reservations(self) -> None:
+        for reservation in self.native_module_reservations.values():
+            reservation.set()
         for reservation in self.writer_reservations.values():
             reservation.set()
 

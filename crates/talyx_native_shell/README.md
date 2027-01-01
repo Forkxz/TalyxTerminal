@@ -475,3 +475,86 @@ mirrored liquidation columns. Positive future slots outside received provider
 history remain explicitly pending (visible in the screenshot), not guessed
 or full session-aware future projection. This is not a claim of full original
 web pixel parity, runtime control/indicator editor or writer support.
+
+### Native Chart module ownership and operation preflight (stage 11)
+
+This checkpoint keeps the independently verified Chart pin 9a36520. The
+new module-owner connection is separate from the native presentation,
+read-only observer, and Host+Chart writer candidate. It is not mounted as
+an editing UI. A real current native presentation generation and its actual
+bridge session are required, then the Host validates exact workspace,
+snapshot/revision, captured chart ID/revision, official ready Chart worker
+PID/digest/endpoint and no competing ordinary stream, observer or writer
+candidate. The Host owns a separate per-workspace module reservation and
+connects to a private worker-only route. Generic user module WebSocket proxy
+access to that worker-only route is forbidden.
+
+The official Chart worker installs its own independent reservation,
+checks exact persisted and live saved Chart revisions/documents, creates
+a real dedicated ChartFlow, and consumes the exact document and first
+nonempty provider bars replacement before reporting streamReady. This flow
+does not enter Electron's latest panel map or the observer registry.
+It continues consuming canonical flow output solely to verify liveness
+and revision, and closes the provider subscription at disposal. A native
+presentation, observer or candidate alone does not convey module-operation
+authorization. Existing ordinary stream admission and Chart Store.write
+invalidate this module generation before ordinary work; conservative global
+write revocation is intentional. Ordinary navigation/ack routing remains
+unchanged. A native operation does not register an Electron workspace window.
+
+Every operation is strictly typed and fenced independently at Host and
+worker, with exact module generation, monotonic sequence, one outstanding
+intent, bounded unique operation ID history, exact chart revision and
+action identity. The only phases are prepare, commit and cancel, limited
+to read_chart and write_chart preflight. A prepared write remains
+writeAuthorized:false; the commit is rejected at both Host and worker even
+if confirmed. A prepared read can execute only with explicit confirmed:true;
+the worker returns the actual read-only Chart document state, and Host
+and Rust validate its exact scope, revision and corresponding receipt.
+The Rust client exposes a typed read/prepare/cancel API and keeps the real
+presentation borrowed for the module lifetime. There is no generic RPC,
+write commit, module save or workspace overwrite. A failed local Rust
+operation retires its generation; no automatic retry or replay. No UI
+changes are included.
+
+Per-operation Host checks hold the existing snapshot lock for exact
+revision validation before and after forwarding; worker checks actual
+reservation, persisted and live revision and stream identity before
+handling the operation. Revocation/close invalidates all prepared intent.
+Host and worker both independently reject stale, replayed, skipped,
+mismatched, unconfirmed or unsupported actions. Bridge disconnect,
+presentation navigation/close, snapshot change, ordinary stream/write,
+worker restart and Host shutdown release the corresponding reservations.
+This is a read-only operation fence, **not** a durable cross-database
+transaction, actual editing lease or writer mutation fence. Existing
+native editing/overwrite remains blocked until module-specific editor
+lifecycle/flush, onSaved, atomic write fencing and journal/compensation
+with restart fault injection are actually implemented and verified. Host
+restart recovery here is only fresh generation admission after shutdown,
+not recovery of a partially committed write.
+
+```sh
+cargo test --locked --manifest-path crates/talyx_native_shell/Cargo.toml
+PYTHONPATH="$PWD/sdk:$PWD" python -m pytest tests/unit/test_native_module_fence.py
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_native_shell/tests/live_native_chart_module.py --rust
+```
+
+The real integration uses a fresh disposable profile, original Host, official
+Chart process, deterministic Market, actual ChartFlow subscription, and the
+Rust client. It checks independent Host and worker competition, worker-only
+route refusal, exact saved chart scope, replay/identity/confirmation refusal,
+actual read result, write prepare/cancel and refusal on both sides, ordinary
+stream/navigation and original DB mutation precedence, worker PID restart,
+ordinary close/reopen rollback of a test draft, actual Host shutdown with
+a live module and fresh admission on a new boot with unchanged saved opaque
+snapshot. No production profile, broker, user workspace or live data.
+
+**Separate future platform acceptance:** Linux tests and actual Xvfb/Mesa
+eframe GUI are not macOS or Windows acceptance. Schedule a separate,
+authorized Apple Silicon macOS runner with CPython 3.13, locked Rust and
+Host dependencies, original matching official Chart worker and a temporary
+synthetic profile; run both locked crate tests, Host/observer/module
+regressions and actual real GUI capture/close/reconnect. Do not touch the
+user's Mac or pay for a runner without authorization. CI compilation alone
+is not actual GUI acceptance. This platform checkpoint is not mixed with
+the current writer-preparation design.

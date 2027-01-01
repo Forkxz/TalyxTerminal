@@ -179,6 +179,76 @@ impl Endpoint {
         })
     }
 
+    /// Claim a separate actual Chart module stream from a live native
+    /// presentation. The module borrows its presentation for lifetime; no
+    /// generic capabilities, write commits, or save methods are exposed.
+    pub fn claim_chart_module<'a>(
+        &self,
+        owner: &'a mut NativeOwnerSession,
+        info: &SavedInfo,
+        chart_id: &str,
+        revision: u64,
+    ) -> Result<NativeChartModule<'a>, String> {
+        owner.check()?;
+        owner._bridge.verify_scope(info)?;
+        let module = owner._bridge.module_record("chart")?.module;
+        let tcp = TcpStream::connect_timeout(&self.socket, Duration::from_secs(4))
+            .map_err(|e| e.to_string())?;
+        tcp.set_read_timeout(Some(Duration::from_secs(14)))
+            .map_err(|e| e.to_string())?;
+        tcp.set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        let mut url = self.url.clone();
+        url.set_path("/ws/native-chart-module");
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| e.to_string())?;
+        request.headers_mut().insert(
+            "x-talyx-session",
+            owner
+                ._bridge
+                .stamp
+                .session_id
+                .parse()
+                .map_err(|_| "Invalid session")?,
+        );
+        let (mut ws, _) = tungstenite::client(request, tcp).map_err(|e| e.to_string())?;
+        ws.send(Message::Text(json!({
+            "workspaceId":info.workspace_id,"snapshotId":info.snapshot_id,"revision":info.revision,
+            "bootId":owner._bridge.stamp.boot_id,"pid":module.pid,"digest":module.digest,
+            "ownerGeneration":owner.generation,"chartId":chart_id,"chartRevision":revision,
+        }).to_string().into())).map_err(|e|e.to_string())?;
+        let receipt = ws.read().map_err(|e| e.to_string())?;
+        let value: Value = serde_json::from_str(receipt.to_text().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let generation = value["generation"]
+            .as_str()
+            .ok_or("Module generation missing")?
+            .to_owned();
+        if generation.len() != 32
+            || !generation.bytes().all(|b| b.is_ascii_hexdigit())
+            || value
+                != json!({"generation":generation,"ownerGeneration":owner.generation,
+                "chartId":chart_id,"chartRevision":revision,"streamReady":true,"writeAuthorized":false})
+        {
+            return Err("Module stream receipt refused".into());
+        }
+        ws.get_mut()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        Ok(NativeChartModule {
+            ws,
+            owner,
+            generation,
+            chart_id: chart_id.to_owned(),
+            revision,
+            sequence: 0,
+            prepared: None,
+            failed: false,
+        })
+    }
+
     /// Acquire a real Host+Chart candidate reservation. This is deliberately
     /// not an editing session: no write token/commit method is returned.
     pub fn reserve_native_writer<'a>(
@@ -362,6 +432,117 @@ impl Drop for NativeOwnerWorker {
         if let Ok(mut last) = self.presented.lock() {
             *last = None;
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeChartIntent {
+    ReadDocument,
+    WritePreflight,
+}
+impl NativeChartIntent {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::ReadDocument => "read_chart",
+            Self::WritePreflight => "write_chart",
+        }
+    }
+}
+
+/// Actual Chart stream owner, distinct from the native presentation and
+/// writer candidate. Only a confirmed read can execute; write intent is
+/// cancellable preflight. A failed operation retires the local generation.
+pub struct NativeChartModule<'a> {
+    ws: WebSocket<TcpStream>,
+    owner: &'a mut NativeOwnerSession,
+    generation: String,
+    chart_id: String,
+    revision: u64,
+    sequence: u64,
+    prepared: Option<(String, NativeChartIntent)>,
+    failed: bool,
+}
+impl NativeChartModule<'_> {
+    pub fn generation(&self) -> &str {
+        &self.generation
+    }
+    fn operation(
+        &mut self,
+        phase: &str,
+        id: &str,
+        action: NativeChartIntent,
+        confirmation: Option<bool>,
+    ) -> Result<Option<Value>, String> {
+        if self.failed {
+            return Err("Module generation retired".into());
+        }
+        self.failed = true; // only a fully validated receipt may clear this
+        self.owner.check()?;
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or("Module sequence exhausted")?;
+        let mut body = json!({"generation":self.generation,"sequence":sequence,"op":phase,
+            "operationId":id,"action":action.wire(),"chartRevision":self.revision});
+        if let Some(confirmed) = confirmation {
+            body["confirmed"] = json!(confirmed);
+        }
+        self.ws
+            .send(Message::Text(body.to_string().into()))
+            .map_err(|e| e.to_string())?;
+        let receipt = self.ws.read().map_err(|e| e.to_string())?;
+        let mut value: Value = serde_json::from_str(receipt.to_text().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let data = value
+            .as_object_mut()
+            .ok_or("Malformed module receipt")?
+            .remove("data");
+        body["writeAuthorized"] = json!(false);
+        if value != body || (phase == "commit") != data.is_some() {
+            return Err("Module operation fence refused".into());
+        }
+        if let Some(ref data) = data {
+            if data["chartId"] != self.chart_id
+                || data["revision"] != self.revision
+                || data["document"]["id"] != self.chart_id
+            {
+                return Err("Module read changed chart scope".into());
+            }
+        }
+        self.sequence = sequence;
+        self.failed = false;
+        Ok(data)
+    }
+    pub fn prepare(&mut self, intent: NativeChartIntent) -> Result<(), String> {
+        if self.prepared.is_some() {
+            return Err("Intent already prepared".into());
+        }
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        self.operation("prepare", &id, intent, None)?;
+        self.prepared = Some((id, intent));
+        Ok(())
+    }
+    pub fn cancel(&mut self) -> Result<(), String> {
+        let (id, intent) = self.prepared.clone().ok_or("No prepared intent")?;
+        self.operation("cancel", &id, intent, None)?;
+        self.prepared = None;
+        Ok(())
+    }
+    pub fn commit_read(&mut self, confirmed: bool) -> Result<Value, String> {
+        let (id, intent) = self.prepared.clone().ok_or("No prepared intent")?;
+        if !confirmed || intent != NativeChartIntent::ReadDocument {
+            return Err("Only explicitly confirmed read may execute".into());
+        }
+        let data = self
+            .operation("commit", &id, intent, Some(true))?
+            .ok_or("Missing read receipt")?;
+        self.prepared = None;
+        Ok(data)
+    }
+}
+impl Drop for NativeChartModule<'_> {
+    fn drop(&mut self) {
+        let _ = self.ws.close(None);
     }
 }
 

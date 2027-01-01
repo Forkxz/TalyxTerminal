@@ -73,6 +73,15 @@ class NativeWindowOwner:
     sequence: int = 0
 
 
+@dataclass(eq=False)
+class NativeChartModuleOwner:
+    workspace_id: str
+    session: str = field(repr=False)
+    presentation: NativeWindowOwner = field(repr=False)
+    chart_id: str
+    revoked: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+
+
 class Workspaces:
     def __init__(self, root: Path, folders_root: Path, private_roots: tuple[Path, ...]):
         self.folders_root, self.private_roots = folders_root, private_roots
@@ -86,6 +95,7 @@ class Workspaces:
         self.native_chart_previews: dict[str, NativeChartPreview] = {}
         self.native_writer_reservations: dict[str, NativeWriterReservation] = {}
         self.native_window_owners: dict[str, NativeWindowOwner] = {}
+        self.native_chart_module_owners: dict[str, NativeChartModuleOwner] = {}
         self.chart_window_streams: dict[str, set[object]] = {}
         self.sessions: dict[str, dict] = {}       # window session -> {workspaceId, moduleInstances, unsaved}
         self._shown_events: dict[str, set[asyncio.Event]] = {}
@@ -298,6 +308,9 @@ class Workspaces:
                     self._shown_events.pop(workspace_id, None)
 
     def window_closed(self, session: str) -> None:
+        for module in list(self.native_chart_module_owners.values()):
+            if module.session == session:
+                module.revoked.set()
         for owner in list(self.native_window_owners.values()):
             if owner.session == session:
                 owner.revoked.set()
@@ -350,6 +363,9 @@ class Workspaces:
             if not module_valid():
                 raise ContractError("unavailable", "Preview bridge or Chart module changed")
             previous = self.native_chart_previews.get(workspace_id)
+            module = self.native_chart_module_owners.get(workspace_id)
+            if module is not None and not module.revoked.is_set():
+                raise ContractError("conflict", "Native Chart module is owned")
             writer = self.native_writer_reservations.get(workspace_id)
             if writer is not None and not writer.revoked.is_set():
                 raise ContractError("conflict", "A native writer candidate is reserved")
@@ -361,6 +377,8 @@ class Workspaces:
             return lease
 
     def revoke_native_chart_preview(self, workspace_id: str, reason: str) -> None:
+        if (module := self.native_chart_module_owners.get(workspace_id)) is not None:
+            module.revoked.set()
         if (owner := self.native_window_owners.get(workspace_id)) is not None:
             owner.revoked.set()
         # Ordinary workspace changes invalidate both independent reservations.
@@ -370,6 +388,8 @@ class Workspaces:
             lease.revoke(reason)
 
     def invalidate_native_chart_modules(self) -> None:
+        for module in self.native_chart_module_owners.values():
+            module.revoked.set()
         for owner in self.native_window_owners.values():
             owner.revoked.set()
         # A module generation change invalidates native writer candidates.
@@ -380,6 +400,9 @@ class Workspaces:
                 lease.revoke("Preview bridge or Chart module changed")
 
     def release_native_window_owner(self, owner: NativeWindowOwner) -> None:
+        module = self.native_chart_module_owners.get(owner.workspace_id)
+        if module is not None and module.presentation is owner:
+            module.revoked.set()
         owner.revoked.set()
         if self.native_window_owners.get(owner.workspace_id) is owner:
             del self.native_window_owners[owner.workspace_id]
