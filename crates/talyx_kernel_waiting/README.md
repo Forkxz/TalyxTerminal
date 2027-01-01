@@ -95,3 +95,36 @@ original error. No process isolation or platform qualification. Tests
 use only original disposable Host/SDK and two authenticated windows,
 synthetic cursors and effects, real task cancel markers and SDK duplicate
 terminal stdout, true restart and unchanged event path.
+
+## Stage 70: native passive event registry
+
+Separate explicit `NativeWorkerFixture(..., events=True)`, same verified
+sealed owner-thread library. Rust owns passive event admission, exact
+opaque origin/subscription/capability membership, publication selection,
+unsubscribe/disconnect and exact internal prefix-selected retirement.
+Bounded 4,096 active events and 65,536 non-evicting admitted Host IDs,
+duplicate active event origin+sub refused before dispatch. Independent
+from waiting/call/active stream handles. Original Python caller owner
+check and authorization **precede** native selection; no body, names,
+tokens, caller payload or actual endpoint pointers cross native ABI.
+Publication never retained, replayed or deduplicated. Original Python
+event-set mirror is independently checked for complete exact membership
+and original snapshot iteration order remains delivery policy, never a
+membership fallback. Per-subscriber repeated valid publications remain
+untouched. Reentrant retirement skips an already retired subscriber;
+source provider restart preserves passive subscriber memberships as before.
+
+Exact native removal updates both original subscription mirror and event
+set; selected internal prefix retirement removes stale index entries and
+empty groups rather than leaving dangling IDs. Original default event
+behavior unchanged. Failure poisons only the admitted passive event
+ledger with one unavailable terminal, fresh failed admission is
+not_started/none; no payload delivery on malformed selection, no provider
+sub/unsub/replay/retry. Calls and active streams remain independent.
+In-process executable code, not process isolation or portable production
+qualification. Real original Host/SDK/window tests prove original owner
+publication, foreign module and window spoof rejection, exact set order,
+separate capabilities, unsub/disconnect/restart persistence, internal
+prefix retirement, native publication corruption event-only and actual
+other stream/two-hop call continue. No actual user profiles, Market,
+provider/Chart or platform changes.
