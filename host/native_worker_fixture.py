@@ -291,8 +291,12 @@ class NativeWorkerFixture:
     No CLI/environment/remote option, generic executable or arguments,
     or production Market/Chart/provider worker path.
     """
-    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None):
+    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None):
         self._binary=_verified_binary(binary,digest)
+        if (waiting_binary is None)!=(waiting_digest is None):raise NativeWorkerUnavailable()
+        self._waiting_raw=_verified_binary(waiting_binary,waiting_digest) if waiting_binary is not None else None
+        self._waiting_digest=waiting_digest
+        self._waiting=None
         if (restart_binary is None)!=(restart_digest is None):raise NativeWorkerUnavailable()
         self.restart_actor=None
         if restart_binary is not None:
@@ -332,6 +336,16 @@ class NativeWorkerFixture:
     def _sealed(self):
         with _sealed_binary(self._binary,"talyx-fixture-worker") as fd:
             yield fd
+
+    def create_waiting(self):
+        if self._waiting_raw is None:return None
+        if not self._bound or self._closed or not self._root_valid() or self._waiting is not None:raise NativeWorkerUnavailable()
+        from kernel.native_waiting import load
+        self._waiting=load(self._waiting_raw,self._waiting_digest)
+        return self._waiting
+
+    def close_waiting(self):
+        if self._waiting is not None:self._waiting.close()
 
     async def start_restart_actor(self):
         if self.restart_actor is not None:
@@ -405,4 +419,5 @@ class NativeWorkerFixture:
     def close(self):
         # Caller owns original Host lifecycle; close after it has stopped.
         self._closed=True
+        self.close_waiting()
         self._temp.cleanup()

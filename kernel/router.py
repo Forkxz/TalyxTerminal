@@ -86,7 +86,7 @@ class Route:
 
 class Router:
     def __init__(self, resolve: Callable[[str, dict, str], Route], authorize: Callable[[dict, str, str], None],
-                 record: Callable[[dict, str, bytes, str], Any] | None = None):
+                 record: Callable[[dict, str, bytes, str], Any] | None = None, *, native_waiting=None):
         """``resolve(capability, caller, kind)`` finds where a call (``kind`` "call") or subscription ("sub") goes
         or raises ``ContractError``; ``authorize(caller, capability, kind)`` refuses what this caller may not do;
         ``record`` is told of calls whose caller is AI or code (the call log)."""
@@ -96,7 +96,8 @@ class Router:
         self.calls: dict[str, _Call] = {}
         self.subscriptions: dict[str, _Subscription] = {}
         self.events: dict[str, set[str]] = {}
-        self.waiting: list[_Waiting] = []
+        self.native_waiting = native_waiting
+        self.waiting: list[_Waiting] = [] if native_waiting is None else native_waiting
         self.ready: dict[str, Endpoint] = {}
 
     def next_id(self) -> str:
@@ -106,6 +107,13 @@ class Router:
 
     def provider_ready(self, module: str, endpoint: Endpoint) -> None:
         self.ready[module] = endpoint
+        if self.native_waiting is not None:
+            from .native_waiting import QueueUnavailable
+            def dispatch(item):
+                if self.ready.get(module) is endpoint:item.action()
+                else:item.fail(QueueUnavailable())
+            self.native_waiting.dispatch(self.native_waiting.provider(module),dispatch)
+            return
         waiting, self.waiting = self.waiting, []
         for item in waiting:
             if item.module == module:
@@ -115,6 +123,9 @@ class Router:
 
     def provider_failed(self, module: str, error: ContractError) -> None:
         """Fail callers waiting for a module that gave up starting instead of stalling until QUEUE_SECONDS."""
+        if self.native_waiting is not None:
+            self.native_waiting.dispatch(self.native_waiting.provider(module),lambda item:item.fail(error))
+            return
         keep = []
         for item in self.waiting:
             if item.module == module:
@@ -131,6 +142,9 @@ class Router:
         self.endpoint_closed(endpoint, provider_error=None if not stopped else ContractError(
             "unavailable", t("{module} was stopped", module=module), execution="unknown", effects="may_have_occurred"))
         if stopped:
+            if self.native_waiting is not None:
+                self.native_waiting.dispatch(self.native_waiting.provider(module),lambda item:item.fail(ContractError("unavailable",t("{module} was stopped",module=module))))
+                return
             keep = []
             for item in self.waiting:
                 if item.module == module:
@@ -142,6 +156,7 @@ class Router:
     def _unwait(self, origin: Endpoint, origin_id: str | None = None, kind: str | None = None) -> list[_Waiting]:
         """Take out what ``origin`` has waiting (one call or subscription, or everything): it never reaches the
         provider."""
+        if self.native_waiting is not None:return self.native_waiting.origin(origin,origin_id,kind)
         taken = [item for item in self.waiting if item.origin is origin
                  and (origin_id is None or (item.origin_id, item.kind) == (origin_id, kind))]
         self.waiting = [item for item in self.waiting if item not in taken]
@@ -183,14 +198,22 @@ class Router:
         elif kind == "end":
             self.end(endpoint, envelope)
         elif kind == "unsub":
-            for item in self._unwait(endpoint, envelope["sub"], "sub"):
-                item.fail(ContractError("cancelled", t("Cancelled before it was sent"), execution="not_started"))
+            pending = self._unwait(endpoint, envelope["sub"], "sub")
+            if self.native_waiting is not None:
+                self.native_waiting.dispatch(pending,lambda item:item.fail(ContractError("cancelled",t("Cancelled before it was sent"),execution="not_started")))
+            else:
+                for item in pending:
+                    item.fail(ContractError("cancelled", t("Cancelled before it was sent"), execution="not_started"))
             for host_id, subscription in list(self.subscriptions.items()):
                 if subscription.origin is endpoint and subscription.origin_id == envelope["sub"]:
                     self._drop_subscription(host_id)
         elif kind == "cancel":
-            for item in self._unwait(endpoint, envelope["id"], "call"):
-                item.fail(ContractError("cancelled", t("Cancelled before it was sent"), execution="not_started"))
+            pending = self._unwait(endpoint, envelope["id"], "call")
+            if self.native_waiting is not None:
+                self.native_waiting.dispatch(pending,lambda item:item.fail(ContractError("cancelled",t("Cancelled before it was sent"),execution="not_started")))
+            else:
+                for item in pending:
+                    item.fail(ContractError("cancelled", t("Cancelled before it was sent"), execution="not_started"))
             for host_id, call in list(self.calls.items()):
                 if call.origin is endpoint and call.origin_id == envelope["id"]:
                     call.provider.deliver({"t": "cancel", "id": host_id})
@@ -233,12 +256,28 @@ class Router:
         if route.endpoint is not None:
             action(route.endpoint)
             return
-        if len(self.waiting) >= QUEUE_LIMIT:
+        if self.native_waiting is None and len(self.waiting) >= QUEUE_LIMIT:
             fail(ContractError("unavailable", t("{module} is starting and too many calls are waiting for it", module=route.module)))
             return
         loop = asyncio.get_running_loop()
         item = _Waiting(route.module, lambda: action(self.ready[route.module]), loop.time() + QUEUE_SECONDS, fail,
                         origin, origin_id, kind)
+        if self.native_waiting is not None:
+            from .native_waiting import QueueUnavailable
+            result=self.native_waiting.append(item)
+            if result is None:
+                fail(ContractError("unavailable", t("{module} is starting and too many calls are waiting for it", module=route.module)))
+                return
+            if not result:
+                fail(QueueUnavailable())
+                return
+            def expire_native():
+                expired=self.native_waiting.expire(item,loop.time())
+                self.native_waiting.dispatch(expired,lambda pending:pending.fail(ContractError("unavailable", t("{module} did not start in time",module=route.module))))
+                if not expired and any(pending is item for pending in self.waiting):
+                    loop.call_later(max(0.000001,item.deadline-loop.time()),expire_native)
+            loop.call_later(QUEUE_SECONDS,expire_native)
+            return
         self.waiting.append(item)
 
         def expire():

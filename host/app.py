@@ -495,7 +495,8 @@ class Host:
         self.platform_contract = build(platform.module)
         self.secrets = Secrets(data, config.secrets_store)
         self._bind_platform_stores(data)
-        self.router = Router(self.resolve, self.authorize, self.record)
+        self.router = Router(self.resolve, self.authorize, self.record,
+                             native_waiting=config.native_worker_fixture.create_waiting() if config.native_worker_fixture else None)
         self.platform = PlatformEndpoint(self)
         self.internal = InternalEndpoint(self)
         self.asked: dict[str, tuple[ModuleProcess, asyncio.Future]] = {}
@@ -771,6 +772,7 @@ class Host:
             if self.native_catalog is not None:
                 self.native_catalog.close()
             if self.config.native_worker_fixture is not None:
+                self.config.native_worker_fixture.close_waiting()
                 await finish_before_cancel(self.config.native_worker_fixture.close_restart_actor())
             raise
 
@@ -853,6 +855,7 @@ class Host:
             if self.native_catalog is not None:
                 self.native_catalog.close()
             if self.config.native_worker_fixture is not None:
+                self.config.native_worker_fixture.close_waiting()
                 await finish_before_cancel(self.config.native_worker_fixture.close_restart_actor())
 
     async def _close_runtime(self) -> None:

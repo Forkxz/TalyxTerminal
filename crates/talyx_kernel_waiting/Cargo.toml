@@ -1,0 +1,10 @@
+[package]
+name = "talyx-kernel-waiting"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Disposable isolated native Kernel waiting-provider ticket ledger"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
