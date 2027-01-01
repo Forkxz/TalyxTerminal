@@ -47,14 +47,20 @@ def edit_raw(root,i):
         raise ValueError("Exact raw edit receipt differs")
     return rows[0][2]
 
-def request(fd,lock_fd,i,action,raw_edit,hold=None):
+def request(fd,lock_fd,i,action,raw_edit,hold=None,archive=None):
     i.validate()
-    phase="committed" if action=="finalize-commit" else "aborted"
-    if action not in ("abort-unapplied","compensate-old","finalize-commit"):
+    phase="committed" if action in ("finalize-commit","retire-commit") else "aborted"
+    if action not in ("abort-unapplied","compensate-old","finalize-commit","retire-commit","retire-abort"):
         raise ValueError("Unsupported Rust database recovery action")
-    return {"version":1,"directoryFd":fd,"lockFd":lock_fd,"action":action,
+    out={"version":1,"directoryFd":fd,"lockFd":lock_fd,"action":action,
         "pendingMarker":i.marker().encode().decode(),"terminalMarker":i.marker(phase).encode().decode(),
         "beforeRows":i.before_rows,"afterRows":i.after_rows,"expectedEditRaw":raw_edit,"hold":hold}
+    if action.startswith("retire-"):
+        if not isinstance(archive,bytes) or not 0<len(archive)<=128*1024*1024:
+            raise ValueError("Exact bounded terminal release archive required")
+        out["archiveSha256"]=hashlib.sha256(archive).hexdigest()
+    elif archive is not None:raise ValueError("Archive authority only for retirement")
+    return out
 
 def fault_run(binary,raw,fd,lock_fd,fault):
     phase,notify=fault
@@ -96,4 +102,37 @@ def recover_db_fixture(root,lock,i,action,rows,prior,final,fault=None):
             or edit_raw(root,i)!=raw_edit or database_receipt(root/CHART_DATABASE)!=final):
             raise ValueError("Rust database acknowledgement/readback differs; no retry")
         print("FIXTURE_RUST_DB_RECOVERY",canonical(dict(out,binarySha256=digest)).decode(),flush=True)
+    finally:os.close(fd)
+
+
+def retire_db_fixture(root,lock,i,rows,final,archive,fault=None):
+    """Actual fixed same-DB terminal receipt retirement, separately authorized
+    and archive-validated by the original release controller."""
+    if not check_db_fixture(root,lock):raise ValueError("Rust DB retirement not selected")
+    phase=final.phase
+    if phase not in ("committed","aborted") or final!=i.marker(phase) or rows!=(i.after_rows if phase=="committed" else i.before_rows):
+        raise ValueError("Exact terminal retirement evidence differs")
+    action="retire-commit" if phase=="committed" else "retire-abort"
+    history=root/"platform/release-fixture-history.json"
+    if history.is_symlink() or history.read_bytes()!=archive or database_receipt(root/CHART_DATABASE)!=final:
+        raise ValueError("Exact durable archive or terminal receipt differs")
+    binary,digest=verified_binary(DB_BINARY,DB_SHA)
+    raw_edit=edit_raw(root,i);fd=private_chart_fd(root)
+    try:
+        raw=canonical(request(fd,lock._lock_fd,i,action,raw_edit,None if fault is None else fault[0],archive))
+        if not 0<len(raw)<=32*1024*1024:raise ValueError("Bounded retirement request exceeded")
+        result=sealed_run(binary,raw,extra_fds=(fd,lock._lock_fd),timeout=12) if fault is None else fault_run(binary,raw,fd,lock._lock_fd,fault)
+        if result.returncode or not 0<len(result.stdout)<=1024:
+            raise ValueError("Rust DB retirement refused or unacknowledged; no fallback")
+        out=orjson.loads(result.stdout)
+        expected={"version":1,"requestSha256":hashlib.sha256(raw).hexdigest(),"action":action,
+            "postRowsSha256":hashlib.sha256(canonical(rows)).hexdigest(),"receiptSha256":None,
+            "archiveSha256":hashlib.sha256(archive).hexdigest()}
+        if (not isinstance(out,dict) or set(out)!=set(expected)|{"sqliteVersion"}
+            or any(out[k]!=v for k,v in expected.items()) or not isinstance(out["sqliteVersion"],str)
+            or read_rows(root,i.scope["workspace"])!=rows or read_edit(root,i.scope["workspace"])!=i.edit
+            or edit_raw(root,i)!=raw_edit or database_receipt(root/CHART_DATABASE) is not None
+            or history.read_bytes()!=archive):
+            raise ValueError("Rust DB retirement acknowledgement/readback differs; no retry")
+        print("FIXTURE_RUST_DB_RETIRE",canonical(dict(out,binarySha256=digest)).decode(),flush=True)
     finally:os.close(fd)

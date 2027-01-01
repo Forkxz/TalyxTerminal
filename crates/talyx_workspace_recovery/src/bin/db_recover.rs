@@ -2,13 +2,14 @@
 //! current-document mutation, live Chart business logic or generic paths.
 #[cfg(target_os = "linux")]
 mod linux {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
     use std::{
         fs,
         io::{self, Read, Write},
-        os::unix::fs::MetadataExt,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
         path::Path,
         time::Duration,
     };
@@ -26,6 +27,16 @@ mod linux {
         AbortUnapplied,
         CompensateOld,
         FinalizeCommit,
+        RetireCommit,
+        RetireAbort,
+    }
+    impl Action {
+        fn retirement(self) -> bool {
+            matches!(self, Self::RetireCommit | Self::RetireAbort)
+        }
+        fn committed(self) -> bool {
+            matches!(self, Self::FinalizeCommit | Self::RetireCommit)
+        }
     }
     #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
     #[serde(rename_all = "kebab-case")]
@@ -48,6 +59,8 @@ mod linux {
         after_rows: Vec<ChartRow>,
         expected_edit_raw: String,
         hold: Option<Hold>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archive_sha256: Option<String>,
     }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -56,7 +69,9 @@ mod linux {
         request_sha256: String,
         action: Action,
         post_rows_sha256: String,
-        receipt_sha256: String,
+        receipt_sha256: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        archive_sha256: Option<String>,
         sqlite_version: String,
     }
     fn canonical<T: Serialize>(v: &T) -> Result<Vec<u8>> {
@@ -82,7 +97,12 @@ mod linux {
         }
         let pending = MarkerBody::decode(r.pending_marker.as_bytes())?;
         let terminal = MarkerBody::decode(r.terminal_marker.as_bytes())?;
-        let phase = if r.action == Action::FinalizeCommit {
+        if r.action.retirement() != r.archive_sha256.as_ref().is_some_and(|v| lower_hex(v, 64))
+            || (!r.action.retirement() && r.archive_sha256.is_some())
+        {
+            return Err("Exact terminal archive digest required only for retirement");
+        }
+        let phase = if r.action.committed() {
             MarkerPhase::Committed
         } else {
             MarkerPhase::Aborted
@@ -361,6 +381,147 @@ mod linux {
             Err(_) => Err("Required original SQLite file missing"),
         }
     }
+    // Read only fixed, owned, non-linked files in the exact disposable
+    // platform directory. The cooperative inherited flock remains held;
+    // this is not protection against arbitrary same-UID process interference.
+    fn owned_dir(path: &Path) -> Result<()> {
+        let st =
+            fs::symlink_metadata(path).map_err(|_| "Terminal archive directory unavailable")?;
+        if !st.is_dir() || st.uid() != unsafe { libc::geteuid() } {
+            return Err("Terminal archive directory identity differs");
+        }
+        Ok(())
+    }
+    fn read_owned(path: &Path, max: u64) -> Result<Vec<u8>> {
+        let expected = check_path(path, true)?;
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|_| "Cannot read exact terminal archive evidence")?;
+        let st = f.metadata().map_err(|_| "Terminal evidence metadata")?;
+        if !st.is_file()
+            || st.uid() != unsafe { libc::geteuid() }
+            || st.nlink() != 1
+            || Some((st.dev(), st.ino())) != expected
+            || st.len() == 0
+            || st.len() > max
+        {
+            return Err("Terminal archive evidence identity or size differs");
+        }
+        let mut raw = Vec::new();
+        (&mut f)
+            .take(max + 1)
+            .read_to_end(&mut raw)
+            .map_err(|_| "Read bounded terminal evidence")?;
+        if raw.len() as u64 != st.len() || check_path(path, true)? != expected {
+            return Err("Terminal archive evidence changed while reading");
+        }
+        Ok(raw)
+    }
+    fn exact_envelope(raw: &[u8]) -> Result<Value> {
+        let v: Value = serde_json::from_slice(raw).map_err(|_| "Invalid terminal JSON envelope")?;
+        let body = v.get("body").ok_or("Missing terminal envelope body")?;
+        if v.as_object().map(|x| x.len()) != Some(2)
+            || canonical(&v)? != raw
+            || v.get("checksum").and_then(Value::as_str) != Some(sha256(&canonical(body)?).as_str())
+        {
+            return Err("Terminal envelope checksum or canonical encoding differs");
+        }
+        Ok(body.clone())
+    }
+    fn exact_archive(
+        r: &Request,
+        marker: &MarkerBody,
+        root: &Path,
+        post: &[ChartRow],
+    ) -> Result<()> {
+        if !r.action.retirement() {
+            return Ok(());
+        }
+        let platform = root.join("platform");
+        let snapshots = platform.join("snapshots");
+        owned_dir(&platform)?;
+        owned_dir(&snapshots)?;
+        const MAX_ARCHIVE: u64 = 128 * 1024 * 1024;
+        let archive = read_owned(&platform.join("release-fixture-history.json"), MAX_ARCHIVE)?;
+        if Some(sha256(&archive).as_str()) != r.archive_sha256.as_deref() {
+            return Err("Exact durable release archive SHA256 differs");
+        }
+        let archived = exact_envelope(&archive)?;
+        let phase = if r.action.committed() {
+            "committed"
+        } else {
+            "aborted"
+        };
+        let decision = serde_json::json!({"transaction": marker.transaction, "intentHash": marker.intent_hash,
+            "decision": if r.action.committed() { "commit" } else { "abort" }});
+        let edit: Value =
+            serde_json::from_str(&r.expected_edit_raw).map_err(|_| "Invalid exact prior edit")?;
+        if archived.as_object().map(|v| v.len()) != Some(10)
+            || archived.get("version").and_then(Value::as_u64) != Some(1)
+            || archived.get("transaction").and_then(Value::as_str)
+                != Some(marker.transaction.as_str())
+            || archived.get("intentHash").and_then(Value::as_str)
+                != Some(marker.intent_hash.as_str())
+            || archived.get("terminal").and_then(Value::as_str) != Some(phase)
+            || archived.get("decision") != Some(&decision)
+            || archived.get("receipt").and_then(Value::as_str)
+                != Some(STANDARD.encode(r.terminal_marker.as_bytes()).as_str())
+            || archived.get("rowsHash").and_then(Value::as_str)
+                != Some(sha256(&canonical(&post)?).as_str())
+            || archived.get("editHash").and_then(Value::as_str)
+                != Some(sha256(&canonical(&edit)?).as_str())
+        {
+            return Err("Terminal archive identity or exact row/edit proof differs");
+        }
+        let journal = read_owned(
+            &platform.join("native-dirty-save-fixture.json"),
+            MAX_ARCHIVE,
+        )?;
+        if archived.get("journal").and_then(Value::as_str)
+            != Some(STANDARD.encode(&journal).as_str())
+        {
+            return Err("Exact archived journal differs");
+        }
+        let journal_body = exact_envelope(&journal)?;
+        let intent = journal_body
+            .get("intent")
+            .ok_or("Missing exact journal intent")?;
+        if journal_body.as_object().map(|v| v.len()) != Some(2)
+            || journal_body.get("phase").and_then(Value::as_str) != Some(phase)
+            || sha256(&canonical(intent)?) != marker.intent_hash
+            || intent.get("beforeRows")
+                != Some(&serde_json::to_value(&r.before_rows).map_err(|_| "Invalid before rows")?)
+            || intent.get("afterRows")
+                != Some(&serde_json::to_value(&r.after_rows).map_err(|_| "Invalid after rows")?)
+            || intent.get("edit") != Some(&edit)
+        {
+            return Err("Exact durable journal intent differs");
+        }
+        let snap = read_owned(
+            &snapshots.join(format!("{}.json", marker.snapshot)),
+            MAX_ARCHIVE,
+        )?;
+        let snapshot_key = if r.action.committed() {
+            "afterSnapshot"
+        } else {
+            "beforeSnapshot"
+        };
+        if archived.get("snapshotHash").and_then(Value::as_str) != Some(sha256(&snap).as_str())
+            || intent.get(snapshot_key).and_then(Value::as_str)
+                != Some(STANDARD.encode(&snap).as_str())
+            || read_owned(
+                &platform.join("native-dirty-save-decision.json"),
+                MAX_ARCHIVE,
+            )? != canonical(&decision)?
+            || read_owned(&platform.join("native-save-fence.json"), MAX_ARCHIVE)?
+                != r.terminal_marker.as_bytes()
+        {
+            return Err("Exact terminal snapshot, decision or Host fence differs");
+        }
+        Ok(())
+    }
     fn hold(request: Option<Hold>, phase: Hold) -> Result<()> {
         if request == Some(phase) {
             println!(
@@ -423,12 +584,12 @@ mod linux {
             .map_err(|_| "BEGIN IMMEDIATE refused")?;
         columns(&tx, "charts", CHARTS)?;
         columns(&tx, "native_editor_fixture_receipts", EDIT)?;
-        let expected = if r.action == Action::AbortUnapplied {
+        let expected = if matches!(r.action, Action::AbortUnapplied | Action::RetireAbort) {
             &r.before_rows
         } else {
             &r.after_rows
         };
-        let post = if r.action == Action::FinalizeCommit {
+        let post = if r.action.committed() {
             &r.after_rows
         } else {
             &r.before_rows
@@ -438,7 +599,23 @@ mod linux {
         }
         check_edit(&tx, &marker.workspace, &operation, &r.expected_edit_raw)?;
         let prior = receipt(&tx)?;
-        if r.action == Action::AbortUnapplied {
+        exact_archive(r, &marker, &data_root, post)?;
+        if r.action.retirement() {
+            if prior.as_deref() != Some(r.terminal_marker.as_bytes()) {
+                return Err("Exact terminal same-DB receipt differs");
+            }
+            // DROP must never implicitly cascade into unrelated tables,
+            // even if this copied fixture schema was modified.
+            let incoming: i64 = tx.query_row(
+                "SELECT count(*) FROM sqlite_schema s, pragma_foreign_key_list(s.name) f WHERE s.type='table' AND f.\"table\"='native_save_transaction_receipt' COLLATE NOCASE",
+                [], |row| row.get(0))
+                .map_err(|_| "Retirement incoming foreign key inspection refused")?;
+            if incoming != 0 {
+                return Err("Unexpected incoming receipt foreign key");
+            }
+            tx.execute_batch("DROP TABLE native_save_transaction_receipt")
+                .map_err(|_| "Exact terminal receipt retirement refused")?;
+        } else if r.action == Action::AbortUnapplied {
             if prior.is_some() {
                 return Err("No-effect abort requires absent receipt");
             }
@@ -462,23 +639,24 @@ mod linux {
             }
             if tx.execute("UPDATE native_save_transaction_receipt SET marker=?1 WHERE singleton=1 AND marker=?2",params![r.terminal_marker.as_bytes(),r.pending_marker.as_bytes()]).map_err(|_|"Terminal receipt CAS refused")?!=1{return Err("Terminal receipt CAS mismatch");}
         }
-        if rows(&tx, &marker.workspace)? != *post
-            || receipt(&tx)?.as_deref() != Some(r.terminal_marker.as_bytes())
-        {
+        let expected_receipt = (!r.action.retirement()).then_some(r.terminal_marker.as_bytes());
+        if rows(&tx, &marker.workspace)? != *post || receipt(&tx)?.as_deref() != expected_receipt {
             return Err("Exact same-DB precommit result differs");
         }
         check_edit(&tx, &marker.workspace, &operation, &r.expected_edit_raw)?;
+        exact_archive(r, &marker, &data_root, post)?;
         hold(r.hold, Hold::BeforeCommit)?;
         tx.commit().map_err(|_| "SQLite COMMIT unacknowledged")?;
         hold(r.hold, Hold::AfterCommit)?;
         let observed = rows(&conn, &marker.workspace)?;
         if observed != *post
-            || receipt(&conn)?.as_deref() != Some(r.terminal_marker.as_bytes())
+            || receipt(&conn)?.as_deref() != expected_receipt
             || check_path(&path, true)? != identity
         {
             return Err("SQLite COMMIT result unverified");
         }
         check_edit(&conn, &marker.workspace, &operation, &r.expected_edit_raw)?;
+        exact_archive(r, &marker, &data_root, post)?;
         Ok(observed)
     }
     pub fn run() -> Result<()> {
@@ -497,7 +675,9 @@ mod linux {
             request_sha256: sha256(&raw),
             action: request.action,
             post_rows_sha256: sha256(&canonical(&result)?),
-            receipt_sha256: sha256(request.terminal_marker.as_bytes()),
+            receipt_sha256: (!request.action.retirement())
+                .then(|| sha256(request.terminal_marker.as_bytes())),
+            archive_sha256: request.archive_sha256.clone(),
             sqlite_version: rusqlite::version().to_owned(),
         };
         let output = serde_json::to_vec(&response).map_err(|_| "Encode exact response")?;

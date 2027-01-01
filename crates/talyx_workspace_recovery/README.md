@@ -305,3 +305,76 @@ ambiguous/newer-conflict cases did not mutate rows/snapshot. The prior
 4,802-case decision oracle, genuine file writer and parent lock process-kill
 tests, and 168 original Python contract tests passed with the common
 inherited-lock helper.
+
+## Stage 52: terminal same-database receipt retirement
+
+The explicit stopped-profile original release controller, under its
+separate one-time release authority and exact historical HostInstance
+flock, persists the exact terminal archive first. With the same explicit
+Rust DB opt-in as Stage51, it then delegates only the original fixed
+`DROP TABLE native_save_transaction_receipt` transaction. The Rust
+executable accepts only a commit or abort terminal retirement request with
+an exact archive SHA256. It independently reads the actual owned archive,
+verifies canonical checksum, terminal identity and exact terminal receipt,
+raw row and edit hashes, full archived journal bytes and canonical intent
+hash, exact actual snapshot bytes and hash, terminal decision and Host
+marker under the inherited original lock. No generic path/SQL, no
+current or saved Chart row write, no provider access. The actual database
+receipt and the complete raw current/saved/edit rows must match inside
+BEGIN IMMEDIATE, in original WAL and synchronous FULL mode. It refuses
+unexpected incoming foreign-key references before DROP to prevent
+implicit cascades. Before COMMIT and after COMMIT it verifies exact
+receipt absence and unchanged rows/edit, and verifies the same archive
+and original fence evidence. Python also checks exact acknowledgement and
+independent original readback.
+
+Only the original release controller may delete the independent Chart
+ledger and final Host marker, in their original order after the archive
+is durable and actual receipt is absent. No blind retry or fallback on
+a failed or killed Rust child. A fresh explicit release recognizes only
+the original monotonic prefix; after a committed-but-unacknowledged DROP,
+it skips the already absent receipt, then clears the other fences. Old
+all-clear release replay remains a read-only acknowledgement and cannot
+rewrite newer ordinary data. Default/production Python release remains
+unchanged unless the same explicit disposable Rust DB option is selected.
+
+The new original Host fixture exercises actual Rust process SIGKILL just
+before and after SQLite COMMIT for both committed and aborted terminal
+profiles. Ordinary live startup stays fenced until the existing release
+sequence finishes. The isolated negative probe challenges wrong executable
+and archive SHA, a canonical but foreign archived row hash, exact raw
+edit mismatch, a controlled incoming receipt FK, and a controlled newer
+current row. It never admits a real user workspace or live provider.
+Linux process-kill durability only, not machine power-loss, Mac or
+Windows verification.
+
+Use the Stage51 commands plus:
+```sh
+python crates/talyx_native_shell/tests/live_native_release_db_faults.py
+```
+
+### Actual Stage 52 acceptance
+
+The new exact optimized executable SHA256 is
+`b19f1c5cc5afd12e88582c2401f1be236aec4a59b3f54a7ca5c505d818219727`.
+The actual original Host/Chart terminal fixture passed all four
+commit/abort × before/after COMMIT Rust DROP process kills. At each hold
+the original OS profile lock denied concurrent HostInstance acquisition;
+after the kill original CLI remained terminal/fenced, exact archive,
+snapshot, current/saved rows, prior edit and remaining two guard markers
+were unchanged. Before-COMMIT termination retained the receipt; after-COMMIT
+termination left exact absent receipt with no acknowledgement. Fresh
+release skipped that committed removal, completed the original ordered
+ledger/Host cleanup, and original Host/Chart reopened. Both committed
+cases admitted a genuinely newer ordinary edit/save, and old release
+replay did not overwrite it. Both aborted cases preserved dirty current.
+
+Actual wrong binary digest (valid separate one-time release token) was
+refused before archive replacement or DB retirement. Wrong archive SHA,
+a recomputed valid-checksum archive with foreign row hash, changed raw
+edit, controlled incoming foreign key, and controlled newer current row
+all refused with exact expected reasons and unchanged evidence; the
+original actual release and startup refused the newer conflict. The
+controlled incoming FK's own row remained intact. The existing 168 Python
+contracts, 4,802 decision cases, prior file persistence/lock process kills,
+and locked default/optional Rust tests (5/5 each) passed.

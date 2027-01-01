@@ -22,6 +22,7 @@ from host.native_dirty_save import (read_journal,raw_rows,edit_receipt,canonical
     sync_parent,require,DECISION)
 from native_recovery_rust_adapter import classify_fixture
 from native_recovery_persist_adapter import persist_fixture
+from native_recovery_db_adapter import check_db_fixture,retire_db_fixture
 from talyx_sdk.native_save_fence import (HOST_MARKER,CHART_LEDGER,CHART_DATABASE,
     CHART_RECEIPT_TABLE,_host_marker,_chart_marker,database_receipt,admission_state)
 from native_dirty_recovery_fixture import (private_disposable,stopped,evidence,optional,USED)
@@ -67,7 +68,7 @@ def terminal_decision(j):
     m=j.intent.marker(j.phase)
     return {"transaction":m.transaction,"intentHash":m.intent_hash,"decision":"commit" if j.phase=="committed" else "abort"}
 
-def release(root,token,hold=lambda _:None):
+def release(root,token,hold=lambda _:None,db_fault=None):
     root=private_disposable(root)
     lock=HostInstance(root);lock.acquire({"fixture":"native-dirty-release-offline"})
     try:
@@ -94,7 +95,9 @@ def release(root,token,hold=lambda _:None):
                 # prior release; no re-read/replacement of newer row/snapshot.
                 require(admission_state(root)=="clear","Invalid clear profile")
                 return "already-released"
-        else:
+        rust_db=check_db_fixture(root,lock)
+        require(db_fault is None or rust_db,"Rust DB retirement fault requires explicit opt-in")
+        if not archive_path.exists():
             e=evidence(root);expected_class="retain-commit" if j.phase=="committed" else "retain-abort"
             require(h==l==r==final and classify_fixture(*e)==expected_class,"All exact terminal receipts required")
             persist_fixture(root,ARCHIVE,archive,None,lock);hold("archive")
@@ -106,14 +109,17 @@ def release(root,token,hold=lambda _:None):
                 and e[5]==(i.after_rows if j.phase=="committed" else i.before_rows) and e[6]==i.edit,
                 "Terminal raw state differs; quarantine")
         if r is not None:
-            with closing(sqlite3.connect(root/CHART_DATABASE,isolation_level=None)) as db:
-                db.execute("PRAGMA synchronous=FULL")
-                db.execute("BEGIN IMMEDIATE")
-                require(raw_rows(db,i.scope["workspace"])==e[5] and edit_receipt(db,i.scope["workspace"])==i.edit
-                        and db.execute(f"SELECT marker FROM {CHART_RECEIPT_TABLE} WHERE singleton=1").fetchone()==(final.encode(),),
-                        "Terminal same-DB receipt CAS differs")
-                db.execute(f"DROP TABLE {CHART_RECEIPT_TABLE}")
-                db.execute("COMMIT")
+            if rust_db:
+                retire_db_fixture(root,lock,i,e[5],final,archive,db_fault)
+            else:
+                with closing(sqlite3.connect(root/CHART_DATABASE,isolation_level=None)) as db:
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute("BEGIN IMMEDIATE")
+                    require(raw_rows(db,i.scope["workspace"])==e[5] and edit_receipt(db,i.scope["workspace"])==i.edit
+                            and db.execute(f"SELECT marker FROM {CHART_RECEIPT_TABLE} WHERE singleton=1").fetchone()==(final.encode(),),
+                            "Terminal same-DB receipt CAS differs")
+                    db.execute(f"DROP TABLE {CHART_RECEIPT_TABLE}")
+                    db.execute("COMMIT")
             require(database_receipt(root/CHART_DATABASE) is None,"Receipt not removed")
             hold("receipt")
         if l is not None:
