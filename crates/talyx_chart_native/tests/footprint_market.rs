@@ -316,7 +316,7 @@ fn exact_original_web_value_area_reference_and_profile_geometry() {
     assert_eq!(delta_profile_width(0., 12., 40.), 2.);
 }
 #[test]
-fn actual_all_four_cluster_modes_share_scope_and_paint_without_rebucking() {
+fn actual_all_four_manual_cluster_modes_share_scope_and_paint_without_rebucketing() {
     use talyx_chart_native::{
         footprint_view::ClusterMode,
         scene::{ChartScene, FeedBatch, SceneUpdate},
@@ -398,4 +398,152 @@ fn actual_all_four_cluster_modes_share_scope_and_paint_without_rebucking() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn original_web_aggregation_and_auto_step_reference() {
+    use talyx_chart_native::footprint_view::{
+        FootprintBar, Level, Run, aggregate_display, auto_step,
+    };
+    let reference: Value =
+        serde_json::from_str(include_str!("fixtures/footprint_aggregation_golden.json")).unwrap();
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-10 * a.abs().max(b.abs()).max(1.);
+    for c in reference["stepCases"].as_array().unwrap() {
+        let read = |k: &str| c[k].as_f64().unwrap();
+        assert!(
+            near(
+                auto_step(read("base"), read("ppx"), read("target")).unwrap(),
+                read("expected")
+            ),
+            "{c}"
+        );
+    }
+    for c in reference["cases"].as_array().unwrap() {
+        let f: FootprintBar = serde_json::from_value(c["bar"].clone()).unwrap();
+        let original = f.clone();
+        let a = aggregate_display(
+            &f,
+            c["base"].as_f64().unwrap(),
+            c["step"].as_f64().unwrap(),
+            c["ratio"].as_f64().unwrap(),
+            c["run"].as_u64().unwrap() as usize,
+        )
+        .unwrap();
+        let expect = &c["expected"];
+        let label = &c["name"];
+        assert!(
+            near(a.step, expect["step"].as_f64().unwrap()),
+            "{label}: step"
+        );
+        assert_eq!(a.poc, expect["poc"].as_f64(), "{label}: POC");
+        assert_eq!(
+            a.value_area,
+            expect["val"].as_f64().zip(expect["vah"].as_f64()),
+            "{label}: VA"
+        );
+        let rows: Vec<Level> = serde_json::from_value(expect["levels"].clone()).unwrap();
+        assert_eq!(a.levels.len(), rows.len(), "{label}: bucket count");
+        for (l, r) in a.levels.iter().zip(rows) {
+            for (u, v) in [
+                (l.price, r.price),
+                (l.buy_volume, r.buy_volume),
+                (l.sell_volume, r.sell_volume),
+                (l.total_volume, r.total_volume),
+                (l.delta, r.delta),
+            ] {
+                assert!(near(u, v), "{label}: {u} != {v}");
+            }
+            assert_eq!(
+                (l.buy_imbalance, l.sell_imbalance),
+                (r.buy_imbalance, r.sell_imbalance),
+                "{label}: flags"
+            );
+        }
+        let br: Vec<Run> = serde_json::from_value(expect["buyImbalanceRuns"].clone()).unwrap();
+        let sr: Vec<Run> = serde_json::from_value(expect["sellImbalanceRuns"].clone()).unwrap();
+        assert_eq!(a.buy_runs.as_ref(), &br, "{label}: buy runs");
+        assert_eq!(a.sell_runs.as_ref(), &sr, "{label}: sell runs");
+        let volumes = |rows: &[Level]| {
+            rows.iter().fold((0., 0., 0.), |(v, b, s), l| {
+                (v + l.total_volume, b + l.buy_volume, s + l.sell_volume)
+            })
+        };
+        let aa = volumes(&a.levels);
+        let bb = volumes(&f.levels);
+        assert!(
+            near(aa.0, bb.0) && near(aa.1, bb.1) && near(aa.2, bb.2),
+            "{label}: neutral/side conservation"
+        );
+        assert_eq!(f, original, "{label}: received bars modified");
+    }
+    assert!(auto_step(0., 1., 15.).is_none());
+    assert!(auto_step(0.01, 1e10, 15.).is_none());
+    let c = cache();
+    let bar = &c.records.values().next().unwrap().bar;
+    assert!(aggregate_display(bar, 0.5, f64::INFINITY, 3., 3).is_none());
+    assert!(aggregate_display(bar, 0.5, 1e15, 3., 3).is_none());
+    let mut invalid = bar.clone();
+    invalid.levels[0].price = 1e18;
+    assert!(aggregate_display(&invalid, 0.5, 1., 3., 3).is_none());
+}
+#[test]
+fn native_auto_step_rebuckets_only_the_display_and_respects_replay_and_reset() {
+    let mut f = Feed::default();
+    for row in include_str!("fixtures/footprint_auto_chart_fixture.ndjson").lines() {
+        let Message::Frame(frame) = wire::parse(row.as_bytes()).unwrap() else {
+            panic!()
+        };
+        f.apply(frame).unwrap();
+    }
+    let mut c = FootprintCache::from_fixture(
+        f.document.as_ref().unwrap(),
+        parse_fixture(include_str!(
+            "fixtures/footprint_auto_market_fixture.ndjson"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let before = c.clone();
+    let original = cache();
+    assert_eq!(c.records, original.records);
+    assert_eq!(c.step, original.step);
+    let rows = f
+        .bars()
+        .map(|b| projection_view::main_bar(b, true).unwrap())
+        .collect();
+    let mut chart = Chart::new(BarData::from_bars(rows));
+    let mut view = FootprintView::default();
+    let ctx = egui::Context::default();
+    view.sync(&mut chart, &c, &f, true, &Theme::dark());
+    let (texts, poc) = paint(&mut chart, &ctx, 16);
+    assert!(poc >= 8);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.starts_with("Auto display step ") && t.ends_with("received base 0.5")),
+        "{texts:?}"
+    );
+    assert_eq!(c, before);
+    assert_eq!(chart.bars(SeriesId::MAIN).len(), 14);
+    f.replay = true;
+    f.replay_at = Some(f.closed()[3].close_time);
+    view.sync(&mut chart, &c, &f, true, &Theme::dark());
+    let (_, replay_poc) = paint(&mut chart, &ctx, 16);
+    assert!(replay_poc < poc);
+    assert_eq!(c, before);
+    f.replay = false;
+    let mut reset: Value = serde_json::from_str(
+        include_str!("fixtures/footprint_auto_market_fixture.ndjson")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    reset["generation"] = json!(2);
+    c.apply(f.document.as_ref().unwrap(), env(reset)).unwrap();
+    view.sync(&mut chart, &c, &f, true, &Theme::dark());
+    assert!(!view.active());
+    let (texts, poc) = paint(&mut chart, &ctx, 16);
+    assert_eq!(poc, 0);
+    assert!(!texts.iter().any(|t| t.starts_with("Auto display step ")));
 }

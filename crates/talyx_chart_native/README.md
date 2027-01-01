@@ -618,8 +618,9 @@ cluster whose exclusive close is beyond known cutoff.
 The native series-owned primitive paints sell volume left, buy right,
 actual POC outline, per-side imbalance rails/stacked ranges, Delta and
 volume footer, and a narrow canonical OHLC spine. Inferred rows have
-a visible `~` marker. Cells use the **resolved Market step** without
-reconstructing or re-bucketing transactions; when space permits
+a visible `~` marker. Manual-step cells use the **resolved Market step**;
+auto mode may group received levels for display only (never reconstructs
+transactions). When space permits
 numbers are drawn, otherwise heat cells, and spacing below 18
 falls back to canonical candles. Original web closed-historical
 partial rule (<35% price range and <30% reported candle volume)
@@ -634,10 +635,10 @@ net-side heat cells and numbers), volume profile (left-aligned
 proportional sell, buy and neutral width), delta profile (signed
 width around the spine). A display-only mode switch retains the scoped
 Market dataset, replaces just the owned primitive, and keeps canonical
-OHLC, timestamp, payload and base-step geometry. The original web
+OHLC, timestamp, payload and received base-level data. The original web
 70% Value Area expands from its nearest POC bucket toward the larger
-neighbor, upward on ties. Retain the received Market POC, use exact
-original row volumes and Value Area for opacity, and distinguish
+neighbor, upward on ties. Retain the received Market POC at base step, use actual volumes and
+Value Area for opacity, and distinguish
 inferred rows even when the selected profile has no numbered cells.
 The original TypeScript `computeValueArea` directly generates 20
 reference cases from actual Market fixture records and tie/zero/null
@@ -648,8 +649,26 @@ request settings. Original Market JSON payloads stay byte-for-byte
 equivalent as parsed values; the added explicit scope parameters and
 three chart documents vary presentation only.
 
-Adaptive price-step merge, ongoing Market paging, real session
-subscription and exact pixel parity remain pending.
+Auto step chooses the original frontend clean base-step multiple for
+7-pixel profile/compact rows or 15-pixel detailed rows, using the actual
+native viewport price span and column width. The on-chart status names
+the effective display step and received base step. Manual step continues
+to use the request's exact resolved Market step. The cache accepts only
+one resolved base step per scope; viewport changes do not resubscribe or
+rewrite received data. The shared primitive bins received price levels
+with the original frontend floor/decimal rule, preserves buy/sell/total
+(including neutral) and recomputes signed delta, midpoint/lower-tied
+POC, 70% VA, diagonal imbalance flags and contiguous runs. Base-step
+rows borrow their original arrays. Guard invalid/ambiguous integer
+indices, overflow and unbounded step multiples; fall back to canonical
+candles instead of inventing data. Base-level autoscale remains stable
+and viewport clipping applies to display buckets. This is display
+aggregation of already-received levels, not new exchange trade history.
+The original TS aggregateFootprintBar and computeAutoFootprintStep
+directly generate 79 aggregation and 96 step cases. Auto fixture changes
+only request metadata, not Market payloads; replay/reset and actual
+native paint are independently tested. Ongoing Market paging,
+real session subscription and exact pixel parity remain pending.
 Local visual override detaches only the owned primitive and restores
 canonical candles. Existing live Chart mode with no scoped Market
 data displays honest candle fallback and no live connection claim.
@@ -657,6 +676,7 @@ data displays honest candle fallback and no live connection claim.
 ```sh
 PYTHONPATH="$PWD/sdk:$PWD" python3 crates/talyx_chart_native/tests/generate_footprint_golden.py
 node --experimental-strip-types crates/talyx_chart_native/tests/generate_footprint_value_area.mjs
+node --experimental-strip-types crates/talyx_chart_native/tests/generate_footprint_aggregation.mjs
 # For alternate actual GUI captures, use footprint_delta_chart_fixture.ndjson,
 # footprint_profile_chart_fixture.ndjson or footprint_delta_profile_chart_fixture.ndjson
 # with the same footprint_market_golden.ndjson.

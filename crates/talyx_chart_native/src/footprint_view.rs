@@ -12,6 +12,7 @@ use egui_charts::{
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
     path::Path,
@@ -696,6 +697,195 @@ pub fn value_area(levels: &[Level], poc: Option<f64>) -> Option<(f64, f64)> {
     }
     Some((levels[lo].price, levels[hi].price))
 }
+/// Presentation-only aggregation. No raw Market frame, source kind, or
+/// canonical candle is modified; buckets are grouped received levels.
+#[derive(Debug)]
+pub struct DisplayBuckets<'a> {
+    pub step: f64,
+    pub levels: Cow<'a, [Level]>,
+    pub poc: Option<f64>,
+    pub value_area: Option<(f64, f64)>,
+    pub buy_runs: Cow<'a, [Run]>,
+    pub sell_runs: Cow<'a, [Run]>,
+}
+/// Original web clean integer multiple, with a finite safety bound.
+pub fn auto_step(base: f64, price_per_px: f64, target: f64) -> Option<f64> {
+    if !base.is_finite() || base <= 0. {
+        return None;
+    }
+    if !price_per_px.is_finite() || price_per_px <= 0. || !target.is_finite() || target <= 0. {
+        return Some(base);
+    }
+    let raw = price_per_px * target / base;
+    if !raw.is_finite() || raw > 1e9 {
+        return None;
+    }
+    if raw <= 1. + 1e-9 {
+        return Some(base);
+    }
+    let mult = if raw <= 10. {
+        [2., 3., 4., 5., 6., 8., 10.]
+            .into_iter()
+            .find(|&m| m >= raw)?
+    } else {
+        let pow = 10_f64.powf(raw.log10().floor());
+        let norm = raw / pow;
+        let nice = [1., 2., 2.5, 4., 5., 10.]
+            .into_iter()
+            .find(|&m| m >= norm)?;
+        (nice * pow).round().max(raw.ceil())
+    };
+    // Number((mult * base).toPrecision(10)) in the web layout.
+    let step = format!("{:.9e}", mult * base).parse::<f64>().ok()?;
+    (step.is_finite() && step >= base).then_some(step)
+}
+fn runs(rows: &[(i64, Level)], buy: bool, min_run: usize) -> Vec<Run> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for i in 0..=rows.len() {
+        let flagged = i < rows.len()
+            && if buy {
+                rows[i].1.buy_imbalance
+            } else {
+                rows[i].1.sell_imbalance
+            };
+        let contiguous = i > 0 && i < rows.len() && rows[i].0 == rows[i - 1].0 + 1;
+        if let Some(a) = start
+            && (!flagged || !contiguous)
+        {
+            if i - a >= min_run {
+                out.push(Run {
+                    from_price: rows[a].1.price,
+                    to_price: rows[i - 1].1.price,
+                    count: i - a,
+                });
+            }
+            start = None;
+        }
+        if flagged && start.is_none() {
+            start = Some(i);
+        }
+    }
+    out
+}
+pub fn aggregate_display(
+    bar: &FootprintBar,
+    base: f64,
+    effective: f64,
+    ratio: f64,
+    min_run: usize,
+) -> Option<DisplayBuckets<'_>> {
+    if !base.is_finite()
+        || base <= 0.
+        || !effective.is_finite()
+        || effective <= 0.
+        || effective / base > 1e9
+        || !ratio.is_finite()
+        || !(1.01..=100.).contains(&ratio)
+        || !(1..=20).contains(&min_run)
+        || bar.levels.len() > MAX_LEVELS
+    {
+        return None;
+    }
+    if effective <= base * 1.0001 || bar.levels.is_empty() {
+        return Some(DisplayBuckets {
+            step: base,
+            levels: Cow::Borrowed(&bar.levels),
+            poc: Some(bar.poc),
+            value_area: value_area(&bar.levels, Some(bar.poc)),
+            buy_runs: Cow::Borrowed(&bar.buy_imbalance_runs),
+            sell_runs: Cow::Borrowed(&bar.sell_imbalance_runs),
+        });
+    }
+    let scale = 10_f64.powf((-effective.log10()).ceil().mul_add(1., 2.).clamp(0., 10.));
+    let mut bins: BTreeMap<i64, Level> = BTreeMap::new();
+    for l in &bar.levels {
+        let idx = (l.price / effective + 1e-9).floor();
+        // Beyond JS safe integer, adjacent bucket identities are ambiguous.
+        if !idx.is_finite() || idx.abs() >= 9_007_199_254_740_990. {
+            return None;
+        }
+        let price = ((idx * effective * scale) + 0.5).floor() / scale;
+        if !price.is_finite() || !(price + effective).is_finite() {
+            return None;
+        }
+        let slot = bins.entry(idx as i64).or_insert(Level {
+            price,
+            buy_volume: 0.,
+            sell_volume: 0.,
+            total_volume: 0.,
+            delta: 0.,
+            buy_imbalance: false,
+            sell_imbalance: false,
+        });
+        slot.buy_volume += l.buy_volume;
+        slot.sell_volume += l.sell_volume;
+        slot.total_volume += if l.total_volume > 0. {
+            l.total_volume
+        } else {
+            l.buy_volume + l.sell_volume
+        };
+        slot.delta = slot.buy_volume - slot.sell_volume;
+        if !totals(
+            slot.total_volume,
+            slot.buy_volume,
+            slot.sell_volume,
+            slot.delta,
+        ) {
+            return None;
+        }
+    }
+    let total: f64 = bins.values().map(|l| l.total_volume).sum();
+    if !total.is_finite() {
+        return None;
+    }
+    let min_vol = (0.01 * (total / bins.len() as f64)).max(1e-9);
+    let mid = 0.5 * (bins.first_key_value()?.1.price + bins.last_key_value()?.1.price);
+    if !mid.is_finite() {
+        return None;
+    }
+    let max_vol = bins.values().map(|l| l.total_volume).fold(0., f64::max);
+    let mut poc = None;
+    let mut distance = f64::INFINITY;
+    let mut rows = Vec::with_capacity(bins.len());
+    for (&idx, b) in &bins {
+        let mut l = b.clone();
+        l.buy_imbalance = l.buy_volume >= min_vol
+            && l.buy_volume > 0.
+            && bins.get(&(idx - 1)).is_some_and(|below| {
+                below.sell_volume == 0. || l.buy_volume >= ratio * below.sell_volume
+            });
+        l.sell_imbalance = l.sell_volume >= min_vol
+            && l.sell_volume > 0.
+            && bins.get(&(idx + 1)).is_some_and(|above| {
+                above.buy_volume == 0. || l.sell_volume >= ratio * above.buy_volume
+            });
+        let d = (l.price - mid).abs();
+        if max_vol > 0.
+            && (l.total_volume - max_vol).abs() <= (max_vol * 1e-9).max(1e-12)
+            && d < distance
+        {
+            poc = Some(l.price);
+            distance = d;
+        }
+        rows.push((idx, l));
+    }
+    if rows.windows(2).any(|w| w[0].1.price >= w[1].1.price) {
+        return None;
+    }
+    let buy_runs = runs(&rows, true, min_run);
+    let sell_runs = runs(&rows, false, min_run);
+    let levels = rows.into_iter().map(|(_, l)| l).collect::<Vec<_>>();
+    let va = value_area(&levels, poc);
+    Some(DisplayBuckets {
+        step: effective,
+        levels: Cow::Owned(levels),
+        poc,
+        value_area: va,
+        buy_runs: Cow::Owned(buy_runs),
+        sell_runs: Cow::Owned(sell_runs),
+    })
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProfileWidths {
     pub total: f32,
@@ -835,8 +1025,9 @@ impl FootprintPrimitive {
         f: &FootprintBar,
         x: f32,
         spacing: f32,
-        step: f64,
+        agg: &DisplayBuckets<'_>,
     ) {
+        let step = agg.step;
         let col_w = (spacing - 2.).min(spacing * 0.86).max(6.);
         let spine = if self.look.show_candle {
             if col_w >= 32. { 3. } else { 2.5 }
@@ -846,16 +1037,22 @@ impl FootprintPrimitive {
         let half = ((col_w - spine) / 2.).max(2.);
         let left = x - spine / 2. - half;
         let right = x + spine / 2. + half;
-        let max_side = f
+        let max_side = agg
             .levels
             .iter()
             .fold(1e-12f64, |a, l| a.max(l.buy_volume).max(l.sell_volume));
-        let max_total = f.levels.iter().fold(1e-12f64, |a, l| a.max(l.total_volume));
-        let max_delta = f.levels.iter().fold(1e-12f64, |a, l| a.max(l.delta.abs()));
-        let va = value_area(&f.levels, Some(f.poc));
+        let max_total = agg
+            .levels
+            .iter()
+            .fold(1e-12f64, |a, l| a.max(l.total_volume));
+        let max_delta = agg
+            .levels
+            .iter()
+            .fold(1e-12f64, |a, l| a.max(l.delta.abs()));
+        let va = agg.value_area;
         let mut bottom = f32::NEG_INFINITY;
         let mut drew_numbers = false;
-        for l in &f.levels {
+        for l in agg.levels.iter() {
             let a = v.mapping.price_to_y(l.price + step);
             let z = v.mapping.price_to_y(l.price);
             if !a.is_finite() || !z.is_finite() {
@@ -877,7 +1074,8 @@ impl FootprintPrimitive {
             }
             let in_va =
                 va.is_some_and(|(lo, hi)| l.price >= lo - step * 0.1 && l.price <= hi + step * 0.1);
-            let is_poc = self.look.show_poc && same_price(l.price, f.poc, step);
+            let is_poc =
+                self.look.show_poc && agg.poc.is_some_and(|p| same_price(l.price, p, step));
             let full = Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, top + h));
             let mut poc_rect = full;
             match self.look.cluster {
@@ -1017,8 +1215,8 @@ impl FootprintPrimitive {
         }
         if self.look.show_stacked && self.look.cluster == ClusterMode::BidAsk && drew_numbers {
             for (runs, rail, col) in [
-                (&f.sell_imbalance_runs, left - 2., self.look.down),
-                (&f.buy_imbalance_runs, right, self.look.up),
+                (agg.sell_runs.as_ref(), left - 2., self.look.down),
+                (agg.buy_runs.as_ref(), right, self.look.up),
             ] {
                 for r in runs {
                     let a = v.mapping.price_to_y(r.to_price + step);
@@ -1091,14 +1289,50 @@ impl Primitive for FootprintPrimitive {
         let end = v.visible.end.min(v.bars.len());
         let start = v.visible.start.min(end);
         let spacing = v.mapping.bar_spacing.abs();
+        let Some(scope) = self.cache.scope.as_ref() else {
+            return;
+        };
+        let col_w = (spacing - 2.).min(spacing * 0.86).max(6.);
+        let divider = if self.look.show_candle {
+            if col_w >= 32. {
+                3.
+            } else if col_w >= 14. {
+                2.5
+            } else {
+                2.
+            }
+        } else {
+            1.
+        };
+        let detailed = match self.look.cluster {
+            ClusterMode::BidAsk => ((col_w - divider) / 2.).max(2.) >= 22.,
+            ClusterMode::Delta => col_w >= 32.,
+            _ => false,
+        };
+        let rect = v.mapping.rect;
+        let price_per_px = (v.mapping.y_to_price(rect.top()) - v.mapping.y_to_price(rect.bottom()))
+            .abs()
+            / f64::from(rect.height());
+        let effective = scope
+            .requested_step
+            .or_else(|| auto_step(step, price_per_px, if detailed { 15. } else { 7. }));
         let mut clusters = 0;
         for i in start..end {
             let b = &v.bars[i];
             let x = v.index_to_x(i as f64);
             if spacing >= MIN_SPACING
                 && let Some(f) = aligned(&self.cache, b, i + 1 == v.bars.len(), self.cutoff)
+                && let Some(agg) = effective.and_then(|e| {
+                    aggregate_display(
+                        f,
+                        step,
+                        e,
+                        scope.imbalance_ratio.max(1.01),
+                        scope.min_imbalance_run,
+                    )
+                })
             {
-                self.cluster(p, v, b, f, x, spacing, step);
+                self.cluster(p, v, b, f, x, spacing, &agg);
                 clusters += 1;
             } else {
                 self.candle(p, v, b, x, (spacing * 0.6).clamp(1., 14.));
@@ -1108,6 +1342,14 @@ impl Primitive for FootprintPrimitive {
             self.message(p, v, "Zoom in for footprint clusters");
         } else if clusters == 0 {
             self.message(p, v, "No complete aligned footprint data; showing candles");
+        } else if let Some(e) = effective
+            && scope.requested_step.is_none()
+        {
+            self.message(
+                p,
+                v,
+                &format!("Auto display step {e} · received base {step}"),
+            );
         }
     }
     fn autoscale_info(&self, bars: &[Bar], visible: Range<usize>) -> Option<AutoscaleInfo> {
