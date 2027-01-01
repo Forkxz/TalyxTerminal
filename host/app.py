@@ -572,7 +572,7 @@ class Host:
         self.catalog.recover_incomplete_operations()
         self.catalog.discover()
         self.catalog_version += 1
-        self.mcp.refresh_instructions()
+        self.mcp.refresh_instructions(tolerate_unavailable=True)
         if self.supervisor.server is not None:
             with contextlib.suppress(Exception):
                 await self.supervisor.server.wait_closed()
@@ -1303,7 +1303,7 @@ class Host:
 
     def modules_changed(self) -> None:
         self.catalog_version += 1
-        self.mcp.refresh_instructions()
+        self.mcp.refresh_instructions(tolerate_unavailable=True)
         for queue in self.change_listeners:
             queue.put_nowait(None)
         for process in self.supervisor.processes.values():

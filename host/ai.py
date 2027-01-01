@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import sys
 from datetime import UTC, datetime
 from ipaddress import ip_address
@@ -18,6 +19,9 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from talyx_sdk.errors import ContractError
+from .native_catalog import NativeCatalogUnavailable
+
+log = logging.getLogger(__name__)
 
 ANSWER_LIMIT = 20_000
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -247,12 +251,23 @@ class AI:
             tools, modules, hidden = [], [], set()
             for owner, contract in self.host.contracts():
                 start = len(tools)
+                # Original authority filters hidden callers *before* any
+                # selected public schema projection. No invocation/caller
+                # record, effects, descriptions or workspace crosses it.
+                visible = []
                 for name, spec in contract["actions"].items():
                     full_name = f"{owner}.{name}"
                     if "callers" in spec and "ai" not in spec["callers"]:
                         hidden.update((full_name, tool_name(full_name)))
                         continue
-                    schema = tool_schema(spec["input"], contract["$defs"])
+                    visible.append((full_name, spec))
+                projected = None
+                if self.host.native_catalog is not None and visible:
+                    projected = self.host.native_catalog.ai_tool_projection(
+                        [{"input": spec["input"], "output": spec["output"]} for _, spec in visible], contract["$defs"])
+                for index, (full_name, spec) in enumerate(visible):
+                    schema = (projected[index]["input"] if projected is not None
+                              else tool_schema(spec["input"], contract["$defs"]))
                     description = spec["description"]
                     if full_name == "platform.panels.open":
                         panels = [f'{panel["title"]}: {json.dumps({"type": f"{item.id}.{key}"}, ensure_ascii=False)}'
@@ -265,7 +280,8 @@ class AI:
                                   "effects": spec["effects"], "task": spec["task"], "input": schema,
                                   "examples": spec.get("examples", []), "errors": spec.get("errors", []),
                                   "effectBranches": spec.get("effectBranches"), "target": spec.get("target"),
-                                  "summaryPaths": [list(path) for path in sorted(set(summary_paths(spec["output"], contract["$defs"])))]})
+                                  "summaryPaths": (projected[index]["summaryPaths"] if projected is not None else
+                                                   [list(path) for path in sorted(set(summary_paths(spec["output"], contract["$defs"])))])})
                 item = self.host.catalog.modules.get(owner)
                 guide = item.guide if item else None
                 modules.append({"module": owner, "name": item.manifest["name"] if item else "TALYX",
@@ -304,7 +320,10 @@ class AI:
         tool = self.find(action if not module or action.startswith(module + ".") else f"{module}.{action}")
         owner, name = tool["name"].split(".", 1)
         contract = dict(self.host.contracts())[owner]
-        return {**tool, "outputFields": output_fields(contract["actions"][name]["output"], contract["$defs"])}
+        output = contract["actions"][name]["output"]
+        fields = (self.host.native_catalog.ai_output_fields(output, contract["$defs"])
+                  if self.host.native_catalog is not None else output_fields(output, contract["$defs"]))
+        return {**tool, "outputFields": fields}
 
     def guide(self, module: str, topic: str | None, cursor: int) -> dict:
         """The module's guide, or with ``topic`` one of its authoring docs."""
@@ -416,8 +435,19 @@ class MCP:
                 lines.append(entry)
         return "\n".join(lines)
 
-    def refresh_instructions(self) -> None:
-        self.server.instructions = self.build_instructions()
+    def refresh_instructions(self, *, tolerate_unavailable: bool = False) -> None:
+        try:
+            self.server.instructions = self.build_instructions()
+        except NativeCatalogUnavailable:
+            # Never leave a prior generation's module names/instructions
+            # behind as though its selected projection were still current.
+            self.server.instructions = (self._base_instructions()
+                                        + "\n\nSelected native AI metadata is unavailable; no current tool catalog.")
+            if not tolerate_unavailable:
+                raise
+            # Original lifecycle mutations already completed. Their
+            # outcome is not changed into a metadata-publication failure.
+            log.error("Native AI metadata unavailable; catalog refresh not delivered")
 
     def _expired_session_ids(self, now: datetime | None = None) -> list[str]:
         current = now or datetime.now(UTC)
@@ -746,7 +776,11 @@ class MCP:
                 caller = {"origin": "ai", "module": None, "workspaceId": workspace_param,
                           "ai": {"client": fallback_name, "conversation": session_id}}
         else:
-            self.refresh_instructions()
+            try:
+                self.refresh_instructions()
+            except NativeCatalogUnavailable as error:
+                await JSONResponse({"error": error.to_dict()}, status_code=503)(scope, receive, send)
+                return
             if request.method == "POST":
                 raw_body, forward_receive = await _read_and_replay(receive)
                 client_name, client_version = _extract_client_info(raw_body)

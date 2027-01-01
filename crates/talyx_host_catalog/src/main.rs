@@ -1,4 +1,5 @@
 //! Read-only Host catalog boundary. Never runs module code or authorizes actions.
+mod ai_projection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -608,6 +609,8 @@ fn evaluate(request: Request) -> Result<Value> {
         "validate-manifest-v5" => manifest_validation(input(request.payload)?),
         "contract-identity" => Ok(contract_identity(input(request.payload)?)),
         "route-selection" => route_selection(input(request.payload)?),
+        "ai-tool-projection" => ai_projection::project(input(request.payload)?),
+        "ai-output-fields" => ai_projection::detail(input(request.payload)?),
         _ => Err("Unsupported catalog operation"),
     }
 }

@@ -331,3 +331,29 @@ class NativeCatalog:
                 "implementation","module-call","module-event","module-stream","missing-action","missing-stream","missing-module")):
             raise NativeCatalogUnavailable()
         return result["kind"]
+
+    def ai_tool_projection(self,schemas,definitions):
+        # Only static AI-visible input/output schemas selected by original
+        # Python filtering and their public shared definitions. Slots bind
+        # the ordered return to the original visible inventory.
+        result=self.request("ai-tool-projection",{"schemas":schemas,"definitions":definitions})
+        if not isinstance(result,list) or len(result)!=len(schemas):raise NativeCatalogUnavailable()
+        for index,row in enumerate(result):
+            if (not isinstance(row,dict) or set(row)!={"index","input","summaryPaths"}
+                or type(row["index"]) is not int or row["index"]!=index
+                or not isinstance(row["input"],dict) or not isinstance(row["summaryPaths"],list)):
+                raise NativeCatalogUnavailable()
+            paths=row["summaryPaths"]
+            if (any(not isinstance(path,list) or any(not isinstance(key,str) for key in path) for path in paths)
+                or paths!=[list(path) for path in sorted(set(map(tuple,paths)))]):
+                raise NativeCatalogUnavailable()
+        return result
+
+    def ai_output_fields(self,output,definitions):
+        result=self.request("ai-output-fields",{"output":output,"definitions":definitions})
+        if (not isinstance(result,list) or any(not isinstance(row,dict)
+            or set(row)!={"name","type","unit"} or not isinstance(row["name"],str)
+            or not isinstance(row["type"],str) for row in result)
+            or len({row["name"] for row in result})!=len(result)):
+            raise NativeCatalogUnavailable()
+        return result

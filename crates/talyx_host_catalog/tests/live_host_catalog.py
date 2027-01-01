@@ -85,7 +85,7 @@ async def catalog_probe(input: Empty, call: Call) -> dict[str, Any]:
     return official,user
 
 @asynccontextmanager
-async def actual_host(base,official,user,selected,*,persistent=None):
+async def actual_host(base,official,user,selected,*,persistent=None,observe_request=None):
     if persistent is None:persistent=selected and os.environ.get('TALYX_HOST_CATALOG_TEST_PERSISTENT')=='1'
     mode="rust" if selected else "python";data=base/mode;port=free_port()
     conf=HostConfig(data_dir=data,user_dir=user,official_root=official,
@@ -101,6 +101,7 @@ async def actual_host(base,official,user,selected,*,persistent=None):
         if selected:
             native=host.native_catalog;real=native.request
             def observed(op,payload):
+                if observe_request is not None:observe_request(op,payload)
                 val=real(op,payload);operations[op]+=1;return val
             native.request=observed
         server=uvicorn.Server(uvicorn.Config(create_app(host),**server_options(port)))

@@ -501,3 +501,124 @@ exceptions already reproduced and documented at Stage57 excluded,
 and five deliberately out-of-scope tests deselected. Actual CLI
 persistent-only invocation returned exit 2 without creating either
 explicit disposable data/user directory.
+
+## Stage 59: original public AI contract metadata projection
+
+The existing explicit native modes (one-shot and private persistent)
+now execute the complete original read-only `host/ai.py` tool input
+schema projection, public Summary paths and action detail output-field
+projection in Rust. The Python default remains the original functions.
+This is contract metadata, not model inference, a new action, provider
+integration, or permission authority.
+
+Python first runs the original AI caller filter. One ordered batch per
+module contains **only AI-visible action input/output schemas** and
+their original shared public contract definitions; no invocation body,
+caller/session/workspace identity, credentials, runtime values, action
+effects/description/permission record or provider connection. Public
+definitions can contain schema annotations, including definitions
+shared with other declarations; only the reachable input definition
+closure is returned. Slots bind the ordered results to the exact
+visible inventory. Python checks slot count/identity, input schema
+shape and sorted unique Summary paths. Detail uses Rust only after the
+original Python `find` permission check for a visible action.
+
+Rust preserves root ref sibling merge and insertion order; default
+input object type only if absent; transitive, sorted local definition
+closure (including nested recursive refs encountered once); existing
+embedded definitions semantics; Unicode ordering and exact arbitrary
+JSON integers. No external schema resolution. Summary marker and
+path-local reference recursion, original union traversal, properties,
+additionalProperties/items/prefixItems wildcard semantics are retained;
+the public output is the original sorted-distinct Summary paths.
+Output fields use original two-level property-depth bound (array items
+do not consume property depth), original union-before-own traversal,
+reference sibling override, first-seen path/kind order, last truthy
+unit and exact JSON numeric truthiness. Root Summary on non-object
+schemas remains empty; a missing local Summary ref is ignored as before.
+Missing references that the original tool/field projection requires
+are refused instead of guessed or omitted.
+
+Selected metadata is bounded: at most 4,096 actions / 16,384 shared
+definitions, two million traversal steps per batch, depth 128,
+65,536-byte paths and the existing 64 MiB transport/output bound
+(including conservative output budget). Cyclic root input refs (which
+could loop in the original), malformed noncanonical branch/property
+shapes, unsupported schema types/invalid field types, missing required
+definitions and excessive bounds fail closed. No silent Python success
+fallback or partial/truncated catalog. Existing native strict standard
+JSON lexical bounds still apply. This is scoped generated-contract
+compatibility, not all arbitrary noncanonical Python objects.
+
+Original Python module enumeration, caller filtering, hidden names,
+catalog version/cache invalidation, panel descriptions, paging, guide
+text, annotations, MCP session/Host checks, `find`, permissions,
+workspace checks and execution/dispatch remain authoritative. On
+selected projection failure after an original lifecycle operation has
+completed, its successful mutation is not misreported as failed:
+the stale MCP instructions are replaced by an explicit unavailable
+message and the current-version catalog has not been built. The next
+authenticated catalog request refuses and a new MCP session receives
+HTTP 503, without Python fallback or old listing. When the selected
+metadata path becomes available a new catalog can be built. Selected
+initial startup still fails closed if the necessary projection fails.
+
+### Actual Stage 59 acceptance
+
+Locked optimized Rust 12/12 tests and Release passed, exact binary
+SHA256 `27b5d23c635e7c5d1a23ea19948fceb20cd2cfad3c278ed8f9dd680cec8bd3e9`.
+
+For **each** native transport, actual static original platform and all
+five official module public contracts plus three original generated
+fixture contracts compared against independent original Python
+functions: 9 contracts, 185 visible actions, 46 hidden excluded,
+1,948 ordered output fields and four Summary paths, exact compact
+JSON equality including map order and integer representation. A further
+188 seeded edge input/Summary cases and 185 valid detail cases matched,
+with original-invalid detail and selected root-cycle, missing reference,
+depth, malformed schema, inventory and returned-slot refusals. Static
+Market metadata was only read; Market/provider and Chart source were
+not modified or started.
+
+Genuine disposable original Host, real echo/consumer and installed
+fixture worker, authenticated loopback window and real original
+MCP HTTP JSON-RPC initialize/initialized/tools/list/DELETE verified in
+Python, one-shot and persistent modes. No tools/call, model or provider
+execution. All three observed ordered metadata results were
+byte-equivalent: seven enabled modules, 133 visible action cards,
+20 paginated responses, 134 MCP rows including its original control
+tool, three initial visible action details and one additional detail
+after actual installed-worker enable. Each selected mode recorded
+29 successful ordered metadata batches and four native detail
+projections. The actual boundary was inspected: only prefiltered visible
+schema pairs plus public definitions; hidden detail denied before
+projection. Original Python projection functions were deliberately
+patched to fail in both selected modes, proving no successful
+projection fallback. Actual isolated worker enable while metadata was
+unavailable still completed, next authenticated catalog returned
+unavailable, existing MCP session tools/list returned an error without
+a result, and new MCP initialization returned 503; recovered metadata
+on the same existing MCP session published the additional actual tool,
+and disable restored the exact original catalog and MCP list. The explicit HTTP test did not open an
+unnecessary background streaming GET.
+
+```sh
+export PYTHONPATH="$PWD/sdk:$PWD"
+export TALYX_HOST_CATALOG_TEST_BINARY="$PWD/crates/talyx_host_catalog/target/release/talyx-host-catalog"
+python crates/talyx_host_catalog/tests/ai_projection_parity.py
+python crates/talyx_host_catalog/tests/live_ai_projection.py
+```
+
+Stage58 genuine private transport corruption/deadline/process-death
+and cleanup gate passed again on the exact Stage59 binary. All six
+prior corpus/actual Host fixtures passed in both one-shot and
+persistent modes (1,044 full manifest schema cases including the
+nine documented conservative refusals, 2,852 dependency decisions,
+4,396 original route/authorization outcomes and actual original
+catalog/manifest/dependency/route worker lifecycles). The same 36
+remaining original default route/window/lifecycle tests passed
+again; the Stage57's two independently reproduced existing
+exceptions and five out-of-scope tests remain deselected. Seven
+original default AI metadata/schema/details/guide/summary tests
+also passed. No original tool-call/model/provider execution was
+added to these metadata acceptance tests.
