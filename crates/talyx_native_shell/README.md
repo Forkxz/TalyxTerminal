@@ -1876,3 +1876,48 @@ Shell's read-only observer. Shell owns actual Host authentication, writer
 admission, transport, workspace coordination and durable transaction/recovery.
 Production write/overwrite remains blocked; no user profile, provider or
 macOS/Windows access.
+
+### Second-round Stage 35: shared participant inventory and read-only barrier
+
+Pin exact independently verified Chart
+`c15cf376e7a98d58f3ff3433af0e78ba8af507a3`
+(tree `019fab326313c0853699563830aefb629fde2168`). Shell now delegates
+the inner Chart PanelState v1 parsing, including exact revisions and opaque
+state, to Chart's public `PanelState::parse` in registry, existing single
+Chart read-only lifecycle, and new outer workspace participant inventory.
+Shell owns the module envelope and narrower native route ID constraints;
+there is no second Chart parser, action queue or mutation tracker.
+
+The saved-workspace **Review save participants** UI identifies every saved
+panel. Missing/non-Chart native participant, unsupported layout/state,
+duplicate global Chart identity, incomplete/excess inventory or unverified
+worker blocks the entire check. All saved participants are explicitly **not
+mounted/settled native editors**. For a valid Chart-only inventory the
+user can confirm the read-only original Host complete saved Chart inventory
+check, using the same genuine native presentation and after disposing
+only that UI's local observer. The original Host derives its own complete
+manifest and asks the real worker to verify all saved rows; its exact
+receipt must equal the locally parsed globally disjoint inventory.
+No module owner/action, flush, adoption, save, onSaved, write lease or
+production transaction is invoked. Ordinary stream priority/owner loss
+expires the result; multi-module or live editor readiness remains blocked.
+
+Actual isolated Linux/Xvfb test:
+`TALYX_NATIVE_DISPOSABLE_PARTICIPANTS=yes TALYX_NATIVE_GUI_BINARY=/path/to/default/release/talyx-native-shell python crates/talyx_native_shell/tests/live_native_participant_inventory.py NEW_OUTPUT_DIR`.
+Two real Chart panels/two saved charts, duplicate cross-panel ownership,
+mixed Chart+synth Market panel, actual hidden third Chart row and real
+ordinary stream. The harness traces only original Host private worker
+check result and exact chart revision body (never route secrets); mixed and
+duplicate prevents any worker request, hidden row fails actual worker
+inventory, exact saved snapshot/Chart rows remain unchanged, and no writer.
+
+**Next API requirement:** actual Host snapshot revision is a 64-hex SHA256
+string, not a numeric Chart revision. The Stage 41 ChartPanelParticipant
+still uses numeric workspace revision; the forthcoming exact typed opaque
+Host revision API must be consumed before constructing real mounted
+participants. Per-chart stream epochs differ from stable worker and
+presentation identity. No sequential read-only observation can be treated
+as simultaneously mounted, settled editable panels. Other module frontend
+state/flush hooks are absent, so mixed workspaces are not a safe no-op.
+The production multi-store save/rollback/recovery and writer admission
+remain disabled.

@@ -20,7 +20,7 @@ pub(crate) struct Binding {
     pub chart_revision: u64,
 }
 
-fn single_chart_manifest(snapshot: &Value) -> Result<(&str, u64), String> {
+fn single_chart_manifest(snapshot: &Value) -> Result<(String, u64), String> {
     let workspace = &snapshot["workspace"];
     let panels = workspace["panels"]
         .as_array()
@@ -28,55 +28,19 @@ fn single_chart_manifest(snapshot: &Value) -> Result<(&str, u64), String> {
     if workspace["version"].as_u64() != Some(6) || panels.len() != 1 {
         return Err("Read-only lifecycle requires exactly one saved Chart panel".into());
     }
-    let panel = &panels[0];
-    let panel_id = panel["id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or("Missing panel identity")?;
+    let panel: crate::model::PanelInfo =
+        serde_json::from_value(panels[0].clone()).map_err(|_| "Missing panel identity")?;
     let dock = workspace["layout"]["panels"]
         .as_object()
         .ok_or("Missing dock manifest")?;
-    if panel["kind"] != "module:chart" || dock.len() != 1 || !dock.contains_key(panel_id) {
+    if panel.id.is_empty() || dock.len() != 1 || !dock.contains_key(&panel.id) {
         return Err("Unsupported or mismatched panel inventory".into());
     }
-    let envelope = panel["state"].as_object().ok_or("Missing module state")?;
-    if envelope.get("panelType").and_then(Value::as_str) != Some("chart.main")
-        || ["linkageVersion", "stateVersion"]
-            .iter()
-            .any(|key| envelope.get(*key).is_some_and(|v| v.as_u64() != Some(1)))
-    {
-        return Err("Unrecognized Chart state envelope".into());
-    }
-    let state = envelope
-        .get("state")
-        .ok_or("Missing Chart captured state")?;
-    let ids = state["layout"]["charts"]
-        .as_array()
-        .ok_or("Missing Chart layout")?;
-    let captured = state["revisions"]
-        .as_object()
-        .ok_or("Missing captured revisions")?;
-    if state["version"].as_u64() != Some(1) || ids.len() != 1 || captured.len() != 1 {
+    let state = crate::participant_inventory::chart_panel_state(&panel)?;
+    let [id] = state.chart_ids() else {
         return Err("Incomplete single-Chart revision manifest".into());
-    }
-    let id = ids[0]
-        .as_str()
-        .filter(|s| {
-            (1..=128).contains(&s.len())
-                && s.as_bytes()[0].is_ascii_alphanumeric()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-        })
-        .ok_or("Invalid chart identity")?;
-    let revision = captured
-        .get(id)
-        .and_then(Value::as_u64)
-        .filter(|r| *r < (1 << 53))
-        .ok_or("Missing or invalid captured revision")?;
-    if state["layout"]["active"] != id {
-        return Err("Active Chart does not match captured inventory".into());
-    }
-    Ok((id, revision))
+    };
+    Ok((id.clone(), state.revision(id).expect("parsed revision")))
 }
 
 fn verify_snapshot(snapshot: &Value, binding: &Binding) -> Result<(), String> {
@@ -353,7 +317,10 @@ mod tests {
         let raw = json!({"workspace":{"version":6,"panels":[{"id":"p","kind":"module:chart","state":{
             "panelType":"chart.main","state":{"version":1,"layout":{"charts":["chart-a"],"active":"chart-a"},
             "revisions":{"chart-a":9},"unknown":[null,{"keep":true}]}}}],"layout":{"panels":{"p":{}},"unknown":"kept"}}});
-        assert_eq!(single_chart_manifest(&raw).unwrap(), ("chart-a", 9));
+        assert_eq!(
+            single_chart_manifest(&raw).unwrap(),
+            ("chart-a".to_owned(), 9)
+        );
         for (ptr, value) in [
             ("/workspace/version", json!(5)),
             ("/workspace/panels/0/kind", json!("module:market")),

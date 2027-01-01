@@ -401,11 +401,19 @@ pub struct ReadOnlyPreflight {
     pub verification_sequence: u64,
 }
 
+enum OwnerRequest {
+    Preflight,
+    Inventory(Vec<ChartRevision>),
+}
+enum OwnerOutcome {
+    Preflight(Result<ReadOnlyPreflight, String>),
+    Inventory(Result<Vec<ChartRevision>, String>),
+}
 pub struct NativeOwnerWorker {
     presented: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    request: mpsc::SyncSender<()>,
-    result: mpsc::Receiver<Result<ReadOnlyPreflight, String>>,
+    request: mpsc::SyncSender<OwnerRequest>,
+    result: mpsc::Receiver<OwnerOutcome>,
 }
 
 impl NativeOwnerWorker {
@@ -441,10 +449,19 @@ impl NativeOwnerWorker {
                         running.store(false, Ordering::Release);
                         return;
                     }
-                    if requests.try_recv().is_ok() {
-                        // Uses the SAME live presentation, never a new fake
-                        // owner or observer. A UI click owns this single attempt.
-                        let outcome = run_read_only_preflight(&endpoint, &info, &mut owner, &live);
+                    if let Ok(request) = requests.try_recv() {
+                        // Uses the SAME actual presentation, no new owner,
+                        // observer, or write. Explicit UI one-shot read request.
+                        let outcome = match request {
+                            OwnerRequest::Preflight => OwnerOutcome::Preflight(
+                                run_read_only_preflight(&endpoint, &info, &mut owner, &live),
+                            ),
+                            OwnerRequest::Inventory(expected) => {
+                                OwnerOutcome::Inventory(run_read_only_inventory(
+                                    &endpoint, &info, &mut owner, &live, expected,
+                                ))
+                            }
+                        };
                         if !live() {
                             running.store(false, Ordering::Release);
                             return;
@@ -477,12 +494,53 @@ impl NativeOwnerWorker {
             return Err("Native presentation is not verified".into());
         }
         self.request
-            .try_send(())
+            .try_send(OwnerRequest::Preflight)
             .map_err(|_| "Read-only diagnostic request unavailable".into())
     }
     pub fn take_preflight(&self) -> Option<Result<ReadOnlyPreflight, String>> {
-        self.result.try_recv().ok()
+        match self.result.try_recv().ok()? {
+            OwnerOutcome::Preflight(result) => Some(result),
+            OwnerOutcome::Inventory(_) => Some(Err("Mismatched native diagnostic result".into())),
+        }
     }
+    pub(crate) fn request_inventory(&self, expected: Vec<ChartRevision>) -> Result<(), String> {
+        if !self.is_ready() {
+            return Err("Native presentation not verified".into());
+        }
+        self.request
+            .try_send(OwnerRequest::Inventory(expected))
+            .map_err(|_| "Inventory request unavailable".into())
+    }
+    pub(crate) fn take_inventory(&self) -> Option<Result<Vec<ChartRevision>, String>> {
+        match self.result.try_recv().ok()? {
+            OwnerOutcome::Inventory(result) => Some(result),
+            OwnerOutcome::Preflight(_) => Some(Err("Mismatched native diagnostic result".into())),
+        }
+    }
+}
+
+fn run_read_only_inventory(
+    endpoint: &Endpoint,
+    info: &SavedInfo,
+    owner: &mut NativeOwnerSession,
+    live: &impl Fn() -> bool,
+    expected: Vec<ChartRevision>,
+) -> Result<Vec<ChartRevision>, String> {
+    if !live() {
+        return Err("Native presentation dismissed".into());
+    }
+    owner.check()?;
+    // Actual Host derives and verifies all saved Chart revisions/rows, never
+    // trusting caller's local manifest. This is not mounted editor readiness.
+    let complete = endpoint.check_native_save(&mut owner._bridge, info)?;
+    if complete.write_authorized || complete.charts != expected || !live() {
+        return Err("Complete saved participant inventory changed".into());
+    }
+    owner.check()?;
+    if !live() {
+        return Err("Native presentation dismissed".into());
+    }
+    Ok(complete.charts)
 }
 
 fn run_read_only_preflight(
@@ -769,7 +827,7 @@ pub struct NativeSaveCheck {
     pub write_authorized: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChartRevision {
     pub chart_id: String,

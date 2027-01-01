@@ -6,6 +6,7 @@ use crate::{
     model::{
         Catalog, LayoutMode, NativeWorkspace, PreviewState, SavedInfo, Summary, Tile, validate_name,
     },
+    participant_inventory::WorkspaceInventory,
     registry::{PanelScope, ReadWorker, Registry, Status as ModuleStatus},
     theme::{Palette, Theme},
 };
@@ -42,6 +43,17 @@ enum PreflightState {
 struct WorkspacePreflight {
     info: SavedInfo,
     state: PreflightState,
+}
+
+enum InventoryState {
+    Review,
+    Running,
+    Finished(Result<Vec<bridge::ChartRevision>, String>),
+}
+struct InventoryReview {
+    info: SavedInfo,
+    inventory: WorkspaceInventory,
+    state: InventoryState,
 }
 
 struct NameDialog {
@@ -86,6 +98,7 @@ pub struct Shell {
     worker: Option<ReadWorker>,
     native_owner: Option<(SavedInfo, bridge::NativeOwnerWorker)>,
     preflight: Option<WorkspacePreflight>,
+    inventory_review: Option<InventoryReview>,
     #[cfg(test)]
     dock_body: Option<Rect>,
     tx: mpsc::Sender<Reply>,
@@ -161,6 +174,7 @@ impl Shell {
             worker,
             native_owner: None,
             preflight: None,
+            inventory_review: None,
             #[cfg(test)]
             dock_body: None,
             tx,
@@ -1463,6 +1477,17 @@ impl Shell {
         }) {
             self.preflight = None;
         }
+        if self.inventory_review.as_ref().is_some_and(|review| {
+            w.info.as_ref() != Some(&review.info)
+                || !matches!(
+                    preview_state,
+                    PreviewState::Current {
+                        ordinary_busy: false
+                    }
+                )
+        }) {
+            self.inventory_review = None;
+        }
         ui.separator();
         ui.horizontal(|ui| {
             ui.heading(&w.title);
@@ -1502,6 +1527,7 @@ impl Shell {
                             && self.catalog_valid
                             && !self.fetching
                             && self.preflight.is_none()
+                            && self.inventory_review.is_none()
                             && matches!(preview_state, PreviewState::Current { .. }),
                         egui::Button::new("Rename on Host"),
                     )
@@ -1517,7 +1543,7 @@ impl Shell {
                 let compatible=w.panels.len()==1 && w.panels[0].module()=="chart"
                     && w.panels[0].panel_type()==Some("chart.main");
                 let owner_ready=self.native_owner.as_ref().is_some_and(|(same,owner)|same==info && owner.is_ready());
-                if ui.add_enabled(compatible && owner_ready && self.preflight.is_none()
+                if ui.add_enabled(compatible && owner_ready && self.preflight.is_none() && self.inventory_review.is_none()
                     && matches!(preview_state,PreviewState::Current{ordinary_busy:false}),
                     egui::Button::new("Verify saved state"))
                     .on_disabled_hover_text("Requires one verified saved Chart panel and actual idle native presentation")
@@ -1525,6 +1551,14 @@ impl Shell {
                 {
                     self.registry.dispose_all(); // retire only our observer/canvas
                     self.preflight=Some(WorkspacePreflight{info:info.clone(),state:PreflightState::Confirm});
+                }
+                if ui.add_enabled(self.preflight.is_none() && self.inventory_review.is_none()
+                    && matches!(preview_state,PreviewState::Current{ordinary_busy:false}),
+                    egui::Button::new("Review save participants")).clicked()
+                {
+                    self.registry.dispose_all();
+                    self.inventory_review=Some(InventoryReview{info:info.clone(),
+                        inventory:WorkspaceInventory::inspect(w,&self.catalog),state:InventoryState::Review});
                 }
             }
         });
@@ -1559,6 +1593,64 @@ impl Shell {
                 .clicked()
             {
                 self.refresh();
+            }
+            return;
+        }
+        if let Some(review) = self.inventory_review.as_mut() {
+            self.registry.dispose_all();
+            let owner = self
+                .native_owner
+                .as_ref()
+                .filter(|(info, _)| info == &review.info)
+                .map(|(_, owner)| owner);
+            let ready = owner.is_some_and(|worker| worker.is_ready());
+            if matches!(review.state, InventoryState::Running) {
+                if let Some(result) = owner.and_then(|worker| worker.take_inventory()) {
+                    review.state = InventoryState::Finished(result);
+                } else if !ready {
+                    review.state = InventoryState::Finished(Err(
+                        "Native presentation lost; inventory retired".into(),
+                    ));
+                }
+            }
+            if !ready && matches!(review.state, InventoryState::Finished(Ok(_))) {
+                review.state = InventoryState::Finished(Err(
+                    "Native presentation changed; previous inventory expired".into(),
+                ));
+            }
+            let mut dismiss = false;
+            egui::Frame::new().fill(p.card).stroke(Stroke::new(1.,p.edge)).corner_radius(10).inner_margin(18).show(ui,|ui|{
+                ui.heading("Workspace save participants · read-only");
+                ui.label("Local Chart preview paused. Saved inventory is not a mounted editor capture.");
+                ui.colored_label(p.ember_text,format!("0 / {} mounted editor participants verified · Save blocked",review.inventory.rows.len()));
+                for row in &review.inventory.rows{
+                    ui.label(format!("{} · {} — {}",row.panel,row.module,row.detail));
+                }
+                if review.inventory.blockers.is_empty(){
+                    ui.label("All saved Chart panel manifests are parsed; actual persisted inventory still needs Host verification.");
+                }else{
+                    for blocker in &review.inventory.blockers{ui.colored_label(p.danger,blocker);}
+                }
+                match &review.state{
+                    InventoryState::Review=>{
+                        if ui.add_enabled(ready && review.inventory.expected.is_some(),egui::Button::new("Confirm persisted inventory read")).clicked(){
+                            review.state=match owner.unwrap().request_inventory(review.inventory.expected.clone().unwrap()){
+                                Ok(())=>InventoryState::Running,Err(error)=>InventoryState::Finished(Err(error)),
+                            };
+                        }
+                    }
+                    InventoryState::Running=>{ui.spinner();ui.label("Checking original Host complete saved Chart inventory…");}
+                    InventoryState::Finished(Ok(charts))=>{
+                        ui.colored_label(p.success,format!("Complete persisted inventory verified: {} Charts",charts.len()));
+                        for chart in charts{ui.label(format!("{} · revision {}",chart.chart_id,chart.revision));}
+                    }
+                    InventoryState::Finished(Err(error))=>{ui.colored_label(p.danger,format!("Inventory refused: {error}"));}
+                }
+                ui.label(RichText::new("Write authorization: false. No flush, adoption, onSaved or save.").color(p.ember_text));
+                if !matches!(review.state,InventoryState::Running) && ui.button("Return to saved preview").clicked(){dismiss=true;}
+            });
+            if dismiss {
+                self.inventory_review = None;
             }
             return;
         }
@@ -2067,6 +2159,13 @@ impl eframe::App for Shell {
             .is_some_and(|attempt| Some(&attempt.info) != scope.as_ref())
         {
             self.preflight = None;
+        }
+        if self
+            .inventory_review
+            .as_ref()
+            .is_some_and(|review| Some(&review.info) != scope.as_ref())
+        {
+            self.inventory_review = None;
         }
         if self.native_owner.as_ref().map(|(info, _)| info) != scope.as_ref() {
             self.native_owner = None;

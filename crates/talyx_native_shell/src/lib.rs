@@ -1,5 +1,6 @@
 pub mod bridge;
 pub mod model;
+mod participant_inventory;
 pub mod shell;
 pub mod theme;
 

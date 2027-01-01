@@ -60,40 +60,23 @@ pub enum PanelScope {
 }
 impl PanelScope {
     fn parse(panel: &PanelInfo) -> Option<Self> {
-        let envelope = &panel.opaque_state;
-        let state = &envelope["state"];
-        if state["version"].as_u64() != Some(1)
-            || ["linkageVersion", "stateVersion"]
-                .iter()
-                .any(|key| envelope.get(*key).is_some_and(|v| v.as_u64() != Some(1)))
-        {
+        let state = crate::participant_inventory::chart_panel_state(panel).ok()?;
+        // Native observer transport currently accepts this narrower ID set.
+        // Inner state parsing is exclusively the shared Chart implementation.
+        if state.chart_ids().iter().any(|id| {
+            !id.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        }) {
             return None;
         }
-        let charts = state["layout"]["charts"].as_array()?;
-        let revisions = state["revisions"].as_object()?;
-        if charts.is_empty() || charts.len() > 8 || charts.len() != revisions.len() {
-            return None;
-        }
-        let mut exact = BTreeMap::new();
-        for chart in charts {
-            let id = chart.as_str().filter(|id| {
-                (1..=160).contains(&id.len())
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            })?;
-            let rev = revisions.get(id)?.as_u64().filter(|r| *r < (1 << 53))?;
-            if exact.insert(id.to_owned(), rev).is_some() {
-                return None;
-            }
-        }
-        let active = state["layout"]["active"].as_str()?;
-        if !exact.contains_key(active) {
-            return None;
-        }
+        let revisions = state
+            .chart_ids()
+            .iter()
+            .map(|id| (id.clone(), state.revision(id).expect("parsed revision")))
+            .collect();
         Some(Self::Bound {
-            revisions: exact,
-            active: active.to_owned(),
+            revisions,
+            active: state.value()["layout"]["active"].as_str()?.into(),
         })
     }
     fn for_panel(panel: &PanelInfo, panels: &[PanelInfo]) -> Self {
