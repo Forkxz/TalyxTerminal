@@ -154,3 +154,22 @@ class NativeCatalog:
         if not isinstance(result,list) or any(not isinstance(v,str) for v in result) or result!=sorted(set(result)):
             raise NativeCatalogUnavailable()
         return result
+
+
+    def validate_manifest(self,manifest,schema_path:Path) -> bool:
+        # Rust embeds the repository's only supported full schema. A stale
+        # binary/schema pair is unavailable, never accepted via Python.
+        try:sha256=hashlib.sha256(schema_path.read_bytes()).hexdigest()
+        except OSError as exc:raise NativeCatalogUnavailable() from exc
+        result=self.request("validate-manifest-v5",{"manifest":manifest,"schemaSha256":sha256})
+        if (not isinstance(result,dict) or set(result)!={"valid","schemaSha256"}
+            or result["schemaSha256"]!=sha256 or type(result["valid"]) is not bool):
+            raise NativeCatalogUnavailable()
+        return result["valid"]
+
+    def contract_identity(self,contract,module_id:str) -> str:
+        result=self.request("contract-identity",{"contract":contract,"moduleId":module_id})
+        if (not isinstance(result,dict) or set(result)!={"kind"}
+            or result["kind"] not in ("ok","not-object","module-mismatch")):
+            raise NativeCatalogUnavailable()
+        return result["kind"]

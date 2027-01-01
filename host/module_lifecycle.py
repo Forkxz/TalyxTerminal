@@ -314,7 +314,7 @@ async def generate_contract_for_dir(
     resolved = directory.expanduser().resolve()
     if not resolved.is_dir():
         raise ContractError("not_found", t("Module directory does not exist: {path}", path=str(directory)))
-    manifest = await asyncio.to_thread(catalog_module.read_manifest, resolved)
+    manifest = await asyncio.to_thread(host.catalog.read_manifest, resolved)
     if not manifest.get("entries", {}).get("backend"):
         raise ContractError(
             "invalid_module",
@@ -348,6 +348,7 @@ async def generate_contract_for_dir(
                 source_path=resolved,
                 source_record=_source_record_for_local(manifest),
                 source_display=str(resolved),
+                **({"native": host.catalog.native} if host.catalog.native is not None else {}),
             )
             temp_stage = staged.stage_container
             run_dir = staged.module_dir
@@ -375,18 +376,21 @@ async def generate_contract_for_dir(
                         t("{id}: could not write generated contract files ({exc})", id=manifest["id"], exc=exc),
                     ) from exc
             contract_path = resolved / "public" / "contract.json"
-            try:
-                contract = json.loads(contract_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise ContractError(
-                    "invalid_module",
-                    t("{id}: the contract cannot be read ({exc})", id=manifest["id"], exc=exc),
-                ) from exc
-            if contract.get("module") != manifest["id"]:
-                raise ContractError(
-                    "invalid_module",
-                    t("{id}: the contract belongs to {value}", id=manifest["id"], value=contract.get("module")),
-                )
+            if host.catalog.native is not None:
+                contract = catalog_module.read_contract(resolved, manifest["id"], native=host.catalog.native)
+            else:
+                try:
+                    contract = json.loads(contract_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise ContractError(
+                        "invalid_module",
+                        t("{id}: the contract cannot be read ({exc})", id=manifest["id"], exc=exc),
+                    ) from exc
+                if contract.get("module") != manifest["id"]:
+                    raise ContractError(
+                        "invalid_module",
+                        t("{id}: the contract belongs to {value}", id=manifest["id"], value=contract.get("module")),
+                    )
             return {
                 "moduleId": manifest["id"],
                 "contractPath": str(contract_path),
@@ -414,6 +418,7 @@ async def _stage_from_source(host: Host, source: str, *, allow_remote: bool) -> 
             resolution,
             host.catalog.installed_root,
             session_factory=host._github_session_factory,
+            **({"native": host.catalog.native} if host.catalog.native is not None else {}),
         )
     local_path = Path(source.strip()).expanduser()
     if not local_path.exists():
@@ -427,6 +432,7 @@ async def _stage_from_source(host: Host, source: str, *, allow_remote: bool) -> 
             installedAsset=local_path.name if local_path.is_file() else None,
         ),
         source_display=str(local_path),
+        **({"native": host.catalog.native} if host.catalog.native is not None else {}),
     )
     pkg.source_record.repo = normalize_repository_slug(pkg.manifest.get("repository"))
     return pkg
@@ -565,7 +571,7 @@ async def install_module(
     if path is not None and parse_github_source(path) is None:
         source_path = Path(path).expanduser()
         if source_path.is_dir() and source_path.resolve().parent == host.catalog.installed_root.resolve():
-            manifest = await asyncio.to_thread(catalog_module.read_manifest, source_path)
+            manifest = await asyncio.to_thread(host.catalog.read_manifest, source_path)
             module_id = manifest["id"]
             async with host._module_lock(module_id):
                 created_env: Path | None = None

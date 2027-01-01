@@ -293,6 +293,7 @@ def stage_to_two_layer(
     source_path: Path,
     source_record: SourceRecord,
     source_display: str,
+    native: catalog_module.NativeCatalog | None = None,
 ) -> StagedPackage:
     """Copy a folder or safely unpack a ZIP into ``installed-modules/.stage-<uuid>/<id>/``."""
     installed_root.mkdir(parents=True, exist_ok=True)
@@ -313,7 +314,7 @@ def stage_to_two_layer(
         else:
             raise ContractError("invalid_input", t("{source} is neither a folder nor a zip file", source=source_path))
         root = _locate_module_root(unpack_dir)
-        manifest = catalog_module.read_manifest(root)
+        manifest = catalog_module.read_manifest(root) if native is None else catalog_module.read_manifest(root, native=native)
         module_id = manifest["id"]
         module_dir = stage_container / module_id
         rename_with_retry(root, module_dir)
@@ -838,6 +839,7 @@ async def download_github_package(
     installed_root: Path,
     *,
     session_factory: Callable[[], aiohttp.ClientSession] | None = None,
+    native: catalog_module.NativeCatalog | None = None,
 ) -> StagedPackage:
     """Download the resolved GitHub ZIP and unpack into a two-layer staging directory."""
     ans = await fetch_github_bytes(
@@ -875,6 +877,7 @@ async def download_github_package(
             source_path=tmp_zip,
             source_record=record,
             source_display=f"https://github.com/{resolution.repo} ({resolution.tag})",
+            **({"native": native} if native is not None else {}),
         )
     finally:
         with contextlib.suppress(OSError):

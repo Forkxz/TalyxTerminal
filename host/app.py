@@ -1084,7 +1084,7 @@ class Host:
                 self.modules_changed()
                 return self.module_state(fresh)
             item = self.catalog.get(module_id)
-            staged = dataclasses.replace(item, manifest=catalog_module.read_manifest(item.directory), python=sys.executable,
+            staged = dataclasses.replace(item, manifest=self.catalog.read_manifest(item.directory), python=sys.executable,
                                          environment_problem=None)
             self.catalog.check_dependencies(module_id, staged.manifest.get("requires", {}), require_enabled=item.enabled)
             stopped_early = False

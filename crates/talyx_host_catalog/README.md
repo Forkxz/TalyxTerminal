@@ -196,3 +196,89 @@ regression passed, and 22 local original regression tests passed with one
 pre-existing Windows-only held-open-file uninstall skip. No production
 default activation, actual user profile, provider connection or
 cross-platform packaging acceptance.
+
+## Stage 56: full pinned Manifest v5 schema and original contract identity
+
+The selected Rust catalog now actually validates the **full existing
+Draft 2020-12 module manifest v5 schema**, embedded from
+`contracts/manifest_v5.schema.json` with exact SHA256
+`852289809588f47ddb271b08599723ee6b7b2aa74bb4ee224f7035dd4ec52115`.
+The Host sends the fingerprint of its current exact repository schema;
+a stale schema/binary pair refuses. It cannot supply a new schema,
+file path or resolver. The pinned general standard validator is
+`jsonschema = 0.33.0`, with default features disabled: neither HTTP nor
+file resolution nor reqwest is in the resolved feature graph. The
+actual schema has no external references; objects declared opaque
+(e.g. props/actions/descriptors containing a literal $ref) are not
+interpreted as additional schema documents. The original full schema,
+including negative-lookahead preview paths and nested properties/rules,
+is used rather than a handwritten partial validator.
+
+Original Python top-level object and manifestVersion diagnostics remain.
+For a valid selected Rust schema result, the original Python schema
+validator is **not called as a second success authority**. If Rust rejects,
+the original Python schema validator is invoked only to reproduce its
+exact ordered first-five invalid-module diagnostic. If Python would
+accept a Rust-rejected edge, selected mode refuses explicitly; it
+never adopts that Python value as success. The differential found nine
+Python-valid final-newline regex-anchor variants that the standard Rust
+validator refuses conservatively; those are documented as unsupported in
+selected mode, not silently accepted. The earlier strict standard JSON
+lexical bounds remain, including invalid/unsupported nonstandard input.
+
+For `public/contract.json`, the repository has no separate formal
+contract JSON schema. Rust now executes precisely the existing
+`Catalog.load` contract identity boundary (object and declared module
+id match); Python renders the same original invalid-module messages.
+This is not validation of every action/stream/extension declaration,
+which remains original generated contract and worker authority.
+Original guide/docs YAML, locale dictionaries, preview file containment
+and magic-byte validation/normalization, official asset digests, file
+copy/extraction/path handling, dependency/permission and lifecycle
+authority remain unchanged.
+
+Selected manifest validation is now used in original discovery, local
+package staging (and the existing remote-package staging handoff),
+in-place install, reload, and the original contract generation and
+install/upgrade paths. Selected contract identity is used in the
+original catalog loads and generated contract reads. The default route
+remains original Python; remote network sources were not exercised.
+Only isolated local fixtures and unchanged official metadata were used.
+
+### Actual Stage 56 acceptance
+
+Locked standard Rust 7/7 optimized tests and Release passed. Exact
+binary SHA256:
+`d581045ac8b2341a3f1ef191a320b74d3161dd09c0fa07919fc8ff5ffec742b9`.
+Actual independent full-schema Python/Rust differential passed 1,044
+unique schema cases: 268 accepted by both, 767 invalid in both, nine
+conservative Python-valid/Rust-refused final-newline regex variants,
+**zero observed native accepts of Python-invalid schema**. This is
+tested conformance, not an assertion of universal equivalence over all
+possible JSON strings. Thirteen actual official and fixture manifests
+decoded in exact original ordered form; 271 actual original diagnostics
+and 16 contract cases matched, including English/zh-CN custom errors.
+Malformed/nonstandard lexical input and exact wrong schema SHA refused.
+Selected valid original manifest reads explicitly verified that the
+Python success schema validator was not invoked.
+
+Actual original Host WebSocket startup and local Python workers passed
+both default and selected paths, with identical original malformed
+manifest/contract/schema/duplicate diagnostics. Invalid manifest in
+actual staged install, proposed upgrade, reload and in-place install
+was refused; invalid contract identity in an upgrade refused before the
+old worker PID stopped. Real selected valid local and in-place installs
+and upgrade passed even with the original Python success schema validator
+patched to fail. The original missing-file preview normalized to None
+as before; the actual worker's stored fixture note survived a genuinely
+crashing new worker and original rollback to version 1.1.0. The selected
+actual path exercised 23 native manifest schema validations, 20 contract
+identity checks and 45 lexical decodes. No real account/user data,
+provider connections, production activation, or Mac/Windows acceptance.
+
+```sh
+export PYTHONPATH="$PWD/sdk:$PWD"
+export TALYX_HOST_CATALOG_TEST_BINARY="$PWD/crates/talyx_host_catalog/target/release/talyx-host-catalog"
+python crates/talyx_host_catalog/tests/manifest_parity.py
+python crates/talyx_host_catalog/tests/live_host_manifest.py
+```

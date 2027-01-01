@@ -464,6 +464,48 @@ fn dependents(input: DependentsQuery) -> Result<Value> {
     serde_json::to_value(result).map_err(|_| "Dependency inventory encoding")
 }
 
+// The only accepted manifest schema is the actual repository v5 schema
+// compiled into this executable. No request-supplied schema, resolver URL
+// or filesystem path. HTTP/file retrieval features are disabled.
+const MANIFEST_SCHEMA: &str = include_str!("../../../contracts/manifest_v5.schema.json");
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ManifestValidation {
+    schema_sha256: String,
+    manifest: Value,
+}
+fn manifest_validation(input: ManifestValidation) -> Result<Value> {
+    let schema_hash = format!("{:x}", Sha256::digest(MANIFEST_SCHEMA.as_bytes()));
+    if schema_hash != input.schema_sha256 {
+        return Err("Exact repository manifest v5 schema SHA256 differs");
+    }
+    let schema: Value = serde_json::from_str(MANIFEST_SCHEMA)
+        .map_err(|_| "Cannot parse embedded manifest v5 schema")?;
+    let validator = jsonschema::draft202012::new(&schema)
+        .map_err(|_| "Cannot compile embedded manifest v5 Draft 2020-12 schema")?;
+    // No partial hand-coded schema or caller-supplied references. A false
+    // response is final refusal; original Python can explain diagnostics.
+    Ok(json!({"schemaSha256":schema_hash,"valid":validator.is_valid(&input.manifest)}))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ContractIdentity {
+    module_id: String,
+    contract: Value,
+}
+fn contract_identity(input: ContractIdentity) -> Value {
+    // Mirrors the complete identity checks Catalog.load presently does
+    // on public/contract.json. This is NOT a nonexistent contract schema.
+    let kind = if !input.contract.is_object() {
+        "not-object"
+    } else if input.contract.get("module").and_then(Value::as_str) != Some(input.module_id.as_str())
+    {
+        "module-mismatch"
+    } else {
+        "ok"
+    };
+    json!({"kind":kind})
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -486,6 +528,8 @@ fn evaluate(request: Request) -> Result<Value> {
         "implementations" => implementations(input(request.payload)?),
         "check-dependencies" => check_dependencies(input(request.payload)?),
         "dependents" => dependents(input(request.payload)?),
+        "validate-manifest-v5" => manifest_validation(input(request.payload)?),
+        "contract-identity" => Ok(contract_identity(input(request.payload)?)),
         _ => Err("Unsupported catalog operation"),
     }
 }
@@ -680,5 +724,51 @@ mod tests {
             })
             .is_err()
         );
+    }
+    #[test]
+    fn pinned_full_manifest_schema_and_preview_pattern() {
+        let sha = format!("{:x}", Sha256::digest(MANIFEST_SCHEMA.as_bytes()));
+        let mut manifest = json!({"manifestVersion":5,"id":"fixture","name":"Fixture","version":"1.0.0","entries":{"backend":"backend.entry"},"preview":"frontend/a.png"});
+        let verify = |value: Value| {
+            manifest_validation(ManifestValidation {
+                schema_sha256: sha.clone(),
+                manifest: value,
+            })
+            .unwrap()["valid"]
+                .as_bool()
+                .unwrap()
+        };
+        assert!(verify(manifest.clone()));
+        manifest["preview"] = json!("frontend/../a.png");
+        assert!(!verify(manifest.clone()));
+        manifest["preview"] = json!("frontend/a.png");
+        manifest["provides"] = json!({"echo.point":[{"id":"f","descriptor":{"arbitrary":{"$ref":"https://example.invalid/not-a-schema-resolver"}}}]});
+        assert!(verify(manifest.clone()));
+        manifest["provides"]["echo.point"][0]["extra"] = json!(true);
+        assert!(!verify(manifest));
+        assert!(
+            manifest_validation(ManifestValidation {
+                schema_sha256: "0".repeat(64),
+                manifest: json!({})
+            })
+            .is_err()
+        );
+    }
+    #[test]
+    fn original_contract_identity_complete() {
+        for (contract, kind) in [
+            (json!([]), "not-object"),
+            (json!({"module":true}), "module-mismatch"),
+            (json!({}), "module-mismatch"),
+            (json!({"module":"fixture","opaque":7}), "ok"),
+        ] {
+            assert_eq!(
+                contract_identity(ContractIdentity {
+                    module_id: "fixture".into(),
+                    contract
+                })["kind"],
+                kind
+            );
+        }
     }
 }

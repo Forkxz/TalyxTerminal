@@ -134,11 +134,38 @@ def read_manifest(directory: Path, *, native: NativeCatalog | None = None) -> di
         raise ContractError("invalid_module", t("{name}: the manifest must be an object", name=directory.name))
     if manifest.get("manifestVersion") != MANIFEST_VERSION:
         raise ContractError("invalid_module", t("{name}: manifest version {value} is not {MANIFEST_VERSION}", name=directory.name, value=manifest.get('manifestVersion'), MANIFEST_VERSION=MANIFEST_VERSION))
+    if native is not None and native.validate_manifest(manifest, MANIFEST_SCHEMA):
+        # The complete pinned Rust Draft 2020-12 validator accepted.
+        # Do not run Python as a second success decision/fallback.
+        return manifest
     errors = sorted(_manifest_schema().iter_errors(manifest), key=lambda error: list(error.path))
     if errors:
         raise ContractError("invalid_module", f"{directory.name}: the manifest is not valid: " + "; ".join(
             f"{'.'.join(map(str, error.path)) or 'manifest'}: {error.message}" for error in errors[:5]))
+    if native is not None:
+        # Python's original validator is used only to render a rejected
+        # schema diagnostic. It cannot authorize a Rust-rejected value.
+        raise ContractError("invalid_module", f"{directory.name}: selected native manifest schema refused a Python-accepted value")
     return manifest
+
+
+def read_contract(directory: Path, module_id: str, *, native: NativeCatalog | None = None) -> dict:
+    """Original complete contract object/module identity checks (no formal
+    contract JSON schema exists in the repository)."""
+    try:
+        text = (directory / "public" / "contract.json").read_text(encoding="utf-8")
+        contract = json.loads(text) if native is None else native.decode_json(text)
+    except (OSError, ValueError) as exc:
+        raise ContractError("invalid_module", t("{id}: the contract cannot be read ({exc})", id=module_id, exc=exc)) from exc
+    if native is None:
+        kind = "not-object" if not isinstance(contract, dict) else "module-mismatch" if contract.get("module") != module_id else "ok"
+    else:
+        kind = native.contract_identity(contract, module_id)
+    if kind == "not-object":
+        raise ContractError("invalid_module", t("{name}: the contract must be an object", name=directory.name))
+    if kind == "module-mismatch":
+        raise ContractError("invalid_module", t("{id}: the contract belongs to {value}", id=module_id, value=contract.get('module')))
+    return contract
 
 
 def _markdown(directory: Path, declared: str, field: str) -> Path:
@@ -307,6 +334,9 @@ class Catalog:
             ):
                 yield source, directory
 
+    def read_manifest(self, directory: Path) -> dict:
+        return read_manifest(directory) if self.native is None else read_manifest(directory, native=self.native)
+
     def discover(self) -> None:
         self.modules.clear()
         self.skipped.clear()
@@ -314,12 +344,8 @@ class Catalog:
         for source, directory in self._candidates():
             manifest = None
             try:
-                if self.native is None:
-                    manifest = read_manifest(directory)
-                    item = self.load(directory, source, manifest=manifest)
-                else:
-                    manifest = read_manifest(directory, native=self.native)
-                    item = self.load(directory, source, manifest=manifest, native=self.native)
+                manifest = self.read_manifest(directory)
+                item = self.load(directory, source, manifest=manifest)
                 self.register(item)
                 if source == "official" and item.id in self.disabled:
                     self.disabled.discard(item.id)
@@ -343,6 +369,7 @@ class Catalog:
 
     def load(self, directory: Path, source: str, *, manifest: dict | None = None,
              native: NativeCatalog | None = None) -> Installed:
+        native = self.native if native is None else native
         if manifest is None:
             manifest = read_manifest(directory) if native is None else read_manifest(directory, native=native)
         manifest = dict(manifest)
@@ -357,15 +384,7 @@ class Catalog:
                 t("{id}: external modules must declare entries.backend (frontend-only modules are not supported yet)",
                   id=manifest["id"]),
             )
-        try:
-            text = (directory / "public" / "contract.json").read_text(encoding="utf-8")
-            contract = json.loads(text) if native is None else native.decode_json(text)
-        except (OSError, ValueError) as exc:
-            raise ContractError("invalid_module", t("{id}: the contract cannot be read ({exc})", id=manifest['id'], exc=exc)) from exc
-        if not isinstance(contract, dict):
-            raise ContractError("invalid_module", t("{name}: the contract must be an object", name=directory.name))
-        if contract.get("module") != manifest["id"]:
-            raise ContractError("invalid_module", t("{id}: the contract belongs to {value}", id=manifest['id'], value=contract.get('module')))
+        contract = read_contract(directory, manifest["id"], native=native)
         locale_files(directory, manifest)
         # An installed entry can import arbitrary relative files, including ones outside its own folder.
         # Give the whole asset tree fresh URLs on each load without crawling the user's project.
