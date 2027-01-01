@@ -1237,3 +1237,31 @@ delegated to independently developed Chart features; no user profile is
 used by the harness. Future Chart visual/features should be implemented
 once in the independent shared Chart crate, then pinned and integrated
 by Shell. Real macOS/Windows acceptance remains separate.
+
+### Stage 21: single shared ChartScene integration
+
+Shell pins independent Chart `2fc50bf977758318adece745e18ee2520929001f`
+(tree `db6f715634ac7d6ce7a47acfbf63f72303f5e265`). The only resolved
+`egui-charts` package identity is the existing `125bae96` revision shared
+by both consumers. Shell's duplicated frame classifications, dirty/fast
+path, timeframe and formatter selection, canonical rebuild, and overlay
+synchronizers have been deleted: `Canvas` delegates all to `FeedBatch`
+and `ChartScene`. For transport resets it retires the old scene/feed and
+marks the same batch reset before applying replacement data in that drain;
+scene rejection and transport failure clear the session fail closed.
+The Shell still owns authenticated Host scope, preview lease, worker,
+outer navigation and local style controls; it never supplies unvalidated
+Market footprint or workspace alert state. No fallback renderer, new
+write route, user data, or authority change.
+
+`live_chart_canvas_smoke.py` intentionally pauses client drains while the
+real Host closes an authenticated session, issues a new observer preview,
+and queues fresh worker data. One drain must accept that replacement at
+the same numeric chart revision with a fresh last close and exact prior
+overlay/actual widget series counts (no duplicate retired overlays).
+The real ordinary window then revokes the observer; no stale rows or
+overlays survive, provider teardown completes, and raw saved snapshot
+bytes and scoped Chart SQLite rows match the original. This tests the
+Shell integration boundary, not shared Chart algorithms. An optional
+single native fixture capture uses the existing integration harness
+with exact pinned input, not a separate implementation of Chart features.

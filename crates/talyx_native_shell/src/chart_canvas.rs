@@ -1,19 +1,14 @@
 //! Scoped read-only native Chart panel, reusing the pinned Chart branch reducer,
-//! wire protocol and rendering adapters. Never creates/edits/deletes charts,
+//! wire protocol and single shared presentation scene. Never creates/edits/deletes charts,
 //! sends view/replay commands, registers a window, or persists a workspace.
 use crate::{
     bridge::{Bridge, Endpoint, ModuleRead},
     model::SavedInfo,
 };
 use eframe::egui;
-use egui_charts::{
-    ChartType,
-    model::{BarData, Timeframe},
-    widget::{Chart, SeriesId},
-};
+use egui_charts::{ChartType, theme::Theme};
 use serde_json::json;
 use std::{
-    num::{NonZeroU64, NonZeroUsize},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -23,13 +18,11 @@ use std::{
     time::{Duration, Instant},
 };
 use talyx_chart_native::{
-    adapter::document_renderer,
-    drawing_view::StoredDrawings,
-    feed::{Feed, MAX_BARS},
-    projection_view::{self, ProjectionMode, ProjectionView},
-    series_view::ExternalView,
+    feed::Feed,
+    projection_view::ProjectionMode,
+    scene::{ChartScene, FeedBatch, SceneUpdate},
     transport::{self, Event, Source},
-    wire::{Document, Frame, Message},
+    wire::{Frame, Message},
 };
 
 #[derive(Debug, Clone)]
@@ -222,22 +215,11 @@ pub struct Canvas {
     pub request: CanvasRequest,
     worker: Option<CanvasWorker>,
     feed: Feed,
-    chart: Chart,
-    external: ExternalView,
-    projection: ProjectionView,
-    drawings: StoredDrawings,
-    last_document: Option<Document>,
-    visual: Option<ChartType>,
+    scene: ChartScene,
     theme_dark: Option<bool>,
     pub generation: u32,
     pub status: String,
     pub error: Option<String>,
-}
-fn empty_chart() -> Chart {
-    let mut chart = Chart::new(BarData::from_bars(Vec::new()));
-    chart.set_visible_bars(120);
-    chart.set_bar_limit(SeriesId::MAIN, NonZeroUsize::new(MAX_BARS + 1));
-    chart
 }
 impl Canvas {
     pub fn new(endpoint: Endpoint, request: CanvasRequest) -> Self {
@@ -246,12 +228,7 @@ impl Canvas {
             request,
             worker: Some(worker),
             feed: Feed::default(),
-            chart: empty_chart(),
-            external: ExternalView::default(),
-            projection: ProjectionView::default(),
-            drawings: StoredDrawings::default(),
-            last_document: None,
-            visual: None,
+            scene: ChartScene::new(),
             theme_dark: None,
             generation: 0,
             status: "Connecting".into(),
@@ -260,50 +237,30 @@ impl Canvas {
     }
     fn reset(&mut self) {
         self.feed = Feed::default();
-        self.chart = empty_chart();
-        self.external = ExternalView::default();
-        self.projection = ProjectionView::default();
-        self.drawings = StoredDrawings::default();
-        self.last_document = None;
-        self.visual = None;
+        self.scene.reset();
         self.theme_dark = None;
     }
     pub fn stored_drawings(&self) -> usize {
-        self.drawings.count()
+        self.scene.stored_drawings()
     }
     pub fn backend_plots(&self) -> usize {
-        self.external.count()
+        self.scene.backend_plots()
     }
     pub fn script_objects(&self) -> usize {
-        self.external.scripts.count
+        self.scene.script_objects()
     }
     pub fn special_projection_active(&self) -> bool {
-        self.projection.active()
+        self.scene.projection_active()
     }
-    /// Integration diagnostic: the shared adapter rows actually installed
-    /// in the widget must agree with the canonical backend window. Ignore
-    /// regular Pine recoloring, which is a rendering-only adapter effect.
     pub fn main_series_matches_feed(&self) -> bool {
-        let special = projection_view::mode(&self.feed, self.visual.is_none()).is_some();
-        let expected: Vec<_> = self
-            .feed
-            .bars()
-            .filter_map(|b| projection_view::main_bar(b, special))
-            .collect();
-        let actual = self.chart.bars(SeriesId::MAIN);
-        self.feed.loaded
-            && !expected.is_empty()
-            && actual.len() == expected.len()
-            && actual.iter().zip(expected).all(|(a, e)| {
-                a.time == e.time
-                    && a.open == e.open
-                    && a.high == e.high
-                    && a.low == e.low
-                    && a.close == e.close
-                    && a.volume == e.volume
-                    && a.payload == e.payload
-                    && (!special || a.colors == e.colors)
-            })
+        self.scene.main_series_matches_feed(&self.feed)
+    }
+    /// Count actual widget series (including MAIN), not only adapter handles.
+    pub fn widget_series_count(&self) -> usize {
+        self.scene.chart.series().count()
+    }
+    pub fn document_revision(&self) -> Option<u64> {
+        self.feed.revision
     }
     pub fn closed_bars(&self) -> usize {
         if self.feed.loaded {
@@ -326,10 +283,7 @@ impl Canvas {
         self.feed.loaded
     }
     pub fn drain(&mut self) {
-        let mut dirty = false;
-        let mut updates_only = true;
-        let was_loaded = self.feed.loaded;
-        let old_forming = self.feed.forming().map(|b| b.time);
+        let mut batch = FeedBatch::new(&self.feed);
         for _ in 0..128 {
             let Some(worker) = &self.worker else { break };
             let event = match worker.rx.try_recv() {
@@ -348,8 +302,7 @@ impl Canvas {
                     self.reset();
                     self.status = status.into();
                     self.error = None;
-                    dirty = true;
-                    updates_only = false;
+                    batch.mark_reset();
                 }
                 CanvasEvent::Verified => {
                     self.status = "Verified Host stream".into();
@@ -363,14 +316,8 @@ impl Canvas {
                 }
                 CanvasEvent::Data(message) => {
                     if let Message::Frame(frame) = *message {
-                        let update = matches!(&frame, Frame::Update { .. });
-                        match self.feed.apply(frame) {
-                            Ok(changed) => {
-                                dirty |= changed;
-                                if changed && !update {
-                                    updates_only = false;
-                                }
-                            }
+                        match batch.apply(&mut self.feed, frame) {
+                            Ok(_) => {}
                             Err(e) => {
                                 self.reset();
                                 self.error = Some(format!("Chart frame rejected: {e}"));
@@ -382,90 +329,24 @@ impl Canvas {
                 }
             }
         }
-        if !dirty {
+        if self.scene.sync_batch(&self.feed, batch) == SceneUpdate::Rejected {
+            self.reset();
+            self.error = Some("Shared Chart scene rejected the canonical rows".into());
+            self.worker = None;
             return;
         }
-        // Canonical provider bars, not local reprojection. Only same-time forming ticks
-        // can use the incremental update path; a new generation always rebuilds.
-        if updates_only
-            && !self.external.colors.active()
-            && !talyx_chart_native::color_view::has_colors(&self.feed)
-            && !self.feed.indicators.values().any(|data| {
-                data.script_drawings.snapshot.is_some() || data.script_drawings.missing_snapshot
-            })
-            && was_loaded
-            && self.feed.loaded
-            && let Some(forming) = self.feed.forming()
-            && old_forming.is_none_or(|time| time == forming.time)
-            && let Some(bar) = projection_view::main_bar(
-                forming,
-                projection_view::mode(&self.feed, self.visual.is_none()).is_some(),
-            )
-        {
-            self.chart.update(SeriesId::MAIN, bar);
-            return;
-        }
-        if let Some(doc) = self.feed.document.as_ref() {
-            let changed = self
-                .last_document
-                .as_ref()
-                .is_none_or(|old| !old.same_series(doc));
-            self.chart.set_symbol(doc.symbol());
-            if changed {
-                self.chart.drawings_mut().clear_all();
-                if let Some(interval) = timeframe(doc.timeframe()) {
-                    self.chart.set_timeframe(interval);
-                }
-                self.visual = None;
-            }
-            self.last_document = Some(doc.clone());
-        }
-        self.chart.set_chart_type(self.visual.unwrap_or_else(|| {
-            document_renderer(
-                self.feed
-                    .document
-                    .as_ref()
-                    .map(|d| d.chart_type.as_str())
-                    .unwrap_or("candles"),
-            )
-        }));
-        self.chart
-            .set_price_formatter(self.feed.price_format.as_ref().map(|p| {
-                Arc::new(egui_charts::scales::DefaultPriceFormatter::with_precision(
-                    p.precision.min(16) as usize,
-                )) as _
-            }));
-        self.rebuild_main_bars();
         // Local canvas never reports view ranges or executes incoming navigation.
-        // Its own pan/zoom remains independent of backend chart view commands.
         self.feed.navigation = None;
-    }
-    fn rebuild_main_bars(&mut self) {
-        // Shared Chart crate owns the projected-bar host and all script
-        // object/indicator rendering. No second projection or Shell painter.
-        let special = projection_view::mode(&self.feed, self.visual.is_none()).is_some();
-        let bars = if self.feed.loaded {
-            self.feed
-                .bars()
-                .filter_map(|bar| projection_view::main_bar(bar, special))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        self.chart.set_data(SeriesId::MAIN, bars);
-        self.external.sync(&mut self.chart, &self.feed);
-        self.drawings
-            .sync(&mut self.chart, &self.feed, &self.external);
     }
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         self.drain();
         // Per-widget theme override keeps the shell and other charts untouched.
         let dark = ui.visuals().dark_mode;
         if self.theme_dark != Some(dark) {
-            self.chart.set_theme_override(Some(if dark {
-                egui_charts::theme::Theme::dark()
+            self.scene.chart.set_theme_override(Some(if dark {
+                Theme::dark()
             } else {
-                egui_charts::theme::Theme::light()
+                Theme::light()
             }));
             self.theme_dark = Some(dark);
         }
@@ -483,9 +364,9 @@ impl Canvas {
             ui.label(format!(
                 "{} closed bars · {} backend outputs · {} Pine objects · {} stored drawings",
                 self.closed_bars(),
-                self.external.count(),
+                self.backend_plots(),
                 self.script_objects(),
-                self.drawings.count()
+                self.stored_drawings()
             ));
         });
         if let Some(error) = &self.error {
@@ -512,14 +393,14 @@ impl Canvas {
                         self.feed.indicator_errors.len()
                     ));
                 }
-                if self.external.pending_outputs > 0 {
-                    ui.label(format!("{} pending outputs", self.external.pending_outputs));
+                if self.scene.pending_outputs() > 0 {
+                    ui.label(format!("{} pending outputs", self.scene.pending_outputs()));
                 }
                 if ui.button("Latest / 120").clicked() {
-                    self.chart.set_visible_bars(120);
-                    self.chart.scroll_to_real_time(false);
+                    self.scene.chart.set_visible_bars(120);
+                    self.scene.chart.scroll_to_real_time(false);
                 }
-                let mut visual = self.visual;
+                let mut visual = self.scene.visual();
                 egui::ComboBox::from_id_salt("embedded-chart-style")
                     .selected_text(visual.map_or("Document style".into(), |t| format!("{t:?}")))
                     .show_ui(ui, |ui| {
@@ -533,20 +414,15 @@ impl Canvas {
                             ui.selectable_value(&mut visual, Some(kind), label);
                         }
                     });
-                if visual != self.visual {
-                    self.visual = visual;
-                    self.chart.set_chart_type(visual.unwrap_or_else(|| {
-                        document_renderer(
-                            self.feed
-                                .document
-                                .as_ref()
-                                .map(|d| d.chart_type.as_str())
-                                .unwrap_or("candles"),
-                        )
-                    }));
-                    self.rebuild_main_bars();
+                if visual != self.scene.visual()
+                    && self.scene.set_visual(&self.feed, visual) == SceneUpdate::Rejected
+                {
+                    self.reset();
+                    self.error = Some("Shared Chart scene rejected the local style".into());
+                    self.worker = None;
+                    return;
                 }
-                match projection_view::mode(&self.feed, self.visual.is_none()) {
+                match self.scene.projection_mode(&self.feed) {
                     Some(ProjectionMode::Kagi) => {
                         ui.label("Backend Kagi geometry");
                     }
@@ -559,46 +435,20 @@ impl Canvas {
                     None => {}
                 }
             });
-            let theme = if dark {
-                egui_charts::theme::Theme::dark()
-            } else {
-                egui_charts::theme::Theme::light()
-            };
-            self.projection
-                .sync(&mut self.chart, &self.feed, self.visual.is_none(), &theme);
+            if self.error.is_some() {
+                return;
+            }
+            let theme = if dark { Theme::dark() } else { Theme::light() };
+            // Shell has no authorized workspace-alert or Market subscription.
+            self.scene
+                .prepare_paint(&self.feed, &theme, None, self.worker.is_some());
             if ui.available_height() > 45. && ui.available_width() > 60. {
-                self.chart.show(ui);
-                for _ in self.chart.drain_events() {}
+                self.scene.show(ui);
+                for _ in self.scene.chart.drain_events() {}
             }
         } else {
             ui.label("Waiting for a fresh replacement window; no stale bars displayed.");
         }
         ui.ctx().request_repaint_after(Duration::from_millis(50));
-    }
-}
-fn timeframe(s: &str) -> Option<Timeframe> {
-    match s {
-        "1m" => Some(Timeframe::Min1),
-        "5m" => Some(Timeframe::Min5),
-        "15m" => Some(Timeframe::Min15),
-        "30m" => Some(Timeframe::Min30),
-        "1h" => Some(Timeframe::Hour1),
-        "4h" => Some(Timeframe::Hour4),
-        "1d" => Some(Timeframe::Day1),
-        "1w" => Some(Timeframe::Week1),
-        "1M" => Some(Timeframe::Month1),
-        _ => {
-            let (i, _) = s.char_indices().last()?;
-            let (n, u) = s.split_at(i);
-            let n: u64 = n.parse().ok()?;
-            let factor = match u {
-                "s" => 1,
-                "m" => 60,
-                "h" => 3600,
-                "d" => 86400,
-                _ => return None,
-            };
-            NonZeroU64::new(n.checked_mul(factor)?).map(Timeframe::Custom)
-        }
     }
 }

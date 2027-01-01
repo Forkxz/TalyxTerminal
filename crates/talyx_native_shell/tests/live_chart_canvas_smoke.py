@@ -3,6 +3,8 @@ No external quote feeds, credentials, production data, user workspace or fake
 native window registration. Only the Python harness creates the rival window.
 """
 import asyncio
+import sqlite3
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -48,6 +50,13 @@ for i in range(120):
             saved=await p.host.workspaces.save({"name":"Native Chart canvas (fixture)","workspace":state},workspace)
             before=await p.host.workspaces.load(saved["snapshotId"])
             initial_chart=await p.call("chart.read_chart",{"view":"list"},workspace=workspace)
+            snapshot_path=p.host.workspaces._snapshot_path(saved["snapshotId"])
+            original_bytes=snapshot_path.read_bytes()
+            def rows():
+                with closing(sqlite3.connect((d/"data/modules/chart/chart.db").as_uri()+"?mode=ro",uri=True)) as db:
+                    db.execute("PRAGMA query_only=ON")
+                    return db.execute("SELECT id,workspace,revision,document,saved_revision,saved_document FROM charts WHERE workspace=? ORDER BY id",(workspace,)).fetchall()
+            original_rows=rows()
             origin=f"http://127.0.0.1:{p.port}/"; url=f"ws://127.0.0.1:{p.port}/ws/bridge"
             markers=d/"markers";markers.mkdir()
             env=dict(os.environ,TALYX_NATIVE_DISPOSABLE_HOST="yes",TALYX_NATIVE_TEST_HOST=url,TALYX_NATIVE_TEST_ORIGIN=origin,TALYX_NATIVE_TEST_CANVAS_MARKERS=str(markers))
@@ -63,6 +72,14 @@ for i in range(120):
                 # authenticated session and receive a fresh replacement, not stale bars.
                 await session.socket.close(code=1012)
                 await p.call("market.push",{"close":143.25})
+                # Wait for genuine new authenticated preview ownership, not a
+                # fake injected queue event. The Rust UI pauses drains while
+                # the worker independently queues the reset/replacement.
+                await wait_for(lambda:workspace in p.host.workspaces.native_chart_previews
+                               and len(p.host.sessions)==1
+                               and next(iter(p.host.sessions.values())) is not session)
+                await asyncio.sleep(3)
+                (markers/"replacement-queued").write_text("fresh real preview")
                 await wait_for(lambda:(markers/"reconnected").exists() or proc.returncode is not None,40)
                 assert proc.returncode is None,"Rust native reconnect failed"
                 async with websockets.connect(url,origin=origin.rstrip("/")) as other:
@@ -83,6 +100,7 @@ for i in range(120):
             current=await p.call("chart.read_chart",{"view":"list"},workspace=workspace)
             assert current["charts"][0]["revision"]==initial_chart["charts"][0]["revision"]
             assert current["charts"][0]["saved"]
+            assert snapshot_path.read_bytes()==original_bytes and rows()==original_rows
             print("Verified real Chart stream, synthetic OHLC, fresh session reconnect/replacement, other-window stop and no stale bars, provider teardown, unchanged chart/snapshot.")
             if "--capture" in sys.argv:
                 output=sys.argv[sys.argv.index("--capture")+1]

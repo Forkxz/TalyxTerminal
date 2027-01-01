@@ -694,26 +694,45 @@ fn actual_native_chart_canvas_stream() {
     output.textures_delta.clear();
     let marker =
         std::path::PathBuf::from(std::env::var("TALYX_NATIVE_TEST_CANVAS_MARKERS").unwrap());
+    let old_generation = canvas.generation;
+    let old_revision = canvas
+        .document_revision()
+        .expect("original document revision");
+    let old_plots = canvas.backend_plots();
+    let old_widget_series = canvas.widget_series_count();
+    let old_drawings = canvas.stored_drawings();
+    assert!(canvas.main_series_matches_feed());
     std::fs::write(marker.join("loaded"), b"ready").unwrap();
+    // Deliberately do not drain until the original Host fixture confirms
+    // a fresh authenticated preview is subscribed and replacement has queued.
+    // No synthetic Canvas events: both Reset and data originate from real I/O.
     for _ in 0..500 {
-        canvas.drain();
-        if canvas.error.is_some()
-            || (canvas.generation > 1
-                && canvas.closed_bars() >= 100
-                && canvas.last_close() == Some(143.25))
-        {
+        if marker.join("replacement-queued").exists() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    assert!(marker.join("replacement-queued").exists());
+    canvas.drain(); // Exactly one drain; reset + same-revision replacement.
     assert!(canvas.error.is_none(), "{:?}", canvas.error);
-    assert!(
-        canvas.generation > 1,
-        "fresh session and replacement required"
-    );
+    assert!(canvas.generation > old_generation);
+    assert_eq!(canvas.document_revision(), Some(old_revision));
     assert!(
         canvas.closed_bars() >= 100 && canvas.last_close() == Some(143.25),
-        "backend append/replacement not seen: {:?}",
+        "coalesced fresh replacement missing: {:?}",
+        canvas.last_close()
+    );
+    assert!(canvas.main_series_matches_feed());
+    assert_eq!(canvas.backend_plots(), old_plots);
+    assert_eq!(
+        canvas.widget_series_count(),
+        old_widget_series,
+        "retired overlay series must not survive alongside replacement views"
+    );
+    assert_eq!(canvas.stored_drawings(), old_drawings);
+    println!(
+        "One drain: observer reset generation {old_generation} -> {}, same revision {old_revision}, fresh close {:?}, {old_plots} outputs / {old_widget_series} widget series / {old_drawings} drawing, no stale duplicates",
+        canvas.generation,
         canvas.last_close()
     );
     std::fs::write(marker.join("reconnected"), b"ready").unwrap();
@@ -738,6 +757,9 @@ fn actual_native_chart_canvas_stream() {
         0,
         "stale data cleared when another window claims workspace"
     );
+    assert_eq!(canvas.backend_plots(), 0);
+    assert_eq!(canvas.stored_drawings(), 0);
+    assert!(canvas.main_series_matches_feed());
     registry.dispose_all();
     assert!(registry.canvas(&key).is_none());
     let mut bridge = endpoint.connect().unwrap();

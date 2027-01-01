@@ -7,7 +7,7 @@ license = "Apache-2.0"
 description = "Native egui implementation of the TALYX home and workspace shell"
 
 [dependencies]
-talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "d2329c15dbcb82a8f69f0c2c2d8d087aa716ca95", default-features = false }
+talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "2fc50bf977758318adece745e18ee2520929001f", default-features = false }
 egui-charts = { git = "https://github.com/userFRM/egui-charts.git", rev = "125bae96e92a5720a72c5bd3d6ee35f0c781bd62", default-features = false, features = ["widget", "studies", "drawings", "timezones"] }
 eframe = { version = "=0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

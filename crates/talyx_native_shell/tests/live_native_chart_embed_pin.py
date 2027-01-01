@@ -21,9 +21,9 @@ sys.path.insert(0,str(ROOT/"tests/platform"))
 from harness import prepare,running,route,window_state
 from live_native_chart_module import wait_for
 
-PIN="d2329c15dbcb82a8f69f0c2c2d8d087aa716ca95"
-TREE="d15ac9f277fd1f5dbf55b7ba8f12cc5a77623684"
-PARENT="ba77a183fc187179024d22214ec6667a68e7efe1"
+PIN="2fc50bf977758318adece745e18ee2520929001f"
+TREE="db6f715634ac7d6ce7a47acfbf63f72303f5e265"
+PARENT="16ff7a34a0a151ecac1460183fabfc823a8899e7"
 SCRIPTS={"drawing":("pine_drawing",6),"polygon":("pine_polygon",8),"text":("pine_text",6)}
 FAMILIES=(*SCRIPTS,"kagi","point_figure")
 
