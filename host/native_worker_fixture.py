@@ -106,6 +106,7 @@ class NativeLaunch:
         self.stop_ack=None
         self.stop_task=None
         self.stop_outcome=None
+        self.framing=None
 
     def close_stop(self):
         for attr in ("stop_write","stop_ack"):
@@ -291,7 +292,7 @@ class NativeWorkerFixture:
     No CLI/environment/remote option, generic executable or arguments,
     or production Market/Chart/provider worker path.
     """
-    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False):
+    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False):
         self._binary=_verified_binary(binary,digest)
         if (waiting_binary is None)!=(waiting_digest is None):raise NativeWorkerUnavailable()
         self._waiting_raw=_verified_binary(waiting_binary,waiting_digest) if waiting_binary is not None else None
@@ -306,6 +307,9 @@ class NativeWorkerFixture:
         if type(events) is not bool or (events and self._waiting_raw is None):raise NativeWorkerUnavailable()
         self._events_enabled=events
         self._events=None
+        if type(framing) is not bool or (framing and self._waiting_raw is None):raise NativeWorkerUnavailable()
+        self._framing_enabled=framing
+        self._framing_generations=set()
         if (restart_binary is None)!=(restart_digest is None):raise NativeWorkerUnavailable()
         self.restart_actor=None
         if restart_binary is not None:
@@ -373,6 +377,19 @@ class NativeWorkerFixture:
         from kernel.native_events import NativeEvents
         self._events=NativeEvents(self._waiting.lib)
         return self._events
+
+    def create_framing(self,process,gate,pid,reader,writer):
+        if not self._framing_enabled:return None
+        if (not self._bound or self._closed or self._waiting is None
+                or process.supervisor.native_worker_fixture is not self
+                or gate is not process.native_launch or gate.framing is not None
+                or gate.generation in self._framing_generations or len(self._framing_generations)>=65536
+                or not gate.admits(process,pid)):
+            raise NativeWorkerUnavailable()
+        from kernel.native_framing import NativeConnection
+        gate.framing=NativeConnection(self._waiting.lib,reader,writer)
+        self._framing_generations.add(gate.generation)
+        return gate.framing
 
     def close_waiting(self):
         if self._waiting is not None:self._waiting.close()

@@ -128,3 +128,62 @@ separate capabilities, unsub/disconnect/restart persistence, internal
 prefix retirement, native publication corruption event-only and actual
 other stream/two-hop call continue. No actual user profiles, Market,
 provider/Chart or platform changes.
+
+## Stage 71: authenticated module IPC framing
+
+Separate explicit `NativeWorkerFixture(..., framing=True)` with the same
+verified sealed owner-thread library. Original Supervisor reads the
+one-time hello using its original Python path, consumes token, checks
+original native launch receipt/actual PID/current generation, then creates
+one private native decoder for that exact existing asyncio reader/writer.
+Never duplicates a file descriptor or opens a second reader/writer.
+Post-hello StreamReader buffered bytes and later chunks use the same
+original socket; no token/hello passed to native. No SDK source, default,
+real profile, Market/provider or Chart change.
+
+Rust owns incremental little-endian two-u32 framing, partial/coalesced
+frame buffer, exact consume and encode. Original body cap 16 MiB and
+original sender too_large error, selected 1 MiB envelope cap, 64 KiB
+read chunks and bounded native logical pending (header + maxima + one
+chunk) with bounded allocation requests. Existing asyncio StreamReader
+socket buffering is unchanged; not a claim of total connection memory
+bound. Original Python parses JSON envelope and owns auth/current endpoint,
+body bytes stay opaque, native encoded header/head/body independently
+checked before original writer.write. Original writer and flush/drain,
+SDK read/write and backpressure scheduling retained; no new queue.
+No payload, credential or body logs, only framing counts/lengths/reason.
+Malformed envelope, native failure, oversize or truncated EOF closes
+exact original connection and frees its decoder; original lifecycle
+determines fresh authenticated worker, no replay/fallback. Clean EOF
+uses original disconnect behavior. Finite fixture lifetime generation
+guard, Linux in-process native library, no process isolation or portable
+production transport claim.
+
+Run tests/live_framing.py with the existing isolated Host/worker and
+TALYX_KERNEL_WAITING_LIBRARY environment. Actual SDK coalesced hello +
+post-hello valid frame, fragmented/coalesced writes, calls/events/cursors,
+real slow SDK read pause and original writer drain, genuine invalid/oversize/
+truncated/clean EOF and original fresh worker. Matched two-hop 10,000-row
+synthetic page workload holds all four earlier native ledgers constant;
+only framing selection changes. Performance measurements are descriptive,
+not SLA or speedup claims. Full Rust socket ownership must later prove
+exclusive I/O and buffered-byte handoff; never duplicate a live Python
+socket blindly. Original Host authority remains until separately verified.
+
+Observed matched Linux fixture runs (A/B/B/A, 300 pages each, 10,000 rows
+per page, same earlier four native ledgers):
+- Original framing: 203.69 / 214.55 pages/s, page p50 4.705 / 4.594 ms,
+  p99 8.923 / 6.000 ms, 70 / 67 ticks, lag p99 1.113 / 1.128 ms.
+- Native framing: 151.78 / 147.40 pages/s, page p50 6.455 / 6.440 ms,
+  p99 8.419 / 11.517 ms, 95 / 96 ticks, lag p99 2.548 / 2.590 ms.
+The current correctness-first selected copy/check path is slower; no
+native socket ownership, zero-copy or performance improvement claim.
+The actual original slow-reader test observed 14,296,567 writer-buffered
+bytes in both modes and all 24 * 1 MiB responses exact after original
+drain. Actual injected corrupted native encoder output is rejected before
+original write; admitted call outcome is unknown, marker absent, exact
+old codec closed and fresh original authenticated generation admitted.
+If the independently selected in-flight ledger has been poisoned by
+that failure, its original fail-closed rule persists for this Host
+lifetime (fresh connection is not a claim of restored call-ledger
+availability). No implicit retry/fallback.

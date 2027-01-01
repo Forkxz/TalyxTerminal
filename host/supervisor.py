@@ -64,17 +64,18 @@ class ModuleLogBuffer:
 class ModuleEndpoint(Endpoint):
     """A module process's connection: frames it sends carry its identity; the workspace is what it says."""
 
-    def __init__(self, process: ModuleProcess, writer: asyncio.StreamWriter, pid: int):
+    def __init__(self, process: ModuleProcess, writer: asyncio.StreamWriter, pid: int, *, framing=None):
         self.process = process
         self.module = process.module_id
         self.name = f"module:{self.module}"
         self.writer = writer
+        self.framing=framing
         self.pid = pid  # The interpreter on this connection; a Windows venv launcher has a different PID.
         self._drain_lock = asyncio.Lock()
 
     def deliver(self, envelope: dict, body: bytes = b"") -> None:
         if not self.writer.is_closing():
-            self.writer.write(wire.frame(envelope, body))
+            self.writer.write(self.framing.encode(envelope,body) if self.framing is not None else wire.frame(envelope,body))
 
     async def flush(self, timeout: float = 1.0) -> None:
         async with self._drain_lock:
@@ -396,15 +397,21 @@ class ModuleProcess:
 
     # ── the connection ───────────────────────────────────────────────────
 
-    async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, pid: int) -> None:
-        self.endpoint = endpoint = ModuleEndpoint(self, writer, pid)
+    async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, pid: int, *, framing=None) -> None:
+        self.endpoint = endpoint = ModuleEndpoint(self, writer, pid, framing=framing)
         if self.supervisor.on_connected is not None:
-            self.supervisor.on_connected(self)
+            try:self.supervisor.on_connected(self)
+            except BaseException:
+                if framing is not None:
+                    try:
+                        if self.endpoint is endpoint:self._disconnected(stopped=not self.wanted)
+                    finally:framing.close()
+                raise
         router = self.supervisor.router
         try:
             while True:
                 try:
-                    envelope, body = await wire.read_frame(reader)
+                    envelope, body = await (framing.read_frame() if framing is not None else wire.read_frame(reader))
                 except (asyncio.IncompleteReadError, ConnectionError):
                     return
                 kind = envelope.get("t")
@@ -446,8 +453,11 @@ class ModuleProcess:
                 except Exception:  # noqa: BLE001 - isolate unexpected frame errors so the pipe loop stays alive
                     log.exception("%s failed while handling frame %r", self.module_id, kind)
         finally:
-            if self.endpoint is endpoint:
-                self._disconnected(stopped=not self.wanted)
+            try:
+                if self.endpoint is endpoint:
+                    self._disconnected(stopped=not self.wanted)
+            finally:
+                if framing is not None:framing.close()
 
     def _ready(self, info: dict) -> None:
         native = self.supervisor.native_catalog
@@ -546,6 +556,7 @@ class Supervisor:
             log.warning("Refused %s connection without a valid process ID", process.module_id)
             writer.close()
             return
+        framing=None
         if self.native_worker_fixture is not None:
             gate = process.native_launch
             if gate is None:
@@ -567,7 +578,13 @@ class Supervisor:
                 process._refuse_native_hello(gate)
                 writer.close()
                 return
-        await process.serve(reader, writer, pid)
+            try:
+                framing=self.native_worker_fixture.create_framing(process,gate,pid,reader,writer)
+            except (ContractError,OSError,ValueError,AttributeError):
+                process._refuse_native_hello(gate)
+                writer.close()
+                return
+        await process.serve(reader, writer, pid, framing=framing)
 
     def redact_text(self, module_id: str, text: str) -> str:
         return self._redactor(module_id, text) if self._redactor is not None else text
