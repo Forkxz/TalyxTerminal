@@ -196,3 +196,414 @@ fn actual_native_cpu_paint_10k_50k() {
         stats(n, "closed_append", &append);
     }
 }
+
+// Independent full-conversion reference: the original document frame at the
+// same revision/id/series is delivered in the same drain; it forces the
+// original full path without altering canonical row, display or scope.
+fn document() -> Frame {
+    match wire::parse(DOCUMENT.lines().next().unwrap().as_bytes()).unwrap() {
+        Message::Frame(f) => f,
+        _ => panic!("chart document"),
+    }
+}
+fn install(f: &mut Feed, s: &mut ChartScene, frames: Vec<Frame>) {
+    let mut b = FeedBatch::new(f);
+    for frame in frames {
+        assert!(b.apply(f, frame).unwrap());
+    }
+    assert_eq!(s.sync_batch(f, b), SceneUpdate::Rebuilt);
+}
+fn actual_frame(f: &Feed, s: &mut ChartScene, ctx: &egui::Context) -> usize {
+    s.prepare_paint(f, &Theme::dark(), None, true);
+    ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280., 760.),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                s.show(ui);
+            });
+        },
+    )
+    .shapes
+    .len()
+}
+fn payload(s: &ChartScene, index: usize) -> std::sync::Arc<serde_json::Value> {
+    s.chart.bars(egui_charts::widget::SeriesId::MAIN)[index]
+        .payload
+        .clone()
+        .unwrap()
+}
+fn compare(a: &ChartScene, fa: &Feed, b: &ChartScene, fb: &Feed) {
+    use egui_charts::widget::SeriesId;
+    assert_eq!(fa.closed(), fb.closed());
+    assert_eq!(fa.forming(), fb.forming());
+    assert_eq!(a.chart.bars(SeriesId::MAIN), b.chart.bars(SeriesId::MAIN));
+    assert!(a.main_series_matches_feed(fa) && b.main_series_matches_feed(fb));
+    assert_eq!(
+        a.chart.visible_logical_range(),
+        b.chart.visible_logical_range()
+    );
+    assert_eq!(a.chart.visible_time_range(), b.chart.visible_time_range());
+    assert_eq!(a.backend_plots(), b.backend_plots());
+    assert_eq!(a.script_objects(), b.script_objects());
+    assert_eq!(a.stored_drawings(), b.stored_drawings());
+}
+fn advance(a: &mut ChartScene, fa: &mut Feed, b: &mut ChartScene, fb: &mut Feed, frame: Frame) {
+    install(fa, a, vec![frame.clone()]);
+    install(fb, b, vec![document(), frame]);
+}
+#[test]
+fn exact_single_close_payload_reuse_matches_full_conversion_at_live_oldest_and_backscroll() {
+    use egui_charts::widget::{SeriesId, VisibleTimeRange};
+    use std::sync::Arc;
+    for n in [1_000, MAX_BARS] {
+        let (mut a, mut fa, ca) = (ChartScene::new(), Feed::default(), egui::Context::default());
+        let (mut b, mut fb, cb) = (ChartScene::new(), Feed::default(), egui::Context::default());
+        let mut initial = rows(Operation::Replace, 0, n);
+        if let Frame::Bars(ref mut bars) = initial {
+            bars.columns.volume[3] = None;
+        }
+        install(&mut fa, &mut a, vec![document(), initial.clone()]);
+        install(&mut fb, &mut b, vec![document(), initial]);
+        for _ in 0..3 {
+            assert_eq!(
+                actual_frame(&fa, &mut a, &ca),
+                actual_frame(&fb, &mut b, &cb)
+            );
+        }
+        let mut test_time = n;
+        // Live edge, oldest edge, and well inside history, with real frames.
+        for view in [None, Some(2), Some(n / 2)] {
+            if let Some(index) = view {
+                let range = VisibleTimeRange::new(
+                    chrono::DateTime::from_timestamp_millis(fa.closed()[index].time).unwrap(),
+                    chrono::DateTime::from_timestamp_millis(fa.closed()[index + 80].time).unwrap(),
+                );
+                assert!(a.chart.set_visible_time_range(range));
+                assert!(b.chart.set_visible_time_range(range));
+            } else {
+                a.chart.scroll_to_real_time(false);
+                b.chart.scroll_to_real_time(false);
+            }
+            for _ in 0..2 {
+                actual_frame(&fa, &mut a, &ca);
+                actual_frame(&fb, &mut b, &cb);
+            }
+            compare(&a, &fa, &b, &fb);
+
+            // A newer forming observation must survive the closed append;
+            // the next actual close at that exact open can replace it.
+            let forming = Frame::Update {
+                bar: row(test_time + 1, 0.35),
+                replay: false,
+            };
+            for (f, s) in [(&mut fa, &mut a), (&mut fb, &mut b)] {
+                let mut batch = FeedBatch::new(f);
+                assert!(batch.apply(f, forming.clone()).unwrap());
+                assert_eq!(s.sync_batch(f, batch), SceneUpdate::Incremental);
+            }
+            let old_member = a.crosshair_member(&fa, true).unwrap();
+            let prior = payload(&a, if n == MAX_BARS { 1 } else { 0 });
+            let ref_prior = payload(&b, if n == MAX_BARS { 1 } else { 0 });
+            let old_forming = payload(&a, a.chart.bars(SeriesId::MAIN).len() - 1);
+            advance(
+                &mut a,
+                &mut fa,
+                &mut b,
+                &mut fb,
+                rows(Operation::Append, test_time, test_time + 1),
+            );
+            assert!(
+                Arc::ptr_eq(&prior, &payload(&a, 0)),
+                "retained payload wasn't reused"
+            );
+            assert!(
+                !Arc::ptr_eq(&ref_prior, &payload(&b, 0)),
+                "reference must fully convert"
+            );
+            assert!(Arc::ptr_eq(
+                &old_forming,
+                &payload(&a, a.chart.bars(SeriesId::MAIN).len() - 1)
+            ));
+            assert_ne!(old_member, a.crosshair_member(&fa, true).unwrap());
+            assert_eq!(fa.closed().len(), (test_time + 1).min(MAX_BARS));
+            assert_eq!(fa.forming().unwrap().time, row(test_time + 1, 0.35).time);
+            assert_eq!(
+                actual_frame(&fa, &mut a, &ca),
+                actual_frame(&fb, &mut b, &cb)
+            );
+            compare(&a, &fa, &b, &fb);
+
+            // Correct final OHLC at exactly the forming time, not reusing
+            // its old payload. Native volume and raw canonical payload match.
+            advance(
+                &mut a,
+                &mut fa,
+                &mut b,
+                &mut fb,
+                rows(Operation::Append, test_time + 1, test_time + 2),
+            );
+            assert!(fa.forming().is_none());
+            assert_eq!(fa.closed().len(), (test_time + 2).min(MAX_BARS));
+            assert!(!Arc::ptr_eq(
+                &old_forming,
+                &payload(&a, a.chart.bars(SeriesId::MAIN).len() - 1)
+            ));
+            assert_eq!(
+                actual_frame(&fa, &mut a, &ca),
+                actual_frame(&fb, &mut b, &cb)
+            );
+            compare(&a, &fa, &b, &fb);
+            test_time += 2;
+        }
+    }
+}
+#[test]
+fn reused_rows_check_every_field_and_ambiguous_batches_keep_original_conversion() {
+    use egui_charts::{model::BarColors, widget::SeriesId};
+    use std::sync::Arc;
+    let (mut a, mut fa) = (ChartScene::new(), Feed::default());
+    let (mut b, mut fb) = (ChartScene::new(), Feed::default());
+    install(
+        &mut fa,
+        &mut a,
+        vec![document(), rows(Operation::Replace, 0, 200)],
+    );
+    install(
+        &mut fb,
+        &mut b,
+        vec![document(), rows(Operation::Replace, 0, 200)],
+    );
+    let mut public = a.chart.bars(SeriesId::MAIN).to_vec();
+    // Public-widget edits are not trusted: distinguish altered OHLC,
+    // raw null/volume, timestamp, projected source metadata and colors.
+    public[1].open += 0.1;
+    public[2].payload = Some(Arc::new(
+        serde_json::json!({"closeTime": row(2,0.1).close_time, "sourceTime":null,"volume":null}),
+    ));
+    public[3].payload = Some(Arc::new(
+        serde_json::json!({"closeTime": row(3,0.1).close_time, "sourceTime":123,"volume":row(3,0.1).volume}),
+    ));
+    public[4].colors = Some(Box::new(BarColors::default()));
+    public[5].time += chrono::Duration::milliseconds(1);
+    assert!(a.chart.set_data(SeriesId::MAIN, public));
+    let good = payload(&a, 0);
+    let bad = payload(&a, 2);
+    advance(
+        &mut a,
+        &mut fa,
+        &mut b,
+        &mut fb,
+        rows(Operation::Append, 200, 201),
+    );
+    assert!(Arc::ptr_eq(&good, &payload(&a, 0)));
+    assert!(!Arc::ptr_eq(&bad, &payload(&a, 2)));
+    assert_eq!(a.chart.bars(SeriesId::MAIN), b.chart.bars(SeriesId::MAIN));
+
+    // Duplicate latest raw timestamp is a correction, not a newer append.
+    let p = payload(&a, 0);
+    let mut correction = rows(Operation::Append, 200, 201);
+    if let Frame::Bars(ref mut frame) = correction {
+        frame.columns.close[0] -= 0.05;
+    }
+    advance(&mut a, &mut fa, &mut b, &mut fb, correction);
+    assert!(!Arc::ptr_eq(&p, &payload(&a, 0)));
+    assert_eq!(a.chart.bars(SeriesId::MAIN), b.chart.bars(SeriesId::MAIN));
+
+    // Older row is ignored by the reducer; full path remains in force.
+    let p = payload(&a, 0);
+    advance(
+        &mut a,
+        &mut fa,
+        &mut b,
+        &mut fb,
+        rows(Operation::Append, 10, 11),
+    );
+    assert!(!Arc::ptr_eq(&p, &payload(&a, 0)));
+    let p = payload(&a, 0);
+    let multi = vec![
+        rows(Operation::Append, 201, 202),
+        rows(Operation::Append, 202, 203),
+    ];
+    install(&mut fa, &mut a, multi.clone());
+    install(&mut fb, &mut b, multi);
+    assert!(!Arc::ptr_eq(&p, &payload(&a, 0)));
+    assert_eq!(a.chart.bars(SeriesId::MAIN), b.chart.bars(SeriesId::MAIN));
+
+    // Malformed append must never modify the validated feed.
+    let p = payload(&a, 0);
+    let before = fa.closed().to_vec();
+    let mut malformed = rows(Operation::Append, 203, 204);
+    if let Frame::Bars(ref mut frame) = malformed {
+        frame.columns.volume.clear();
+    }
+    let mut batch = FeedBatch::new(&fa);
+    assert!(batch.apply(&mut fa, malformed).is_err());
+    assert_eq!(a.sync_batch(&fa, batch), SceneUpdate::Unchanged);
+    assert_eq!(fa.closed(), before);
+    assert!(Arc::ptr_eq(&p, &payload(&a, 0)));
+
+    // Row-dependent document, even without returned indicator data, must
+    // never reuse the plain conversion path.
+    let mut with_overlay = document();
+    if let Frame::Document {
+        ref mut document, ..
+    } = with_overlay
+    {
+        document
+            .indicators
+            .push(serde_json::json!({"id":"pending"}));
+    }
+    install(&mut fa, &mut a, vec![with_overlay]);
+    let p = payload(&a, 0);
+    install(&mut fa, &mut a, vec![rows(Operation::Append, 203, 204)]);
+    assert!(!Arc::ptr_eq(&p, &payload(&a, 0)));
+    assert!(a.main_series_matches_feed(&fa));
+}
+
+#[test]
+fn original_outbox_split_prefix_cannot_qualify_as_a_live_close() {
+    use std::sync::Arc;
+    const SPLIT: &str = include_str!("fixtures/closed_append_split_golden.ndjson");
+    let frames: Vec<Frame> = SPLIT
+        .lines()
+        .map(|line| match wire::parse(line.as_bytes()).unwrap() {
+            Message::Frame(frame) => frame,
+            _ => panic!("split bar frame"),
+        })
+        .collect();
+    assert_eq!(frames.len(), 11);
+    for early_forming in [false, true] {
+        let (mut s, mut f) = (ChartScene::new(), Feed::default());
+        install(&mut f, &mut s, vec![document(), frames[0].clone()]);
+        assert_eq!(f.expected_rows, 101);
+        assert!(f.presentation_current() && !f.complete_window());
+        for frame in &frames[1..frames.len() - 1] {
+            let prior = payload(&s, 0);
+            install(&mut f, &mut s, vec![frame.clone()]);
+            assert!(!Arc::ptr_eq(&prior, &payload(&s, 0)));
+        }
+        assert_eq!(f.closed().len(), 100);
+        assert!(!f.complete_window());
+        // Defensive adversarial ordering: an early forming row must not
+        // satisfy the missing closed replacement fragment, even though the
+        // general presentation complete_window includes a forming row.
+        if early_forming {
+            let mut batch = FeedBatch::new(&f);
+            assert!(
+                batch
+                    .apply(
+                        &mut f,
+                        Frame::Update {
+                            bar: row(101, 0.05),
+                            replay: false
+                        }
+                    )
+                    .unwrap()
+            );
+            assert_eq!(s.sync_batch(&f, batch), SceneUpdate::Incremental);
+            assert!(f.complete_window());
+        }
+        let prior = payload(&s, 0);
+        install(&mut f, &mut s, vec![frames.last().unwrap().clone()]);
+        assert_eq!(f.closed().len(), 101);
+        assert!(f.complete_window() && s.main_series_matches_feed(&f));
+        assert!(
+            !Arc::ptr_eq(&prior, &payload(&s, 0)),
+            "final one-row replacement fragment must fully convert"
+        );
+        let prior = payload(&s, 0);
+        install(&mut f, &mut s, vec![rows(Operation::Append, 101, 102)]);
+        assert_eq!(f.closed().len(), 102);
+        assert!(s.main_series_matches_feed(&f));
+        assert!(
+            Arc::ptr_eq(&prior, &payload(&s, 0)),
+            "only following genuine close may reuse"
+        );
+    }
+}
+
+#[test]
+#[ignore = "opt-in actual close/next forming stream-order baseline; no CI timing threshold"]
+fn actual_ordered_close_and_next_forming_one_or_split_drains() {
+    for n in [10_000, MAX_BARS] {
+        for split in [false, true] {
+            let (mut f, mut s, ctx) =
+                (Feed::default(), ChartScene::new(), egui::Context::default());
+            measure(
+                &mut f,
+                &mut s,
+                &ctx,
+                vec![document(), rows(Operation::Replace, 0, n)],
+                SceneUpdate::Rebuilt,
+            );
+            measure(
+                &mut f,
+                &mut s,
+                &ctx,
+                vec![Frame::Update {
+                    bar: row(n, 0.05),
+                    replay: false,
+                }],
+                SceneUpdate::Incremental,
+            );
+            let mut closed = Vec::new();
+            let mut next = Vec::new();
+            for i in n..n + 40 {
+                let new_forming = Frame::Update {
+                    bar: row(i + 1, 0.05),
+                    replay: false,
+                };
+                if split {
+                    closed.push(measure(
+                        &mut f,
+                        &mut s,
+                        &ctx,
+                        vec![rows(Operation::Append, i, i + 1)],
+                        SceneUpdate::Rebuilt,
+                    ));
+                    assert!(f.forming().is_none());
+                    next.push(measure(
+                        &mut f,
+                        &mut s,
+                        &ctx,
+                        vec![new_forming],
+                        SceneUpdate::Incremental,
+                    ));
+                } else {
+                    closed.push(measure(
+                        &mut f,
+                        &mut s,
+                        &ctx,
+                        vec![rows(Operation::Append, i, i + 1), new_forming],
+                        SceneUpdate::Rebuilt,
+                    ));
+                }
+                assert_eq!(f.closed().len(), (i + 1).min(MAX_BARS));
+                assert_eq!(
+                    f.closed().first().unwrap().time,
+                    row(i + 1 - f.closed().len(), 0.1).time
+                );
+                assert_eq!(f.closed().last().unwrap(), &row(i, 0.1));
+                assert_eq!(f.forming().unwrap(), &row(i + 1, 0.05));
+            }
+            stats(
+                n,
+                if split {
+                    "ordered_split_closed"
+                } else {
+                    "ordered_coalesced_close_then_forming"
+                },
+                &closed,
+            );
+            if split {
+                stats(n, "ordered_split_next_forming", &next);
+            }
+        }
+    }
+}

@@ -1304,3 +1304,107 @@ reference; this baseline intentionally does not weaken those guards.
 cargo test --release --locked --manifest-path crates/talyx_chart_native/Cargo.toml \
   --test native_paint_benchmark actual_native_cpu_paint_10k_50k -- --ignored --nocapture
 ```
+
+### Closed append: reuse validated render payloads, preserve widget replacement
+
+The follow-up optimization is deliberately incremental at **canonical
+render-row conversion**, not a different widget mutation API. A single
+strictly newer closed row in an already coherent, complete live candle
+window with no worker indicator/comparison dependency can reuse each
+unchanged rendered row. Pre-append closed-row count must already meet
+the original Outbox.split windowRows; a forming tick never satisfies
+a missing closed replacement fragment. A merge scan checks timestamp, bitwise OHLCV,
+lack of bar colors, and the exact three-field domain payload (including
+null volume and source time) against the current reducer. It clones the
+existing immutable payload Arc only after that comparison. A mismatched
+or missing row is converted afresh. This also handles the 50,000-closed
+row rollover and an already received newer forming bar correctly.
+Corrections, multiple changed frames, reset, replacement, splice,
+replay, special charts, local visual overrides and worker-dependent
+outputs use the original full conversion path.
+
+The original pinned widget's set_data, owned-overlay synchronization,
+price formatter, crosshair generation retirement and return value are
+unchanged. Its update/remove APIs have different event and
+history-completion semantics and a chunked bar-limit eviction policy;
+using them here would risk changing visible time/retention semantics.
+This optimization still scans and replaces the canonical vector
+(linear in retained history), but avoids rebuilding unchanged JSON
+payload maps and frees the old vector without destroying every map.
+
+The optimized tests use a separate full-conversion reference (same
+actual document/revision attached to the drain to force the unchanged
+full path), comparing complete renderer Bar values as well as actual
+native visible logical and UTC ranges, shapes, forming/closed states
+and the 50k rollover. They verify Arc identity for retained rows,
+non-reuse on a closed correction and ambiguous batches, and repair
+public-widget row mutations (OHLC, raw null/source metadata, colors,
+timestamp). Malformed input still fails validation without a
+presentation change. An actual two-scene pointer test verifies that
+shared pointer generation still retires and the old peer cursor can
+no longer dispatch after a payload-reusing closed append.
+
+Same cloud paired benchmark, using the exact preceding Stage 33
+release test executable and this candidate's release test executable
+in sequential A/B/A/B order on the same host. Methodology and fixture
+are unchanged (40 measured closes per run; synthetic plain candles;
+CPU only; other cloud work and scheduling jitter present). Values are
+milliseconds p50/p95, not cross-platform/native GPU or Electron
+comparisons.
+
+| History | Run | Old reducer+sync | Reuse reducer+sync | Old paint+tess | Reuse paint+tess |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 10,000 | A/B 1 | 5.701 / 8.529 | 1.625 / 1.845 | 1.161 / 1.684 | 0.853 / 1.147 |
+| 10,000 | A/B 2 | 4.986 / 6.165 | 2.034 / 8.858 | 1.026 / 1.296 | 1.177 / 4.643 |
+| 50,000 | A/B 1 | 23.249 / 31.938 | 8.835 / 27.287 | 2.604 / 3.499 | 2.615 / 4.364 |
+| 50,000 | A/B 2 | 24.355 / 77.146 | 10.657 / 13.777 | 2.695 / 7.810 | 3.133 / 4.378 |
+
+For the saturated 50k window, reducer+scene median fell by 62.0% and
+56.2% in the two pairings, respectively; 95th-percentile reducer+scene
+latency also improved in both, with evident scheduling jitter. At 10k
+median improved in both, but one p95 was noisier than the baseline. No speedup is asserted for
+the unchanged initial load or same-time forming path; no CI timing
+threshold. All benchmark samples retained identical canonical payload
+values and the same 527 shapes / 7 tessellated primitives. The full
+widget replacement remains the safe path for exact chart semantics.
+
+
+The literal original Python streams.split source is used to generate
+the split-window fixture (101 closed rows, ten 10-row fragments and
+one final singleton; reduced byte threshold 890 is test-only).
+Original source SHA256:
+030210fce30bdcfa2e71def5e1278b2a7f71c58f07be5fbc1020610c130a3b5f.
+Generated fixture SHA256:
+da2741c1ebef60454df8874ff8e5f39f8423ce5ee63797e6fec9c5283a2104a9.
+Every prefix is delivered in its own UI drain; the singleton final
+fragment must still fully convert. An adversarial early forming tick
+is not allowed to make a missing closed fragment eligible. Only the
+subsequent genuine close reuses payloads.
+
+A separate 40-sample synthetic workload follows the actual Outbox
+ordering (a close before the next forming tick). With both changes
+in the same drain, the safe multi-change fallback still applies;
+with separate drains only the close can reuse payloads. This is
+measured independently of the original single-close benchmark, using
+the final exact source on the same cloud:
+
+| History | Drain order | Reducer+scene p50/p95 ms | Paint+tess p50/p95 ms |
+| ---: | --- | ---: | ---: |
+| 10,000 | Coalesced close + next forming | 5.074 / 6.147 | 1.020 / 1.419 |
+| 10,000 | Split close | 1.713 / 2.131 | 0.789 / 1.062 |
+| 10,000 | Split next forming | 0.060 / 0.080 | 0.824 / 1.217 |
+| 50,000 | Coalesced close + next forming | 26.800 / 102.206 | 2.983 / 8.316 |
+| 50,000 | Split close | 8.828 / 11.357 | 2.569 / 3.512 |
+| 50,000 | Split next forming | 0.398 / 0.622 | 0.999 / 1.366 |
+
+A coalesced close plus next forming remains the next concrete CPU
+optimization opportunity. These are individual drain statistics, not
+combined wall-time quantiles or a live transport throughput claim.
+
+```sh
+python crates/talyx_chart_native/tests/generate_closed_append_split.py
+cargo test --release --locked --manifest-path crates/talyx_chart_native/Cargo.toml \
+  --test native_paint_benchmark
+cargo test --release --locked --manifest-path crates/talyx_chart_native/Cargo.toml \
+  --test native_paint_benchmark actual_ordered_close_and_next_forming_one_or_split_drains -- --ignored --nocapture
+```

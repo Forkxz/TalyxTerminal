@@ -3,14 +3,14 @@
 //! retains transport, session/authorization, Feed ownership, Host navigation,
 //! workspace lifecycle and explicit edit controls; this module makes no calls.
 use crate::{
-    adapter::document_renderer,
+    adapter::{document_renderer, same_plain_row},
     color_view,
     drawing_view::StoredDrawings,
     feed::{Feed, MAX_BARS},
     footprint_view::{FootprintCache, FootprintView},
     projection_view::{self, ProjectionMode, ProjectionView},
     series_view::ExternalView,
-    wire::{Document, Frame, WireError},
+    wire::{Document, Frame, Operation, WireError},
     workspace_alerts::{AlertLineView, WorkspaceAlerts},
 };
 use egui_charts::{
@@ -24,6 +24,31 @@ use std::{
     sync::Arc,
 };
 
+/// Merge-scan the retained renderer rows against the authoritative current
+/// canonical rows. An evicted first row is simply skipped; a correction,
+/// changed forming row, wrong slot, mutation or color is freshly converted.
+/// The same ordered Vec goes through the original widget replacement.
+fn reuse_canonical_rows(
+    feed: &Feed,
+    installed: &[egui_charts::model::Bar],
+) -> Vec<egui_charts::model::Bar> {
+    let mut prior = installed.iter().peekable();
+    let mut out = Vec::with_capacity(feed.closed().len() + usize::from(feed.forming().is_some()));
+    for raw in feed.bars() {
+        while prior
+            .peek()
+            .is_some_and(|r| r.time.timestamp_millis() < raw.time)
+        {
+            prior.next();
+        }
+        if prior.peek().is_some_and(|r| same_plain_row(r, raw)) {
+            out.push(prior.next().expect("matched retained row").clone());
+        } else if let Some(bar) = projection_view::main_bar(raw, false) {
+            out.push(bar);
+        }
+    }
+    out
+}
 /// Coalesce one outer UI drain. Call mark_reset on transport invalidation,
 /// even if a new valid replacement arrives in the same drain.
 #[derive(Debug, Clone, Copy)]
@@ -33,6 +58,7 @@ pub struct FeedBatch {
     was_loaded: bool,
     old_forming: Option<i64>,
     reset: bool,
+    single_closed_append: bool,
 }
 impl FeedBatch {
     pub fn new(feed: &Feed) -> Self {
@@ -42,11 +68,30 @@ impl FeedBatch {
             was_loaded: feed.loaded,
             old_forming: feed.forming().map(|b| b.time),
             reset: false,
+            single_closed_append: false,
         }
     }
     pub fn apply(&mut self, feed: &mut Feed, frame: Frame) -> Result<bool, WireError> {
         let is_update = matches!(&frame, Frame::Update { .. });
+        // Only consider one strictly newer closed row in an already coherent
+        // live batch. Corrections, replay, coalesced changes, splice and
+        // replacement retain the full conversion path. The original
+        // Outbox.split windowRows counts closed replacement rows, not a
+        // possible forming tick: require the complete closed prefix before
+        // applying the append, not merely a complete resulting window.
+        let append = !self.dirty
+            && !self.reset
+            && feed.presentation_current()
+            && feed.closed().len() >= feed.expected_rows
+            && !feed.partial
+            && !feed.replay
+            && matches!(&frame, Frame::Bars(b)
+                if b.op == Operation::Append && !b.replay && b.columns.time.len() == 1
+                && feed.closed().last().is_some_and(|old| old.time < b.columns.time[0]));
         let changed = feed.apply(frame)?;
+        if changed {
+            self.single_closed_append = append;
+        }
         self.dirty |= changed;
         if changed && !is_update {
             self.updates_only = false;
@@ -57,6 +102,7 @@ impl FeedBatch {
         self.dirty = true;
         self.updates_only = false;
         self.reset = true;
+        self.single_closed_append = false;
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,9 +426,12 @@ impl ChartScene {
                     p.precision.min(16) as usize,
                 )) as _
             }));
-        self.rebuild_main_bars(feed)
+        self.install_main_bars(feed, batch.single_closed_append)
     }
     fn rebuild_main_bars(&mut self, feed: &Feed) -> SceneUpdate {
+        self.install_main_bars(feed, false)
+    }
+    fn install_main_bars(&mut self, feed: &Feed, single_closed_append: bool) -> SceneUpdate {
         self.presentation_pending = feed.loaded && !feed.presentation_current();
         let empty = Feed::default();
         let feed = if feed.presentation_current() {
@@ -392,9 +441,31 @@ impl ChartScene {
         };
         let special = self.transparent_host(feed);
         let bars = if feed.loaded {
-            feed.bars()
-                .filter_map(|b| projection_view::main_bar(b, special))
-                .collect()
+            // Reuse only the plain, coherent, dependency-free conversion.
+            // Never replace the original set_data call with update/remove:
+            // the pinned widget has different eviction, history and event
+            // semantics on those APIs. Every reused payload is independently
+            // checked against the *current* reducer, including exact cap
+            // rollover and a formerly forming row.
+            let reuse = single_closed_append
+                && !special
+                && !feed.replay
+                && self.visual.is_none()
+                && feed.indicators.is_empty()
+                && feed.comparisons.is_empty()
+                && !self.external.colors.active()
+                && feed.document.as_ref().is_some_and(|doc| {
+                    doc.chart_type == "candles"
+                        && doc.indicators.is_empty()
+                        && doc.comparisons.is_empty()
+                });
+            if reuse {
+                reuse_canonical_rows(feed, self.chart.bars(SeriesId::MAIN))
+            } else {
+                feed.bars()
+                    .filter_map(|b| projection_view::main_bar(b, special))
+                    .collect()
+            }
         } else {
             Vec::new()
         };
