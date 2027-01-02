@@ -59,6 +59,15 @@ class NativeRetirement:
             lib.talyx_runtime_retire_commit.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64,ctypes.c_uint64,ctypes.c_uint32]
             lib.talyx_runtime_retire_commit.restype=ctypes.c_int32
             lib.talyx_runtime_retire_free.argtypes=[ctypes.c_void_p,ctypes.c_uint64];lib.talyx_runtime_retire_free.restype=ctypes.c_int32
+        self.receipt_enabled=self.runtime is not None and self.runtime.retirement_receipt
+        self.receipt_confirmed=0;self.receipt_faults=0
+        if self.receipt_enabled:
+            lib.talyx_runtime_retirement_confirm.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64,ctypes.c_uint64,ctypes.c_uint32]
+            lib.talyx_runtime_retirement_confirm.restype=ctypes.c_int32
+            lib.talyx_runtime_retirement_receipt_view.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.POINTER(ctypes.c_uint64),ctypes.c_size_t]
+            lib.talyx_runtime_retirement_receipt_view.restype=ctypes.c_int32
+            lib.talyx_runtime_retirement_abandon.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64]
+            lib.talyx_runtime_retirement_abandon.restype=ctypes.c_int32
         self.completed=CompletedBitmap() if self.runtime is not None and self.runtime.compact_retention else set()
         self.commits=0;self.prepares=0;self.preflight_faults=0;self.ambiguous=0;self.uncoordinated=0
     def _expected(self,i,ledger,endpoint,slot):
@@ -186,6 +195,33 @@ class NativeRetirement:
                 ledger._snapshot(x.ticket for x in rows if x.ticket not in ids)
                 valid.append(i)
             except Exception:failed.add(i)
+        if self.receipt_enabled and mask==15 and committed==15 and len(valid)==4 and not failed:
+            # Exact Host observations only: full prior commit/free ACKs and
+            # every original post-mirror check. No callback or socket terminal
+            # claim. Lost/malformed confirmation quarantines without replay.
+            try:
+                if self.lib.talyx_runtime_retirement_confirm(self.runtime.handle,plan,key,slot,15)!=0:
+                    raise ValueError("retirement mirror receipt")
+                raw=(ctypes.c_uint64*8)()
+                if self.lib.talyx_runtime_retirement_receipt_view(self.runtime.handle,key,raw,8)!=0:
+                    raise ValueError("retirement receipt view")
+                phase,p,scope,prepared,applied,latest,actual_slot,_storage=raw
+                if (phase,p,scope,prepared,applied,actual_slot)!=(7,plan,slot,15,15,row.slot):
+                    raise ValueError("retirement receipt identity")
+                if row.slot:
+                    current=reg.current.get(row.slot)
+                    if not key<=latest<=reg.high or (slot and (latest!=key or current is not None)) or (current is not None and latest!=reg.key(current)):
+                        raise ValueError("retirement receipt generation")
+                elif latest!=0:raise ValueError("retirement window receipt")
+                self.receipt_confirmed+=1
+            except Exception:
+                self.receipt_faults+=1;failed.update(valid);valid=[]
+        if self.receipt_enabled and (failed or (mask and not committed)):
+            # If a real prepare was hidden by a lost/forged response, block
+            # even its exact plan ID. This never frees or retries a plan and
+            # cannot affect another endpoint's actual outstanding plan.
+            try:self.lib.talyx_runtime_retirement_abandon(self.runtime.handle,key,slot)
+            except Exception:pass
         for i in valid:self._detach(i,self.ledgers[i],expected[i][1],result)
         # Quarantine only implicated domains, before growing any callback stack.
         for i in sorted(failed):result.poison[i]=self.ledgers[i].detach_poison()

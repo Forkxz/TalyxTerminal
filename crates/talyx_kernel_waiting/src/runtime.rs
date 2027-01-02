@@ -27,6 +27,7 @@ pub(super) struct Runtime {
     pub(super) streams: Box<Streams>,
     pub(super) events: Box<Events>,
     pub(super) plan: *mut c_void,
+    pub(super) retirement_receipt: Option<super::retirement_receipt::ReceiptFence>,
     plan_id: u64,
     plan_mask: u32,
     pub(super) sockets: std::collections::BTreeMap<u64, Box<super::framing::socket::Socket>>,
@@ -195,8 +196,15 @@ pub unsafe extern "C" fn talyx_runtime_registry_apply(
     a: u64,
     b: u64,
 ) -> i64 {
-    with_runtime!(h, r, -1, unsafe {
-        talyx_registry_apply((&mut *r.registry as *mut Registry).cast(), op, a, b)
+    with_runtime!(h, r, -1, {
+        let result =
+            unsafe { talyx_registry_apply((&mut *r.registry as *mut Registry).cast(), op, a, b) };
+        if result > 0 && op == 2 && a != 0 {
+            if let Some(fence) = &mut r.retirement_receipt {
+                fence.allocated_module(a, result as u64);
+            }
+        }
+        result
     })
 }
 /// # Safety
@@ -312,6 +320,11 @@ pub unsafe extern "C" fn talyx_runtime_retire_prepare(
         if !r.plan.is_null() || r.promotion.as_ref().is_some_and(|p| !p.used) {
             return 0;
         }
+        if let Some(fence) = &r.retirement_receipt {
+            if !fence.can_prepare(&r.registry, key, slot, mask) {
+                return 0;
+            }
+        }
         let Ok(next) =
             NEXT_PLAN.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         else {
@@ -337,6 +350,9 @@ pub unsafe extern "C" fn talyx_runtime_retire_prepare(
         r.plan = plan;
         r.plan_id = next;
         r.plan_mask = mask;
+        if let Some(fence) = &mut r.retirement_receipt {
+            fence.prepared(key, slot, mask, next);
+        }
         next
     })
 }
@@ -354,11 +370,20 @@ pub unsafe extern "C" fn talyx_runtime_retire_commit(
         if r.plan.is_null() || plan != r.plan_id {
             return -1;
         }
+        if let Some(fence) = &mut r.retirement_receipt {
+            if !fence.begin_commit(&r.registry, plan, key, slot, mask) {
+                return -1;
+            }
+        }
         let handles = r.handles(r.plan_mask);
         if !unsafe { rebind_runtime(r.plan, &mut *r.registry, handles) } {
             return -1;
         }
-        unsafe { talyx_retire_commit(r.plan, key, slot, mask) }
+        let result = unsafe { talyx_retire_commit(r.plan, key, slot, mask) };
+        if let Some(fence) = &mut r.retirement_receipt {
+            fence.applied(result);
+        }
+        result
     })
 }
 #[unsafe(no_mangle)]
@@ -367,7 +392,15 @@ pub unsafe extern "C" fn talyx_runtime_retire_free(h: *mut c_void, plan: u64) ->
         if r.plan.is_null() || plan != r.plan_id {
             return -1;
         }
+        if let Some(fence) = &r.retirement_receipt {
+            if !fence.can_release(plan) {
+                return -1;
+            }
+        }
         r.free_plan();
+        if let Some(fence) = &mut r.retirement_receipt {
+            fence.released(plan);
+        }
         0
     })
 }

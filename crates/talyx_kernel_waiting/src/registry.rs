@@ -6,7 +6,7 @@ use std::{
 };
 const LIVE: usize = 4096;
 const SLOTS: usize = 1024;
-const LIFETIME: u64 = 65536;
+pub(super) const LIFETIME: u64 = 65536;
 const BAD: i64 = -1;
 #[derive(Clone, Copy)]
 struct Endpoint {
@@ -148,6 +148,12 @@ impl Registry {
             self.endpoints.len() as u64,
             self.retired.len() as u64,
         ]
+    }
+    pub(super) fn retired_slot(&self, key: u64) -> Option<u64> {
+        self.retired.slot(key)
+    }
+    pub(super) fn stopped_slot_empty(&self, slot: u64) -> bool {
+        self.slots.contains(&slot) && !self.current.contains_key(&slot)
     }
     pub(super) fn retired_exact(&self, key: u64, slot: u64) -> bool {
         self.retired
