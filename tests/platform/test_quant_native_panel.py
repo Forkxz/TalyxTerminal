@@ -55,7 +55,7 @@ class Native:
                 self.counts[name] = self.counts.get(name, 0) + 1
                 try:
                     value = await platform.call(name, wire["input"], workspace=self.workspace)
-                    if name == "quant.start_run":
+                    if name in ("quant.start_run","quant.run_cell"):
                         assert isinstance(value.get("taskId"), str) and value["taskId"].startswith("t_")
                         self.task_refs.append(value["taskId"])
                     outcome = dict(status="ok", value=value)
@@ -480,6 +480,93 @@ def test_quant_native_cached_allocation_original_optimizer(tmp_path: Path):
                 native.frame()
                 print("QUANT_CACHED_ALLOCATION_REPORT",json.dumps({"run":run_id,"task":task_id,
                     "calls":native.counts,"metrics":actual["result"]["metrics"],"frames":native.frames},sort_keys=True))
+            finally:
+                native.close()
+    run(scenario())
+
+
+@pytest.mark.skipif(not SESSION, reason="build native Quant session example first")
+def test_quant_native_saved_notebook_original_kernel(tmp_path: Path):
+    """Two persisted harmless cells, exact real Jupyter task receipts, retained variables, stop."""
+    async def scenario():
+        async with real_modules(tmp_path,"quant") as platform:
+            ws=await platform.workspace("Native notebook fixture")
+            native=Native(ws,"native-notebook-panel")
+            try:
+                await native.op(platform,"mount",scope=native.scope,state={})
+                out=await native.op(platform,"submit",command=dict(type="create_object",kind="notebook",
+                    name="Native kernel arithmetic",folder=None,preset=None,copy_of=None))
+                obj=out["feed"]["detail"]; oid=obj["objectId"]
+                assert out["feed"]["kernel"]["state"]=="stopped"
+                native.frame()
+                outputs=[]
+                prior_session=None
+                for number,source,expected in (
+                    (1,'native_value = 7 * 6\nprint("native_notebook", native_value)',"native_notebook 42"),
+                    (2,'print("retained", native_value + 1)',"retained 43"),
+                ):
+                    out=await native.op(platform,"submit",command=dict(type="add_cell",object_id=oid,
+                        revision=revision(out["feed"]["detail"]),cell_type="code",source=source))
+                    cell=next(c for c in out["feed"]["object_part"]["cells"] if c.get("source")==source)
+                    cid=cell["cellId"]
+                    out=await native.op(platform,"submit",command=dict(type="run_cell",object_id=oid,
+                        cell_id=cid,timeout_seconds=30))
+                    assert len(native.task_refs)==number
+                    task_id=native.task_refs[-1]
+                    for _ in range(400):
+                        if out["activeTask"] is None: break
+                        await asyncio.sleep(0.1)
+                        out=await native.op(platform,"poll_task")
+                    assert out["activeTask"] is None,out
+                    actual=await platform.call("platform.tasks.get",{"taskId":task_id},workspace=ws)
+                    print("QUANT_NOTEBOOK_TASK",json.dumps({k:actual.get(k) for k in ("taskId","state","error","progress","result")},sort_keys=True))
+                    assert actual["action"]=="quant.run_cell",actual
+                    # Preserve the original isolation boundary. In restricted Linux
+                    # environments ZeroMQ cannot discover network interfaces, so the
+                    # genuine original Jupyter startup may be refused before any code.
+                    # No replacement runtime or policy bypass is used.
+                    error=actual.get("error") or {}
+                    stderr=(error.get("details") or {}).get("stderr","")
+                    if (number==1 and actual["state"]=="failed" and error.get("code")=="unavailable"
+                            and error.get("execution")=="not_started" and error.get("effects")=="none"
+                            and "Operation not permitted" in stderr and "ip_resolver.cpp" in stderr):
+                        assert out["feed"]["last_task"]["taskId"]==task_id
+                        assert out["feed"]["last_task"]["state"]=="failed"
+                        assert out["feed"]["last_cell_result"] is None
+                        assert out["target"]["type"]=="object"
+                        persisted=await platform.call("quant.read_object",{"objectId":oid,"part":"notebook"},workspace=ws)
+                        saved=next(c for c in persisted["cells"] if c["cellId"]==cid)
+                        assert expected not in json.dumps(saved.get("outputs"))
+                        native.frame()
+                        print("QUANT_NOTEBOOK_ENV_BLOCK",json.dumps({"state":actual["state"],"execution":error["execution"],
+                            "effects":error["effects"],"calls":native.counts,"frames":native.frames},sort_keys=True))
+                        pytest.skip("Original Jupyter kernel transport refused by restricted Linux process environment; verified no execution or fabricated outputs")
+                    assert actual["state"]=="completed",actual
+                    result=actual["result"]
+                    assert result["status"]=="ok" and result["saved"] is True
+                    assert out["feed"]["last_cell_result"]==result
+                    assert out["target"]["type"]=="object"
+                    assert expected in json.dumps(result["outputs"])
+                    persisted=await platform.call("quant.read_object",{"objectId":oid,"part":"notebook"},workspace=ws)
+                    saved=next(c for c in persisted["cells"] if c["cellId"]==cid)
+                    assert expected in json.dumps(saved["outputs"])
+                    assert out["feed"]["kernel"]["state"]=="idle"
+                    assert result["sessionId"]==out["feed"]["kernel"]["sessionId"]
+                    if prior_session is not None: assert result["sessionId"]==prior_session
+                    prior_session=result["sessionId"];outputs.append(expected)
+                    native.frame()
+                actual_kernel=await platform.call("quant.read_object",{"objectId":oid,"part":"kernel"},workspace=ws)
+                assert any(v["name"]=="native_value" for v in actual_kernel["variables"])
+                wrong=native.exchange("submit",command=dict(type="control_kernel",object_id=oid,
+                    session_id="foreign",execution_id=None,op="stop"))
+                assert not wrong["ok"] and not wrong["requests"]
+                out=await native.op(platform,"submit",command=dict(type="control_kernel",object_id=oid,
+                    session_id=prior_session,execution_id=None,op="stop"))
+                assert out["feed"]["kernel"]["state"]=="stopped"
+                assert not out["feed"]["kernel"]["variables"]
+                native.frame()
+                print("QUANT_NOTEBOOK_WORKFLOW",json.dumps({"calls":native.counts,
+                    "frames":native.frames,"outputs":outputs,"sessionRetained":True,"stopped":True},sort_keys=True))
             finally:
                 native.close()
     run(scenario())

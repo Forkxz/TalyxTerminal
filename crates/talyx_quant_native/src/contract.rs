@@ -292,12 +292,22 @@ impl WalkWindow {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActiveTask {
     pub task_id: String,
+    pub action: String,
+    pub cell_id: Option<String>,
     pub object_id: String,
     pub origin_request: u64,
     pub progress: Value,
     pub cancel_attempted: bool,
     pub cancel_uncertain: bool,
     pub status_unavailable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelOp {
+    Interrupt,
+    Stop,
+    Restart,
 }
 
 /// Typed commands only. Effects must be authorized by the host against the
@@ -416,6 +426,17 @@ pub enum Command {
         note: Option<String>,
         starred: Option<bool>,
     },
+    RunCell {
+        object_id: String,
+        cell_id: String,
+        timeout_seconds: Option<u64>,
+    },
+    ControlKernel {
+        object_id: String,
+        session_id: String,
+        execution_id: Option<String>,
+        op: KernelOp,
+    },
     AddCell {
         object_id: String,
         revision: Revision,
@@ -507,6 +528,8 @@ impl Command {
                 | Self::CancelTask { .. }
                 | Self::CancelRun { .. }
                 | Self::AnnotateRun { .. }
+                | Self::RunCell { .. }
+                | Self::ControlKernel { .. }
                 | Self::AddCell { .. }
                 | Self::ReplaceCell { .. }
                 | Self::DeleteCell { .. }
@@ -739,6 +762,25 @@ impl Command {
                 optional(&mut v, "note", s(note));
                 optional(&mut v, "starred", starred.map(|x| json!(x)));
                 action("manage_run", v)
+            }
+            RunCell {
+                object_id,
+                cell_id,
+                timeout_seconds,
+            } => {
+                let mut v = json!({"objectId":object_id,"cellId":cell_id});
+                optional(&mut v, "timeoutSeconds", timeout_seconds.map(|n| json!(n)));
+                action("run_cell", v)
+            }
+            ControlKernel {
+                object_id,
+                session_id,
+                execution_id,
+                op,
+            } => {
+                let mut v = json!({"objectId":object_id,"sessionId":session_id,"op":op});
+                optional(&mut v, "executionId", s(execution_id));
+                action("control_notebook_kernel", v)
             }
             AddCell {
                 object_id,

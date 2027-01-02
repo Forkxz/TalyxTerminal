@@ -62,6 +62,7 @@ enum Slot {
     Objects,
     Detail,
     Part,
+    Kernel,
     Runs,
     Run,
     RunPart,
@@ -83,6 +84,10 @@ impl Slot {
                 part: ObjectPart::Summary,
                 ..
             } => Self::Detail,
+            ReadObject {
+                part: ObjectPart::Kernel,
+                ..
+            } => Self::Kernel,
             ReadObject { .. } => Self::Part,
             ReadResources {
                 part: ResourcePart::Presets,
@@ -115,6 +120,8 @@ pub struct Feed {
     pub detail: Option<ObjectRow>,
     pub object_part: Option<Value>,
     pub object_part_cursor: Option<String>,
+    pub kernel: Option<Value>,
+    pub last_cell_result: Option<Value>,
     pub runs: Vec<Value>,
     pub runs_next: Option<String>,
     pub run: Option<Value>,
@@ -338,8 +345,8 @@ impl QuantPanel {
         {
             return LeaveDecision::Block{message:"Save or discard changes and reconcile any uncertain action before leaving this research.".into()};
         }
-        // Interactive notebook kernels belong to the original compatibility
-        // participant; this native first slice never claims it stopped them.
+        // Detaching an accepted saved-cell task does not stop the original kernel.
+        // Private interactive kernel sockets still belong to compatibility.
         LeaveDecision::Allow
     }
     pub fn dispose(&mut self) {
@@ -636,7 +643,25 @@ impl QuantPanel {
         }
         self.refresh().is_ok()
     }
+    pub fn read_kernel(&mut self) -> Result<(), String> {
+        let Some(o) = self
+            .feed
+            .detail
+            .as_ref()
+            .filter(|o| o.kind == Kind::Notebook && o.workspace_id == self.scope.workspace_id)
+        else {
+            return Err("Open this workspace's notebook".into());
+        };
+        self.enqueue(Command::ReadObject {
+            object_id: o.object_id.clone(),
+            part: ObjectPart::Kernel,
+            cursor: None,
+        })
+    }
     pub fn read_part(&mut self, part: ObjectPart) -> Result<(), String> {
+        if part == ObjectPart::Kernel {
+            return self.read_kernel();
+        }
         if self.draft_dirty {
             return Err("Save or discard the current draft before opening another section.".into());
         }
@@ -863,6 +888,69 @@ impl QuantPanel {
             Command::CancelRun { run_id } | Command::AnnotateRun { run_id, .. } => {
                 if !is_selected_run(run_id) {
                     return Err("Open current run first".into());
+                }
+            }
+            Command::RunCell {
+                object_id,
+                cell_id,
+                timeout_seconds,
+            } => {
+                if self.draft_dirty
+                    || !current.is_some_and(|o| {
+                        o.object_id == *object_id
+                            && o.kind == Kind::Notebook
+                            && o.workspace_id == self.scope.workspace_id
+                    })
+                    || timeout_seconds.is_some_and(|n| !(1..=3600).contains(&n))
+                    || !self.feed.object_part.as_ref().is_some_and(|v| {
+                        field(v, "part") == "notebook"
+                            && field(v, "objectId") == object_id
+                            && v["cells"].as_array().is_some_and(|a| {
+                                a.iter().any(|c| {
+                                    field(c, "cellId") == cell_id
+                                        && field(c, "cellType") == "code"
+                                        && c.get("source").is_some_and(Value::is_string)
+                                })
+                            })
+                    })
+                {
+                    return Err(
+                        "Require a loaded saved code cell in this workspace with no unsaved edit."
+                            .into(),
+                    );
+                }
+            }
+            Command::ControlKernel {
+                object_id,
+                session_id,
+                execution_id,
+                op,
+            } => {
+                if self.draft_dirty
+                    || !current.is_some_and(|o| {
+                        o.object_id == *object_id
+                            && o.kind == Kind::Notebook
+                            && o.workspace_id == self.scope.workspace_id
+                    })
+                    || session_id.is_empty()
+                    || !self.feed.kernel.as_ref().is_some_and(|k| {
+                        field(k, "objectId") == object_id
+                            && field(k, "sessionId") == session_id
+                            && (if *op == KernelOp::Interrupt {
+                                execution_id.as_ref().is_some_and(|id| {
+                                    k["running"].as_array().is_some_and(|a| {
+                                        a.iter().any(|r| field(r, "executionId") == id)
+                                    })
+                                })
+                            } else {
+                                execution_id.is_none()
+                            })
+                    })
+                {
+                    return Err(
+                        "Require exact original current kernel session/execution; refresh status."
+                            .into(),
+                    );
                 }
             }
             Command::AddCell {
@@ -1110,7 +1198,23 @@ impl QuantPanel {
                 } else {
                     self.populate_draft(&row);
                 }
+                let notebook =
+                    row.kind == Kind::Notebook && row.workspace_id == self.scope.workspace_id;
+                let id = row.object_id.clone();
                 self.feed.detail = Some(row);
+                if notebook && !self.draft_dirty {
+                    self.ui.section = Some(ObjectPart::Notebook);
+                    self.enqueue(Command::ReadObject {
+                        object_id: id.clone(),
+                        part: ObjectPart::Notebook,
+                        cursor: None,
+                    })?;
+                    self.enqueue(Command::ReadObject {
+                        object_id: id,
+                        part: ObjectPart::Kernel,
+                        cursor: None,
+                    })?;
+                }
             }
             ReadObject {
                 object_id,
@@ -1119,6 +1223,13 @@ impl QuantPanel {
             } => {
                 if field(&v, "objectId") != object_id || v.get("part") != Some(&json!(part)) {
                     return Err("Object part identity mismatch".into());
+                }
+                if *part == ObjectPart::Kernel {
+                    if text(&v, "state").is_none() {
+                        return Err("Invalid kernel status".into());
+                    }
+                    self.feed.kernel = Some(v);
+                    return Ok(());
                 }
                 if matches!(part, ObjectPart::Code | ObjectPart::Notebook) {
                     let current = self.feed.detail.as_ref().ok_or("Missing current object")?;
@@ -1305,6 +1416,8 @@ impl QuantPanel {
                     }
                     self.active_task = Some(ActiveTask {
                         task_id,
+                        action: "quant.start_run".into(),
+                        cell_id: None,
                         object_id: object_id.clone(),
                         origin_request: request_id,
                         progress: Value::Null,
@@ -1317,6 +1430,39 @@ impl QuantPanel {
                 } else {
                     self.finish_run(object_id, v)?;
                 }
+            }
+            RunCell {
+                object_id, cell_id, ..
+            } => {
+                let task_id = text(&v, "taskId")
+                    .filter(|id| id.starts_with("t_"))
+                    .ok_or("Missing original run_cell task reference")?;
+                if self.active_task.is_some() || text(&v, "runId").is_some() {
+                    return Err("Malformed or duplicate cell TaskRef".into());
+                }
+                self.active_task = Some(ActiveTask {
+                    task_id,
+                    action: "quant.run_cell".into(),
+                    cell_id: Some(cell_id.clone()),
+                    object_id: object_id.clone(),
+                    origin_request: request_id,
+                    progress: Value::Null,
+                    cancel_attempted: false,
+                    cancel_uncertain: false,
+                    status_unavailable: false,
+                });
+                self.feed.last_task = None;
+                self.feed.last_cell_result = None;
+                self.poll_task()?;
+            }
+            ControlKernel { object_id, op, .. } => {
+                if field(&v, "objectId") != object_id
+                    || v["op"] != json!(op)
+                    || text(&v, "state").is_none()
+                {
+                    return Err("Kernel control receipt mismatch".into());
+                }
+                self.read_kernel()?;
             }
             ReadTask { task_id } | CancelTask { task_id } => self.apply_task(task_id, v)?,
             CancelRun { run_id } | AnnotateRun { run_id, .. } => {
@@ -1391,7 +1537,7 @@ impl QuantPanel {
         if active.task_id != task_id
             || field(&v, "taskId") != task_id
             || field(&v, "module") != "quant"
-            || field(&v, "action") != "quant.start_run"
+            || field(&v, "action") != active.action
             || field(&v, "workspaceId") != self.scope.workspace_id
         {
             return Err("Task status identity mismatch; reconcile original task.".into());
@@ -1402,10 +1548,18 @@ impl QuantPanel {
                 self.unknown = None;
             }
             a.status_unavailable = false;
-            a.progress = v.get("progress").cloned().unwrap_or(Value::Null);
+            let progress = v.get("progress").cloned().unwrap_or(Value::Null);
+            if a.cell_id.as_ref().is_some_and(|id| {
+                progress.get("cellId").is_some() && field(&progress, "cellId") != id
+            }) {
+                return Err("Cell task progress mismatch".into());
+            }
+            a.progress = progress;
             return Ok(());
         }
         let object_id = active.object_id.clone();
+        let cell_id = active.cell_id.clone();
+        let progress = active.progress.clone();
         match field(&v, "state") {
             "completed" | "failed" | "cancelled" => {
                 self.active_task = None;
@@ -1417,10 +1571,32 @@ impl QuantPanel {
                 self.queue.retain(|q| self.pending.contains_key(&q.id));
                 self.unknown = None;
                 if field(&v, "state") == "completed" {
-                    self.finish_run(
-                        &object_id,
-                        v.get("result").cloned().ok_or("Missing task result")?,
-                    )?;
+                    let result = v.get("result").cloned().ok_or("Missing task result")?;
+                    if let Some(cell) = cell_id {
+                        if field(&result, "objectId") != object_id
+                            || field(&result, "cellId") != cell
+                            || field(&result, "taskId") != task_id
+                            || field(&result, "status") != "ok"
+                            || text(&result, "executionId").is_none()
+                            || text(&result, "sessionId").is_none()
+                            || text(&result, "codeDigest").is_none()
+                            || result["saved"].as_bool().is_none()
+                            || text(&progress, "sessionId")
+                                .is_some_and(|id| field(&result, "sessionId") != id)
+                            || text(&progress, "executionId")
+                                .is_some_and(|id| field(&result, "executionId") != id)
+                        {
+                            return Err(
+                                "Completed cell receipt mismatch; inspect original notebook."
+                                    .into(),
+                            );
+                        }
+                        self.feed.last_cell_result = Some(result);
+                        self.feed.last_task = Some(v);
+                        self.refresh()?;
+                    } else {
+                        self.finish_run(&object_id, result)?;
+                    }
                 } else {
                     let e = v.get("error").unwrap_or(&Value::Null);
                     self.error = Some(format!(

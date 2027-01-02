@@ -25,6 +25,7 @@ fn main() {
                 "navigate" => p.accept_target(v["target"].as_str().ok_or("Missing target")?),
                 "refresh" => p.refresh(),
                 "poll_task" => p.poll_task(),
+                "read_kernel" => p.read_kernel(),
                 "cancel_task" => p.request_cancel_task(),
                 "all" => p.set_all(v["value"].as_bool().ok_or("Missing all")?),
                 "search" => p.search(

@@ -149,6 +149,9 @@ impl QuantPanel {
                     ui.strong("Review action");ui.label(match &command {
                         Command::DeleteObject{..}=>"Delete this research object and its project, using original Quant’s undo backup.",
                         Command::DeleteCell{..}=>"Delete this notebook cell.",
+                        Command::RunCell{..}=>"Execute the current saved Python cell in the original notebook kernel. It can change variables and produce files; unsaved drafts are not executed. No automatic retry.",
+                        Command::ControlKernel{op:KernelOp::Restart|KernelOp::Stop,..}=>"Stop or restart this exact original notebook kernel. Its in-memory variables will be discarded.",
+                        Command::ControlKernel{..}=>"Interrupt only this exact current session/execution.",
                         Command::StartRun{..}|Command::StartSweep{..}|Command::StartWalk{..}=>"Run the saved research using existing cached data. No automatic data purchases or fills.",
                         Command::CancelRun{..}=>"Request cancellation through original Quant.",
                         _=>"Submit this change to the original Quant worker.",
@@ -635,7 +638,89 @@ impl QuantPanel {
     }
     fn cells_ui(&mut self, ui: &mut Ui, id: &str, part: &Value, rv: Option<Revision>) {
         ui.heading("Notebook cells");
-        ui.label("Read and edit persisted cells. Live kernel execution/streaming use original Quant until migrated.");
+        ui.label("Saved cells execute through the original Python kernel. Interactive live output/stdin/completion use the original workbench.");
+        if let Some(k) = self.feed().kernel.clone() {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(format!("Kernel: {}", string(&k, "state")));
+                    ui.label(format!("Python {}", string(&k, "pythonVersion")));
+                    if ui.button("Refresh kernel status").clicked() {
+                        let r = self.read_kernel();
+                        self.report(r);
+                    }
+                });
+                if let Some(session) = k["sessionId"].as_str().filter(|s| !s.is_empty()) {
+                    ui.horizontal(|ui| {
+                        for (name, op) in [
+                            ("Stop kernel…", KernelOp::Stop),
+                            ("Restart kernel…", KernelOp::Restart),
+                        ] {
+                            if ui
+                                .add_enabled(
+                                    !self.busy() && !self.draft_dirty(),
+                                    egui::Button::new(name),
+                                )
+                                .clicked()
+                            {
+                                self.ui.confirm = Some(Command::ControlKernel {
+                                    object_id: id.into(),
+                                    session_id: session.into(),
+                                    execution_id: None,
+                                    op,
+                                });
+                            }
+                        }
+                    });
+                    if let Some(running) = k["running"].as_array() {
+                        for run in running {
+                            if let Some(execution) = run["executionId"].as_str() {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("Running cell {}", string(run, "cell")));
+                                    if ui
+                                        .add_enabled(
+                                            !self.busy() && !self.draft_dirty(),
+                                            egui::Button::new("Interrupt…"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.ui.confirm = Some(Command::ControlKernel {
+                                            object_id: id.into(),
+                                            session_id: session.into(),
+                                            execution_id: Some(execution.into()),
+                                            op: KernelOp::Interrupt,
+                                        });
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                json_display(ui, "Kernel variables", &k["variables"]);
+            });
+        } else if ui.small_button("Read kernel status").clicked() {
+            let r = self.read_kernel();
+            self.report(r);
+        }
+        if let Some(result) = self.feed().last_cell_result.as_ref() {
+            ui.group(|ui| {
+                ui.label(format!(
+                    "Last execution {} · {}",
+                    string(result, "cellId"),
+                    if result["saved"] == true {
+                        "saved"
+                    } else {
+                        "not saved"
+                    }
+                ));
+                if result["saved"] != true {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "The original worker did not persist outputs. Review the saved notebook.",
+                    );
+                }
+                json_display(ui, "Original cell result", result);
+            });
+        }
         if let Some(cells) = part.get("cells").and_then(Value::as_array) {
             for c in cells {
                 let cid = string(c, "cellId");
@@ -648,6 +733,20 @@ impl QuantPanel {
                     let source = c.get("source").and_then(Value::as_str);
                     if let Some(source) = source {
                         ui.monospace(source);
+                        if ct == "code"
+                            && ui
+                                .add_enabled(
+                                    !self.busy() && !self.draft_dirty(),
+                                    egui::Button::new("Run saved cell…"),
+                                )
+                                .clicked()
+                        {
+                            self.ui.confirm = Some(Command::RunCell {
+                                object_id: id.into(),
+                                cell_id: cid.clone(),
+                                timeout_seconds: None,
+                            });
+                        }
                         if ui
                             .add_enabled(
                                 !self.draft_dirty() && rv.is_some(),

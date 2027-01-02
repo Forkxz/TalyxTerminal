@@ -16,7 +16,7 @@ worker; do not create a second order matcher/backtest engine.
 | Versioned project object operations (rename, move, copy, delete, formula, data/parameter settings) | Native using expectedVersion + expectedProjectDigest; unchanged worker/validation/store; unsupported complex editors use original compatibility |
 | Signal / Allocation / Strategy setup, underlying data/material plan, formula/code validation | Native shared editing and formula validation; native single/sweep/walk-forward setup and original validations; dedicated data source selectors, code editor, publish and advanced analyses still require parity |
 | Single run, histories, representative run, immutable result/report projections, run table, note/star/cancel | Native request/control/history, original scoped task polling/cancel, section/table reads, notes and stars, genuine successful cache-only Signal/Allocation/Strategy runs; core result charts are native; remaining advanced visualizations, full sweep/walk-forward report workflows, comparison and analyses require parity |
-| Notebook persisted cells (read/add/replace/delete) | Native version/digest-based operations; rich outputs, live kernel streams, execution queue, interrupts, session leave semantics and extraction stay original until migrated |
+| Notebook persisted cells and saved execution | Native version/digest-based read/edit, explicit original saved-cell task, exact kernel status/session controls and authoritative output display. Genuine task admission tested; successful kernel execution is environment-blocked in the restricted Linux fixture. Live private socket, stdin, streaming display/completion, execution queue and extraction still require parity |
 | Immutable snapshot Library | Native browse items/version metadata and pages; import/publish, values, code/report/refs, compare and archive stay original |
 | Package settings | Native status; install/uninstall, original optional packages, environment ownership stay original |
 | Original strategy execution `talyx_quant_engine` | Existing Rust/PyO3 native engine retained and validated through actual cached strategy; Python adapter/immutable material planning, reporting and store compatibility remain |
@@ -45,7 +45,7 @@ until embedding/feature compatibility is proven.
   ACL/caller/module/workspace/generation, handles user confirmations and transport;
   exact original `platform.tasks.get` and `platform.tasks.cancel` are permitted
   only for an accepted task reference in the mounted Quant workspace. Original
-  `quant.start_run` returns `{taskId}`; it is **not** a run identity. Only the
+  `quant.start_run` and `quant.run_cell` return `{taskId}`; it is **not** a run identity. Only the
   completed original task record with matching taskId/action/module/workspace/
   objectId and authoritative runId permits opening a report. ACK to cancel is
   not terminal. Detached panels do not cancel accepted tasks. Report summaries
@@ -61,8 +61,15 @@ until embedding/feature compatibility is proven.
   `capture_state()` returns current route/geometry/opaque keys without embedding
   content drafts. `accept_target()`/ `prepare_leave()` refuse unsaved or uncertain
   actions. `dispose()` retires in-flight presentation events, not global workers.
-  Original interactive notebooks still use compatibility path because their
-  attached/unattached kernel lifecycle belongs to original participant.
+  Native saved-cell task execution uses `quant.run_cell`, and retains exact task/cell/action/
+  session/execution identity. Original public status and `quant.control_notebook_kernel`
+  handle current-session stop/restart and exact execution interrupt. Stop/restart requires
+  confirmation because variable state is discarded. Unsaved drafts or non-code cells
+  cannot run. The original public action executes current saved server code, not an
+  unpublished draft; the backend retains existing code admission and save checks.
+  Original interactive notebook live socket remains the compatibility path because
+  attached/unattached kernel lifecycle and duplex websocket are distinct from manifest
+  research_facts stream; Shell owns a future scoped private socket bridge.
 - `module_event(scope, name)` reacts to original Quant change notifications;
   dirty/in-flight/ambiguous changes are not overwritten by automatic reads.
 - `Wire::Compatibility { state }` is a scoped **request** for Shell's original
@@ -129,3 +136,23 @@ terminal failure; no fabricated completion. Native report feed is compared
 against the original private report HTTP result, and original run-table
 actions and real headless egui frames are exercised. This is not a GUI
 platform packaging test or an investment recommendation.
+
+
+### Notebook saved-cell boundary
+
+The public saved-cell path is not the original frontend's private duplex
+`/notebooks/{object_id}/kernel/socket`. Native panels use the original scoped
+task action and a distinct `quant.run_cell` task subject; never open a research
+run for a cell result. Native tests exercise exact accepted simulated completion,
+stale/foreign cell/session refusal, no duplicate execution and saved outputs.
+The actual original Host/Quant test exercises task admission in a disposable
+fixture. In this restricted Linux environment the original Jupyter child fails
+during ZeroMQ startup with `Operation not permitted (src/ip_resolver.cpp:542)`;
+the actual task returns unavailable/not_started/effects=none and no outputs.
+The test verifies the original task failure and unchanged saved outputs, then
+skips the successful two-cell/retention/stop acceptance. No process isolation,
+network permission or original kernel transport was modified to bypass this.
+On an environment with supported original kernel transport, the same test
+executes two harmless Python arithmetic cells, verifies exact persisted output
+and session variable retention, then stops the exact kernel. Interactive live
+stdout/stdin/rich display and completion are not yet native.

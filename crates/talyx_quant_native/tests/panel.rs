@@ -414,3 +414,144 @@ fn wrong_task_subject_quarantine_and_no_replay() {
         .is_err()
     );
 }
+
+fn loaded_notebook() -> QuantPanel {
+    let mut p = p(json!({}));
+    p.take_requests();
+    p.accept_target("object:note").unwrap();
+    let summary = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Summary,
+                ..
+            }
+        )
+    });
+    let mut row = object("note", 2);
+    row["kind"] = json!("notebook");
+    row["name"] = json!("Arithmetic fixture");
+    assert!(ok(&mut p, &summary, row));
+    let requests = p.take_requests();
+    let cells = requests
+        .iter()
+        .find(|r| {
+            matches!(
+                r.command,
+                Command::ReadObject {
+                    part: ObjectPart::Notebook,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let kernel = requests
+        .iter()
+        .find(|r| {
+            matches!(
+                r.command,
+                Command::ReadObject {
+                    part: ObjectPart::Kernel,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(ok(
+        &mut p,
+        cells,
+        json!({"objectId":"note","part":"notebook","version":2,"projectDigest":"digest","cells":[
+        {"cellId":"c1","cellType":"code","source":"print(42)"},{"cellId":"md","cellType":"markdown","source":"note"}]})
+    ));
+    assert!(ok(
+        &mut p,
+        kernel,
+        json!({"objectId":"note","part":"kernel","state":"idle","sessionId":"epoch","running":[],"variables":[{"name":"x"}]})
+    ));
+    p
+}
+fn cell_command(id: &str) -> Command {
+    Command::RunCell {
+        object_id: "note".into(),
+        cell_id: id.into(),
+        timeout_seconds: Some(30),
+    }
+}
+fn cell_task(state: &str, cell: &str) -> Value {
+    json!({"taskId":"t_cell","module":"quant","action":"quant.run_cell","workspaceId":"ws","state":state,
+        "progress":{"cellId":"c1","sessionId":"epoch","executionId":"ex"},"result":{
+            "taskId":"t_cell","objectId":"note","cellId":cell,"sessionId":"epoch","executionId":"ex",
+            "codeDigest":"digest","status":"ok","saved":true,"version":3,"projectDigest":"next",
+            "outputs":[{"text":"42"}]}})
+}
+#[test]
+fn notebook_saved_cell_receipt_is_not_research_run() {
+    let mut p = loaded_notebook();
+    assert!(p.submit(cell_command("md")).is_err());
+    p.set_draft_dirty(true);
+    assert!(p.submit(cell_command("c1")).is_err());
+    p.set_draft_dirty(false);
+    p.submit(cell_command("c1")).unwrap();
+    let start = get(&mut p, |c| matches!(c, Command::RunCell { .. }));
+    assert_eq!(
+        start.command.wire(),
+        Wire::Action {
+            name: "quant.run_cell".into(),
+            input: json!({"objectId":"note","cellId":"c1","timeoutSeconds":30})
+        }
+    );
+    ok(&mut p, &start, json!({"taskId":"t_cell"}));
+    assert_eq!(p.active_task().unwrap().action, "quant.run_cell");
+    let poll = get(&mut p, |c| matches!(c, Command::ReadTask { .. }));
+    ok(&mut p, &poll, cell_task("running", "c1"));
+    p.poll_task().unwrap();
+    let poll = get(&mut p, |c| matches!(c, Command::ReadTask { .. }));
+    ok(&mut p, &poll, cell_task("completed", "c1"));
+    assert!(p.active_task().is_none());
+    assert!(p.unknown().is_none());
+    assert_eq!(
+        p.target(),
+        &Target::Object {
+            object_id: "note".into()
+        }
+    );
+    assert_eq!(
+        p.feed().last_cell_result.as_ref().unwrap()["outputs"][0]["text"],
+        "42"
+    );
+    assert!(
+        p.take_requests()
+            .iter()
+            .all(|r| !matches!(r.command, Command::ReadRun { .. }))
+    );
+}
+#[test]
+fn notebook_wrong_result_and_kernel_session_fail_closed() {
+    let mut p = loaded_notebook();
+    assert!(
+        p.submit(Command::ControlKernel {
+            object_id: "note".into(),
+            session_id: "wrong".into(),
+            execution_id: None,
+            op: KernelOp::Stop
+        })
+        .is_err()
+    );
+    assert!(
+        p.submit(Command::ControlKernel {
+            object_id: "note".into(),
+            session_id: "epoch".into(),
+            execution_id: Some("not-running".into()),
+            op: KernelOp::Interrupt
+        })
+        .is_err()
+    );
+    p.submit(cell_command("c1")).unwrap();
+    let start = get(&mut p, |c| matches!(c, Command::RunCell { .. }));
+    ok(&mut p, &start, json!({"taskId":"t_cell"}));
+    let poll = get(&mut p, |c| matches!(c, Command::ReadTask { .. }));
+    ok(&mut p, &poll, cell_task("completed", "foreign"));
+    assert!(p.unknown().is_some());
+    assert!(p.feed().last_cell_result.is_none());
+    assert!(p.submit(cell_command("c1")).is_err());
+}
