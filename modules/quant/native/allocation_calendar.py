@@ -5,6 +5,9 @@ import numpy as np
 import pandas as pd
 
 from .i18n import t
+from .rank_core import load as _load_rank_core
+
+_decision_core = _load_rank_core()
 
 PERIOD_CODE = {"daily": "D", "weekly": "W-FRI", "monthly": "M", "quarterly": "Q", "yearly": "Y"}
 STALE_DAYS = 20
@@ -56,13 +59,32 @@ def select_rebalance_schedule(index, traded_mask, frequency, first_pos, *, calen
     periods = index.to_period(PERIOD_CODE[frequency])
     columns = list(traded_mask.columns) if traded_mask is not None else []
     own = calendar_masks(index, columns, calendars, sessions or {})
-    common = np.ones(len(index), dtype=bool)
+    removed_by_col = []
     for a in columns:
         removed = np.zeros(len(index), dtype=bool)
         if a in (delisted_dates or {}):
             removed |= index > _naive_ts(delisted_dates[a])
         if member is not None:
             removed |= ~member[a].to_numpy()
+        removed_by_col.append(removed)
+    if _decision_core is not None and not periods.hasnans and isinstance(first_pos,(int,np.integer)) and first_pos >= 0:
+        # Calendar membership and period identities remain original Pandas.
+        # Only the deterministic boolean scheduling domain moves to Rust.
+        codes = pd.factorize(periods, sort=False)[0].astype(np.int64, copy=False)
+        own_arr = np.column_stack([own[a] for a in columns]) if columns else np.empty((len(index),0),dtype=bool)
+        removed_arr = np.column_stack(removed_by_col) if columns else np.empty_like(own_arr)
+        choices = _decision_core.allocation_calendar_schedule(codes,own_arr,removed_arr,int(first_pos))
+    else:
+        choices = _python_schedule_positions(periods, len(index), columns, own, removed_by_col, first_pos)
+    return [{"decisionPos":decision, "effectivePos":start,
+             "deferralNotice":t("Rebalance deferred to the next common trading session on {date}.",
+                                 date=str(index[start].date())) if deferred else None}
+            for decision,start,deferred in choices]
+
+
+def _python_schedule_positions(periods, rows, columns, own, removed_by_col, first_pos):
+    common = np.ones(rows, dtype=bool)
+    for a, removed in zip(columns, removed_by_col):
         common &= own[a] | removed
     if columns:
         common &= np.logical_or.reduce(list(own.values()))
@@ -82,11 +104,7 @@ def select_rebalance_schedule(index, traded_mask, frequency, first_pos, *, calen
         if not len(later):
             continue
         start = int(later[0])
-        notice = None
-        if not len(planned) or start > decision + 1:
-            notice = t("Rebalance deferred to the next common trading session on {date}.",
-                       date=str(index[start].date()))
-        schedule.append({"decisionPos": decision, "effectivePos": start, "deferralNotice": notice})
+        schedule.append((decision, start, not len(planned) or start > decision + 1))
         last_start = start
     return schedule
 
@@ -103,6 +121,16 @@ def _detect_stale_at(
     if traded_mask is None or traded_mask.empty or pos < 0:
         return set()
     active_map = cal_active if cal_active is not None else calendar_masks(traded_mask.index, traded_mask.columns, calendars, sessions)
+    if (_decision_core is not None and isinstance(pos,(int,np.integer)) and 0 <= pos < len(traded_mask)
+        and traded_mask.columns.is_unique and all(d == np.dtype(bool) for d in traded_mask.dtypes)):
+        own = np.column_stack([active_map[str(c)] for c in traded_mask.columns])
+        if own.shape == traded_mask.shape and own.dtype == np.dtype(bool):
+            indices = _decision_core.allocation_stale_assets(traded_mask.to_numpy(dtype=bool),own,int(pos),STALE_DAYS)
+            return {str(traded_mask.columns[i]) for i in indices}
+    return _python_stale_at(traded_mask,pos,active_map)
+
+
+def _python_stale_at(traded_mask,pos,active_map):
     stale: set[str] = set()
     for col in traded_mask.columns:
         name = str(col)

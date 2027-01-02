@@ -9,6 +9,8 @@ import numpy as np
 import pandas as pd
 
 from . import metrics as M
+
+_decision_core = M._rank_core
 from .allocation_calendar import (
     PERIOD_CODE,
     STALE_DAYS,
@@ -131,22 +133,80 @@ def _resample_benchmark_to_window(
     return aligned
 
 
-def _visible_state(returns, closes, known_at, factors, pos, stamp):
+def _python_publication_pending(visible, known, stamp, need_pending=True):
+    late = known.gt(stamp)
+    pending = (1 + visible.where(late, 0)).cumprod() if need_pending and late.any().any() else None
+    return late,pending
+
+
+def _publication_pending(visible, known, stamp, need_pending=True):
+    # Exact original DataFrame axes and numeric millisecond representation are
+    # prerequisites; original Pandas stays responsible for alignment and rare
+    # exceptional values. Preserve the original portfolio's float layout.
+    if (_decision_core is not None and isinstance(stamp,(int,float,np.integer,np.floating))
+        and np.isfinite(stamp) and abs(float(stamp)) < 2**53
+        and visible.index.equals(known.index) and visible.columns.equals(known.columns)
+        and visible.columns.is_unique and all(d == np.dtype("float64") for d in visible.dtypes)
+        and all(d in (np.dtype("float64"),np.dtype("int64")) for d in known.dtypes)):
+        values=visible.to_numpy(dtype=np.float64)
+        result=_decision_core.allocation_publication_pending(values,known.to_numpy(dtype=np.float64),float(stamp))
+        if result is not None:
+            late, pending=result
+            frame=pd.DataFrame(late,index=known.index,columns=known.columns,copy=False)
+            if not need_pending or not late.any():
+                return frame,None
+            # Original numerical values are unchanged; retain existing
+            # orientation at the Pandas optimizer-boundary division.
+            if values.flags.f_contiguous and not values.flags.c_contiguous:
+                pending=np.asfortranarray(pending)
+            return frame,pd.DataFrame(pending,index=visible.index,columns=visible.columns,copy=False)
+    return _python_publication_pending(visible,known,stamp,need_pending)
+
+
+def _decision_data(returns, closes, known_at, factors, pos, stamp):
     """Use only observations known at this instant, even for prior holdings and absolute prices."""
     visible = returns.iloc[:pos + 1]
     prices = closes.loc[:visible.index[-1]] if closes is not None else None
     if factors is not None and prices is not None:
         prices = prices.div(factors.loc[visible.index[-1]], axis=1)
+    late=None
     if known_at is not None:
-        late = known_at.iloc[:pos + 1].gt(stamp)
+        late, pending = _publication_pending(visible,known_at.iloc[:pos+1],stamp,prices is not None)
         if late.any().any():
             visible = visible.mask(late)
             if prices is not None:
-                # A snapshot equity curve compounds its full history. Remove unavailable
-                # factors from every subsequent level, not just the missing observation.
-                pending = (1 + returns.iloc[:pos + 1].where(late, 0)).cumprod()
+                # Remove not-yet-public return factors from all subsequent levels.
                 prices = prices.div(pending.reindex(prices.index, fill_value=1))
-    return visible, prices
+    return visible,prices,late
+
+
+def _visible_state(returns, closes, known_at, factors, pos, stamp):
+    visible,prices,_ = _decision_data(returns,closes,known_at,factors,pos,stamp)
+    return visible,prices
+
+
+def _python_execution_availability(traded_mask,start,next_pos,need_any,required):
+    while start <= next_pos and not traded_mask.iloc[start][need_any].any():
+        start += 1
+    if start > next_pos:
+        return start,set()
+    return start,{a for a in required if not bool(traded_mask.iloc[start][a])}
+
+
+def _execution_availability(traded_mask,start,next_pos,need_any,required):
+    if (_decision_core is not None and traded_mask.columns.is_unique
+        and isinstance(start,(int,np.integer)) and isinstance(next_pos,(int,np.integer))
+        and 0 <= start and 0 <= next_pos < len(traded_mask)
+        and all(d == np.dtype(bool) for d in traded_mask.dtypes)):
+        need = traded_mask.columns.get_indexer(need_any)
+        wanted = traded_mask.columns.get_indexer(required)
+        if len(need) and (need>=0).all() and (wanted>=0).all():
+            result=_decision_core.allocation_execution_day(traded_mask.to_numpy(dtype=bool),int(start),int(next_pos),need.tolist(),wanted.tolist())
+            if result is None:
+                return next_pos+1,set()
+            day, halted=result
+            return day,{traded_mask.columns[i] for i in halted}
+    return _python_execution_availability(traded_mask,start,next_pos,need_any,required)
 
 
 def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, on_period=None,
@@ -218,12 +278,11 @@ def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, o
         stamp = decisions.iloc[pos] if decisions is not None else None
         if decisions is not None and not np.isfinite(stamp):
             continue
-        visible, prices = _visible_state(returns, union_closes, known_at, factors, pos, stamp)
+        visible, prices, pending = _decision_data(returns, union_closes, known_at, factors, pos, stamp)
         window, period_ann, freq = build_fit_window(
             visible, prices, traded_mask, settings, pos=pos, dec_date=date, cov_freq=cov_freq,
             eff_union_ann=annual, eff_cov_ann=cov_ann)
         if known_at is not None:
-            pending = known_at.iloc[:pos + 1].gt(stamp)
             if freq == "daily":
                 window = window.loc[~pending.reindex(window.index).any(axis=1)]
             elif pending.any().any():
@@ -293,12 +352,10 @@ def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, o
         )
         exec_halted: set[str] = set()
         if traded_mask is not None and need_any:
-            while start <= next_pos and not traded_mask.iloc[start][need_any].any():
-                start += 1
+            start,exec_halted = _execution_availability(traded_mask,start,next_pos,need_any,required)
             if start > next_pos:
                 warnings.append({"kind": "halted", "message": t("No common execution day after {date}.", date=str(date.date()))})
                 continue
-            exec_halted = {a for a in required if not bool(traded_mask.iloc[start][a])}
         if start != sched["effectivePos"]:
             sched["deferralNotice"] = t("Rebalance deferred to the next common trading session on {date}.",
                                         date=str(index[start].date()))

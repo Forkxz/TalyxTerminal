@@ -1406,3 +1406,170 @@ def compute(data):
             print("QUANT_ROLLING_ML_WORKER_PROVENANCE",json.dumps({"workerPid":worker_pid,"task":req["taskId"],
                 "run":task["result"]["runId"],"provenance":expected},sort_keys=True))
     run(scenario())
+
+
+def test_quant_native_allocation_decisions_original_report(tmp_path: Path):
+    """Original cached allocation: single/full halt, stale asset and delayed immutable strategy returns."""
+    import math
+    from datetime import date, timedelta, datetime, time, timezone
+    from zoneinfo import ZoneInfo
+    root,symbols=synthetic_market_root(tmp_path,point_in_time=True)
+    replay=root/"localmarket"/"backend"/"entry.py"
+    source=replay.read_text()
+    marker='        async def history(source_id, target, kind, timeframe, price_basis, start, end, archive=None):'
+    assert source.count(marker)==1
+    # This alters only the disposable local source fixture, never Market.
+    source=source.replace(marker, """
+        month = spy_open.astype("datetime64[ns]").astype("datetime64[M]").astype(int) % 12 + 1
+        april = int(np.flatnonzero(month == 4)[0])
+        may = int(np.flatnonzero(month == 5)[0])
+        june = int(np.flatnonzero(month == 6)[0])
+        for i in range(3):
+            name = "FQNT" + chr(65+i)
+            hist, events = histories[name]
+            keep = np.ones(len(spy_open), dtype=bool)
+            if i == 0:
+                keep[april] = False
+            if i == 2:
+                keep[june:june+22] = False
+            keep[may] = False
+            histories[name] = ({key: arr[keep] for key, arr in hist.items()}, events)
+""" + marker)
+    replay.write_text(source)
+    async def scenario():
+        async with real_modules(tmp_path,"quant",root=root) as platform:
+            ws=await platform.workspace("Native allocation decisions fixture")
+            worker_pid=platform.process("quant").process.pid
+            cache={}
+            for symbol in symbols[:4]:
+                cache[symbol]=await platform.call("market.read_data",{"symbols":[symbol],"timeframe":"1d","start":"2025-01-01",
+                    "end":"2025-12-31","adjustment":"raw","limit":500},workspace=ws)
+                assert len(cache[symbol]["rows"])>100
+            async def finish(req):
+                assert req["taskId"].startswith("t_")
+                for _ in range(500):
+                    task=await platform.call("platform.tasks.get",{"taskId":req["taskId"]},workspace=ws)
+                    if task["state"] in ("completed","failed","cancelled"):break
+                    await asyncio.sleep(.1)
+                assert task["state"]=="completed",task
+                return task["result"]
+            # Immutable return series with explicit publication timestamps later
+            # than the primary market close on selected days.
+            folder=await platform.call("platform.workspace.folder",{"workspaceId":ws},workspace=ws)
+            lines=["date,value,available"]
+            for i,row in enumerate(cache[symbols[3]]["rows"]):
+                day=date.fromisoformat(row[1]); delay=3 if i%9==0 else (1 if i%5==0 else 0)
+                available=(day+timedelta(days=delay)).isoformat()+"T23:00:00Z" if delay else datetime.combine(day,time(16),tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc).isoformat()
+                value=.0015*math.sin(i/7)+.002*math.cos(i/11)+.0001
+                lines.append(f"{day},{value:.12f},{available}")
+            (Path(folder["path"])/"late_returns.csv").write_text("\n".join(lines)+"\n")
+            cfg={"filePath":"late_returns.csv","kind":"strategy_returns","columns":{"date":"date","value":"value","availableAt":"available"},
+                "currency":"USD","calendarId":"XNYS","netOfCost":True,"nonTradingDay":"error"}
+            preview=await finish(await platform.call("quant.preview_snapshot_import",cfg,workspace=ws))
+            assert preview["counts"]["ambiguous"]==0 and preview["counts"]["unmatched"]==0
+            published=await finish(await platform.call("quant.publish_snapshot",{"source":"from_import","previewId":preview["previewId"],
+                "name":"Fixture delayed strategy","requestId":"allocation-delay-fixture","resolutions":{}},workspace=ws))
+            assert published["kind"]=="strategy_returns" and published["rowCount"]>100
+            reports={}
+            for mode in ("market_halts","mixed_late_returns"):
+                pool=[{"ticker":symbol,"group":"Stocks","currency":"USD","from":""} for symbol in symbols[:3]]
+                if mode=="mixed_late_returns":pool.append({"ticker":published["name"],"name":published["name"],"group":"Strategies","kind":"strategy_returns","versionId":published["versionId"],"currency":"USD","from":""})
+                obj=await platform.call("quant.create_object",{"kind":"allocation","preset":"allocation_hrp","name":mode,
+                    "data":{"symbols":symbols[:3],"timeframe":"1d","start":"2025-01-01","end":"2025-12-31"},
+                    "params":{"pool":pool,"lookback":40,"frequency":"monthly","risk_free":"zero","benchmark":"","align":"auto"}},workspace=ws)
+                receipt=await finish(await platform.call("quant.start_run",{"objectId":obj["objectId"],"mode":"single","cacheOnly":True,
+                    "autoFillTicks":False,"autoFillFinancials":False},workspace=ws))
+                rid=receipt["runId"]
+                report=await route(platform,"quant","GET",f"/runs/{rid}?part=results",ws)
+                periods=await platform.call("quant.read_run_table",{"runId":rid,"table":"periods","format":"rows","limit":100},workspace=ws)
+                assert periods["rows"]
+                section=report["data"]["sections"]
+                assert section["summary"]["covarianceFrequency"]=="daily"
+                warning_kinds={w["kind"] for w in section["summary"]["warnings"]}
+                fields=[c["name"] for c in periods["columns"]]
+                recs=[dict(zip(fields,row)) for row in periods["rows"]]
+                if mode=="market_halts":
+                    assert {"asset_halted_execution","holiday_deferral","asset_stale_exit"}<=warning_kinds
+                    assert any(r["heldFrom"]=="2025-05-02" and r["decisionAt"].startswith("2025-04-30") for r in recs)
+                    assert any("FQNTA" in r["locked"] for r in recs)
+                else:
+                    assert any(r["availableAt"][:10]>r["heldFrom"] for r in recs)
+                    assert any(r["covSampleObs"]<40 for r in recs)
+                encoded=json.dumps({"metrics":receipt["metrics"],"sections":section,"periods":periods},sort_keys=True)
+                substitutions={rid:"FIXTURE_RUN",obj["objectId"]:"FIXTURE_OBJECT",published["versionId"]:"FIXTURE_VERSION",published["itemId"]:"FIXTURE_ITEM"}
+                # Original local Market generates a new instrumentId in each
+                # disposable database. Normalize only these fixture identities
+                # by the unchanged ticker; numerical and schedule fields remain exact.
+                for pool_row in section["settings"]["settings"]["pool"]:
+                    if pool_row.get("instrumentId"):
+                        substitutions[pool_row["instrumentId"]]="FIXTURE_INSTRUMENT_"+pool_row["ticker"]
+                for old,new in substitutions.items():encoded=encoded.replace(old,new)
+                reports[mode]=json.loads(encoded)
+            result=tmp_path/"allocation-decisions-numeric-projection.json"
+            result.write_text(json.dumps(reports,sort_keys=True));import hashlib
+            print("QUANT_ALLOCATION_DECISIONS_REPORT",json.dumps({"bytes":result.stat().st_size,"sha256":hashlib.sha256(result.read_bytes()).hexdigest(),
+                "modes":list(reports),"workerPid":worker_pid},sort_keys=True))
+    run(scenario())
+
+
+def test_quant_native_allocation_decision_worker_provenance(tmp_path: Path):
+    """Original isolated code allocation Worker verifies ABI8 causal domain."""
+    from modules.quant.native.rank_core import provenance
+    expected=provenance()
+    if expected.get("mode")!="bundle" or expected.get("abi",0)<8:
+        pytest.skip("build current Allocation native program bundle")
+    root,symbols=synthetic_market_root(tmp_path)
+    code=f"""import numpy as np
+import pandas as pd
+from quant.native import allocation_calendar as cal
+from quant.native import allocation_work as work
+from quant.native.rank_core import provenance
+
+def weights(returns_window, prev_weights, ctx=None):
+    assert provenance() == {expected!r}
+    assert cal._decision_core is work._decision_core
+    old=(cal._python_schedule_positions,cal._python_stale_at,work._python_execution_availability,work._python_publication_pending)
+    def deny(*args, **kwargs):
+        raise AssertionError('ordinary native allocation decision fell back')
+    cal._python_schedule_positions=cal._python_stale_at=work._python_execution_availability=work._python_publication_pending=deny
+    try:
+        idx=pd.bdate_range('2025-01-01',periods=25)
+        traded=pd.DataFrame(True,index=idx,columns=['A','B'])
+        traded.iloc[1,0]=False
+        traded.iloc[2,:]=False
+        traded.iloc[5:,0]=False
+        sched=cal.select_rebalance_schedule(idx,traded,'daily',0)
+        assert sched[0]['decisionPos']==0 and sched[0]['effectivePos']==1
+        assert cal._detect_stale_at(traded,24)=={{'A'}}
+        assert work._execution_availability(traded,1,3,['A','B'],['A','B'])==(1,{{'A'}})
+        assert work._execution_availability(traded,2,3,['A','B'],['A','B'])==(3,set())
+        r=pd.DataFrame({{'A':[.1,.2,-.1],'B':[.1,.1,.1]}})
+        known=pd.DataFrame({{'A':[0.,5.,0.],'B':[0.,0.,0.]}})
+        late,pending=work._publication_pending(r,known,2.)
+        assert late.iloc[1,0] and not late.iloc[0,0]
+        np.testing.assert_array_equal(pending['A'].to_numpy(),[1.,1.2,1.2])
+        assert not late.iloc[2,0]
+    finally:
+        cal._python_schedule_positions,cal._python_stale_at,work._python_execution_availability,work._python_publication_pending=old
+    return pd.Series(1./len(returns_window.columns),index=returns_window.columns)
+"""
+    async def scenario():
+        async with real_modules(tmp_path,"quant",root=root) as platform:
+            ws=await platform.workspace("Native allocation decision provenance fixture")
+            worker_pid=platform.process("quant").process.pid
+            for symbol in symbols[:3]:
+                page=await platform.call("market.read_data",{"symbols":[symbol],"timeframe":"1d","start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},workspace=ws)
+                assert len(page["rows"])>100
+            obj=await platform.call("quant.create_object",{"kind":"allocation","mode":"code","name":"Actual allocation decision provenance","code":code,
+                "data":{"symbols":symbols[:3],"timeframe":"1d","start":"2025-01-01","end":"2025-12-31"},
+                "params":{"lookback":40,"frequency":"monthly","risk_free":"zero","benchmark":"","align":"auto"}},workspace=ws)
+            req=await platform.call("quant.start_run",{"objectId":obj["objectId"],"mode":"single","cacheOnly":True,
+                "autoFillTicks":False,"autoFillFinancials":False},workspace=ws)
+            for _ in range(400):
+                task=await platform.call("platform.tasks.get",{"taskId":req["taskId"]},workspace=ws)
+                if task["state"] in ("completed","failed","cancelled"):break
+                await asyncio.sleep(.1)
+            assert task["state"]=="completed",task
+            print("QUANT_ALLOCATION_DECISION_WORKER_PROVENANCE",json.dumps({"workerPid":worker_pid,"task":req["taskId"],
+                "run":task["result"]["runId"],"provenance":expected},sort_keys=True))
+    run(scenario())

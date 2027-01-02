@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from . import rank_bundle
 
-ABI_VERSION = 7
+ABI_VERSION = 8
 _loaded_bundle_manifest = None
 
 
