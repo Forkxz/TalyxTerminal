@@ -14,13 +14,19 @@ struct Endpoint {
     ready: bool,
 }
 #[derive(Default)]
-struct Registry {
+pub(super) struct Registry {
     high: u64,
     slots: BTreeSet<u64>,
     current: BTreeMap<u64, u64>,
     endpoints: BTreeMap<u64, Endpoint>,
+    retired: BTreeMap<u64, u64>,
 }
 impl Registry {
+    pub(super) fn retired_exact(&self, key: u64, slot: u64) -> bool {
+        self.retired
+            .get(&key)
+            .is_some_and(|s| slot == 0 || *s == slot)
+    }
     fn next(&mut self) -> Option<u64> {
         if self.high >= LIFETIME {
             return None;
@@ -81,6 +87,7 @@ impl Registry {
                     return BAD;
                 }
                 self.endpoints.remove(&a);
+                self.retired.insert(a, b);
                 if b != 0 {
                     self.current.remove(&b);
                 }

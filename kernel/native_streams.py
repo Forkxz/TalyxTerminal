@@ -76,16 +76,22 @@ class NativeStreams:
     def _snapshot(self,expected):
         if self._invoke(6)!=list(expected):raise StreamUnavailable(True)
 
-    def poison(self):
+    def detach_poison(self):
         self._thread()
-        if self.poisoned:return
+        if self.poisoned:return []
         self.poisoned=True
         active=list(self.records.values());self.records.clear()
         # Only original exact active stream entries, never event registry.
         if self.mirror is not None:
             for k,v in list(self.mirror.items()):
                 if not v.event:del self.mirror[k]
+        return active
+
+    def deliver_poison(self,active):
         for entry in active:self.uncertain(entry.host_id,entry.stream)
+
+    def poison(self):
+        self.deliver_poison(self.detach_poison())
 
     def _key(self,endpoint):
         if self.registry is not None:return self.registry.key(endpoint)

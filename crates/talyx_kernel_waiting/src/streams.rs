@@ -4,19 +4,32 @@ const LIMIT: usize = 4096;
 const BAD: i32 = -1;
 const FULL: i32 = -2;
 const DUPLICATE: i32 = -3;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Fact {
     ticket: u64,
     provider: u64,
     origin: u64,
     subscription: u64,
 }
-#[derive(Default)]
-struct Streams {
+#[derive(Default, Clone, PartialEq, Eq)]
+pub(super) struct Streams {
     rows: Vec<Fact>,
     high: u64,
 }
 impl Streams {
+    pub(super) fn retire_existing(&mut self, endpoint: u64, out: &mut [u64; LIMIT]) -> i32 {
+        self.apply(
+            5,
+            Fact {
+                ticket: 0,
+                origin: endpoint,
+                provider: 0,
+                subscription: 0,
+            },
+            out,
+        )
+    }
+
     fn apply(&mut self, op: u32, key: Fact, out: &mut [u64; LIMIT]) -> i32 {
         match op {
             1 => {

@@ -76,14 +76,19 @@ class NativeCalls:
     def _snapshot(self,expected):
         if self._invoke(5)!=list(expected):raise CallUnavailable(True)
 
-    def poison(self):
+    def detach_poison(self):
         self._thread()
-        if self.poisoned:return
+        if self.poisoned:return []
         self.poisoned=True
         active=list(self.records.values());self.records.clear()
         if self.mirror is not None:self.mirror.clear()
-        for entry in active:
-            self.uncertain(entry.host_id,entry.call)
+        return active
+
+    def deliver_poison(self,active):
+        for entry in active:self.uncertain(entry.host_id,entry.call)
+
+    def poison(self):
+        self.deliver_poison(self.detach_poison())
 
     def _key(self,endpoint):
         if self.registry is not None:return self.registry.key(endpoint)

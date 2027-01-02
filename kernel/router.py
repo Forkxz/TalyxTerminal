@@ -112,10 +112,14 @@ class Router:
         self.waiting: list[_Waiting] = [] if native_waiting is None else native_waiting
         self.ready: dict[str, Endpoint] = {}
         self.native_registry=native_registry
+        self.native_retirement=None
         if native_registry is not None:
             if any(ledger is None for ledger in (native_waiting,native_calls,native_streams,native_events)):
                 raise ValueError("Selected shared registry requires all four ledgers")
             for ledger in (native_waiting,native_calls,native_streams,native_events):ledger.registry=native_registry
+            if getattr(native_registry,"coordinated",False):
+                from .native_retirement import NativeRetirement
+                self.native_retirement=NativeRetirement(self)
 
     def next_id(self) -> str:
         return f"{self.instance}-{next(self.ids)}"
@@ -157,8 +161,15 @@ class Router:
         purpose), its streams end so subscribers' SDKs open them again, and its own calls and streams go away."""
         if self.ready.get(module) is endpoint:
             del self.ready[module]
-        self.endpoint_closed(endpoint, provider_error=None if not stopped else ContractError(
-            "unavailable", t("{module} was stopped", module=module), execution="unknown", effects="may_have_occurred"))
+        provider_error=None if not stopped else ContractError(
+            "unavailable", t("{module} was stopped", module=module), execution="unknown", effects="may_have_occurred")
+        if self.native_retirement is not None:
+            retired=self.native_retirement.prepare(endpoint,module if stopped else None)
+            if retired is not None:
+                self._deliver_coordinated(retired,provider_error,module if stopped else None)
+                return
+        if self.native_retirement is not None:self.endpoint_closed(endpoint,provider_error=provider_error,_skip_coordinated=True)
+        else:self.endpoint_closed(endpoint,provider_error=provider_error)
         if stopped:
             if self.native_waiting is not None:
                 self.native_waiting.dispatch(self.native_waiting.provider(module),lambda item:item.fail(ContractError("unavailable",t("{module} was stopped",module=module))))
@@ -180,26 +191,19 @@ class Router:
         self.waiting = [item for item in self.waiting if item not in taken]
         return taken
 
-    def endpoint_closed(self, endpoint: Endpoint, *, provider_error: ContractError | None = None) -> None:
+    def endpoint_closed(self, endpoint: Endpoint, *, provider_error: ContractError | None = None, _skip_coordinated=False) -> None:
+        if self.native_retirement is not None and not _skip_coordinated:
+            retired=self.native_retirement.prepare(endpoint)
+            if retired is not None:
+                self._deliver_coordinated(retired,provider_error)
+                return
         if self.native_registry is not None:self.native_registry.retire(endpoint)
         self._unwait(endpoint)
         if self.native_calls is not None:
             self.native_calls.closing.append(endpoint)
             try:
                 for host_id,call,role in self.native_calls.endpoint(endpoint):
-                    try:
-                        if role==1:
-                            error=provider_error or provider_restarted(call.capability)
-                            call.origin.deliver({"t":"error","id":call.origin_id,"callId":host_id,"err":error.to_dict()})
-                            self._ended(call,None,error.to_dict())
-                        else:
-                            call.provider.deliver({"t":"cancel","id":host_id})
-                            self._ended(call,None,ContractError("cancelled",t("Caller disconnected"),execution="unknown",
-                                                               effects="may_have_occurred").to_dict())
-                    except Exception:
-                        # Callback/delivery may have already taken effect.
-                        # Terminal once, never replay or send a second reply.
-                        self._native_end_uncertain(call)
+                    self._finish_retired_call(host_id,call,role,provider_error)
             finally:self.native_calls.closing.pop()
         else:
             for host_id, call in list(self.calls.items()):
@@ -227,8 +231,7 @@ class Router:
                         if subscription.origin is endpoint:self._drop_subscription(host_id)
                     elif host_id in retired:
                         sub,role=retired[host_id]
-                        if role==1:self._native_stream_end(sub,provider_error or provider_restarted(sub.capability))
-                        else:self._native_stream_cancel(host_id,sub)
+                        self._finish_retired_stream(host_id,sub,role,provider_error)
             finally:self.native_streams.closing.pop()
         else:
             for host_id, subscription in list(self.subscriptions.items()):
@@ -238,6 +241,43 @@ class Router:
                     subscription.origin.deliver({"t": "end", "sub": subscription.origin_id, "err": error.to_dict()})
                 elif subscription.origin is endpoint:
                     self._drop_subscription(host_id)
+
+    def _finish_retired_call(self,host_id,call,role,provider_error):
+        try:
+            if role==1:
+                error=provider_error or provider_restarted(call.capability)
+                call.origin.deliver({"t":"error","id":call.origin_id,"callId":host_id,"err":error.to_dict()})
+                self._ended(call,None,error.to_dict())
+            else:
+                call.provider.deliver({"t":"cancel","id":host_id})
+                self._ended(call,None,ContractError("cancelled",t("Caller disconnected"),execution="unknown",
+                                                   effects="may_have_occurred").to_dict())
+        except Exception:
+            # Callback/delivery may have already taken effect.
+            # Terminal once, never replay or send a second reply.
+            self._native_end_uncertain(call)
+
+    def _finish_retired_stream(self,host_id,sub,role,provider_error):
+        if role==1:self._native_stream_end(sub,provider_error or provider_restarted(sub.capability))
+        else:self._native_stream_cancel(host_id,sub)
+
+    def _deliver_coordinated(self,retired,provider_error,stopped_module=None):
+        native=self.native_retirement
+        try:
+            # Native commit and all exact mirror removals are complete before
+            # any original callbacks. Keep existing inter-domain order.
+            native.deliver_poison(retired,0)
+            native.deliver_poison(retired,1)
+            for host_id,call,role in retired.calls:
+                self._finish_retired_call(host_id,call,role,provider_error)
+            native.deliver_poison(retired,3)
+            native.deliver_poison(retired,2)
+            for host_id,sub,role in retired.streams:
+                self._finish_retired_stream(host_id,sub,role,provider_error)
+            if stopped_module is not None:
+                self.native_waiting.dispatch(retired.waiting,lambda item:item.fail(
+                    ContractError("unavailable",t("{module} was stopped",module=stopped_module))))
+        finally:native.finish(retired)
 
     # ── frames arriving from an endpoint ─────────────────────────────────
 

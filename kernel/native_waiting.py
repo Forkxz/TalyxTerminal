@@ -111,11 +111,17 @@ class NativeWaiting:
         try:item.fail(error or QueueUnavailable())
         except Exception:log.warning("Native waiting callback failure; no retry")
 
-    def poison(self):
-        if self.poisoned:return
+    def detach_poison(self):
+        if self.poisoned:return []
         self.poisoned=True
         rows=list(self.records.values());self.records.clear()
+        return rows
+
+    def deliver_poison(self,rows):
         for record in rows:self.fail(record.item)
+
+    def poison(self):
+        self.deliver_poison(self.detach_poison())
 
     def _allowed(self):
         self._thread()
@@ -131,6 +137,7 @@ class NativeWaiting:
             from .native_registry import RegistryUnavailable
             try:
                 provider=self.registry.slot(item.module)
+                if provider in self.registry.closing_slots:return False
                 origin=self.registry.admit(item.origin)
             except RegistryUnavailable:return False
         else:

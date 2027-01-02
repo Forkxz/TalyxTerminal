@@ -10,12 +10,25 @@ struct Fact {
     origin: u64,
     request: u64,
 }
-#[derive(Default)]
-struct Calls {
+#[derive(Default, Clone, PartialEq, Eq)]
+pub(super) struct Calls {
     rows: Vec<Fact>,
     high: u64,
 }
 impl Calls {
+    pub(super) fn retire_existing(&mut self, endpoint: u64, out: &mut [u64; LIMIT]) -> i32 {
+        self.apply(
+            4,
+            Fact {
+                ticket: 0,
+                origin: endpoint,
+                provider: 0,
+                request: 0,
+            },
+            out,
+        )
+    }
+
     fn apply(&mut self, op: u32, key: Fact, out: &mut [u64; LIMIT]) -> i32 {
         match op {
             1 => {

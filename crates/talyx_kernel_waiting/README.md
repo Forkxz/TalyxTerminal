@@ -285,3 +285,55 @@ wrong shared status/ready responses (new admission rejected, previous
 admitted call completes once or queued call refused before dispatch),
 and reuses existing call/stream/event fixtures in the shared mode with
 their independent native ledger corruption tests.
+
+### Stage 74: selected coordinated retirement across four native ledgers
+
+Explicit fixture-only `coordinated=True` requires Stage73 shared registry,
+all four native ledgers and Stage72 native socket. Original default and
+all previous selected modes remain separate. The existing exact retired
+generation (and optional stopped logical module slot) authorizes a
+bounded native retirement plan over healthy domain handles. Native
+prepare clones the bounded opaque ledger states and uses the existing
+waiting/call/stream/event retire operations, without mutating originals.
+Independent Python object/ticket/order/role snapshots verify the native
+plan, including provider-before-origin precedence and stopped provider
+waiting exclusions. A single native commit checks exact full original
+states including monotonic high water, not just counts or visible tickets,
+then moves precomputed states into the selected healthy handles; no
+callbacks, await, or fallible allocation between checks and commit.
+One-shot plan consumes at most one commit attempt and is freed.
+Before any original external callback, all committed native post-state
+and original Python object/role mirrors are verified and removed.
+Existing original terminal callback helpers remain, delivery order is
+waiting-origin removal, calls, passive-event retirement / streams in
+original order, then stopped-module waiting callbacks. A temporary
+exact stopped-slot admission fence closes reentrant same-slot queue
+admission through that last callback.
+
+Malformed per-domain preflight output excludes and quarantines only
+that domain, healthy subset commits once; wrong/ambiguous commit ACK
+quarantines all participating domains, already-sent outcomes unknown,
+queued unsent not_started. Poison mirrors detach before any terminal
+callback, no fallback or retry of an attempted native transaction.
+A registry already poisoned (or failing its retirement) cannot establish
+a native retired generation, so no transaction is attempted and the
+previous explicit Stage73 *native* exact cleanup runs (counted as
+uncoordinated, never a Python ledger fallback). Prior already-poisoned
+domains are absent from healthy mask. Scope in-process owner thread;
+not an interprocess database transaction or production guarantee.
+Native retired generation membership is retained within the existing
+65,536 lifetime allocation bound (slots and endpoint/window generations
+share it; retire removes live capacity, not lifetime accounting).
+Realistic churn and exact Host restart after bound exhaustion require
+separate qualification before production; cap and nonreuse unchanged.
+
+`tests/live_retirement.py` runs original authenticated SDK/windows/real
+native sockets: true SDK SIGKILL with active calls/streams, actual
+synchronous terminal callback reentrancy (stale send/reply/unsub/event,
+peer endpoint close followed by actual socket close), stopped provider
+queued call and same-slot reentrant refusal, corrupt preflight subset and
+ambiguous after actual commit ACK, genuine selected registry and previous
+call/stream/event tests including independent domain fault isolation.
+Native tests include preflight nonmutation, exact provider role, subset
+commit, one-shot refusal and full-state ABA-style high-water change
+refusing without partial swap.

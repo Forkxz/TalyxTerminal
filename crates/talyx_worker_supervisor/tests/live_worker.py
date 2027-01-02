@@ -74,7 +74,9 @@ def proc_stat(pid):
         # comm can contain spaces and ')' so take suffix after last ')'.
         info=Path(f"/proc/{pid}/stat").read_text().rsplit(")",1)[1].split()
         return (info[0],int(info[1]),int(info[2]),int(info[3]),int(info[19]))
-    except FileNotFoundError:return None
+    # Linux may remove /proc/<pid>/stat between open and read on exit;
+    # both ENOENT and ESRCH mean that exact PID is no longer observable.
+    except (FileNotFoundError,ProcessLookupError):return None
 
 def direct_children(pid):
     try:return [int(x) for x in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]

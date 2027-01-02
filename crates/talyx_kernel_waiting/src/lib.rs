@@ -14,7 +14,7 @@ struct Fact {
     kind: u64,
     deadline: u64,
 }
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Eq)]
 struct Waiting {
     rows: Vec<Fact>,
     high: u64,
@@ -207,3 +207,5 @@ mod events;
 mod framing;
 
 mod registry;
+
+mod retirement;

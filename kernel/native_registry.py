@@ -32,7 +32,7 @@ class NativeRegistry:
         self.handle=lib.talyx_registry_new()
         if not self.handle:raise RegistryUnavailable()
         self.entries=weakref.WeakKeyDictionary() # live objects retained by original Host/ledger ownership
-        self.live={};self.slots={};self.current={};self.high=0;self.poisoned=False;self.operations=0
+        self.live={};self.slots={};self.current={};self.closing_slots=set();self.high=0;self.poisoned=False;self.operations=0
     def _invoke(self,op,a=0,b=0):
         if threading.get_ident()!=self.thread or self.poisoned or not self.handle:raise RegistryUnavailable()
         try:

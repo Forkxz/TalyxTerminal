@@ -292,7 +292,7 @@ class NativeWorkerFixture:
     No CLI/environment/remote option, generic executable or arguments,
     or production Market/Chart/provider worker path.
     """
-    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False, native_socket=False, registry=False):
+    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False, native_socket=False, registry=False, coordinated=False):
         self._binary=_verified_binary(binary,digest)
         if (waiting_binary is None)!=(waiting_digest is None):raise NativeWorkerUnavailable()
         self._waiting_raw=_verified_binary(waiting_binary,waiting_digest) if waiting_binary is not None else None
@@ -312,6 +312,8 @@ class NativeWorkerFixture:
         self.native_socket=native_socket
         if type(registry) is not bool or (registry and not (native_socket and inflight and streams and events)):
             raise NativeWorkerUnavailable()
+        if type(coordinated) is not bool or (coordinated and not registry):raise NativeWorkerUnavailable()
+        self._coordinated_enabled=coordinated
         self._registry_enabled=registry
         self._registry=None
         self._framing_enabled=framing
@@ -415,6 +417,7 @@ class NativeWorkerFixture:
             raise NativeWorkerUnavailable()
         from kernel.native_registry import NativeRegistry
         self._registry=NativeRegistry(self._waiting.lib)
+        self._registry.coordinated=self._coordinated_enabled
         return self._registry
 
     def close_waiting(self):

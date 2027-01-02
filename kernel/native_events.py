@@ -78,9 +78,9 @@ class NativeEvents:
     def _snapshot(self,expected):
         if self._invoke(5)!=list(expected):raise EventUnavailable(True)
 
-    def poison(self):
+    def detach_poison(self):
         self._thread()
-        if self.poisoned:return
+        if self.poisoned:return []
         self.poisoned=True
         active=list(self.records.values());self.records.clear()
         # Only passive event mirror/index; active streams/calls untouched.
@@ -88,7 +88,13 @@ class NativeEvents:
             for k,v in list(self.mirror.items()):
                 if v.event:del self.mirror[k]
             self.index.clear()
+        return active
+
+    def deliver_poison(self,active):
         for entry in active:self.uncertain(entry.host_id,entry.event)
+
+    def poison(self):
+        self.deliver_poison(self.detach_poison())
 
     def _origin(self,origin):
         if self.registry is not None:return self.registry.key(origin)
