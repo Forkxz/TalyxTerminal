@@ -858,7 +858,7 @@ def compute(data):
 
 @pytest.mark.skipif(not SESSION, reason="build native Quant session example first")
 def test_quant_native_holdings_backend_in_actual_allocation_worker(tmp_path: Path):
-    """The real isolated code-allocation child executes the native holding recurrence."""
+    """The real isolated code-allocation child executes native holding and linked attribution."""
     from modules.quant.native import allocation_holdings as H
     if H._hold_rows_core is None:
         pytest.skip("build native Quant rank extension first")
@@ -878,11 +878,15 @@ def test_quant_native_holdings_backend_in_actual_allocation_worker(tmp_path: Pat
             code=f"""import pandas as pd
 import numpy as np
 from quant.native import allocation_holdings as holding
+from quant.native import allocation_results as attribution
 assert holding._hold_rows_core.abi_version() == {abi!r}
 assert holding._hold_rows_core.source_hash() == {expected!r}
+assert attribution._attribution_core.abi_version() == {abi!r}
+assert attribution._attribution_core.source_hash() == {expected!r}
 def fail_fallback(*args, **kwargs):
     raise AssertionError("Unexpected Python fallback for ordinary synthetic holdings")
 holding._python_hold_rows = fail_fallback
+attribution._python_link_attribution = fail_fallback
 
 def weights(returns_window, prev_weights, ctx=None):
     result = holding.hold_period([1.2,-0.3], [[0.01,0.02]], borrow_pct=10.0,
@@ -890,7 +894,8 @@ def weights(returns_window, prev_weights, ctx=None):
     np.testing.assert_allclose(result[1], [0.0053], atol=1e-14)
     np.testing.assert_allclose(result[3], [0.0003], atol=1e-14)
     np.testing.assert_allclose(result[4], [0.0004], atol=1e-14)
-    return pd.Series(1/len(returns_window.columns), index=returns_window.columns)
+    raw = np.arange(len(returns_window.columns), 0, -1, dtype=float)
+    return pd.Series(raw/raw.sum(), index=returns_window.columns)
 """
             obj=await platform.call("quant.create_object",{"kind":"allocation","mode":"code",
                 "name":"Native holdings child provenance","code":code,
@@ -908,8 +913,10 @@ def weights(returns_window, prev_weights, ctx=None):
                 task=await platform.call("platform.tasks.get",{"taskId":native.task_refs[-1]},workspace=ws)
                 assert task["state"]=="completed",task
                 assert task["result"]["metrics"]
+                report=out["feed"]["run_part"]["data"]["sections"]["brinson"]
+                assert report["outOfPool"] is False and report["rows"] and report["total"]["closureError"]<1e-12
                 native.frame()
-                print("QUANT_NATIVE_HOLDINGS_CHILD",json.dumps(dict(abi=abi,source=expected,run=task["result"]["runId"],metrics=task["result"]["metrics"],frame=native.frames[-1]),sort_keys=True))
+                print("QUANT_NATIVE_HOLDINGS_CHILD",json.dumps(dict(abi=abi,source=expected,run=task["result"]["runId"],metrics=task["result"]["metrics"],attributionClosure=report["total"]["closureError"],frame=native.frames[-1]),sort_keys=True))
             finally:
                 native.close()
     run(scenario())

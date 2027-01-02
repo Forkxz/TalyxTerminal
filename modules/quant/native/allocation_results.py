@@ -8,6 +8,8 @@ import pandas as pd
 
 from . import i18n
 from . import metrics as M
+from .rank_core import load as _load_rank_core
+_attribution_core = _load_rank_core()
 
 
 def periods_frame(periods):
@@ -62,6 +64,35 @@ def _carino_factor(rp, rb):
         return float(val) if np.isfinite(val) else 1.0
     val = 1.0 / (1.0 + rp_c)
     return float(val) if np.isfinite(val) else 1.0
+
+
+def _python_link_attribution(wp, wb, p_contrib, b_contrib, rp_g, rb_g, rp_net_t, rb_t, bench_fee, c_eff_t, b_cost_t, m_cost_t):
+    """Original numerical Brinson-Fachler/Cariño kernel retained as exact fallback."""
+    n_days = len(rp_net_t)
+    rp_net_total = float(np.prod(1.0 + rp_net_t) - 1.0)
+    rb_total = float(np.prod(1.0 + rb_t) - 1.0)
+    k_total = _carino_factor(rp_net_total, rb_total)
+    if not np.isfinite(k_total) or abs(k_total) <= 1e-15:
+        alpha = np.ones(n_days, dtype=np.float64)
+    else:
+        alpha = np.array([_carino_factor(float(rp_net_t[t]), float(rb_t[t])) / k_total for t in range(n_days)], dtype=np.float64)
+        alpha = np.where(np.isfinite(alpha), alpha, 1.0)
+
+    has_wp_mat = np.abs(wp) > 1e-12
+    has_wb_mat = np.abs(wb) > 1e-12
+    alloc_t = (wp - wb) * (rb_g - rb_t[:, None]) - np.where(has_wb_mat, 0.0, b_contrib - wb * rb_g)
+    residual_p = p_contrib - wp * rb_g
+    selec_t = np.where(has_wp_mat, wb * (rp_g - rb_g), np.where(has_wb_mat, residual_p, 0.0))
+    inter_t = np.where(has_wp_mat, (wp - wb) * (rp_g - rb_g), np.where(has_wb_mat, 0.0, residual_p))
+
+    alloc = (alpha[:, None] * alloc_t).sum(axis=0)
+    selec = (alpha[:, None] * selec_t).sum(axis=0)
+    inter = (alpha[:, None] * inter_t).sum(axis=0)
+    linked_borrow_drag = float((alpha * (-b_cost_t)).sum())
+    linked_margin_drag = float((alpha * (-m_cost_t)).sum())
+    linked_cost_drag = float((alpha * (bench_fee - c_eff_t - b_cost_t - m_cost_t)).sum())
+
+    return alloc, selec, inter, linked_borrow_drag, linked_margin_drag, linked_cost_drag, rp_net_total, rb_total
 
 
 def brinson(
@@ -260,28 +291,15 @@ def brinson(
     m_cost_t = m_series.loc[common].to_numpy(dtype=np.float64)
     rp_net_t = rp_gross_t - c_eff_t - b_cost_t - m_cost_t
 
-    rp_net_total = float(np.prod(1.0 + rp_net_t) - 1.0)
-    rb_total = float(np.prod(1.0 + rb_t) - 1.0)
-    k_total = _carino_factor(rp_net_total, rb_total)
-    if not np.isfinite(k_total) or abs(k_total) <= 1e-15:
-        alpha = np.ones(n_days, dtype=np.float64)
-    else:
-        alpha = np.array([_carino_factor(float(rp_net_t[t]), float(rb_t[t])) / k_total for t in range(n_days)], dtype=np.float64)
-        alpha = np.where(np.isfinite(alpha), alpha, 1.0)
-
-    has_wp_mat = np.abs(wp) > 1e-12
-    has_wb_mat = np.abs(wb) > 1e-12
-    alloc_t = (wp - wb) * (rb_g - rb_t[:, None]) - np.where(has_wb_mat, 0.0, b_contrib - wb * rb_g)
-    residual_p = p_contrib - wp * rb_g
-    selec_t = np.where(has_wp_mat, wb * (rp_g - rb_g), np.where(has_wb_mat, residual_p, 0.0))
-    inter_t = np.where(has_wp_mat, (wp - wb) * (rp_g - rb_g), np.where(has_wb_mat, 0.0, residual_p))
-
-    alloc = (alpha[:, None] * alloc_t).sum(axis=0)
-    selec = (alpha[:, None] * selec_t).sum(axis=0)
-    inter = (alpha[:, None] * inter_t).sum(axis=0)
-    linked_borrow_drag = float((alpha * (-b_cost_t)).sum())
-    linked_margin_drag = float((alpha * (-m_cost_t)).sum())
-    linked_cost_drag = float((alpha * (bench_fee - c_eff_t - b_cost_t - m_cost_t)).sum())
+    linked = None
+    if _attribution_core is not None and np.ndim(bench_fee) <= 1 and np.shape(bench_fee) in ((), (n_days,)):
+        fee_array = np.broadcast_to(np.asarray(bench_fee, dtype=np.float64), (n_days,))
+        linked = _attribution_core.link_attribution(wp, wb, p_contrib, b_contrib, rp_g, rb_g,
+            rp_net_t, rb_t, fee_array, c_eff_t, b_cost_t, m_cost_t)
+    if linked is None:
+        linked = _python_link_attribution(wp, wb, p_contrib, b_contrib, rp_g, rb_g,
+            rp_net_t, rb_t, bench_fee, c_eff_t, b_cost_t, m_cost_t)
+    alloc, selec, inter, linked_borrow_drag, linked_margin_drag, linked_cost_drag, rp_net_total, rb_total = linked
 
     rows = [
         {
