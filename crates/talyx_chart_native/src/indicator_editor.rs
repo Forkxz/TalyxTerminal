@@ -669,6 +669,30 @@ fn style_meta(v: &Value) -> bool {
             .is_some_and(|x| matches!(x, "plot" | "hline" | "fill" | "bgcolor" | "candle" | "bar"))
 }
 
+/// Coarse Chart-owned capture admission; never exposes drafts, params, or
+/// private response data to the workspace coordinator. Re-evaluate from the
+/// same mounted owner on prepare AND capture, not only at button press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureState {
+    Ready,
+    LocalDraft,
+    Reviewed,
+    AwaitingReceipt,
+    OutcomeUnknown,
+}
+
+/// Retiring an owner is not permission to discard a selected/reviewed draft.
+/// The original workspace coordinator must already have explicitly admitted
+/// discard/closure or observed revocation. A dispatched uncertain operation
+/// is sticky across replacement of the Editor instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerRetirement {
+    Clean,
+    DiscardedLocalDraft,
+    DiscardedReview,
+    DispatchedUnknown,
+}
+
 // Shared editor presenter/state. Embeddings must supply their actual authenticated
 // owner readiness and use returned typed actions on their existing transport only.
 #[derive(Default)]
@@ -684,6 +708,7 @@ pub struct Editor {
     selected: Option<SettingsDraft>,
     review: Option<Review>,
     sent: Option<Sent>,
+    inherited_unknown: bool,
     message: Option<String>,
     style_tab: bool,
     numeric_text: BTreeMap<String, String>,
@@ -700,10 +725,63 @@ impl Editor {
             sent.interrupt();
         }
     }
+    /// Exact local participant state. Merely browsing the catalog (including a
+    /// pending read) is Ready, but selecting an instance is conservatively
+    /// LocalDraft until the user closes or finishes it. An undispatched review
+    /// and an unacknowledged dispatched request are independent blockers.
+    pub fn capture_state(&self) -> CaptureState {
+        if self.inherited_unknown {
+            return CaptureState::OutcomeUnknown;
+        }
+        if let Some(sent) = &self.sent {
+            return if sent.terminal == Some(Outcome::Unknown) {
+                CaptureState::OutcomeUnknown
+            } else {
+                // observe() must drain even a terminal result before capture.
+                CaptureState::AwaitingReceipt
+            };
+        }
+        if self.review.is_some() {
+            CaptureState::Reviewed
+        } else if self.selected.is_some() {
+            CaptureState::LocalDraft
+        } else {
+            CaptureState::Ready
+        }
+    }
+    pub fn capture_blocked(&self) -> bool {
+        self.capture_state() != CaptureState::Ready
+    }
+    /// Existing in-editor dispatch guard; does not substitute for capture.
     pub fn blocked(&self) -> bool {
-        self.sent
-            .as_ref()
-            .is_some_and(|s| !matches!(s.terminal, Some(Outcome::Confirmed | Outcome::Rejected)))
+        matches!(
+            self.capture_state(),
+            CaptureState::AwaitingReceipt | CaptureState::OutcomeUnknown
+        )
+    }
+    /// Retire a mounted scope only after the embedding's own authorization
+    /// and lifecycle checks. Return the coarse state for the owner ledger.
+    pub fn retire_owner(&mut self) -> OwnerRetirement {
+        let prior = self.capture_state();
+        self.interrupt();
+        match prior {
+            CaptureState::Ready => OwnerRetirement::Clean,
+            CaptureState::LocalDraft => OwnerRetirement::DiscardedLocalDraft,
+            CaptureState::Reviewed => OwnerRetirement::DiscardedReview,
+            CaptureState::AwaitingReceipt | CaptureState::OutcomeUnknown => {
+                OwnerRetirement::DispatchedUnknown
+            }
+        }
+    }
+    /// Carry a retired uncertain dispatch into the next mounted Editor;
+    /// neither a new generation, late receipt, nor catalog refresh clears it.
+    /// A verified external recovery must choose an explicitly fresh owner.
+    pub fn inherit_retirement(&mut self, retirement: OwnerRetirement) {
+        if retirement == OwnerRetirement::DispatchedUnknown {
+            self.inherited_unknown = true;
+            self.allow_edits = false;
+            self.message = Some(Outcome::Unknown.label().into());
+        }
     }
     pub fn receive(&mut self, r: &Response) {
         match &r.action {
@@ -753,6 +831,12 @@ impl Editor {
                 self.selected = None;
             }
             Action::CommitIndicator(review) => {
+                // The embedding must check blocked before dispatch. If it
+                // violates that contract, never overwrite the earlier outcome.
+                if self.blocked() {
+                    self.inherited_unknown = true;
+                    return;
+                }
                 self.sent = Some(Sent::new(review.clone()));
                 self.review = None;
                 self.allow_edits = false;
@@ -996,4 +1080,72 @@ fn input_ui(
         ui.label("Unsupported input");
     }
     true
+}
+
+#[cfg(test)]
+mod mounted_capture_tests {
+    use super::*;
+    use crate::wire::{Message, parse};
+    fn fixture() -> (Feed, Entry) {
+        let mut f = Feed::default();
+        for line in include_str!("../tests/fixtures/demo.ndjson").lines() {
+            if let Message::Frame(frame) = parse(line.as_bytes()).unwrap() {
+                f.apply(frame).unwrap();
+            }
+        }
+        let catalog=Catalog::parse(&json!({"entries":[{"source":"builtin","id":"sma","title":"SMA","shortTitle":"SMA","description":"","category":"Moving Averages","overlay":true,"digest":"fixture","inputs":[{"id":"length","title":"Length","type":"int","default":20}]}]})).unwrap();
+        (f, catalog.entries.into_iter().next().unwrap())
+    }
+    #[test]
+    fn mounted_capture_blocks_selected_review_and_pending_exactly() {
+        let (f, entry) = fixture();
+        let mut e = Editor::default();
+        e.open = true;
+        assert_eq!(e.capture_state(), CaptureState::Ready);
+        // A read-only catalog request has no uncommitted mutation.
+        e.sent(&Action::ReadIndicatorCatalog(1));
+        assert!(!e.capture_blocked());
+        e.selected = SettingsDraft::from_record(&f.document.as_ref().unwrap().indicators[0]);
+        assert_eq!(e.capture_state(), CaptureState::LocalDraft);
+        assert!(e.capture_blocked());
+        e.review = Some(Review::add(&f, &entry).unwrap());
+        assert_eq!(e.capture_state(), CaptureState::Reviewed);
+        assert!(e.capture_blocked());
+        let action = Action::CommitIndicator(e.review.as_ref().unwrap().clone());
+        e.sent(&action);
+        assert_eq!(e.capture_state(), CaptureState::AwaitingReceipt);
+        assert!(e.capture_blocked());
+        assert_eq!(e.retire_owner(), OwnerRetirement::DispatchedUnknown);
+        assert_eq!(e.capture_state(), CaptureState::OutcomeUnknown);
+        assert!(e.capture_blocked());
+        let mut next = Editor::default();
+        next.inherit_retirement(OwnerRetirement::DispatchedUnknown);
+        assert_eq!(next.capture_state(), CaptureState::OutcomeUnknown);
+        next.interrupt();
+        next.receive(&Response {
+            action,
+            http_status: Some(409),
+            result: Err("late original rejection".into()),
+        });
+        assert!(next.blocked());
+        assert!(next.capture_blocked());
+        assert_eq!(next.retire_owner(), OwnerRetirement::DispatchedUnknown);
+        next.inherit_retirement(OwnerRetirement::Clean);
+        assert!(next.capture_blocked());
+    }
+    #[test]
+    fn mounted_retirement_reports_local_discard_and_never_autoadmits_capture() {
+        let (f, entry) = fixture();
+        let mut e = Editor::default();
+        e.selected = SettingsDraft::from_record(&f.document.as_ref().unwrap().indicators[0]);
+        assert!(e.capture_blocked());
+        assert_eq!(e.retire_owner(), OwnerRetirement::DiscardedLocalDraft);
+        // Only the original owner which explicitly admitted discard receives
+        // this receipt; the new owner has no stale draft or mutation.
+        assert_eq!(e.capture_state(), CaptureState::Ready);
+        e.review = Some(Review::add(&f, &entry).unwrap());
+        assert!(e.capture_blocked());
+        assert_eq!(e.retire_owner(), OwnerRetirement::DiscardedReview);
+        assert_eq!(e.capture_state(), CaptureState::Ready);
+    }
 }
