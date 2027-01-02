@@ -174,3 +174,16 @@ fn markdown_preserves_inert_code_tables_and_unicode() {
     );
     assert_eq!(blocks[4], MarkdownBlock::List("-".into(), "list".into()));
 }
+
+#[test]
+fn markdown_inline_link_is_inert_and_preserves_label() {
+    use talyx_developer_native::{MarkdownInline, markdown_inlines};
+    let tokens = markdown_inlines("α **bold** `code` *em* [label](https://example.invalid)");
+    assert!(tokens.contains(&MarkdownInline::Strong("bold".into())));
+    assert!(tokens.contains(&MarkdownInline::Code("code".into())));
+    assert!(tokens.contains(&MarkdownInline::Emphasis("em".into())));
+    assert!(tokens.contains(&MarkdownInline::Link {
+        label: "label".into(),
+        destination: "https://example.invalid".into()
+    }));
+}

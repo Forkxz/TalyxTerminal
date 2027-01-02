@@ -795,6 +795,106 @@ pub fn markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
     }
     blocks
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarkdownInline {
+    Text(String),
+    Code(String),
+    Strong(String),
+    Emphasis(String),
+    Link { label: String, destination: String },
+}
+/// Original Markdown link labels are rendered without click handlers or URL
+/// activation. Keep the destination in the parsed value, never execute it.
+pub fn markdown_inlines(text: &str) -> Vec<MarkdownInline> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    let mut plain = 0;
+    while at < text.len() {
+        let tail = &text[at..];
+        let found = if tail.starts_with('`') {
+            tail[1..]
+                .find('`')
+                .filter(|n| *n > 0)
+                .map(|n| (n + 2, MarkdownInline::Code(tail[1..n + 1].into())))
+        } else if tail.starts_with("**") {
+            tail[2..]
+                .find("**")
+                .filter(|n| *n > 0 && !tail[2..n + 2].contains('*'))
+                .map(|n| (n + 4, MarkdownInline::Strong(tail[2..n + 2].into())))
+        } else if tail.starts_with('*') {
+            tail[1..]
+                .find('*')
+                .filter(|n| *n > 0 && tail[1..n + 1].trim() == &tail[1..n + 1])
+                .map(|n| (n + 2, MarkdownInline::Emphasis(tail[1..n + 1].into())))
+        } else if tail.starts_with('[') {
+            tail[1..].find("](").and_then(|n| {
+                let start = n + 3;
+                let end = tail[start..].find(')')? + start;
+                let destination = &tail[start..end];
+                if n == 0 || destination.is_empty() || destination.chars().any(char::is_whitespace)
+                {
+                    return None;
+                }
+                Some((
+                    end + 1,
+                    MarkdownInline::Link {
+                        label: tail[1..n + 1].into(),
+                        destination: destination.into(),
+                    },
+                ))
+            })
+        } else {
+            None
+        };
+        if let Some((length, token)) = found {
+            if at > plain {
+                out.push(MarkdownInline::Text(text[plain..at].into()))
+            }
+            out.push(token);
+            at += length;
+            plain = at;
+        } else {
+            at += tail.chars().next().expect("nonempty").len_utf8();
+        }
+    }
+    if plain < text.len() {
+        out.push(MarkdownInline::Text(text[plain..].into()))
+    }
+    out
+}
+fn paint_inline(ui: &mut egui::Ui, text: &str) {
+    let color = ui.visuals().text_color();
+    let mut job = egui::text::LayoutJob::default();
+    for token in markdown_inlines(text) {
+        let mut format = egui::TextFormat {
+            font_id: egui::TextStyle::Body.resolve(ui.style()),
+            color,
+            ..Default::default()
+        };
+        let content = match token {
+            MarkdownInline::Text(s) => s,
+            MarkdownInline::Code(s) => {
+                format.font_id = egui::TextStyle::Monospace.resolve(ui.style());
+                format.background = ui.visuals().faint_bg_color;
+                s
+            }
+            MarkdownInline::Strong(s) => {
+                format.color = ui.visuals().strong_text_color();
+                s
+            }
+            MarkdownInline::Emphasis(s) => {
+                format.italics = true;
+                s
+            }
+            MarkdownInline::Link { label, .. } => {
+                format.underline = egui::Stroke::new(1., color);
+                label
+            }
+        };
+        job.append(&content, 0., format);
+    }
+    ui.label(job);
+}
 /// Text is always inert: no raw HTML, URLs, image fetching or browser handoff.
 fn paint_markdown(ui: &mut egui::Ui, content: &str, page: &mut usize) {
     let blocks = markdown_blocks(content);
@@ -843,7 +943,7 @@ fn paint_markdown(ui: &mut egui::Ui, content: &str, page: &mut usize) {
                         ui.end_row();
                         for row in rows {
                             for cell in row {
-                                ui.label(cell);
+                                paint_inline(ui, cell);
                             }
                             ui.end_row();
                         }
@@ -853,10 +953,10 @@ fn paint_markdown(ui: &mut egui::Ui, content: &str, page: &mut usize) {
                 ui.label(egui::RichText::new(format!("│ {text}")).italics());
             }
             MarkdownBlock::List(marker, text) => {
-                ui.label(format!("{marker} {text}"));
+                paint_inline(ui, &format!("{marker} {text}"));
             }
             MarkdownBlock::Paragraph(text) => {
-                ui.label(text);
+                paint_inline(ui, text);
             }
         }
     }
