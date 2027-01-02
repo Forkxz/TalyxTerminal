@@ -2,7 +2,7 @@
 from __future__ import annotations
 import ctypes
 from dataclasses import dataclass, field
-from .native_registry import UNKNOWN
+from .native_registry import UNKNOWN,_LIFETIME,RegistryUnavailable
 
 W=1000;L=4096
 class Output(ctypes.Structure):
@@ -17,6 +17,24 @@ class Retired:
     events:list=field(default_factory=list)
     poison:dict=field(default_factory=dict)
     slot:int=0
+
+class CompletedBitmap:
+    """Exact lifetime-only set of original numeric completed keys, no reclaim."""
+    __slots__=("_bits","_count")
+    def __init__(self):
+        self._bits=bytearray((_LIFETIME+8)//8);self._count=0
+    def __contains__(self,key):
+        return (type(key) is int and 0<key<=_LIFETIME
+                and bool(self._bits[key>>3]&(1<<(key&7))))
+    def add(self,key):
+        if type(key) is not int or not 0<key<=_LIFETIME:raise RegistryUnavailable()
+        bit=1<<(key&7);i=key>>3
+        if not self._bits[i]&bit:
+            self._bits[i]|=bit;self._count+=1
+    def __len__(self):return self._count
+    def __iter__(self):
+        # Private diagnostic only, ascending exact members.
+        return (k for k in range(1,_LIFETIME+1) if k in self)
 
 class NativeRetirement:
     def __init__(self,router):
@@ -41,7 +59,7 @@ class NativeRetirement:
             lib.talyx_runtime_retire_commit.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64,ctypes.c_uint64,ctypes.c_uint32]
             lib.talyx_runtime_retire_commit.restype=ctypes.c_int32
             lib.talyx_runtime_retire_free.argtypes=[ctypes.c_void_p,ctypes.c_uint64];lib.talyx_runtime_retire_free.restype=ctypes.c_int32
-        self.completed=set()
+        self.completed=CompletedBitmap() if self.runtime is not None and self.runtime.compact_retention else set()
         self.commits=0;self.prepares=0;self.preflight_faults=0;self.ambiguous=0;self.uncoordinated=0
     def _expected(self,i,ledger,endpoint,slot):
         reg=self.registry

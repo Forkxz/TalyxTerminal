@@ -16,8 +16,8 @@ class RuntimeUnavailable(ContractError):
 
 _DOMAINS=frozenset(("waiting","calls","streams","events","registry"))
 class NativeRuntime:
-    def __init__(self,lib,*,budget=None,batched_read_status=False,receive_budget=None,waiting_budget=None,bulk_receive=False):
-        if type(batched_read_status) is not bool or type(bulk_receive) is not bool or (bulk_receive and receive_budget is None):raise RuntimeUnavailable()
+    def __init__(self,lib,*,budget=None,batched_read_status=False,receive_budget=None,waiting_budget=None,bulk_receive=False,compact_retention=False):
+        if type(compact_retention) is not bool or type(batched_read_status) is not bool or type(bulk_receive) is not bool or (bulk_receive and receive_budget is None):raise RuntimeUnavailable()
         self.lib=lib;self.thread=threading.get_ident()
         lib.talyx_runtime_abi.argtypes=[];lib.talyx_runtime_abi.restype=ctypes.c_uint32
         if lib.talyx_runtime_abi()!=1:raise RuntimeUnavailable()
@@ -31,6 +31,14 @@ class NativeRuntime:
         self.budget=budget
         self.receive_budget=receive_budget
         self.bulk_receive=bulk_receive
+        self.compact_retention=compact_retention
+        if compact_retention:
+            try:
+                lib.talyx_runtime_retention_abi.argtypes=[];lib.talyx_runtime_retention_abi.restype=ctypes.c_uint32
+                lib.talyx_runtime_retention_configure.argtypes=[ctypes.c_void_p];lib.talyx_runtime_retention_configure.restype=ctypes.c_int32
+                if lib.talyx_runtime_retention_abi()!=1 or lib.talyx_runtime_retention_configure(self.handle)!=0:raise RuntimeUnavailable()
+            except (AttributeError,RuntimeUnavailable):
+                lib.talyx_runtime_free(self.handle);self.handle=None;raise RuntimeUnavailable() from None
         self.waiting_budget=waiting_budget
         self.batched_read_status=batched_read_status
         if batched_read_status:
