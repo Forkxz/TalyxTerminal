@@ -851,12 +851,14 @@ impl Editor {
                         }
                     }
                 });
+                let mut discard=false;
                 ui.horizontal(|ui|{
                     if ui.add_enabled(unchanged&&draft_valid&&edit_ready&&self.allow_edits,egui::Button::new("Review settings")).clicked(){
                         match Review::settings(feed,entry,draft){Ok(r)=>{self.review=Some(r);self.message=None;},Err(e)=>self.message=Some(e.into())}
                     }
-                    if ui.button("Back / discard draft").clicked(){self.selected=None;self.numeric_text.clear();}
+                    if ui.button("Back / discard draft").clicked(){discard=true;}
                 });
+                if discard{self.selected=None;self.numeric_text.clear();}
                 return;
             }
             ui.label("Current original Chart instances");

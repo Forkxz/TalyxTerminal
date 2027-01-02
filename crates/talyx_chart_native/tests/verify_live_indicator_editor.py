@@ -4,6 +4,10 @@ Native indicator requests perform no workspace save.
 Run from repo root with Host/PyneCore dependencies.
 """
 import asyncio
+import argparse
+import csv
+import io
+import subprocess
 import json
 import os
 from pathlib import Path
@@ -22,7 +26,7 @@ from tests.platform.test_window import Window
 
 ROOT=Path(__file__).resolve().parents[3]
 
-async def main():
+async def main(capture=None):
     with tempfile.TemporaryDirectory(prefix="talyx-indicator-editor-") as directory:
         root=Path(directory)
         official=prepare(root/"modules",("market",))
@@ -90,9 +94,50 @@ async def main():
                         old["drawings"][next(iter(extra))]=[]
                     assert old==new, "Unexpected original Chart state change"
                     print("PASS actual original Chart add/settings; peer/saved bytes/Host snapshot unchanged.")
+                    if capture:
+                        from verify_live_alert_history import actual_gui
+                        async def driver(capture_screen, _words, _wait_word, click):
+                            from PIL import Image, ImageOps
+                            def words():
+                                original=capture_screen()
+                                scale=3
+                                img=ImageOps.autocontrast(ImageOps.invert(original.convert("L"))).resize((original.width*scale,original.height*scale),Image.Resampling.LANCZOS)
+                                stream=io.BytesIO();img.save(stream,format="PNG")
+                                tsv=subprocess.run(["tesseract","stdin","stdout","--psm","11","tsv"],input=stream.getvalue(),capture_output=True,check=True).stdout.decode()
+                                return original,[{"text":v["text"].lower().strip(".,:[]"),"x":int(v["left"])/scale,"y":int(v["top"])/scale,
+                                  "w":int(v["width"])/scale,"h":int(v["height"])/scale} for v in csv.DictReader(tsv.splitlines(),delimiter="\t") if v["text"].strip()]
+                            async def visible(*parts):
+                                image=None
+                                try:
+                                    async with asyncio.timeout(30):
+                                        while True:
+                                            image,labels=await asyncio.to_thread(words)
+                                            for first in labels:
+                                                if first["text"]!=parts[0]:continue
+                                                line=sorted((x for x in labels if abs(x["y"]-first["y"])<5),key=lambda x:x["x"])
+                                                j=line.index(first)
+                                                section=line[j:j+len(parts)]
+                                                if [w["text"] for w in section]==list(parts):
+                                                    return dict(x=first["x"],y=first["y"],w=section[-1]["x"]+section[-1]["w"]-first["x"],h=max(w["h"] for w in section))
+                                            await asyncio.sleep(.3)
+                                except TimeoutError:
+                                    if image:image.save(capture.with_name(capture.stem+"-debug-"+parts[0]+".png"))
+                                    raise
+                            await click(await visible("indicators"))
+                            await click(await visible("refresh","catalog"))
+                            settings=await visible("settings","moving","average","simple")
+                            await click(settings)
+                            await visible("inputs")
+                            await visible("period")
+                            capture_screen().save(capture)
+                            print("PASS physical native GUI original indicator catalog and persisted instance settings.")
+                        await actual_gui(origin,workspace,a,env,None,capture,drive=driver)
+                        assert rows()==after and await host.workspaces.load(snapshot["snapshotId"])==saved_before
+
         finally:
             server.should_exit=True
             await serving
 
 if __name__=="__main__":
-    asyncio.run(main())
+    parser=argparse.ArgumentParser();parser.add_argument("--capture",type=Path);args=parser.parse_args()
+    asyncio.run(main(args.capture))
