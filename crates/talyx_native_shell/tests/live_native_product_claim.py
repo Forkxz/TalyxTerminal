@@ -15,9 +15,16 @@ def main():
         port=reserved.getsockname()[1]
         fd,writer=os.pipe()
         env=launch.child_environment(profile);env[launch.MODES[mode][3]]="yes"
+        composed=os.environ.get("TALYX_PRODUCT_COMPOSED_NATIVE_MODULES")
+        artifacts=None
+        if composed:
+            from scripts.native_product_runtime import freeze
+            from scripts.native_product_composition import freeze as freeze_modules
+            artifacts=freeze(launch.ROOT,profile)
+            freeze_modules(launch.ROOT,profile,Path(composed).resolve())
         report=Path(sys.argv[1])
         with (profile/"host.log").open("wb") as log:
-            host=subprocess.Popen([sys.executable,str(launch.SCRIPT),"--internal-demo",mode,str(profile),str(reserved.fileno()),str(writer)],cwd=launch.ROOT,env=env,
+            host=subprocess.Popen([sys.executable,str(launch.SCRIPT),"--internal-demo-composed" if composed else "--internal-demo",mode,str(profile),str(reserved.fileno()),str(writer)],cwd=launch.ROOT,env=env,
                 pass_fds=(reserved.fileno(),writer),stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
             workers=launch.OwnedWorkers(host)
             os.close(writer);reserved.close()
@@ -74,6 +81,12 @@ def main():
                 print("PASS real original Host/5 worker private claim, foreign/replay, unmounted action and empty/consumed ticket on fresh window denied",flush=True)
             finally:
                 os.close(fd)
-                launch.stop(host);assert workers.finish()["allExited"]
+                host_exit=launch.stop(host);cleanup=workers.finish();assert cleanup["allExited"]
+                if composed and report.exists():
+                    proof=json.loads((profile/"native-runtime-proof.json").read_text())
+                    assert host_exit==0 and proof["runtimeClosed"] and proof["restartActorClosed"] and not proof["remainingSocketOwners"]
+                    assert len(proof["generations"])==1 and set(proof["generations"][0]["backends"])=={"agent","developer","quant","chart","market"}
+                    value=json.loads(report.read_text());value.update(nativeRuntime=proof,nativeRuntimeArtifacts=artifacts,ownedWorkerCleanup=cleanup)
+                    report.write_text(json.dumps(value,indent=2))
                 if not report.exists():print((profile/"host.log").read_text()[-6000:],flush=True)
 if __name__=="__main__":main()

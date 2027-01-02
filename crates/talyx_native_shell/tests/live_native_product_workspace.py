@@ -67,7 +67,10 @@ def click_visible(conn,win,word,box, *,after=0.4):
 def main():
     out=Path(sys.argv[1]);out.mkdir(parents=True,exist_ok=False)
     report=out/"native-plugins.json"
-    conn=display.Display();proc=demo.launch("native-plugins",report,*(("--native-runtime",) if os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes" else ()))
+    composed=os.environ.get("TALYX_PRODUCT_COMPOSED_NATIVE_MODULES")
+    args=("--native-runtime",) if composed or os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes" else ()
+    if composed:args+=("--composed-native-modules",composed)
+    conn=display.Display();proc=demo.launch("native-plugins",report,*args)
     win=None
     try:
         win=demo.wait(lambda:demo.actual_window(conn),180)
@@ -122,7 +125,7 @@ def main():
             click_visible(conn,win,"Leave",(550,450,1180,680))
             result=demo.finished(proc,report,0)
             assert result["shellExit"]==0 and result["hostExit"]==0
-            if os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes":
+            if composed or os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes":
                 runtime=result["nativeRuntime"]
                 assert runtime["runtimeClosed"] and runtime["restartActorClosed"] and not runtime["remainingSocketOwners"] and not runtime["remainingTypedDomains"]
                 initial,restarted=runtime["generations"]
@@ -130,6 +133,9 @@ def main():
                 assert initial["workers"]["quant"]["sdk"]==old and restarted["workers"]["quant"]["sdk"]==fresh["pid"]
                 assert initial["workers"]["quant"]["registryKey"]!=restarted["workers"]["quant"]["registryKey"]
                 assert all(initial["workers"][m]==restarted["workers"][m] for m in initial["workers"] if m!="quant")
+                if composed:
+                    for sample in (initial,restarted):
+                        assert all(sample["backends"][m]["mode"]=="verified-native-bundle" and sample["backends"][m]["workerPid"]==sample["workers"][m]["sdk"] for m in ("agent","quant","developer"))
                 assert all({v["sdk"],v["guardian"],v["wrapper"]}<=set(result["ownedWorkerCleanup"]["trackedPids"]) for gen in runtime["generations"] for v in gen["workers"].values())
             print("PASS actual original Quant worker SIGKILL/restart, old native mount retired, exact original snapshot/data unchanged and owned cleanup",flush=True)
             return
@@ -196,7 +202,7 @@ def main():
         click_visible(conn,win,"Leave",(550,450,1180,680))
         result=demo.finished(proc,report,0)
         assert result["shellExit"]==0 and result["hostExit"]==0
-        if os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes":
+        if composed or os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes":
             runtime=result["nativeRuntime"]
             assert runtime["runtimeClosed"] and runtime["restartActorClosed"] and not runtime["remainingSocketOwners"] and not runtime["remainingTypedDomains"] and len(runtime["generations"])==1
         print("PASS actual native four domain presenters + original Market, genuine original window inventory, 3 authoritative original plugin writes, outer snapshot unchanged and explicit departure",flush=True)

@@ -498,3 +498,85 @@ physical original Agent same-conversation rename, Quant original object
 version increment through reviewed Save edits, and Developer scoped file
 save; other source, Chart/Market rows and original outer snapshot
 unchanged; actual explicit departure and all owners/processes retired.
+
+## Gate 6: composed independently migrated workers in the actual product
+
+The explicit disposable product command is now:
+
+```sh
+python scripts/native_shell_preview.py --confirm-disposable --demo native-plugins \
+  --native-runtime --composed-native-modules /absolute/path/to/verified-bundles
+```
+
+Use the three original owner-supplied archives with the exact filenames,
+source commits, module trees, UI source trees, archive hashes and member
+hashes committed in `scripts/native_product_composition.json`. Fetch
+those exact Git objects into this checkout before launching; the launcher
+never fetches or installs an external package. It verifies every source
+blob and bundle member, stages only the three modules in a new private
+profile, and refuses missing or differing inputs. The selected profile
+uses the existing original Host and unified Rust Runtime. No normal user
+profile, live provider, or default launch/configuration is changed.
+
+* Agent `a849feb0ebac72d766df1f87fdaac1eed0ad0482`: one existing native
+  store bundle, exact original scoped Agent action/route contracts.
+* Developer `418e0cdac850be12cd4b74cd2d26ecdac999132c`: documents3,
+  journal1, language2, packaging2, storage7 verified native artifacts,
+  exact original workspace checkpoint and source file semantics.
+* Quant `4ad75a9f2deb14db147ed0759df2b2b749838f6e`: native rank/math
+  ABI6 bundle, existing original strategy engine/SDK/Market interfaces.
+* Chart pin `693e876c82f1b8c85438c0e3f62ab059f747f140` and original
+  Chart worker; unchanged original Market worker and synthetic source.
+
+The launcher binds the actual authenticated SDK PID to its exact staged
+source and independently confirms loaded native library paths and SHA256
+from the owned process map. A real worker restart must qualify its fresh
+generation and libraries; staging an artifact alone is not proof of use.
+Native UI crates are independently pinned to the same exact module commits;
+no module controller or business implementation is copied into Shell.
+The resulting release binary SHA256 was
+`963497b1e8f9ecffbd6cc75b2304026aee96763ef70f0f29d3f1266f751cad86`
+on the Linux x86_64 CPython 3.12 synthetic fixture.
+
+Actual acceptance through the original product entry point with real
+Xvfb/Mesa window and actual original authenticated workers:
+
+1. Private claim, foreign/replayed/empty/unmounted action refusal and
+   cleanup PASS. All three independently migrated backends are observed
+   loaded in the exact original owner PID, five socket owners present.
+2. Physical five-pane mount, reviewed actual Chart mutation, three
+   capture-only panel changes, real Developer draft/prepare/checkpoint,
+   normal original save and ordered onSaved, exact fresh original
+   window/reopen PASS. Market/Quant/Agent business rows and unrelated
+   Developer file remain unchanged.
+3. Explicit test-only late conflict, after actual original Chart saved
+   revision 3 commit but before Developer postSaved completion, PASS
+   in both original Python worker mode and composed native worker mode:
+   original Developer edit version 2 followed by deliberately changed
+   synthetic second file yields actual original save `conflict`.
+   The exact old Host snapshot bytes are restored, Chart saved/current
+   revision 3 and its exact document remain advanced, the previously
+   committed Developer first source write and competing second file
+   remain. No automatic fresh-window reopen or retry; the UI reports
+   partial save and requires explicit departure. This is not a cross-store
+   atomic rollback or a claim that Developer postSaved ran successfully.
+   The independent profile IDs/hashes differ between these two runs by
+   design; assertions compare each run's own original byte images.
+4. Actual Quant SDK SIGKILL, fresh native Runtime generation/PID with
+   the same independently verified Quant bundle, other four exact owners
+   unchanged, old UI mount retired and original snapshot/business
+   state unchanged PASS. Every tracked worker/owner and private profile
+   is released on exit.
+
+The selected native module backend boundaries are not an all-Rust
+Host. Python still owns original HTTP/WS, session/permission, SDK and
+business interoperability paths, has original durable workspace authority,
+and remains the default. Agent model/provider/graph integration,
+Developer language/IDE platform integration, Quant interactive notebook
+kernel/private WebSocket and other existing external libraries require
+their actual plugin-owned compatibility paths; this product run does not
+claim live-provider, external tool, or full module-feature acceptance.
+Market data-source compatibility remains deferred by design. Original
+Electron GUI cannot be launched in this Linux cloud sandbox, so no
+Electron cross-reopen GUI signoff, complete production default, Mac/Windows
+package, or desktop latency claim follows from this gate.

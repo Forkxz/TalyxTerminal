@@ -28,9 +28,13 @@ def rows(profile,ws):
 def main():
     out=Path(sys.argv[1]);out.mkdir(parents=True,exist_ok=False)
     rollback=os.environ.get("TALYX_PRODUCT_SAVE_ROLLBACK")=="yes"
+    late=os.environ.get("TALYX_PRODUCT_LATE_FAILURE")=="yes"
+    composed=os.environ.get("TALYX_PRODUCT_COMPOSED_NATIVE_MODULES")
     conn=display.Display()
     args=("--test-product-rollback",) if rollback else ()
-    if os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes":args+=("--native-runtime",)
+    if late:args+=("--test-product-late-failure",)
+    if composed or os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes":args+=("--native-runtime",)
+    if composed:args+=("--composed-native-modules",composed)
     proc=demo.launch("native-plugins",out/"native-plugins.json",*args,
                      env=dict(os.environ,TALYX_NATIVE_DISPOSABLE_LAUNCHER_TEST="yes"))
     win=None
@@ -85,14 +89,39 @@ def main():
         assert file.read_bytes()==old_file and target.read_bytes()==old
         demo.shot(win).save(out/"review.png")
         click_visible(conn,win,"Confirm",(0,120,1200,320))
-        demo.locator(win,"rolled" if rollback else "callbacks",(0,100,1710,430))
+        demo.locator(win,"Partial" if late else "rolled" if rollback else "callbacks",(0,100,1710,430))
         assert file.read_text().strip()=="product save draft"
         after,_,new_assets=original_state(profile)
         assert new_assets["market"]==assets["market"]
         assert rows(profile,ws)==(dirty if rollback else tuple((*r[:4],r[2],r[3]) for r in dirty))
         assert new_assets["agent"]==assets["agent"] and new_assets["quant"]==assets["quant"]
-        assert new_assets["developer"]["second.txt"]==assets["developer"]["second.txt"]
+        if not late:assert new_assets["developer"]["second.txt"]==assets["developer"]["second.txt"]
         assert new_assets["developer"]["first.txt"]!=assets["developer"]["first.txt"]
+        if late:
+            assert after==before and target.read_bytes()==old
+            failure=json.loads((profile/"native-product-late-failure.json").read_text())
+            committed=rows(profile,ws)[0]
+            assert failure["disposition"]=="partial_rollback" and failure["originalDeveloperSaveStatus"]=="conflict"
+            assert failure["postSavedCallbackCompleted"] is False and failure["restoredRevision"]==before["revision"]
+            assert failure["restoredRawSha256"]==hashlib.sha256(old).hexdigest()
+            assert failure["chartConfirmedSavedRevision"]==failure["chartSavedRevision"]==committed[2]==committed[4]
+            assert failure["chartConfirmedSavedDocumentSha256"]==failure["chartSavedDocumentSha256"]==hashlib.sha256(committed[5].encode()).hexdigest()
+            assert (profile/"fixture-project/second.txt").read_text()=="synthetic late external file\n"
+            assert failure["externalFileSha256"]==hashlib.sha256((profile/"fixture-project/second.txt").read_bytes()).hexdigest()
+            (out/"original-late-failure.json").write_text(json.dumps(failure,indent=2))
+            demo.shot(win).save(out/"partial-terminal.png")
+            # The original snapshot cannot truthfully mount a clean Chart
+            # now that actual saved columns advanced. No automatic reopen.
+            time.sleep(1)
+            assert actual_inventory(profile,ws)["sessionIdSha256"]==initial["sessionIdSha256"]
+            demo.close(conn,win)
+            demo.locator(win,"workspace",(550,350,1180,680))
+            click_visible(conn,win,"Leave",(550,450,1180,680))
+            finished=demo.finished(proc,out/"native-plugins.json",0)
+            assert finished["hostExit"]==0 and finished["shellExit"]==0
+            if composed:assert all(finished["nativeRuntime"]["generations"][0]["backends"][m]["mode"]=="verified-native-bundle" for m in ("agent","quant","developer"))
+            print("PASS actual original late Developer conflict, exact old Host snapshot restored, committed Chart/source effects retained, no callback/reopen fiction",failure,flush=True)
+            return
         if rollback:
             assert after==before and target.read_bytes()==old
             failure=json.loads((profile/"native-product-save-failure.json").read_text())
@@ -167,15 +196,16 @@ def main():
         click_visible(conn,win,"Leave",(550,450,1180,680))
         finished=demo.finished(proc,out/"native-plugins.json",0)
         assert finished["shellExit"]==0 and finished["hostExit"]==0
-        if os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes":
+        if composed or os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes":
             proof=finished["nativeRuntime"]
             assert proof["runtimeClosed"] and proof["restartActorClosed"] and not proof["remainingSocketOwners"] and not proof["remainingTypedDomains"]
             assert len(proof["generations"])==1 and proof["generations"][0]["socketCount"]==5
             assert all(v["sdk"]!=v["wrapper"] and v["sdk"]!=v["guardian"] for v in proof["generations"][0]["workers"].values())
+            if composed:assert all(proof["generations"][0]["backends"][m]["mode"]=="verified-native-bundle" for m in ("agent","quant","developer"))
         print("PASS actual five mounted participant UI prepare/save"+(" / genuine original Chart onSaved failure + exact rollback" if rollback else " / actual callbacks")+", original checkpoint and fresh original native reopen; source effects truthful",result,flush=True)
     except BaseException:
         try:
-            for name in ("native-product-discard-proof.json","native-runtime-proof.json"):
+            for name in ("native-product-discard-proof.json","native-runtime-proof.json","native-product-late-failure.json"):
                 p=profile/name
                 if p.exists():(out/name).write_bytes(p.read_bytes())
             r=rows(profile,ws)

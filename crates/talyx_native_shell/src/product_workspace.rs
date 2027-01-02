@@ -947,6 +947,28 @@ impl Mount {
             return;
         }
         let rev = v["revision"].as_str().unwrap_or("").to_owned();
+        if v["status"] == "partial_rollback"
+            && rev == self.binding.info.revision
+            && v["failedRevision"]
+                .as_str()
+                .is_some_and(|x| x != rev && WorkspaceRevision::parse(Some(x)).is_ok())
+            && v["chartSavedRevision"].as_u64()
+                == flow.prepared.state().revision(&self.chart_request.chart_id)
+            && v["reopenTicket"].is_null()
+        {
+            if !finish && self.developer.state().prepared.is_some() {
+                let _ = self.developer.finish_workspace_save(
+                    &self.developer.scope().clone(),
+                    &flow.prepared.operation().id,
+                    false,
+                );
+            }
+            if let Some(p) = &mut self.chart_participant {
+                let _ = p.cancel_save(&flow.prepared);
+            }
+            self.save_terminal=Some(SaveTerminal{message:"Partial save: original workspace snapshot restored; Chart saved and committed Developer source effects remain. Inspect original state; no automatic reopen or retry.".into(),revision:Some(rev),ticket:None});
+            return;
+        }
         if let Some(ticket) = v["reopenTicket"]
             .as_str()
             .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))

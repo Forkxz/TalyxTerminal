@@ -69,12 +69,19 @@ def install_audit():
     sys.addaudithook(audit)
 
 
-def prepare(profile: Path, data: Path, mode: str) -> Path:
+def prepare(profile: Path, data: Path, mode: str, composed=False) -> Path:
     modules, _, _, opt_in = MODES[mode]
     official = profile / "official"
     official.mkdir(mode=0o700)
     for module in modules:
-        shutil.copytree(ROOT / "modules" / module, official / module, ignore=shutil.ignore_patterns("__pycache__"))
+        if composed and module in {"agent","developer","quant"}:
+            from scripts.native_product_composition import stage
+            stage(ROOT,profile,module,official/module)
+        else:
+            shutil.copytree(ROOT / "modules" / module, official / module, ignore=shutil.ignore_patterns("__pycache__"))
+    if composed:
+        from scripts.native_product_composition import apply_environment
+        apply_environment(official)
     if "market" in modules:
         # Original official Market declarations, app/storage and handlers,
         # with the existing deterministic local-only MockBook fixture.

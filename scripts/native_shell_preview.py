@@ -55,7 +55,7 @@ def child_environment(profile: Path) -> dict[str, str]:
     return env
 
 
-def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None = None, native_runtime=False) -> int:
+def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None = None, native_runtime=False, composed=False) -> int:
     """Internal child entry, accepts only parent's private profile and bound fd."""
     from host.app import Host, HostConfig
     from host.instance import HostInstance
@@ -78,7 +78,7 @@ def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None
         try:
             if mode:
                 from native_shell_demo import prepare, seed
-                official = prepare(profile, data, mode)
+                official = prepare(profile, data, mode, composed=composed)
                 only = set(MODES[mode][0])
             else:
                 official = ROOT / "modules"
@@ -91,7 +91,7 @@ def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None
             host = Host(HostConfig(data_dir=data, user_dir=data, port=port, ui_url=origin,
                                    official_root=official, only=only, desktop=False, desktop_token=None,
                                    secrets_store=MemorySecrets(), signal_port=-1,native_worker_fixture=fixture))
-            if fixture is not None:runtime_proof=Proof(host,fixture,profile)
+            if fixture is not None:runtime_proof=Proof(host,fixture,profile,composed=composed)
             def write_identity(extra=None):
                 with os.fdopen(identity_fd, "wb") as identity:
                     payload={"pid":os.getpid(),"instance":host.instance,"port":port}
@@ -362,10 +362,15 @@ def run_preview(args, report: dict) -> int:
             if args.native_runtime:
                 from native_product_runtime import freeze
                 report["nativeRuntimeArtifacts"]=freeze(ROOT,profile)
+            if args.composed_native_modules is not None:
+                from native_product_composition import freeze as freeze_composition
+                report["composition"]=freeze_composition(ROOT,profile,args.composed_native_modules.resolve())
             if args.test_layout_rollback:
                 env["TALYX_NATIVE_LAYOUT_ROLLBACK_TEST"]="yes"
             if args.test_product_rollback:
                 env["TALYX_NATIVE_PRODUCT_ROLLBACK_TEST"]="yes"
+            if args.test_product_late_failure:
+                env["TALYX_NATIVE_PRODUCT_LATE_FAILURE_TEST"]="yes"
             host = shell = None
             workers = None
             if args.demo:
@@ -374,7 +379,7 @@ def run_preview(args, report: dict) -> int:
             try:
                 with (profile / "host.log").open("wb") as log:
                     inner=[sys.executable,str(SCRIPT)]
-                    inner.extend(["--internal-demo-runtime" if args.native_runtime else "--internal-demo",args.demo] if args.demo else ["--internal-host"])
+                    inner.extend(["--internal-demo-composed" if args.composed_native_modules is not None else "--internal-demo-runtime" if args.native_runtime else "--internal-demo",args.demo] if args.demo else ["--internal-host"])
                     inner.extend([str(profile),str(reserved.fileno()),str(write_fd)])
                     host = subprocess.Popen(inner,
                                             cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=log,
@@ -466,22 +471,29 @@ def main() -> int:
         return host_child(Path(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5]),sys.argv[2])
     if len(sys.argv)==6 and sys.argv[1]=="--internal-demo-runtime" and sys.argv[2]=="native-plugins":
         return host_child(Path(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5]),sys.argv[2],native_runtime=True)
+    if len(sys.argv)==6 and sys.argv[1]=="--internal-demo-composed" and sys.argv[2]=="native-plugins":
+        return host_child(Path(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5]),sys.argv[2],native_runtime=True,composed=True)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--confirm-disposable", action="store_true", required=True)
     parser.add_argument("--port", type=int, default=0, help="Loopback port; default kernel-selected")
     parser.add_argument("--startup-timeout",type=float,default=None)
     parser.add_argument("--demo",choices=tuple(MODES),help="Explicit synthetic read-only module demo; default is catalog only")
     parser.add_argument("--native-runtime",action="store_true",help="Select existing Rust worker supervisor and unified SDK Runtime for the fresh five-worker product only")
+    parser.add_argument("--composed-native-modules",type=Path,help="Exact three independently verified local release archives; only with native-runtime native-plugins")
     parser.add_argument("--check-only", action="store_true", help="Read-only native catalog probe, then stop")
     parser.add_argument("--test-layout-rollback", action="store_true",help=argparse.SUPPRESS)
     parser.add_argument("--test-product-rollback", action="store_true",help=argparse.SUPPRESS)
+    parser.add_argument("--test-product-late-failure",action="store_true",help=argparse.SUPPRESS)
     parser.add_argument("--report", type=Path, help="Optional new JSON evidence file (refuses overwrite)")
     args = parser.parse_args()
+    if args.composed_native_modules is not None and not args.native_runtime:parser.error("Composed native modules require explicit native runtime")
     if args.native_runtime and args.demo!="native-plugins":parser.error("Native runtime requires the explicit fresh native-plugins demo")
     if args.test_layout_rollback and (args.demo!="workspace" or args.check_only or os.environ.get("TALYX_NATIVE_DISPOSABLE_LAUNCHER_TEST")!="yes"):
         parser.error("Layout rollback probe requires explicit isolated acceptance test")
     if args.test_product_rollback and (args.demo!="native-plugins" or args.check_only or os.environ.get("TALYX_NATIVE_DISPOSABLE_LAUNCHER_TEST")!="yes"):
         parser.error("Product onSaved rollback requires explicit isolated original worker acceptance")
+    if args.test_product_late_failure and (args.test_product_rollback or args.demo!="native-plugins" or args.check_only or os.environ.get("TALYX_NATIVE_DISPOSABLE_LAUNCHER_TEST")!="yes"):
+        parser.error("Late Developer failure requires explicit isolated original worker acceptance")
     if args.startup_timeout is None:args.startup_timeout=75 if args.demo else 30
     if args.demo:
         if not hasattr(os,"pidfd_open") or not hasattr(signal,"pidfd_send_signal"):

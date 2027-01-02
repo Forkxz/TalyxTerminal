@@ -130,10 +130,29 @@ class ProductSave:
     async def rollback(self,pending,message):
         g=self.guard;old=pending["old"];receipt=pending["receipt"];caller=pending["caller"];session=caller["session"]
         self.exact(session,revision_=receipt["revision"])
-        if self.chart_rows(old["workspaceId"],pending["chart"],pending["old_chart"])!=pending["rows"]:raise unknown()
+        current_rows=read_rows(g.profile/"host-data",old["workspaceId"])
+        after_rows=tuple((*r[:4],r[2],r[3]) for r in pending["rows"])
+        partial=current_rows==after_rows and current_rows!=pending["rows"]
+        if current_rows!=pending["rows"] and not partial:raise unknown()
         restored=await self.host.internal.call(caller,"platform.workspace.rollback_save",{"snapshotId":old["snapshotId"],"revision":receipt["revision"]})
         if restored["revision"]!=old["revision"] or self.host.workspaces._snapshot_path(old["snapshotId"]).read_bytes()!=pending["old_bytes"]:raise unknown()
         g.scope["revision"]=old["revision"];self.exact(session)
+        if read_rows(g.profile/"host-data",old["workspaceId"])!=current_rows:raise unknown()
+        if partial:
+            # Original workspace.saved hooks leave successful module side
+            # effects committed. Restore only the exact original Host image,
+            # never invent Chart saved-column compensation or clean reopen.
+            g.ended=True;g.ticket="";self.pending_post=None
+            proof=g.profile/"native-product-late-failure.json"
+            if proof.exists() and os.environ.get("TALYX_NATIVE_PRODUCT_LATE_FAILURE_TEST")=="yes":
+                value=json.loads(proof.read_text())
+                value.update(restoredRevision=old["revision"],restoredRawSha256=hashlib.sha256(pending["old_bytes"]).hexdigest(),
+                             chartSavedRevision=current_rows[0][4],chartSavedDocumentSha256=hashlib.sha256(current_rows[0][5].encode()).hexdigest(),
+                             disposition="partial_rollback")
+                proof.write_text(json.dumps(value))
+            return {"status":"partial_rollback","submission":receipt["submission"],"snapshotId":old["snapshotId"],
+                    "workspaceId":old["workspaceId"],"revision":old["revision"],"failedRevision":receipt["revision"],
+                    "chartSavedRevision":current_rows[0][4],"message":"Original snapshot restored; committed Chart and Developer source effects remain. Inspect before reopening; no retry."}
         if os.environ.get("TALYX_NATIVE_PRODUCT_ROLLBACK_TEST")=="yes":
             proof=g.profile/"native-product-save-failure.json";value=json.loads(proof.read_text())
             value["restoredRevision"]=old["revision"];value["restoredRawSha256"]=hashlib.sha256(pending["old_bytes"]).hexdigest()
@@ -144,6 +163,33 @@ class ProductSave:
         g.ticket=secrets.token_hex(32);self.pending_post=None
         return {"status":"rolled_back","submission":receipt["submission"],"snapshotId":old["snapshotId"],"workspaceId":old["workspaceId"],
                 "revision":old["revision"],"failedRevision":receipt["revision"],"message":message,"reopenTicket":g.ticket}
+
+    async def late_developer_failure(self,caller,checkpoint,saved,rows):
+        """Explicit synthetic acceptance only. Actual original edit + disk
+        conflict and original save refusal after independently confirmed Chart
+        saved columns, before any Developer onSaved success can be claimed."""
+        g=self.guard
+        doc=next(d for d in checkpoint["documents"] if d["source"]["uri"].endswith("/second.txt"))
+        path=g.profile/"fixture-project"/"second.txt"
+        if path.as_uri()!=doc["source"]["uri"]:raise invalid("Late test source is not exact synthetic document")
+        current=path.read_bytes()
+        result=await self.host.internal.call(caller,"developer.documents.edit",{
+            "documentId":doc["capturedDocumentId"],"expectedVersion":doc["version"],"content":"synthetic late competing buffer\n"})
+        changed=result["version"]
+        if type(changed) is not int or changed<=doc["version"] or path.read_bytes()!=current:raise unknown()
+        # Explicit owned synthetic external writer, exactly the conflicting
+        # file only. The original Developer backend detects and rejects CAS.
+        path.write_text("synthetic late external file\n",encoding="utf-8")
+        response=await self.host.internal.call(caller,"developer.documents.save",{"documentId":doc["capturedDocumentId"],"expectedVersion":changed})
+        if response.get("status")!="conflict" or path.read_text()!="synthetic late external file\n":raise unknown()
+        current_rows=read_rows(g.profile/"host-data",caller["workspaceId"])
+        if current_rows!=rows:raise unknown()
+        (g.profile/"native-product-late-failure.json").write_text(json.dumps({
+            "chartConfirmedSavedRevision":rows[0][4],"chartConfirmedSavedDocumentSha256":hashlib.sha256(rows[0][5].encode()).hexdigest(),
+            "actualReplacementRevision":saved["revision"],"originalDeveloperSaveStatus":response["status"],
+            "originalDeveloperEditVersion":changed,"externalFileSha256":hashlib.sha256(path.read_bytes()).hexdigest(),
+            "preparedSourceWritesRemain":True,"postSavedCallbackCompleted":False}))
+        raise ContractError("module_save_failed","Actual original Developer late conflicting save after confirmed Chart commit; postSaved not completed")
 
     async def execute(self,session,proposal):
         g=self.guard;old=self.exact(session)
@@ -193,6 +239,8 @@ class ProductSave:
             if saved_chart!={}:raise unknown()
             if self.chart_rows(old["workspaceId"],chart)!=after_rows:raise unknown()
             actual=self.exact(session,revision_=saved["revision"])
+            if os.environ.get("TALYX_NATIVE_PRODUCT_LATE_FAILURE_TEST")=="yes":
+                await self.late_developer_failure(caller,developer_checkpoint,saved,after_rows)
             g.scope["revision"]=actual["revision"]
             receipt={"status":"awaiting_post_saved","submission":op,"snapshotId":actual["snapshotId"],"workspaceId":actual["workspaceId"],
                      "revision":actual["revision"],"workspace":actual["workspace"],"chartCapture":capture}

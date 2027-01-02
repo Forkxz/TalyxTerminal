@@ -62,7 +62,7 @@ def finished(proc,report,expected):
 def host_pid(proc):
     for child in psutil.Process(proc.pid).children():
         try:
-            if any(k in child.cmdline() for k in ("--internal-demo","--internal-demo-runtime")):return child.pid
+            if any(k in child.cmdline() for k in ("--internal-demo","--internal-demo-runtime","--internal-demo-composed")):return child.pid
         except psutil.Error:pass
     return None
 
@@ -92,7 +92,7 @@ def close(conn,win):
 def authority(proc):
     pid=wait(lambda:host_pid(proc))
     args=psutil.Process(pid).cmdline()
-    profile=Path(args[args.index("--internal-demo-runtime" if "--internal-demo-runtime" in args else "--internal-demo")+2])
+    profile=Path(args[args.index(next(k for k in ("--internal-demo-composed","--internal-demo-runtime","--internal-demo") if k in args))+2])
     file=profile/"host-data/host/instance.json"
     data=json.loads(file.read_text())
     assert data["pid"]==pid and file.stat().st_mode&0o077==0 and profile.stat().st_mode&0o077==0

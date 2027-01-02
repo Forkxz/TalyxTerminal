@@ -1,0 +1,50 @@
+{
+  "chartUiCommit": "693e876c82f1b8c85438c0e3f62ab059f747f140",
+  "modules": {
+    "agent": {
+      "archive": "Talyx_Agent_native_store_ABI1_linux_x86_64_cp312.zip",
+      "archiveSha256": "e35fa67715ae7f948461b6217b87d02e8005fbf9d9537a7e98c973e29bd3087e",
+      "commit": "a849feb0ebac72d766df1f87fdaac1eed0ad0482",
+      "destination": "native/store",
+      "files": {
+        "manifest.json": "c9dbbf01172b3a3fcdba911c078e6cfb7ce70decc7ff06926b14fbd8a1239a33",
+        "talyx_agent_store_native.cpython-312-x86_64-linux-gnu.so": "d9915fda39c040801ed9e9d405e80f7d1ac1104e0f1f104469d8a6b7ab27410c"
+      },
+      "moduleTree": "ff7f469f8e2127f18a8beb6842c3878f5b81bc98",
+      "tree": "e00601fbb86153fa440916e984a4997ca34e24da",
+      "uiSourceTree": "227a5fbac9db8a94b903453a7dddbb5a73268851"
+    },
+    "developer": {
+      "archive": "Developer_native_backend_bundle_linux_cpython312_418e0cd.zip",
+      "archiveSha256": "8ea14f8c99601c478aacac75ebcc61d148031eb33065feca57752fc81d51c53f",
+      "commit": "418e0cdac850be12cd4b74cd2d26ecdac999132c",
+      "destination": "native/product-bundle",
+      "files": {
+        "developer-native-bundle.json": "5879c6b7e88e5fe75c2ad796ac96c301ea4ef74b32ba9066eccc9fcbbab2ead8",
+        "libtalyx_developer_documents.so": "4a822c0fc5a2f738cac97b53da7522c9be5050a390214cb01cea71281820ca6c",
+        "libtalyx_developer_journal.so": "ae3a57e695e5f39b894a72cc68c8f8e3e032a099b962c11133e439c65f62a53e",
+        "libtalyx_developer_language.so": "1014f9a3c061602a335e7eb965366fc7e17343c5ba9e01ca125192fe4fa1675e",
+        "libtalyx_developer_packaging.so": "a01a8757e57ff6e02c917b62f8e0bf23950c6d4b2f4401ebe488a7c4628f152c",
+        "libtalyx_developer_storage.so": "1319fc22e14f5ecade607004656d85cf3cf913c432bbe04d75e3c7245f3d9c3d"
+      },
+      "moduleTree": "02335f3c0faa180f8a5a32c69b7aff6fe170004d",
+      "tree": "d52c09b85aaa935d2e25de5fea66b03602c6a202",
+      "uiSourceTree": "fdf6cd0dddbcc33b7da912f8cfc40bc7bb9fbc83"
+    },
+    "quant": {
+      "archive": "quant-rank-abi6-linux-cp312.tar.gz",
+      "archiveSha256": "5edcafcb2d017f1de547973cb7e538e22b921e3055a655aa4150b81379d0d95c",
+      "commit": "4ad75a9f2deb14db147ed0759df2b2b749838f6e",
+      "destination": "native/_rank_bundle",
+      "files": {
+        "_talyx_quant_rank.cpython-312-x86_64-linux-gnu.so": "8d2b692b4e42047826f5f37f4eb726c01cfa472413417761c84c5a14bbe6ca80",
+        "manifest.json": "e288c66351c6281c92c8f00a6f7eb94e80a78329b36866de872caab5300a0631"
+      },
+      "moduleTree": "4022652c91fe61a2f54a8b3ba1528be0b9056445",
+      "tree": "12c56efceed68a82d046c3ad182418697755405e",
+      "uiSourceTree": "5817f95ccadc14ddeb9fe1d7a8824e1082c99edc"
+    }
+  },
+  "schema": 1,
+  "target": "linux-x86_64-cpython-312"
+}

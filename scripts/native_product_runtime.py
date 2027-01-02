@@ -55,9 +55,9 @@ def create(profile):
 
 class Proof:
     """Local launcher evidence only; no extra API or raw protocol bodies."""
-    def __init__(self,host,fixture,profile):
+    def __init__(self,host,fixture,profile,composed=False):
         self.host=host;self.fixture=fixture;self.path=profile/"native-runtime-proof.json"
-        self.generations=[];self.last=None;self.error=None
+        self.generations=[];self.last=None;self.error=None;self.profile=profile;self.composed=composed
     def sample(self):
         runtime=self.fixture._runtime;registry=self.host.router.native_registry
         from host.native_worker_fixture import _PRODUCT
@@ -77,8 +77,13 @@ class Proof:
             raise RuntimeError("Actual product native runtime ownership differs")
         if workers!=self.last:
             self.last=workers
-            self.generations.append({"workers":workers,"socketCount":runtime.socket_count(),"registryInventory":runtime.inventory(),
-                                     "typedDomains":sorted(runtime.claims)})
+            sample={"workers":workers,"socketCount":runtime.socket_count(),"registryInventory":runtime.inventory(),
+                    "typedDomains":sorted(runtime.claims)}
+            if self.composed:
+                from scripts.native_product_composition import observed
+                sample["backends"]={m:observed(self.profile,m,v["sdk"]) for m,v in workers.items() if m in {"agent","developer","quant"}}
+                sample["backends"].update({m:{"mode":"original-worker","workerPid":workers[m]["sdk"]} for m in ("chart","market")})
+            self.generations.append(sample)
             self.write(False)
     def write(self,closed):
         runtime=self.fixture._runtime
