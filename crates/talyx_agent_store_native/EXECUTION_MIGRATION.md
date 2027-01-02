@@ -162,3 +162,16 @@ ToolExecutor/Host authorization/capability interfaces. Their replacement
 requires a deliberate compatibility migration, not a speculative second
 executor or a removal of original approval checks. UI/native local domain
 migration and integration qualification precede any unified optimization.
+
+Local memory and experience persistence are now part of the same selected
+ABI 2 native domain. Original MemoryService checks owner and memory enable
+before native data operations and retains transaction; original FTS5 index
+and exact sorted JSON/history changes remain, including revision and undo/
+redo conflict. Original Bot experience permission, locks, atomic writes,
+provider/promotion/consolidation/approval remain authority. Native local
+parser/render/metadata merge and summary/cache/backup ordering do not initiate
+a model, tool, promotion or an external action. No expansion of capabilities.
+Remaining separate substantive internal domains: attachment/file/change
+journal and configuration import/export under original common SDK migration
+contracts, then external graph/runtime/SDK/Host adapters and cross-platform
+production acceptance.

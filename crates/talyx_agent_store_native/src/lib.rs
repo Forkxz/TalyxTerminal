@@ -21,10 +21,14 @@ use provider_runtime::*;
 mod history;
 use graph::*;
 use history::*;
+mod experience;
+mod memory;
 mod settings_domain;
 use bot::*;
 use child::*;
 use execution::*;
+use experience::*;
+use memory::*;
 use settings_domain::*;
 type O<'p> = Bound<'p, PyAny>;
 type D<'p> = Bound<'p, PyDict>;
@@ -753,8 +757,11 @@ fn delete(s: &O<'_>, id: &O<'_>) -> PyResult<()> {
 }
 #[pymodule]
 fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("BUNDLE_ABI", 1)?;
-    m.add("BUNDLE_SOURCE_SHA256", option_env!("TALYX_AGENT_BUNDLE_SOURCE_SHA256"))?;
+    m.add("BUNDLE_ABI", 2)?;
+    m.add(
+        "BUNDLE_SOURCE_SHA256",
+        option_env!("TALYX_AGENT_BUNDLE_SOURCE_SHA256"),
+    )?;
     m.add_class::<ExecutionCoordinator>()?;
     m.add_class::<ChildExecution>()?;
     m.add_class::<ScopedBotMap>()?;
@@ -874,7 +881,24 @@ fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         previous_call,
         model_process_card,
         model_thinking_card,
-        reviewed_receipt
+        reviewed_receipt,
+        memory_read,
+        memory_save,
+        memory_change,
+        memory_search,
+        memory_list,
+        memory_edit,
+        memory_undo_prepare,
+        memory_undo_apply,
+        memory_common,
+        memory_forget_bot,
+        experience_parse,
+        experience_merge_metadata,
+        experience_render,
+        experience_ledger_count,
+        experience_summary_cache,
+        experience_cached_summary,
+        experience_backup_order
     );
     Ok(())
 }

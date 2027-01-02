@@ -75,7 +75,7 @@ class BotExperience:
 
     def __init__(self, bots):
         self.bots, self.agent, self.store, self.db = bots, bots.agent, bots.store, bots.db
-        self.exp_store = ExperienceStore(self.agent.root)
+        self.exp_store = ExperienceStore(self.agent.root, native=self.store._native_core)
         self._consolidate_locks: dict[str, asyncio.Lock] = {}
         self._approval_locks: dict[str, list] = {}
 

@@ -269,3 +269,20 @@ No external provider, key, tool action or network access is part of these tests.
 The independent native egui UI remains the existing pinned shared crate
 (`talyx-agent-native` at 029d00df); Shell owns actual window/picker/transport
 and product installer. No duplicate runtime installer or Host bridge here.
+
+ABI 2 adds local memory journal/search and Bot experience persistence codecs.
+The original MemoryService owns caller scope, memory-enabled and input guards,
+original UUID/time and sole SQLite transaction. Selected Rust owns the
+original memory row and FTS5 updates/quoted lookup, paged listing, edit
+revision, undo/redo images, frequent-memory selection using the original
+token estimator, and bot-local deletion. No memory text can modify permission
+or budgets. Original Bot ExperienceStore owns writable-folder checks in its
+caller, actual files, original locks and atomic writes. Selected Rust owns
+Markdown table/bullet/legacy metadata parsing, rendering and authoritative
+metadata merge, cache validation/counters and rolling backup ordering.
+Promotion/consolidation, original model/approval/dispatch and filesystem
+authority are unchanged. No model/tool invocation in the local data tests.
+Run tests/memory_experience_differential.py with the ABI 2 extension directory
+for original/native SQLite+FTS rows and actual temporary Markdown/metadata
+bytes, invalid scope and stale revision, cache/manual-edit and backup
+retention. Artifact ABI 1 cannot satisfy ABI 2; build a new verified bundle.

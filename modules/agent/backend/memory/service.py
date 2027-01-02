@@ -22,6 +22,7 @@ VISIBLE = "status='active' AND (workspace IS NULL OR workspace=?) AND (bot IS NU
 class MemoryService:
     def __init__(self, store):
         self.store, self.db = store, store.db
+        self._native = store._native_core
         self.db.executescript("""
           CREATE TABLE IF NOT EXISTS agent_memories (
             id TEXT PRIMARY KEY, workspace TEXT, bot TEXT, revision INTEGER NOT NULL, status TEXT NOT NULL,
@@ -44,6 +45,8 @@ class MemoryService:
         return value["botId"]
 
     def _read(self, identity, workspace):
+        if self._native is not None:
+            return self._native.memory_read(self, identity, workspace)
         row = self.db.execute("SELECT value FROM agent_memories WHERE id=? AND (workspace IS NULL OR workspace=?)",
                               (identity, workspace)).fetchone()
         if row is None:
@@ -51,6 +54,8 @@ class MemoryService:
         return json.loads(row["value"])
 
     def _save(self, value):
+        if self._native is not None:
+            return self._native.memory_save(self, value)
         self.db.execute("INSERT OR REPLACE INTO agent_memories VALUES (?,?,?,?,?,?)",
                         (value["id"], value["workspaceId"], value["botId"], value["revision"], value["status"],
                          encoded(value)))
@@ -60,6 +65,9 @@ class MemoryService:
 
     def _change(self, conversation, before, after):
         identity = "memory_change_" + uuid4().hex
+        if self._native is not None:
+            self._native.memory_change(self, identity, conversation, before, after, time.time())
+            return identity
         self.db.execute("INSERT INTO agent_memory_changes VALUES (?,?,?,?,?,0)",
                         (identity, conversation, encoded(before), encoded(after), time.time()))
         return identity
@@ -85,6 +93,8 @@ class MemoryService:
         bot = self._owner(workspace, conversation)
         if not query.strip() or not 1 <= limit <= 50:
             raise ContractError("invalid_input", t("Memory search requires a query and bounded limit"))
+        if self._native is not None:
+            return self._native.memory_search(self, workspace, bot, query, limit)
         if len(query) >= 3:
             clause, argument = "id IN (SELECT id FROM agent_memory_search WHERE agent_memory_search MATCH ?)", '"' + query.replace('"', '""') + '"'
         else:
@@ -96,6 +106,8 @@ class MemoryService:
         """The settings pages' list: about you and this workspace's, or one bot's own."""
         if status is not None and status not in {"active", "deleted"} or offset < 0:
             raise ContractError("invalid_input", t("Invalid memory listing"))
+        if self._native is not None:
+            return self._native.memory_list(self, workspace, bot, status, offset)
         rows = self.db.execute("SELECT value FROM agent_memories WHERE (workspace IS NULL OR workspace=?) AND bot IS ? "
                                "AND (? IS NULL OR status=?) ORDER BY rowid DESC LIMIT 51 OFFSET ?",
                                (workspace, bot, status, status, offset)).fetchall()
@@ -106,6 +118,8 @@ class MemoryService:
         if not isinstance(body, str) or len(body) > 8000:
             raise ContractError("invalid_input", t("Memory text exceeds its limit"))
         with self.store.transaction():
+            if self._native is not None:
+                return self._native.memory_edit(self, workspace, identity, expected_revision, body, delete, source)
             previous = self._read(identity, workspace)
             if previous["revision"] != expected_revision:
                 raise ContractError("conflict", t("Memory changed since it was displayed"))
@@ -116,6 +130,10 @@ class MemoryService:
 
     def undo(self, workspace, conversation, change_id, *, redo=False):
         self.store.conversation(conversation, workspace)
+        if self._native is not None:
+            before, after = self._native.memory_undo_prepare(self, conversation, change_id, redo)
+            with self.store.transaction():
+                return self._native.memory_undo_apply(self, workspace, change_id, before, after, redo)
         row = self.db.execute("SELECT * FROM agent_memory_changes WHERE id=? AND conversation=?", (change_id, conversation)).fetchone()
         if row is None or bool(row["undone"]) != redo:
             raise ContractError("conflict", t("Memory change is missing or already undone"))
@@ -136,6 +154,8 @@ class MemoryService:
     def common(self, workspace, conversation, *, token_budget=600):
         """The core entries every model request carries, newest first, within the token budget."""
         bot = self._owner(workspace, conversation)
+        if self._native is not None:
+            return self._native.memory_common(self, workspace, bot, token_budget, HumanMessage, count_tokens_approximately)
         result = []
         for row in self.db.execute(f"SELECT value FROM agent_memories WHERE {VISIBLE} AND json_extract(value,'$.frequent')=1 "
                                    "ORDER BY rowid DESC", (workspace, bot)):
@@ -147,5 +167,7 @@ class MemoryService:
     def forget_bot(self, bot):
         """A deleted bot's own entries go with it."""
         with self.store.transaction():
+            if self._native is not None:
+                return self._native.memory_forget_bot(self, bot)
             self.db.execute("DELETE FROM agent_memory_search WHERE id IN (SELECT id FROM agent_memories WHERE bot=?)", (bot,))
             self.db.execute("DELETE FROM agent_memories WHERE bot=?", (bot,))

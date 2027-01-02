@@ -20,6 +20,7 @@ from uuid import uuid4
 from talyx_sdk.atomic import write_atomic
 
 from ..store import encode
+from . import experience_md
 from .experience_md import (
     STANDING_LIMIT,
     count_ledger_entries,
@@ -52,8 +53,9 @@ def _dir_mtime_ns(path: Path) -> int | None:
 class ExperienceStore:
     """Thread-safe and process-safe file store for a bot experience directory."""
 
-    def __init__(self, agent_root: Path):
+    def __init__(self, agent_root: Path, *, native=None):
         self.agent_root = agent_root
+        self._native = native
         self._async_locks: dict[str, asyncio.Lock] = {}
         self._thread_locks: dict[str, threading.Lock] = {}
         self._thread_guard = threading.Lock()
@@ -113,9 +115,13 @@ class ExperienceStore:
         """Treat ``lessons.md`` as authoritative; enrich with internal occurrence metadata."""
         if not (lessons_path := exp_dir / "lessons.md").is_file():
             return []
-        if not (md_lessons := parse_lessons_markdown(self.read_text(lessons_path))):
+        text = self.read_text(lessons_path)
+        md_lessons = self._native.experience_parse(text, experience_md) if self._native is not None else parse_lessons_markdown(text)
+        if not md_lessons:
             return []
         raw_meta = self.read_json(self.lessons_meta_path(exp_dir)).get("lessons")
+        if self._native is not None:
+            return self._native.experience_merge_metadata(md_lessons, raw_meta)
         by_id = {
             m["id"]: m for m in raw_meta if isinstance(m, dict) and m.get("id")
         } if isinstance(raw_meta, list) else {}
@@ -132,7 +138,8 @@ class ExperienceStore:
 
     def save_lessons(self, exp_dir: Path, lessons: list[dict], ts: float) -> None:
         exp_dir.mkdir(parents=True, exist_ok=True)
-        write_atomic(exp_dir / "lessons.md", render_lessons_markdown(lessons, ts).encode("utf-8"))
+        rendered = self._native.experience_render(lessons, ts, experience_md) if self._native is not None else render_lessons_markdown(lessons, ts)
+        write_atomic(exp_dir / "lessons.md", rendered.encode("utf-8"))
         self.write_json(self.lessons_meta_path(exp_dir), {"version": 1, "lessons": lessons})
 
     def lessons_digest(self, exp_dir: Path) -> str:
@@ -160,6 +167,8 @@ class ExperienceStore:
             for e in root.iterdir()
             if e.is_dir() and (m := self.read_json(e / "manifest.json")).get("backupId")
         ]
+        if self._native is not None:
+            return self._native.experience_backup_order(entries)
         return sorted(entries, key=lambda r: (r[0], r[1]), reverse=True)
 
     def list_backups(self, exp_dir: Path) -> list[dict]:
@@ -207,16 +216,20 @@ class ExperienceStore:
         if lessons is None:
             lessons = self.load_lessons(exp_dir)
         if ledger_count is None:
-            ledger_count = count_ledger_entries(self.read_text(exp_dir / "ledger.md"))
+            text = self.read_text(exp_dir / "ledger.md")
+            ledger_count = self._native.experience_ledger_count(text) if self._native is not None else count_ledger_entries(text)
         if backups_count is None:
             backups_count = len(self.backup_entries(exp_dir))
-        cache = {
-            **self._summary_signature(exp_dir),
-            "lessonsCount": len(lessons),
-            "standingCount": min(STANDING_LIMIT, sum(1 for i in lessons if i.get("loaded"))),
-            "ledgerCount": ledger_count,
-            "backupsCount": backups_count,
-        }
+        if self._native is not None:
+            cache = self._native.experience_summary_cache(self._summary_signature(exp_dir), lessons, ledger_count, backups_count, STANDING_LIMIT)
+        else:
+            cache = {
+                **self._summary_signature(exp_dir),
+                "lessonsCount": len(lessons),
+                "standingCount": min(STANDING_LIMIT, sum(1 for i in lessons if i.get("loaded"))),
+                "ledgerCount": ledger_count,
+                "backupsCount": backups_count,
+            }
         cur_state = self.read_json(self.state_path(exp_dir)) if state is None else dict(state)
         cur_state["summaryCache"] = cache
         self.write_json(self.state_path(exp_dir), cur_state)
@@ -226,6 +239,14 @@ class ExperienceStore:
         """Read summary counts from stat-validated ``state.json`` cache; recompute under lock on miss."""
         sig = self._summary_signature(exp_dir)
         state = self.read_json(self.state_path(exp_dir))
+        if self._native is not None:
+            cached = self._native.experience_cached_summary(sig, state)
+            if cached is not None:
+                return cached
+            with self.locked(exp_dir):
+                cur_state = self.read_json(self.state_path(exp_dir))
+                cache = self.refresh_summary_cache(exp_dir, state=cur_state)
+                return self._native.experience_cached_summary(cache, {**cur_state, "summaryCache": cache})
         cached = state.get("summaryCache")
         if (
             isinstance(cached, dict)
