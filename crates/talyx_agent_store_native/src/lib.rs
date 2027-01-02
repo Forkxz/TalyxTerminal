@@ -12,7 +12,9 @@ mod child_execution;
 use child_execution::*;
 mod execution;
 mod graph;
+mod history;
 use graph::*;
+use history::*;
 mod settings_domain;
 use bot::*;
 use child::*;
@@ -802,6 +804,14 @@ fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         bot_finish_rows,
         bot_terminal_projection,
         bot_finish_receipt,
+        history_thread,
+        history_record_branch,
+        history_boundary,
+        history_cards_at,
+        history_dirty,
+        history_trim,
+        history_copy_answer,
+        history_copy_child,
         child_read,
         child_store,
         child_detail,

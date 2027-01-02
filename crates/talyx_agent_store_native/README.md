@@ -181,3 +181,12 @@ async dispatch, approval notice and group decisions stay authoritative.
 adapters, checks all original terminal outcomes, NO_REPLY, stale/foreign scope,
 rollback, and no write outside the original transaction. No actual Bot
 scheduler, model, tool, provider or notification starts.
+
+History native boundary: original permission-checked message boundary and
+ordered card snapshot, dirty checkpoint/interrupt/unanswered-call check,
+surviving trim-index clamp, graph branch record and fork answer/reference/child
+data copy. The actual original LangGraph AsyncSqliteSaver remains the sole
+checkpoint serializer/copy transport. Original file/undo/schedule authority
+unchanged. `tests/history_differential.py <extension-directory>` uses real
+disposable AsyncSqliteSaver, inert messages, scoped dirty rewind/fork/rewrite
+without undo, no model/provider/tools/real data.

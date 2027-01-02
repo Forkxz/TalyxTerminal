@@ -89,8 +89,13 @@ original scoped pending/busy reads, admitted durable turn link, terminal result
 projection and exact transaction-bound wake receipt; the original async worker
 loops, admission/budget/pause/approval, events, notifications and group authority
 remain Python. The local differential uses inert turn/notice adapters only.
-Continue the original checkpoint/graph state adapter and Bot asynchronous
-lifecycle ownership with the same
+History now selects the original scoped boundary, ordered card snapshots,
+dirty checkpoint/interrupt refusal, trim clamp, branch insert and fork
+reference/child-detail copies in native data code. The actual original
+LangGraph AsyncSqliteSaver remains the sole graph/checkpoint serialization
+and async ancestry authority; file and undo operations, original user and
+scheduler authority are unchanged. Continue the checkpoint adapter and Bot
+asynchronous lifecycle ownership with the same
 durable/Host lifecycle. For every domain boundary, preserve cancellation,
 current generation, original usage attribution, original authorization
 scope, one-time consumptions, pause/expiry/restart and explicit failure

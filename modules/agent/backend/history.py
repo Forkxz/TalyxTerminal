@@ -50,6 +50,8 @@ class History:
                         "(thread TEXT PRIMARY KEY, conversation TEXT NOT NULL)")
 
     def thread(self, conversation):
+        if self.store._native_core is not None:
+            return self.store._native_core.history_thread(self.store, conversation)
         row = self.db.execute("SELECT thread FROM graph_branches WHERE conversation=? ORDER BY rowid DESC LIMIT 1",
                               (conversation,)).fetchone()
         return row[0] if row else conversation
@@ -69,14 +71,25 @@ class History:
                 if error.code != "not_found":
                     raise
         with self.store.transaction():
-            self.db.execute("INSERT INTO graph_branches VALUES (?,?)", (dest, cid))
+            self.record_branch(cid, dest)
         return dest
+
+    def record_branch(self, cid, dest):
+        if self.store._native_core is not None:
+            self.store._native_core.history_record_branch(self.store, cid, dest)
+        else:
+            self.db.execute("INSERT INTO graph_branches VALUES (?,?)", (dest, cid))
+
+    def checkpoint_is_dirty(self, item):
+        if self.store._native_core is not None:
+            return self.store._native_core.history_dirty(item, AIMessage, ToolMessage)
+        return _checkpoint_is_dirty(item)
 
     async def ensure_clean_head(self, cid):
         """Rewind away any dangling tool calls or unresolved interrupts left by a stopped/failed turn."""
         saver = self.service.engine.checkpointer
         head = await saver.aget_tuple(checkpoints.config(self.thread(cid)))
-        if not _checkpoint_is_dirty(head):
+        if not self.checkpoint_is_dirty(head):
             return False
         cursor = head
         clean_id = None
@@ -84,7 +97,7 @@ class History:
             parent = await saver.aget_tuple(cursor.parent_config)
             if parent is None:
                 break
-            if not _checkpoint_is_dirty(parent):
+            if not self.checkpoint_is_dirty(parent):
                 clean_id = parent.checkpoint["id"]
                 break
             cursor = parent
@@ -92,6 +105,8 @@ class History:
         return True
 
     def boundary(self, cid, workspace, item, role):
+        if self.store._native_core is not None:
+            return self.store._native_core.history_boundary(self.store, cid, workspace, item, role)
         conversation = self.store.conversation(cid, workspace)
         if conversation.get("kind", "chat") != "chat" or self.store.active(cid):
             raise ContractError("conflict", t("Choose a finished chat before changing its history"))
@@ -106,6 +121,8 @@ class History:
         return conversation, row["turn_id"], card, event
 
     def cards_at(self, cid, seq):
+        if self.store._native_core is not None:
+            return self.store._native_core.history_cards_at(self.store, cid, seq)
         rows = self.db.execute("SELECT value FROM events WHERE conversation=? AND seq<=? "
                                "AND json_extract(value,'$.type')='card' ORDER BY seq", (cid, seq))
         cards = {}
@@ -116,6 +133,8 @@ class History:
         return cards
 
     def copy_answer(self, saved, conversation, turn):
+        if self.store._native_core is not None:
+            return self.store._native_core.history_copy_answer(self.store, saved, conversation, turn, uuid4, encode)
         refs = []
         for source in saved.get("references", []):
             ref = {**source, "id": uuid4().hex}
@@ -125,6 +144,8 @@ class History:
         saved["references"] = refs
 
     def copy_child(self, saved, source_id, conversation, turn):
+        if self.store._native_core is not None:
+            return self.store._native_core.history_copy_child(self.store, self.service.children, saved, source_id, conversation, turn, encode)
         source = self.service.children.read(source_id)
         child_id = saved["id"]
         cursor = 0
@@ -169,6 +190,8 @@ class History:
         messages = await self._thread_messages(target_thread)
         if not messages:
             return None
+        if self.store._native_core is not None:
+            return self.store._native_core.history_trim(row, messages, ToolMessage, encode)
         boundary_id = row["boundary_message_id"]
         resolved_index: int | None = None
         if boundary_id:
@@ -293,7 +316,7 @@ class History:
                     await self.service.changes.revert(workspace, cid, row[0], "undo", since=card["createdAt"])
             keep = self.cards_at(cid, seq - 1)
             with self.store.transaction():
-                self.db.execute("INSERT INTO graph_branches VALUES (?,?)", (dest, cid))
+                self.record_branch(cid, dest)
                 if clamped_trim is None:
                     self.db.execute("DELETE FROM context_trim_boundaries WHERE conversation=?", (cid,))
                 else:
