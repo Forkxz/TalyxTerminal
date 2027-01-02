@@ -7,7 +7,8 @@ use numpy::{
 use pyo3::{exceptions::PyValueError, prelude::*};
 use std::cmp::Ordering;
 
-const ABI: u32 = 1;
+mod panel;
+const ABI: u32 = 2;
 fn cmp(a: f64, b: f64) -> Ordering {
     match (a.is_nan(), b.is_nan()) {
         (true, true) => Ordering::Equal,
@@ -289,6 +290,9 @@ fn _talyx_quant_rank(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(row_correlation, m)?)?;
     m.add_function(wrap_pyfunction!(rank_correlation, m)?)?;
     m.add_class::<RankBasis>()?;
+    m.add_function(wrap_pyfunction!(panel::economic_prices, m)?)?;
+    m.add_function(wrap_pyfunction!(panel::trade_schedule, m)?)?;
+    m.add_function(wrap_pyfunction!(panel::forward_labels, m)?)?;
     Ok(())
 }
 #[cfg(test)]

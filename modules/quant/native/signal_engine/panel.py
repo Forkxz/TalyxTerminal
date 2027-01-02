@@ -24,6 +24,7 @@ import pandas as pd
 
 from .. import capabilities as CAP
 from .. import formula as F
+from .. import metrics as M
 from ..market_facts import column_aliases, released_indices, trading_segments
 from ..market_facts import instant_ms as _parse_optional_ms
 from .liquidations import (
@@ -1760,6 +1761,16 @@ class SignalPanel:
         return eligible, reasons
 
     def economic_prices(self):
+        """Economic prices and accumulated cash in the original authoritative base currency."""
+        if M._rank_core is not None:
+            names=("raw_close","raw_open","mp","mv")
+            arrays=[np.asarray(self.fields[name],dtype=float) for name in names]
+            fx=np.asarray(self.fx,dtype=float)
+            if all(arr.shape==self.shape for arr in (*arrays,fx)):
+                return self.cached("economic_prices",lambda:M._rank_core.economic_prices(*arrays,fx))
+        return self._python_economic_prices()
+
+    def _python_economic_prices(self):
         """One original share, split-adjusted quantity and accumulated *cash* distributions in base currency."""
         def calculate():
             mp, mv = self.fields["mp"], self.fields["mv"]
@@ -1778,6 +1789,21 @@ class SignalPanel:
         return self.cached("economic_prices", calculate)
 
     def trade_schedule(self, return_clock: str, delay: int, holding: int):
+        """Own-calendar schedule, respecting physical cross-section decision timestamps."""
+        if (M._rank_core is not None and self.shape[1]>0 and
+                isinstance(delay,(int,np.integer)) and isinstance(holding,(int,np.integer))
+                and 0<=holding<=np.iinfo(np.int64).max//2 and abs(delay)<=np.iinfo(np.int64).max//2):
+            next_open=normalize_return_clock(return_clock)=="next_open_to_next_open"
+            lag=max(int(next_open),int(delay))
+            physical=np.asarray(self.bar_opens if next_open else self.bar_closes,dtype=np.int64)
+            decision=np.asarray(self.close_times,dtype=np.int64)
+            active_by_calendar=self._calendar_active_rows()
+            active=np.column_stack([active_by_calendar[cal] for cal in self.calendar_ids]).astype(bool,copy=False)
+            if active.shape==physical.shape==self.shape and decision.shape==(len(self.labels),):
+                return M._rank_core.trade_schedule(active,physical,decision,lag,int(holding))
+        return self._python_trade_schedule(return_clock,delay,holding)
+
+    def _python_trade_schedule(self, return_clock: str, delay: int, holding: int):
         """Per-name bar indices. A decision cannot participate in a close already past."""
         clock = normalize_return_clock(return_clock)
         next_open = clock == "next_open_to_next_open"
@@ -1801,14 +1827,38 @@ class SignalPanel:
     def forward_returns(
         self, *, holding: int = 5, delay: int = 1, return_clock: str = "close_to_close",
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Economic labels, unchanged original decision and physical settlement times."""
+        if (M._rank_core is not None and self.shape[0]>0 and self.shape[1]>0
+                and isinstance(holding,(int,np.integer)) and isinstance(delay,(int,np.integer))
+                and 0<=holding<=np.iinfo(np.int64).max//2 and abs(delay)<=np.iinfo(np.int64).max//2):
+            close, opened, cash, held=self.economic_prices()
+            next_open=normalize_return_clock(return_clock)=="next_open_to_next_open"
+            prices=opened if next_open else close
+            first,last=self.trade_schedule(return_clock,delay,holding)
+            raw_v=np.asarray(self.fields["raw_volume"],dtype=float)
+            vol=np.asarray(self.volume_bearing_mask(),dtype=bool)
+            member=np.asarray(self.member,dtype=bool)
+            physical=np.asarray(self.bar_opens if next_open else self.bar_closes,dtype=np.int64)
+            decisions=np.asarray(self.close_times,dtype=np.int64)
+            delisted_bars=np.asarray([self.delisted_last_bar.get(c,-1) for c in self.columns],dtype=np.int64)
+            if all(self.delisted_ms[j] is not None for j in range(len(delisted_bars)) if delisted_bars[j]>=0):
+                delisted_times=np.asarray([v if v is not None else 0 for v in self.delisted_ms],dtype=np.int64)
+                if all(arr.shape==self.shape for arr in (prices,close,cash,held,raw_v,member,first,last,physical)):
+                    return M._rank_core.forward_labels(prices,close,cash,held,raw_v,vol,member,first,last,
+                        physical,decisions,delisted_times,delisted_bars,next_open)
+        return self._python_forward_returns(holding=holding,delay=delay,return_clock=return_clock)
+
+    def _python_forward_returns(
+        self, *, holding: int = 5, delay: int = 1, return_clock: str = "close_to_close",
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return economic labels and the latest actual realization time for each cross-section."""
-        close, opened, cash, held = self.economic_prices()
+        close, opened, cash, held = self._python_economic_prices()
         next_open = normalize_return_clock(return_clock) == "next_open_to_next_open"
         prices = opened if next_open else close
         vol_bearing = self.volume_bearing_mask()
         raw_vol = self.fields["raw_volume"]
         vol_ok = (~vol_bearing[None, :]) | (np.isfinite(raw_vol) & (raw_vol > 0.0))
-        first, last = self.trade_schedule(return_clock, delay, holding)
+        first, last = self._python_trade_schedule(return_clock, delay, holding)
         length, n = self.shape
         out = np.full(self.shape, np.nan)
         stamps = np.full(self.shape, -1, dtype=np.int64)

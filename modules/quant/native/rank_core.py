@@ -10,7 +10,7 @@ import hashlib
 import importlib
 from pathlib import Path
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 
 
 def source_hash():
@@ -18,7 +18,9 @@ def source_hash():
         root = parent / "crates" / "talyx_quant_rank"
         if (root / "Cargo.toml").is_file():
             digest = hashlib.sha256()
-            for name in ("Cargo.lock", "Cargo.toml", "build.rs", "src/lib.rs"):
+            files = ["Cargo.lock", "Cargo.toml", "build.rs"]
+            files.extend(path.relative_to(root).as_posix() for path in (root / "src").rglob("*.rs"))
+            for name in sorted(files):
                 digest.update(name.encode())
                 digest.update(b"\n")
                 digest.update((root / name).read_bytes().replace(b"\r", b""))

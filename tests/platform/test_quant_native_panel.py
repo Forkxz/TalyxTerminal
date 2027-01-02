@@ -689,6 +689,7 @@ def test_quant_native_rank_backend_in_actual_signal_worker(tmp_path: Path):
     if metrics.rank_backend()!="rust":
         pytest.skip("build native Quant rank extension first")
     expected=metrics._rank_core.source_hash()
+    abi=metrics._rank_core.abi_version()
     root,symbols=synthetic_market_root(tmp_path)
     async def scenario():
         async with real_modules(tmp_path,"quant",root=root) as platform:
@@ -701,12 +702,17 @@ def test_quant_native_rank_backend_in_actual_signal_worker(tmp_path: Path):
             # same native module as its built-in formula/rank paths. No service,
             # network, file writes, or altered execution isolation.
             code=f"""import pandas as pd
+import numpy as np
 from quant.native import metrics as rank_metrics
 
 def compute(data):
     assert rank_metrics.rank_backend() == "rust"
-    assert rank_metrics._rank_core.abi_version() == 1
+    assert rank_metrics._rank_core.abi_version() == {abi!r}
     assert rank_metrics._rank_core.source_hash() == {expected!r}
+    original = data.close.to_numpy(dtype=float)
+    ones = np.ones_like(original)
+    transformed = rank_metrics._rank_core.economic_prices(original, original, ones, ones, ones)[0]
+    np.testing.assert_array_equal(original, transformed)
     frame = data.close.pct_change(5)
     ranked = rank_metrics.rank_rows(frame.to_numpy())
     return pd.DataFrame(ranked, index=frame.index, columns=frame.columns)
@@ -733,7 +739,7 @@ def compute(data):
                 run_id=task["result"]["runId"]
                 assert out["feed"]["run_part"]==await route(platform,"quant","GET",f"/runs/{run_id}?part=results",ws)
                 native.frame()
-                print("QUANT_RANK_WORKER_PROOF",json.dumps({"abi":1,"sourceHash":expected,
+                print("QUANT_RANK_WORKER_PROOF",json.dumps({"abi":abi,"sourceHash":expected,
                     "actualRunId":run_id,"frame":native.frames[-1],"metrics":task["result"]["metrics"]},sort_keys=True))
             finally:
                 native.close()

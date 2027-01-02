@@ -20,7 +20,7 @@ worker; do not create a second order matcher/backtest engine.
 | Immutable snapshot Library | Native browse exact item/version metadata, completed-run publication via original scoped task and immutable point-in-time values with explicit date/as-of and bound cursor; import/rerun, code/report/refs, compare and archive remain original |
 | Package settings | Native status; install/uninstall, original optional packages, environment ownership stay original |
 | Original strategy execution `talyx_quant_engine` | Existing Rust/PyO3 native engine retained and validated through actual cached strategy; Python adapter/immutable material planning, reporting and store compatibility remain |
-| Signal/math, allocation optimizer, notebook runtime, material storage, triggers, notifications | Actual backend rank/Spearman/Pearson reusable RankBasis domain now native Rust/PyO3 NumPy arrays when built, used by Signal/evaluator and batch research. Original Python reference/fallback and other Python/NumPy/Pandas/CVXPY domains remain; preserve original numerical/data and Python strategy/notebook compatibility |
+| Signal/math, allocation optimizer, notebook runtime, material storage, triggers, notifications | Actual backend rank/Spearman/Pearson reusable RankBasis and Signal panel economic prices/cash/FX, own-calendar schedule and forward-label/real settlement domains now native Rust/PyO3 NumPy arrays when built, used by Signal/evaluator and batch research. Original Python reference/fallback and other Python/NumPy/Pandas/CVXPY domains remain; preserve original numerical/data and Python strategy/notebook compatibility |
 | Host/module ACL, cross-module Market instruments and Chart layers, Developer coordination | Not Quant-native ownership; original fixture/compatibility interface, no duplicated Shell, Chart or providers |
 
 This is a functional native research workbench, **not yet a full Quant replacement**.
@@ -225,8 +225,7 @@ on macOS use the built extension artifact with normal Python extension suffix.
 Binaries are ignored by git. Shared packaging is a future Shell integration
 gate. Unbuilt checkout uses original NumPy/Bottleneck/Pandas reference.
 An installed, stale or ABI-incompatible binary fails explicitly rather than
-silently selecting a different backend. Source hash currently covers the crate
-manifest, lock, build script and single source file. Both `native.metrics` and
+silently selecting a different backend. Source hash covers the crate manifest, lock, build script and all Rust source files recursively, using the same LF-normalized path order in the Python loader. Both `native.metrics` and
 `quant.native.metrics` load the same module-local extension.
 
 Executed exact qualification:
@@ -243,3 +242,51 @@ Executed exact qualification:
   directly ranking synthetic prices. Exact original report is produced and
   shown by the native panel. No fake worker, permission bypass, live market
   access, performance benchmark or change to original Strategy engine.
+
+
+### Actual backend migration: SignalPanel economic and label domain
+
+The same independent research extension now has ABI **2**, with original rank
+functions and three additional functions `economic_prices`, `trade_schedule`
+and `forward_labels`. Rebuild the native extension when upgrading from ABI 1;
+stale or ABI-mismatched installed binaries fail explicitly. Source checkout
+without the compiled extension continues original Python reference execution.
+
+The original SignalPanel interface remains the owner of data and policy:
+Market's frozen raw OHLC, split and dividend mp/mv coordinates, FX, volume
+capabilities, own-calendar activity and physical trading event timestamps,
+membership and delisting observations are passed as authoritative arrays.
+No new calendar, quote, corporate action, provider, trading rule or synthetic
+market-data inference is introduced by the native backend. The native domain:
+
+- computes base-currency economic prices, held price and accumulated cash
+  distributions with exact original multiplication, forward-fill and NaN/inf
+  treatment;
+- schedules per-name entry/exit on the authoritative own-calendar timeline,
+  using the cross-section's decision time and original close/open lag, with
+  missing-bar sentinel unchanged;
+- produces identical economic forward labels, decision timestamps and latest
+  eligible actual realization/settlement timestamp, including original
+  delisting settlement, non-volume-bearing instrument rules, next-open
+  price/volume constraints, and invalid/no-mature-label NaNs.
+
+The Python original methods remain independent reference implementations and
+fallback for unsupported array/argument shapes. The actual original Signal
+research and portfolio simulation call their original public methods and
+therefore use Rust for this domain when the extension is installed. This does
+not replace portfolio fill simulation, market input capture, ML or allocation
+optimizer. Neither the Market module nor the existing Rust/PyO3 strategy
+engine was changed.
+
+Executed qualification: 34 new exact panel differentials (economic split/
+cash/FX, NaN/infinity, empty dimensions, calendar activity and physical
+timestamps, actual SignalPanel split/delist/zero-volume labels for three
+return clocks and four holding/delay settings) plus 33 exact rank
+differentials. The same actual six-name cache-only original Signal
+mathematical projection remains byte-identical to NumPy-only and rank-only
+baselines: 72,677 bytes, SHA-256
+c05385bd451367359bd0cfce6d4f0b134d9280fdad8d52846ed7a1a4332356ba.
+Actual original isolated code-Signal child asserts ABI 2/source hash and
+executes native economic/rank functions on its synthetic data, produces
+original full result and native report. This is functional correctness
+qualification, not a performance benchmark.
