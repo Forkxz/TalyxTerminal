@@ -573,6 +573,17 @@ pub enum Command {
         cursor: Option<String>,
         version_id: Option<String>,
     },
+    SignalFactorEdit {
+        object_id: String,
+        revision: Revision,
+        old_version_id: Option<String>,
+        new_version_id: Option<String>,
+        params: Option<Map<String, Value>>,
+    },
+    SignalInputPreflight {
+        object_id: String,
+        revision: Revision,
+    },
     AllocationPoolEdit {
         object_id: String,
         revision: Revision,
@@ -773,6 +784,7 @@ impl Command {
                 | Self::CreateNotebookExtract { .. }
                 | Self::UpdateObject { .. }
                 | Self::AllocationPoolEdit { .. }
+                | Self::SignalFactorEdit { .. }
                 | Self::MoveObject { .. }
                 | Self::DeleteObject { .. }
                 | Self::StartRun { .. }
@@ -968,7 +980,17 @@ impl Command {
                 optional(&mut v, "versionId", s(version_id));
                 action("read_library", v)
             }
-            AllocationPoolEdit {
+            SignalInputPreflight { object_id, .. } => action(
+                "validate_object",
+                json!({"objectId":object_id,"mode":"signal_inputs"}),
+            ),
+            SignalFactorEdit {
+                object_id,
+                revision,
+                params,
+                ..
+            }
+            | AllocationPoolEdit {
                 object_id,
                 revision,
                 params,

@@ -878,6 +878,7 @@ fn upstream_library_binding_is_exact_scope_version_and_revision() {
     );
     row["version"] = json!(3);
     row["libraryInputs"] = json!({"factor":"sv_1"});
+    row["refs"] = json!([{"versionId":"sv_1","bindingKind":"libraryInput:factor"}]);
     assert!(ok(&mut p, &write, row));
     assert!(p.submit(bind(None, rv)).is_err());
     let rev = p.feed().detail.as_ref().unwrap().revision().unwrap();
@@ -1059,4 +1060,103 @@ fn notebook_extract_requires_exact_static_preview_and_cas() {
         json!(["reference"])
     );
     assert!(p.feed().notebook_extract.is_none());
+}
+
+#[test]
+fn signal_factor_edits_exact_order_and_preflight_revision() {
+    let mut p = p(json!({}));
+    p.take_requests();
+    p.navigate(Target::Object {
+        object_id: "sig".into(),
+    })
+    .unwrap();
+    let read = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Summary,
+                ..
+            }
+        )
+    });
+    let mut row = object("sig", 2);
+    row["kind"] = json!("signal");
+    row["mode"] = json!("multi_factor");
+    row["settings"] =
+        json!({"params":{"inputs":[{"versionId":"sv_old","name":"Old"}],"weighting":"equal"}});
+    assert!(ok(&mut p, &read, row.clone()));
+    let rv = p.feed().detail.as_ref().unwrap().revision().unwrap();
+    let edit = |old: Option<&str>, new: Option<&str>| Command::SignalFactorEdit {
+        object_id: "sig".into(),
+        revision: rv.clone(),
+        old_version_id: old.map(str::to_owned),
+        new_version_id: new.map(str::to_owned),
+        params: None,
+    };
+    assert!(p.submit(edit(None, Some("sv_new"))).is_err());
+    p.submit(Command::BrowseBindingLibrary {
+        object_id: "sig".into(),
+        kind: BindingLibraryKind::Signal,
+        query: String::new(),
+        cursor: None,
+        version_id: Some("sv_new".into()),
+    })
+    .unwrap();
+    let read = get(&mut p, |c| {
+        matches!(c, Command::BrowseBindingLibrary { .. })
+    });
+    assert!(ok(
+        &mut p,
+        &read,
+        json!({"item":{"kind":"signal","itemId":"item_new","name":"New"},
+        "selectedVersion":{"versionId":"sv_new","version":2}})
+    ));
+    assert!(p.submit(edit(Some("unknown"), Some("sv_new"))).is_err());
+    p.submit(edit(Some("sv_old"), Some("sv_new"))).unwrap();
+    let write = get(&mut p, Command::is_write);
+    let expected = json!([{"versionId":"sv_new","name":"New","itemId":"item_new","version":2}]);
+    assert_eq!(
+        write.command.wire(),
+        Wire::Action {
+            name: "quant.update_object".into(),
+            input: json!({
+        "objectId":"sig","expectedVersion":2,"expectedProjectDigest":"digest","params":{"inputs":expected}})
+        }
+    );
+    row["version"] = json!(3);
+    row["settings"]["params"]["inputs"] = expected;
+    row["refs"] = json!([{"bindingKind":"multi_factor:0","versionId":"sv_new"}]);
+    assert!(ok(&mut p, &write, row.clone()));
+    assert!(p.unknown().is_none());
+    let rev = p.feed().detail.as_ref().unwrap().revision().unwrap();
+    assert!(
+        p.submit(Command::SignalInputPreflight {
+            object_id: "sig".into(),
+            revision: rv
+        })
+        .is_err()
+    );
+    p.take_requests();
+    p.submit(Command::SignalInputPreflight {
+        object_id: "sig".into(),
+        revision: rev.clone(),
+    })
+    .unwrap();
+    let req = get(&mut p, |c| {
+        matches!(c, Command::SignalInputPreflight { .. })
+    });
+    assert_eq!(
+        req.command.wire(),
+        Wire::Action {
+            name: "quant.validate_object".into(),
+            input: json!({"objectId":"sig","mode":"signal_inputs"})
+        }
+    );
+    p.set_draft_dirty(true);
+    assert!(!ok(
+        &mut p,
+        &req,
+        json!({"mode":"signal_inputs","valid":true,"issues":[]})
+    ));
+    assert!(p.feed().signal_preflight.is_none());
 }

@@ -74,6 +74,7 @@ enum Slot {
     Packages,
     Validation,
     NotebookExtract,
+    SignalPreflight,
     Task,
     TaskCancel,
     Mutation,
@@ -111,6 +112,7 @@ impl Slot {
             ReadLibraryValues { .. } => Self::LibraryValues,
             ValidateObject { .. } | ValidateSweep { .. } | ValidateWalk { .. } => Self::Validation,
             ValidateNotebookExtract { .. } => Self::NotebookExtract,
+            SignalInputPreflight { .. } => Self::SignalPreflight,
             ReadTask { .. } => Self::Task,
             CancelTask { .. } => Self::TaskCancel,
             _ => Self::Mutation,
@@ -225,6 +227,7 @@ pub struct Feed {
     pub library_next: Option<String>,
     pub packages: Option<Value>,
     pub validation: Option<Value>,
+    pub signal_preflight: Option<Value>,
     pub last_task: Option<Value>,
 }
 #[derive(Debug, Clone, Default)]
@@ -437,8 +440,13 @@ impl QuantPanel {
         self.draft_dirty = dirty;
         if dirty {
             self.feed.validation = None;
-            self.pending
-                .retain(|_, c| !matches!(c, Command::ValidateObject { .. }));
+            self.feed.signal_preflight = None;
+            self.pending.retain(|_, c| {
+                !matches!(
+                    c,
+                    Command::ValidateObject { .. } | Command::SignalInputPreflight { .. }
+                )
+            });
             self.queue.retain(|q| self.pending.contains_key(&q.id));
         }
     }
@@ -676,8 +684,14 @@ impl QuantPanel {
             Target::Object { object_id } => {
                 self.feed.object_part = None;
                 self.feed.notebook_extract = None;
-                self.pending
-                    .retain(|_, c| !matches!(c, Command::ValidateNotebookExtract { .. }));
+                self.feed.signal_preflight = None;
+                self.pending.retain(|_, c| {
+                    !matches!(
+                        c,
+                        Command::ValidateNotebookExtract { .. }
+                            | Command::SignalInputPreflight { .. }
+                    )
+                });
                 self.queue.retain(|q| self.pending.contains_key(&q.id));
                 self.ui.extract_cells.clear();
                 self.feed.runs.clear();
@@ -1176,7 +1190,10 @@ impl QuantPanel {
                     if self.draft_dirty
                         || !current.is_some_and(|o| {
                             o.kind == Kind::Signal
-                                && o.mode.as_deref() == Some("code")
+                                && matches!(
+                                    o.mode.as_deref(),
+                                    Some("formula" | "tabular_ml" | "code")
+                                )
                                 && o.workspace_id == self.scope.workspace_id
                         })
                         || bindings.len() != 1
@@ -1219,7 +1236,7 @@ impl QuantPanel {
                                 }
                         })
                     {
-                        return Err("Choose an exact original signal snapshot version or remove an existing code-Signal binding after saving other edits".into());
+                        return Err("Choose an exact original signal snapshot version or remove an existing named Signal binding after saving other edits".into());
                     }
                 }
                 if patch.name.as_ref().is_some_and(|v| v.trim().is_empty()) {
@@ -1257,7 +1274,7 @@ impl QuantPanel {
                     })
                     || self.draft_dirty
                 {
-                    return Err("Open a saved code Signal or Allocation in this workspace to select the matching Library versions".into());
+                    return Err("Open a saved Signal or Allocation in this workspace to select the matching Library versions".into());
                 }
                 if version_id.as_ref().is_some_and(|id| id.trim().is_empty())
                     || (version_id.is_some() && (cursor.is_some() || !query.trim().is_empty()))
@@ -1275,6 +1292,51 @@ impl QuantPanel {
                 {
                     return Err("Use the exact upstream catalog cursor and query".into());
                 }
+            }
+            Command::SignalInputPreflight {
+                object_id,
+                revision,
+            } => {
+                if self.draft_dirty
+                    || !exact_revision(object_id, revision)
+                    || !current.is_some_and(|o| {
+                        o.kind == Kind::Signal
+                            && o.workspace_id == self.scope.workspace_id
+                            && matches!(o.mode.as_deref(), Some("multi_factor" | "tabular_ml"))
+                    })
+                {
+                    return Err(
+                        "Save exact Signal settings before the original local-only preflight"
+                            .into(),
+                    );
+                }
+                self.feed.signal_preflight = None;
+            }
+            Command::SignalFactorEdit {
+                object_id,
+                revision,
+                old_version_id,
+                new_version_id,
+                params,
+            } => {
+                if self.draft_dirty
+                    || !exact_revision(object_id, revision)
+                    || !current.is_some_and(|o| {
+                        o.kind == Kind::Signal
+                            && o.workspace_id == self.scope.workspace_id
+                            && o.mode.as_deref() == Some("multi_factor")
+                    })
+                {
+                    return Err(
+                        "Open exact saved multi-factor Signal and finish other edits".into(),
+                    );
+                }
+                let computed = self
+                    .signal_factor_params(old_version_id.as_deref(), new_version_id.as_deref())?;
+                if params.as_ref().is_some_and(|p| p != &computed) {
+                    return Err("Factor selection changed, review exact current list".into());
+                }
+                *params = Some(computed);
             }
             Command::AllocationPoolEdit {
                 object_id,
@@ -2217,6 +2279,23 @@ impl QuantPanel {
                     self.feed.library = Some(v)
                 }
             }
+            SignalInputPreflight {
+                object_id,
+                revision,
+            } => {
+                if !self.feed.detail.as_ref().is_some_and(|row| {
+                    row.object_id == *object_id
+                        && row.kind == Kind::Signal
+                        && row.workspace_id == self.scope.workspace_id
+                        && row.revision().as_ref() == Some(revision)
+                }) || field(&v, "mode") != "signal_inputs"
+                    || !v["issues"].is_array()
+                    || !v["valid"].is_boolean()
+                {
+                    return Err("Original Signal preflight result mismatch".into());
+                }
+                self.feed.signal_preflight = Some(v);
+            }
             ValidateObject { .. } | ValidateSweep { .. } | ValidateWalk { .. } => {
                 if v.get("valid").and_then(Value::as_bool).is_none() {
                     return Err("Invalid validation response".into());
@@ -2302,6 +2381,57 @@ impl QuantPanel {
                 });
                 self.refresh()?;
             }
+            SignalFactorEdit {
+                object_id,
+                revision,
+                params,
+                ..
+            } => {
+                let row: ObjectRow = serde_json::from_value(v).map_err(|e| e.to_string())?;
+                let expected = params
+                    .as_ref()
+                    .and_then(|p| p.get("inputs"))
+                    .and_then(Value::as_array)
+                    .ok_or("Missing reviewed factor inputs")?;
+                let actual = row.settings["params"]["inputs"]
+                    .as_array()
+                    .ok_or("Missing original factor receipt")?;
+                let refs = row
+                    .extra
+                    .get("refs")
+                    .and_then(Value::as_array)
+                    .ok_or("Missing original factor references")?;
+                let identity = |rows: &[Value]| {
+                    rows.iter()
+                        .map(|r| text(r, "versionId").unwrap_or_default())
+                        .collect::<Vec<_>>()
+                };
+                let ref_count = refs
+                    .iter()
+                    .filter(|r| field(r, "bindingKind").starts_with("multi_factor:"))
+                    .count();
+                if !row.valid()
+                    || row.kind != Kind::Signal
+                    || row.mode.as_deref() != Some("multi_factor")
+                    || row.object_id != *object_id
+                    || row.workspace_id != self.scope.workspace_id
+                    || row.version <= revision.version
+                    || identity(actual) != identity(expected)
+                    || ref_count != expected.len()
+                    || expected.iter().enumerate().any(|(i, r)| {
+                        !refs.iter().any(|reference| {
+                            field(reference, "bindingKind") == format!("multi_factor:{i}")
+                                && field(reference, "versionId") == field(r, "versionId")
+                        })
+                    })
+                {
+                    return Err("Original multi-factor receipt did not confirm ordered immutable references; reconcile".into());
+                }
+                self.draft_dirty = false;
+                self.populate_draft(&row);
+                self.feed.detail = Some(row);
+                self.refresh()?;
+            }
             AllocationPoolEdit {
                 object_id,
                 revision,
@@ -2362,6 +2492,47 @@ impl QuantPanel {
                     return Err(
                         "Write outcome is not a newer exact object; reload to reconcile".into(),
                     );
+                }
+                if let UpdateObject { patch, .. } = c {
+                    if let Some(bindings) = patch.library_inputs.as_ref() {
+                        let actual = row
+                            .extra
+                            .get("libraryInputs")
+                            .or_else(|| row.settings.get("libraryInputs"))
+                            .and_then(Value::as_object)
+                            .ok_or("Missing original named Signal inputs")?;
+                        let refs = row
+                            .extra
+                            .get("refs")
+                            .and_then(Value::as_array)
+                            .ok_or("Missing named Signal references")?;
+                        if row.kind != Kind::Signal
+                            || row.workspace_id != self.scope.workspace_id
+                            || bindings.iter().any(|(key, expected)| {
+                                let reference = format!("libraryInput:{key}");
+                                let matches = refs
+                                    .iter()
+                                    .filter(|r| field(r, "bindingKind") == reference)
+                                    .collect::<Vec<_>>();
+                                match expected {
+                                    Some(id) => {
+                                        actual.get(key).and_then(Value::as_str) != Some(id.as_str())
+                                            || matches.len() != 1
+                                            || field(matches[0], "versionId") != id
+                                    }
+                                    None => {
+                                        actual.get(key).is_some_and(|v| !v.is_null())
+                                            || !matches.is_empty()
+                                    }
+                                }
+                            })
+                        {
+                            return Err(
+                                "Original named Signal reference outcome mismatch; reconcile"
+                                    .into(),
+                            );
+                        }
+                    }
                 }
                 self.draft_dirty = false;
                 self.populate_draft(&row);
@@ -2943,6 +3114,80 @@ impl QuantPanel {
             self.ui.code.clear();
         }
     }
+    pub(crate) fn signal_factor_params(
+        &self,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) -> Result<Map<String, Value>, String> {
+        let row = self
+            .feed
+            .detail
+            .as_ref()
+            .filter(|o| o.kind == Kind::Signal && o.mode.as_deref() == Some("multi_factor"))
+            .ok_or("Open saved multi-factor Signal")?;
+        let mut inputs = row.settings["params"]["inputs"]
+            .as_array()
+            .cloned()
+            .ok_or("Missing original inputs")?;
+        if old == new {
+            return Err("Choose one add, remove or replace operation".into());
+        }
+        let position = if let Some(old) = old {
+            let matches = inputs
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| field(r, "versionId") == old)
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Err("Choose exactly one existing factor snapshot".into());
+            }
+            Some(matches[0])
+        } else {
+            None
+        };
+        let replacement = if let Some(id) = new {
+            if inputs.iter().any(|r| field(r, "versionId") == id) {
+                return Err("Snapshot already bound".into());
+            }
+            let lib = self
+                .feed
+                .binding_library
+                .as_ref()
+                .filter(|_| self.feed.binding_kind == Some(BindingLibraryKind::Signal))
+                .ok_or("Inspect exact immutable Signal snapshot first")?;
+            let item = &lib["item"];
+            let version = &lib["selectedVersion"];
+            if item["kind"] != "signal" || field(version, "versionId") != id {
+                return Err("Inspect exact immutable Signal version".into());
+            }
+            let name = text(item, "name").ok_or("Missing original name")?;
+            let item_id = text(item, "itemId").ok_or("Missing original item identity")?;
+            let ver = version["version"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or("Missing original version number")?;
+            let mut record = position
+                .map(|i| inputs[i].clone())
+                .unwrap_or_else(|| json!({}));
+            record["versionId"] = json!(id);
+            record["name"] = json!(name);
+            record["itemId"] = json!(item_id);
+            record["version"] = json!(ver);
+            Some(record)
+        } else {
+            None
+        };
+        match (position, replacement) {
+            (Some(i), Some(v)) => inputs[i] = v,
+            (Some(i), None) => {
+                inputs.remove(i);
+            }
+            (None, Some(v)) => inputs.push(v),
+            _ => return Err("No factor change".into()),
+        }
+        Ok(Map::from_iter([("inputs".into(), json!(inputs))]))
+    }
     pub(crate) fn allocation_pool_params(
         &self,
         id: &str,
@@ -3106,7 +3351,7 @@ mod source_draft_tests {
 fn binding_kind_for(o: &ObjectRow) -> Option<BindingLibraryKind> {
     match o.kind {
         Kind::Allocation => Some(BindingLibraryKind::StrategyReturns),
-        Kind::Signal if o.mode.as_deref() == Some("code") => Some(BindingLibraryKind::Signal),
+        Kind::Signal => Some(BindingLibraryKind::Signal),
         _ => None,
     }
 }

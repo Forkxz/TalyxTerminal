@@ -24,6 +24,62 @@ fn json_display(ui: &mut Ui, title: &str, v: &Value) {
         );
     });
 }
+fn select_param(ui: &mut Ui, p: &mut Map<String, Value>, key: &str, label: &str, options: &[&str]) {
+    let Some(old) = p.get(key).and_then(Value::as_str) else {
+        return;
+    };
+    let mut next = old.to_owned();
+    ui.horizontal(|ui| {
+        ui.label(label);
+        egui::ComboBox::from_id_salt(("signal", key))
+            .selected_text(&next)
+            .show_ui(ui, |ui| {
+                for option in options {
+                    ui.selectable_value(&mut next, (*option).to_owned(), *option);
+                }
+            });
+    });
+    if next != old {
+        p.insert(key.into(), json!(next));
+    }
+}
+fn int_param(ui: &mut Ui, p: &mut Map<String, Value>, key: &str, label: &str, min: i64, max: i64) {
+    let Some(old) = p.get(key).and_then(Value::as_i64) else {
+        return;
+    };
+    let mut next = old;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        if ui
+            .add(egui::DragValue::new(&mut next).range(min..=max))
+            .changed()
+        {
+            p.insert(key.into(), json!(next));
+        }
+    });
+}
+fn float_param(
+    ui: &mut Ui,
+    p: &mut Map<String, Value>,
+    key: &str,
+    label: &str,
+    min: f64,
+    max: f64,
+) {
+    let Some(old) = p.get(key).and_then(Value::as_f64) else {
+        return;
+    };
+    let mut next = old;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        if ui
+            .add(egui::DragValue::new(&mut next).range(min..=max).speed(0.01))
+            .changed()
+        {
+            p.insert(key.into(), json!(next));
+        }
+    });
+}
 fn table_cell<'a>(row: &'a Value, index: usize, column: &str) -> Option<&'a Value> {
     if row.is_array() {
         row.get(index)
@@ -161,6 +217,7 @@ impl QuantPanel {
                         Command::UpdateObject{patch,..} if patch.write_as_code==Some(true)=>"Convert this saved signal formula to equivalent original generated code. The original Quant worker preserves its prior mode configuration.",
                         Command::UpdateObject{patch,..} if patch.mode.is_some()=> "Switch only the saved research mode. Original Quant retains inactive parameter settings and supplies the new mode defaults.",
                         Command::UpdateObject{patch,..} if patch.library_inputs.is_some()=> "Change this exact saved code-Signal input reference. Original Quant checks immutable snapshot existence, kind and references.",
+                        Command::SignalFactorEdit{..}=>"Review this exact immutable factor add, remove or replacement. The original worker validates and updates ordered references.",
                         Command::AllocationPoolEdit{..}=>"Modify one immutable strategy-return pool row. Review the exact original pool patch, including any removed obsolete group limits; original Quant validates fees, budget and references.",
 
                         Command::ExpandCell{..}=>"Generate the selected completed sweep cell report from its original frozen inputs. No automatic data fills or purchases.",
@@ -467,7 +524,13 @@ impl QuantPanel {
                     });
                 }
                 if let Some(rev)=revision.clone(){
-                    if row.kind==Kind::Signal&&row.mode.as_deref()==Some("code"){self.binding_ui(ui,id,&row,rev.clone());}
+                    if row.kind==Kind::Signal {
+                        if row.mode.as_deref()==Some("multi_factor") {self.signal_factor_ui(ui,id,&row,rev.clone());}
+                        else if matches!(row.mode.as_deref(),Some("formula"|"code"|"tabular_ml")) {self.binding_ui(ui,id,&row,rev.clone());}
+                        if matches!(row.mode.as_deref(),Some("multi_factor"|"tabular_ml")) {
+                            self.signal_settings_ui(ui,id,&row,rev.clone());
+                        }
+                    }
                     if row.kind==Kind::Allocation{self.allocation_pool_ui(ui,id,&row,rev);}
                 }
                 if row.mode.as_deref() == Some("formula") {
@@ -669,6 +732,121 @@ impl QuantPanel {
                 }
             }
         }
+    }
+    fn signal_factor_ui(&mut self, ui: &mut Ui, id: &str, row: &ObjectRow, revision: Revision) {
+        ui.collapsing("Multi-factor immutable inputs", |ui| {
+            ui.label("Choose exact original Library snapshot version. Replace only the selected factor or add a new input.");
+            let command = |old:Option<String>,new:Option<String>| Command::SignalFactorEdit {
+                object_id:id.into(), revision:revision.clone(), old_version_id:old, new_version_id:new, params:None,
+            };
+            ui.add_enabled_ui(!self.draft_dirty() && !self.busy(), |ui| {
+                let inspected=self.feed().binding_library.as_ref().and_then(|r|r["selectedVersion"]["versionId"].as_str()).map(str::to_owned);
+                if let Some(inputs)=row.settings["params"]["inputs"].as_array() {
+                    for factor in inputs {if let Some(version)=factor["versionId"].as_str() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!("{} · {}", string(factor,"name"), version));
+                            if ui.button("Remove…").clicked(){
+                                let mut c=command(Some(version.into()),None);
+                                if let Command::SignalFactorEdit{params,..}=&mut c {
+                                    match self.signal_factor_params(Some(version),None) {Ok(p)=>{*params=Some(p);self.ui.confirm=Some(c)},Err(e)=>self.report(Err(e))}
+                                }
+                            }
+                            if let Some(new)=inspected.as_deref().filter(|new|*new!=version) {
+                                if ui.button("Replace with inspected version…").clicked(){
+                                    let mut c=command(Some(version.into()),Some(new.into()));
+                                    if let Command::SignalFactorEdit{params,..}=&mut c {
+                                        match self.signal_factor_params(Some(version),Some(new)){Ok(p)=>{*params=Some(p);self.ui.confirm=Some(c)},Err(e)=>self.report(Err(e))}
+                                    }
+                                }
+                            }
+                        });
+                    }}
+                }
+                let browse=|query:String,cursor:Option<String>,version_id:Option<String>|Command::BrowseBindingLibrary{object_id:id.into(),kind:BindingLibraryKind::Signal,query,cursor,version_id};
+                ui.horizontal(|ui|{ui.text_edit_singleline(&mut self.ui.binding_search);if ui.button("Search original Signal Library").clicked(){let res=self.submit(browse(self.ui.binding_search.clone(),None,None));self.report(res);}});
+                ui.horizontal(|ui|{ui.text_edit_singleline(&mut self.ui.binding_version);if ui.button("Inspect exact version").clicked(){let res=self.submit(browse(String::new(),None,Some(self.ui.binding_version.clone())));self.report(res);}});
+                if let Some(result)=self.feed().binding_library.clone() {
+                    if let Some(rows)=result["items"].as_array() {for item in rows{let version=string(item,"latestVersionId");if !version.is_empty() && ui.link(format!("{} · {}",string(item,"name"),version)).clicked(){let res=self.submit(browse(String::new(),None,Some(version)));self.report(res);}}
+                        if let (Some(cursor),Some(query))=(result["nextCursor"].as_str(),self.feed().binding_query.clone()){if ui.button("More Signal snapshots").clicked(){let res=self.submit(browse(query,Some(cursor.into()),None));self.report(res);}}
+                    }else if let Some(version)=result["selectedVersion"]["versionId"].as_str(){
+                        ui.label(format!("{} · {}",string(&result["item"],"name"),version));
+                        json_display(ui,"Original snapshot metadata",&result["selectedVersion"]);
+                        if ui.button("Add inspected version…").clicked(){let mut c=command(None,Some(version.into()));
+                            if let Command::SignalFactorEdit{params,..}=&mut c{match self.signal_factor_params(None,Some(version)){Ok(p)=>{*params=Some(p);self.ui.confirm=Some(c)},Err(e)=>self.report(Err(e))}}
+                        }
+                    }
+                }
+            });
+        });
+    }
+    fn signal_settings_ui(&mut self, ui: &mut Ui, id: &str, row: &ObjectRow, revision: Revision) {
+        ui.collapsing("Signal model settings and local preflight",|ui|{
+            // UI changes the same draft map as the original generic editor,
+            // preserving unknown keys and original Worker schema validation.
+            if let Ok(mut params)=parse_map(&self.ui.params){
+                let before=params.clone();
+                if row.mode.as_deref()==Some("multi_factor") {
+                    select_param(ui,&mut params,"weighting","Weighting",&["equal","rolling_ic","rolling_icir"]);
+                    if params["weighting"]!="equal" {
+                        int_param(ui,&mut params,"window","Rolling bars",2,2500);
+                        int_param(ui,&mut params,"minValidDays","Minimum valid bars",1,1000);
+                        select_param(ui,&mut params,"negativeIc","Negative IC",&["allow_flip","clip_zero"]);
+                    }
+                    float_param(ui,&mut params,"minCoverage","Minimum coverage",0.0,1.0);
+                    select_param(ui,&mut params,"postScale","Post-scale",&["none","zscore","rank"]);
+                }else{
+                    select_param(ui,&mut params,"algorithm","Algorithm",&["lightgbm","xgboost","catboost","ridge","lasso","linear"]);
+                    select_param(ui,&mut params,"featureSet","Feature set",&["alpha158","alpha158+styles","styles","library"]);
+                    int_param(ui,&mut params,"seed","Seed",0,999999);
+                    int_param(ui,&mut params,"trainBars","Training bars",5,5000);
+                    int_param(ui,&mut params,"valBars","Validation bars",0,2000);
+                    int_param(ui,&mut params,"testBars","Testing bars",1,2000);
+                    let mut expanding=params["expanding"].as_bool().unwrap_or(false);
+                    if ui.checkbox(&mut expanding,"Expanding training window").changed(){params.insert("expanding".into(),json!(expanding));}
+                    ui.horizontal(|ui|{
+                        let mut custom=params.get("stepBars").is_some_and(|v|v.is_i64());
+                        if ui.checkbox(&mut custom,"Explicit step bars").changed(){if custom{params.insert("stepBars".into(),params["testBars"].clone());}else{params.insert("stepBars".into(),Value::Null);}}
+                        if custom{int_param(ui,&mut params,"stepBars","Step",1,5000);}
+                    });
+                    let algo=params["algorithm"].as_str().unwrap_or("");
+                    let specs:&[(&str,f64,f64,f64,bool)]=match algo {
+                        "lightgbm"=>&[("n_estimators",80.,10.,2000.,true),("learning_rate",0.05,0.001,1.,false),("num_leaves",15.,2.,256.,true),("min_child_samples",20.,1.,500.,true),("subsample",0.8,0.1,1.,false),("colsample_bytree",0.8,0.1,1.,false)],
+                        "xgboost"=>&[("n_estimators",80.,10.,2000.,true),("learning_rate",0.05,0.001,1.,false),("max_depth",4.,1.,16.,true),("subsample",0.8,0.1,1.,false),("colsample_bytree",0.8,0.1,1.,false)],
+                        "catboost"=>&[("iterations",80.,10.,2000.,true),("learning_rate",0.05,0.001,1.,false),("depth",4.,1.,10.,true)],
+                        "ridge"=>&[("alpha",10.,0.,100000.,false)],
+                        "lasso"=>&[("alpha",0.001,0.000001,1000.,false)],
+                        _=>&[],
+                    };
+                    if !specs.is_empty() {
+                        ui.collapsing("Model hyperparameters",|ui|{
+                            let mut hyper=params.get("hyperparams").and_then(Value::as_object).cloned().unwrap_or_default();
+                            let original=hyper.clone();
+                            for &(key,default,min,max,integer) in specs {
+                                let mut value=hyper.get(key).and_then(Value::as_f64).unwrap_or(default);
+                                ui.horizontal(|ui|{ui.label(key);let drag=egui::DragValue::new(&mut value).range(min..=max);
+                                    if ui.add(if integer{drag.max_decimals(0).speed(1.)}else{drag.speed(0.001)}).changed(){
+                                        hyper.insert(key.into(),if integer{json!(value as i64)}else{json!(value)});
+                                    }});
+                            }
+                            if hyper!=original{params.insert("hyperparams".into(),json!(hyper));}
+                        });
+                    }
+                    ui.label("Custom columns and formulas remain available in Research parameters.");
+                }
+                if params!=before {
+                    self.ui.params=serde_json::to_string_pretty(&params).unwrap_or_default();
+                    self.set_draft_dirty(true);
+                }
+            }else{ui.label("Finish valid Research parameters JSON to enable structured controls.");}
+            ui.label("Save edits before the original local-only preflight. It does not download bars or create a data freeze.");
+            if ui.add_enabled(!self.draft_dirty()&&!self.busy(),egui::Button::new("Check saved Signal inputs")).clicked(){
+                let res=self.submit(Command::SignalInputPreflight{object_id:id.into(),revision});self.report(res);
+            }
+            if let Some(p)=self.feed().signal_preflight.as_ref() {
+                ui.label(format!("Original preflight · {}",if p["valid"]==true{"valid"}else{"issues"}));
+                json_display(ui,"Coverage, purge gap, correlation and rolling split checks",p);
+            }
+        });
     }
     fn binding_ui(&mut self, ui: &mut Ui, id: &str, row: &ObjectRow, revision: Revision) {
         ui.collapsing("Immutable Library inputs",|ui|{

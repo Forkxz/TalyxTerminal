@@ -526,6 +526,70 @@ def test_quant_native_workspace_import_original_snapshot(tmp_path: Path):
                 assert not actual_unbound["libraryInputs"].get("upstream")
                 assert not any(r.get("versionId")==receipt["versionId"] for r in actual_unbound["refs"])
                 print("QUANT_NATIVE_UPSTREAM_BINDING",json.dumps(dict(version=receipt["versionId"],before=consumer["version"],bound=bound["version"],removed=removed["version"],refs=actual_bound["refs"],calls=native.counts),sort_keys=True))
+                # Real original second static publication for exact factor replacement.
+                (workspace_path/"fixture2.csv").write_text("date,symbol,value\n2025-03-03,FQNTA,2.5\n2025-03-04,FQNTA,3.5\n")
+                await native.op(platform,"navigate",target="library")
+                out=await native.op(platform,"submit",command=dict(type="preview_import",config=dict(cfg,filePath="fixture2.csv"),preview_id=None,cursor=None))
+                out,preview2=await finish(out)
+                out=await native.op(platform,"submit",command=dict(type="publish_import",preview_id=preview2["previewId"],name="Native imported second",note=None,resolutions={},request_id="native-fixture-import-two"))
+                out,receipt2=await finish(out)
+                v1,v2=receipt["versionId"],receipt2["versionId"]
+                # Original Multi-factor settings + indexed refs, inspect and replace without changing unrelated settings.
+                out=await native.op(platform,"submit",command=dict(type="create_object",kind="signal",name="Native multi-factor",folder=None,preset="signal_momentum_20d",copy_of=None))
+                row=out["feed"]["detail"];oid=row["objectId"]
+                out=await native.op(platform,"submit",command=dict(type="update_object",object_id=oid,revision=revision(row),patch={"mode":"multi_factor"}))
+                row=out["feed"]["detail"]
+                out=await native.op(platform,"submit",command=dict(type="update_object",object_id=oid,revision=revision(row),patch={"params":{"weighting":"rolling_icir","window":31,"minValidDays":15,"negativeIc":"clip_zero","minCoverage":0.65,"postScale":"rank"},"data":{"symbols":["US:FQNTA"],"timeframe":"1d","start":"2025-01-01","end":"2025-12-31","adjustment":"raw"}}))
+                row=out["feed"]["detail"]; original_params=dict(row["settings"]["params"])
+                def edit(row,old,new):
+                    return dict(type="signal_factor_edit",object_id=oid,revision=revision(row),old_version_id=old,new_version_id=new,params=None)
+                def inspect(version):
+                    return dict(type="browse_binding_library",object_id=oid,kind="signal",query="",cursor=None,version_id=version)
+                def check_preflight(row):
+                    return dict(type="signal_input_preflight",object_id=oid,revision=revision(row))
+                bad=native.exchange("submit",command=edit(row,None,v1))
+                assert not bad["ok"] and not bad["requests"]
+                out=await native.op(platform,"submit",command=check_preflight(row))
+                direct=await platform.call("quant.validate_object",{"objectId":oid,"mode":"signal_inputs"},workspace=ws)
+                assert out["feed"]["signal_preflight"]==direct and not direct["valid"]
+                out=await native.op(platform,"submit",command=inspect(v1))
+                out=await native.op(platform,"submit",command=edit(row,None,v1));row=out["feed"]["detail"]
+                assert [r["versionId"] for r in row["settings"]["params"]["inputs"]]==[v1]
+                assert any(r["bindingKind"]=="multi_factor:0" and r["versionId"]==v1 for r in row["refs"])
+                bad=native.exchange("submit",command=edit(row,None,v1))
+                assert not bad["ok"] and not bad["requests"]
+                out=await native.op(platform,"submit",command=inspect(v2))
+                out=await native.op(platform,"submit",command=edit(row,v1,v2));row=out["feed"]["detail"]
+                assert [r["versionId"] for r in row["settings"]["params"]["inputs"]]==[v2]
+                assert any(r["bindingKind"]=="multi_factor:0" and r["versionId"]==v2 for r in row["refs"])
+                out=await native.op(platform,"submit",command=check_preflight(row))
+                direct=await platform.call("quant.validate_object",{"objectId":oid,"mode":"signal_inputs"},workspace=ws)
+                assert out["feed"]["signal_preflight"]==direct
+                native.frame()
+                out=await native.op(platform,"submit",command=edit(row,v2,None));row=out["feed"]["detail"]
+                assert row["settings"]["params"]==original_params
+                assert not any(r["bindingKind"].startswith("multi_factor:") for r in row["refs"])
+                # Original Tabular ML named inputs, parameters and local preflight; no model training.
+                out=await native.op(platform,"submit",command=dict(type="update_object",object_id=oid,revision=revision(row),patch={"mode":"tabular_ml"}))
+                row=out["feed"]["detail"]
+                out=await native.op(platform,"submit",command=dict(type="update_object",object_id=oid,revision=revision(row),patch={"params":{"algorithm":"ridge","featureSet":"library","seed":19,"trainBars":65,"valBars":10,"testBars":15,"stepBars":12,"expanding":True,"hyperparams":{"alpha":0.75}}}))
+                row=out["feed"]["detail"]
+                out=await native.op(platform,"submit",command=inspect(v2))
+                out=await native.op(platform,"submit",command=dict(type="update_object",object_id=oid,revision=revision(row),patch={"libraryInputs":{"factor":v2}}))
+                row=out["feed"]["detail"]
+                assert row["libraryInputs"]["factor"]==v2 and any(r["bindingKind"]=="libraryInput:factor" and r["versionId"]==v2 for r in row["refs"])
+                assert row["settings"]["params"]["algorithm"]=="ridge" and row["settings"]["params"]["stepBars"]==12
+                out=await native.op(platform,"submit",command=check_preflight(row))
+                direct=await platform.call("quant.validate_object",{"objectId":oid,"mode":"signal_inputs"},workspace=ws)
+                assert out["feed"]["signal_preflight"]==direct
+                assert direct["minRequiredBars"] > 65
+                native.frame()
+                out=await native.op(platform,"submit",command=dict(type="update_object",object_id=oid,revision=revision(row),patch={"libraryInputs":{"factor":None}}))
+                row=out["feed"]["detail"]
+                assert not row["libraryInputs"].get("factor") and not any(r["bindingKind"]=="libraryInput:factor" for r in row["refs"])
+                actual=await platform.call("quant.read_object",{"objectId":oid,"part":"summary"},workspace=ws)
+                assert actual["settings"]==row["settings"]
+                print("QUANT_NATIVE_STRUCTURED_SIGNAL",json.dumps({"factorAddReplaceRemove":True,"mlNamedBindRemove":True,"originalPreflight":direct,"tasks":len(native.task_refs),"frames":native.frames},sort_keys=True))
             finally:
                 native.close()
     run(scenario())
