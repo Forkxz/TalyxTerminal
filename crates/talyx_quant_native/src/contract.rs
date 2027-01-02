@@ -294,6 +294,8 @@ pub struct ActiveTask {
     pub task_id: String,
     pub action: String,
     pub cell_id: Option<String>,
+    pub publication_run: Option<String>,
+    pub publication_kind: Option<String>,
     pub object_id: String,
     pub origin_request: u64,
     pub progress: Value,
@@ -353,6 +355,20 @@ pub enum Command {
         table: RunTable,
         cell: Option<u64>,
         cursor: Option<String>,
+    },
+    ReadLibraryValues {
+        version_id: String,
+        start: String,
+        end: String,
+        as_of: String,
+        cursor: Option<String>,
+    },
+    PublishRun {
+        run_id: String,
+        cell: Option<u64>,
+        name: String,
+        note: Option<String>,
+        request_id: String,
     },
     ReadLibrary {
         item_id: Option<String>,
@@ -528,6 +544,7 @@ impl Command {
                 | Self::CancelTask { .. }
                 | Self::CancelRun { .. }
                 | Self::AnnotateRun { .. }
+                | Self::PublishRun { .. }
                 | Self::RunCell { .. }
                 | Self::ControlKernel { .. }
                 | Self::AddCell { .. }
@@ -636,6 +653,30 @@ impl Command {
                 optional(&mut v, "cell", cell.map(|x| json!(x)));
                 optional(&mut v, "cursor", s(cursor));
                 action("read_run_table", v)
+            }
+            ReadLibraryValues {
+                version_id,
+                start,
+                end,
+                as_of,
+                cursor,
+            } => {
+                let mut v = json!({"versionId":version_id,"start":start,"end":end,"asOf":as_of,"format":"rows","limit":100});
+                optional(&mut v, "cursor", s(cursor));
+                action("read_library_values", v)
+            }
+            PublishRun {
+                run_id,
+                cell,
+                name,
+                note,
+                request_id,
+            } => {
+                let mut v =
+                    json!({"source":"from_run","runId":run_id,"name":name,"requestId":request_id});
+                optional(&mut v, "cell", cell.map(|n| json!(n)));
+                optional(&mut v, "note", s(note));
+                action("publish_snapshot", v)
             }
             ReadLibrary {
                 item_id,

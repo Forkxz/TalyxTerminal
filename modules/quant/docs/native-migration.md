@@ -17,7 +17,7 @@ worker; do not create a second order matcher/backtest engine.
 | Signal / Allocation / Strategy setup, underlying data/material plan, formula/code validation | Native shared editing and formula validation; native single/sweep/walk-forward setup and original validations; dedicated data source selectors, code editor, publish and advanced analyses still require parity |
 | Single run, histories, representative run, immutable result/report projections, run table, note/star/cancel | Native request/control/history, original scoped task polling/cancel, section/table reads, notes and stars, genuine successful cache-only Signal/Allocation/Strategy runs; core result charts are native; remaining advanced visualizations, full sweep/walk-forward report workflows, comparison and analyses require parity |
 | Notebook persisted cells and saved execution | Native version/digest-based read/edit, explicit original saved-cell task, exact kernel status/session controls and authoritative output display. Genuine task admission tested; successful kernel execution is environment-blocked in the restricted Linux fixture. Live private socket, stdin, streaming display/completion, execution queue and extraction still require parity |
-| Immutable snapshot Library | Native browse items/version metadata and pages; import/publish, values, code/report/refs, compare and archive stay original |
+| Immutable snapshot Library | Native browse exact item/version metadata, completed-run publication via original scoped task and immutable point-in-time values with explicit date/as-of and bound cursor; import/rerun, code/report/refs, compare and archive remain original |
 | Package settings | Native status; install/uninstall, original optional packages, environment ownership stay original |
 | Original strategy execution `talyx_quant_engine` | Existing Rust/PyO3 native engine retained and validated through actual cached strategy; Python adapter/immutable material planning, reporting and store compatibility remain |
 | Signal/math, allocation optimizer, notebook runtime, material storage, triggers, notifications | Original Python/NumPy/Pandas/CVXPY/other dependencies; migrate domain pieces while preserving original numerical/data semantics and Python strategy/notebook code compatibility |
@@ -45,9 +45,11 @@ until embedding/feature compatibility is proven.
   ACL/caller/module/workspace/generation, handles user confirmations and transport;
   exact original `platform.tasks.get` and `platform.tasks.cancel` are permitted
   only for an accepted task reference in the mounted Quant workspace. Original
-  `quant.start_run` and `quant.run_cell` return `{taskId}`; it is **not** a run identity. Only the
+  `quant.start_run`, `quant.run_cell` and `quant.publish_snapshot` return `{taskId}`; it is **not** a run or version identity. Only the
   completed original task record with matching taskId/action/module/workspace/
-  objectId and authoritative runId permits opening a report. ACK to cancel is
+  objectId and authoritative runId permits opening a research report; a publication
+  instead requires source run/kind and exact original immutable item/version receipt
+  before navigating to that version. ACK to cancel is
   not terminal. Detached panels do not cancel accepted tasks. Report summaries
   use the public original `quant.read_run` action; full report sections use
   the existing frontend's private GET `/runs/{encodedRunId}?part=…` after
@@ -156,3 +158,22 @@ On an environment with supported original kernel transport, the same test
 executes two harmless Python arithmetic cells, verifies exact persisted output
 and session variable retention, then stops the exact kernel. Interactive live
 stdout/stdin/rich display and completion are not yet native.
+
+
+### Immutable Library from existing research
+
+A selected completed run/cell in this authorized workspace can publish a named
+snapshot using original `quant.publish_snapshot` source=from_run (typed command
+and original requestId; no automatic mutation retry). The exact terminal task
+must refer to the selected source run and correct kind; only its actual itemId/
+versionId are used to navigate. The global immutable library remains the
+original Quant store, not a second native database. Opening an exact version
+and entering explicit start/end/as-of calls original `quant.read_library_values`;
+native pagination binds the next cursor to the exact previous version/query
+and refuses changed as-of or arbitrary cursor reuse. The original positionally
+encoded TablePage rows are rendered as actual indexed columns. Original
+version info and values are not rewritten. The disposable cached Signal
+fixture publishes 1,380 synthetic score rows and reads March 2025 126 values
+as-of 2025-03-31T23:59:59Z in 100+26 rows; both pages compare exactly with
+the original worker response. Import/rerun and destructive historical reference
+changes remain original compatibility, not falsely migrated.

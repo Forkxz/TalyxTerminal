@@ -555,3 +555,61 @@ fn notebook_wrong_result_and_kernel_session_fail_closed() {
     assert!(p.feed().last_cell_result.is_none());
     assert!(p.submit(cell_command("c1")).is_err());
 }
+
+#[test]
+fn publication_requires_selected_completed_run_and_matching_terminal_receipt() {
+    let mut p = loaded_research();
+    p.submit(Command::StartRun {
+        object_id: "a".into(),
+        cache_only: true,
+    })
+    .unwrap();
+    let start = get(&mut p, |c| matches!(c, Command::StartRun { .. }));
+    ok(&mut p, &start, json!({"taskId":"t_run"}));
+    let poll = get(&mut p, |c| matches!(c, Command::ReadTask { .. }));
+    let mut done = task_record("t_run", "completed");
+    done["result"] = json!({"runId":"run-source","objectId":"a","workspaceId":"ws"});
+    ok(&mut p, &poll, done);
+    let summary = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadRun {
+                part: RunPart::Summary,
+                ..
+            }
+        )
+    });
+    ok(
+        &mut p,
+        &summary,
+        json!({"runId":"run-source","objectId":"a","workspaceId":"ws","objectKind":"signal","state":"completed","runKind":"single"}),
+    );
+    p.take_requests();
+    let command = |run: &str| Command::PublishRun {
+        run_id: run.into(),
+        cell: None,
+        name: "Snapshot".into(),
+        note: None,
+        request_id: "publication-test".into(),
+    };
+    assert!(p.submit(command("foreign-run")).is_err());
+    p.submit(command("run-source")).unwrap();
+    let send = get(&mut p, |c| matches!(c, Command::PublishRun { .. }));
+    assert_eq!(
+        send.command.wire(),
+        Wire::Action {
+            name: "quant.publish_snapshot".into(),
+            input: json!({"source":"from_run","runId":"run-source","name":"Snapshot","requestId":"publication-test"})
+        }
+    );
+    ok(&mut p, &send, json!({"taskId":"t_pub"}));
+    let poll = get(&mut p, |c| matches!(c, Command::ReadTask { .. }));
+    let mut foreign = task_record("t_pub", "completed");
+    foreign["action"] = json!("quant.publish_snapshot");
+    foreign["result"] = json!({"runId":"foreign-run","itemId":"si_x","versionId":"sv_y","kind":"signal","version":1,"rowCount":200});
+    ok(&mut p, &poll, foreign);
+    assert!(p.unknown().is_some());
+    assert!(p.feed().last_publication.is_none());
+    assert!(matches!(p.target(),Target::Run{run_id,..} if run_id=="run-source"));
+    assert!(p.submit(command("run-source")).is_err());
+}

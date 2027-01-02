@@ -55,7 +55,7 @@ class Native:
                 self.counts[name] = self.counts.get(name, 0) + 1
                 try:
                     value = await platform.call(name, wire["input"], workspace=self.workspace)
-                    if name in ("quant.start_run","quant.run_cell"):
+                    if name in ("quant.start_run","quant.run_cell","quant.publish_snapshot"):
                         assert isinstance(value.get("taskId"), str) and value["taskId"].startswith("t_")
                         self.task_refs.append(value["taskId"])
                     outcome = dict(status="ok", value=value)
@@ -371,6 +371,46 @@ def test_quant_native_cached_signal_and_original_report(tmp_path: Path):
                     "sections":list(original["data"]["sections"]),
                     "frames":native.frames,
                     "metrics":original["data"]["metrics"]}, sort_keys=True))
+                # Publish this exact completed synthetic run to the original
+                # disposable library and inspect point-in-time values.
+                published=await native.op(platform,"submit",command=dict(type="publish_run",
+                    run_id=run_id,cell=None,name="Native synthetic immutable momentum",note="fixture only",
+                    request_id="native-synthetic-publish"))
+                assert len(native.task_refs)==2
+                pub_task=native.task_refs[-1]
+                for _ in range(200):
+                    if published["activeTask"] is None: break
+                    await asyncio.sleep(0.1);published=await native.op(platform,"poll_task")
+                assert published["activeTask"] is None
+                actual_pub=await platform.call("platform.tasks.get",{"taskId":pub_task},workspace=ws)
+                assert actual_pub["action"]=="quant.publish_snapshot" and actual_pub["state"]=="completed",actual_pub
+                receipt=actual_pub["result"]
+                assert published["feed"]["last_publication"]==receipt
+                assert receipt["runId"]==run_id and receipt["kind"]=="signal" and receipt["rowCount"]>0
+                assert published["target"]["type"]=="library"
+                assert published["feed"]["library"]["selectedVersion"]["versionId"]==receipt["versionId"]
+                q={"start":"2025-03-01","end":"2025-03-31","as_of":"2025-03-31T23:59:59Z"}
+                page=await native.op(platform,"library_values",**q)
+                expected=await platform.call("quant.read_library_values",{"versionId":receipt["versionId"],
+                    "start":q["start"],"end":q["end"],"asOf":q["as_of"],"format":"rows","limit":100},workspace=ws)
+                actual_page=page["feed"]["library_values"]
+                assert actual_page==expected and actual_page["total"]>0 and actual_page["rows"]
+                assert isinstance(actual_page["rows"][0],list)
+                frame=native.frame()
+                cursor=actual_page["nextCursor"];assert isinstance(cursor,str)
+                foreign=native.exchange("library_values",start=q["start"],end=q["end"],
+                    as_of="2025-03-30T23:59:59Z",cursor=cursor)
+                assert not foreign["ok"] and not foreign["requests"]
+                nxt=await native.op(platform,"library_values",**q,cursor=cursor)
+                expected2=await platform.call("quant.read_library_values",{"versionId":receipt["versionId"],
+                    "start":q["start"],"end":q["end"],"asOf":q["as_of"],"format":"rows","limit":100,
+                    "cursor":cursor},workspace=ws)
+                assert nxt["feed"]["library_values"]==expected2 and expected2["nextCursor"] is None
+                assert len(actual_page["rows"])+len(expected2["rows"])==actual_page["total"]
+                page2_frame=native.frame()
+                print("QUANT_NATIVE_PUBLICATION",json.dumps({"receipt":{k:receipt[k] for k in ("itemId","versionId","kind","rowCount","runId")},
+                    "total":actual_page["total"],"pageSizes":[len(actual_page["rows"]),len(expected2["rows"])],
+                    "firstRows":actual_page["rows"][:2],"frames":[frame["shapes"],page2_frame["shapes"]],"calls":native.counts},sort_keys=True))
             finally:
                 native.close()
     run(scenario())

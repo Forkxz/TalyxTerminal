@@ -68,6 +68,7 @@ enum Slot {
     RunPart,
     RunTable,
     Library,
+    LibraryValues,
     Packages,
     Validation,
     Task,
@@ -102,6 +103,7 @@ impl Slot {
             ReadRun { .. } => Self::RunPart,
             ReadRunTable { .. } => Self::RunTable,
             ReadLibrary { .. } => Self::Library,
+            ReadLibraryValues { .. } => Self::LibraryValues,
             ValidateObject { .. } | ValidateSweep { .. } | ValidateWalk { .. } => Self::Validation,
             ReadTask { .. } => Self::Task,
             CancelTask { .. } => Self::TaskCancel,
@@ -128,6 +130,9 @@ pub struct Feed {
     pub run_part: Option<Value>,
     pub run_table: Option<Value>,
     pub library: Option<Value>,
+    pub library_values: Option<Value>,
+    pub library_values_query: Option<(String, String, String, String)>,
+    pub last_publication: Option<Value>,
     pub library_next: Option<String>,
     pub packages: Option<Value>,
     pub validation: Option<Value>,
@@ -136,6 +141,11 @@ pub struct Feed {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UiState {
     pub search: String,
+    pub publish_name: String,
+    pub publish_note: String,
+    pub library_start: String,
+    pub library_end: String,
+    pub library_as_of: String,
     pub folder: Option<String>,
     pub kind: Option<Kind>,
     pub new_kind: Option<Kind>,
@@ -411,6 +421,11 @@ impl QuantPanel {
         self.ui.confirm = None;
         self.ui.section = None;
         self.ui.cell_id = None;
+        self.ui.publish_name.clear();
+        self.ui.publish_note.clear();
+        self.ui.library_start.clear();
+        self.ui.library_end.clear();
+        self.ui.library_as_of.clear();
         self.ui.run_axes.clear();
         self.ui.run_axis_name.clear();
         self.ui.run_axis_values.clear();
@@ -693,6 +708,69 @@ impl QuantPanel {
             cursor: Some(cursor),
         })
     }
+    pub fn publication_request_id(&self) -> String {
+        format!(
+            "quant-native:{}:{}:{}",
+            self.scope.panel_id, self.scope.generation, self.next_id
+        )
+    }
+    pub fn read_library_values(
+        &mut self,
+        start: String,
+        end: String,
+        as_of: String,
+        cursor: Option<String>,
+    ) -> Result<(), String> {
+        let Target::Library {
+            version_id: Some(version_id),
+            ..
+        } = self.target.clone()
+        else {
+            return Err("Select exact immutable library version".into());
+        };
+        if !self
+            .feed
+            .library
+            .as_ref()
+            .is_some_and(|v| field(&v["selectedVersion"], "versionId") == version_id)
+            || start.is_empty()
+            || end.is_empty()
+            || as_of.is_empty()
+        {
+            return Err("Select a loaded version and explicit start/end/as-of dates".into());
+        }
+        let query = (
+            version_id.clone(),
+            start.clone(),
+            end.clone(),
+            as_of.clone(),
+        );
+        if let Some(c) = cursor.as_ref() {
+            if self.feed.library_values_query.as_ref() != Some(&query)
+                || self
+                    .feed
+                    .library_values
+                    .as_ref()
+                    .and_then(|v| text(v, "nextCursor"))
+                    .as_ref()
+                    != Some(c)
+            {
+                return Err(
+                    "Use the exact previous value query and cursor, or start a new query".into(),
+                );
+            }
+        } else {
+            self.feed.library_values = None;
+            self.feed.library_values_query = None;
+        }
+        self.enqueue(Command::ReadLibraryValues {
+            version_id,
+            start,
+            end,
+            as_of,
+            cursor,
+        })
+    }
     pub fn read_run_part(&mut self, part: RunPart) -> Result<(), String> {
         let Target::Run {
             run_id,
@@ -888,6 +966,31 @@ impl QuantPanel {
             Command::CancelRun { run_id } | Command::AnnotateRun { run_id, .. } => {
                 if !is_selected_run(run_id) {
                     return Err("Open current run first".into());
+                }
+            }
+            Command::PublishRun {
+                run_id,
+                cell,
+                name,
+                request_id,
+                ..
+            } => {
+                if !is_selected_run(run_id)
+                    || !matches!(&self.target,Target::Run{cell:c,..} if c==cell)
+                    || name.trim().is_empty()
+                    || request_id.is_empty()
+                    || request_id.len() > 128
+                    || !self.feed.run.as_ref().is_some_and(|r| {
+                        field(r, "workspaceId") == self.scope.workspace_id
+                            && field(r, "state") == "completed"
+                            && matches!(
+                                field(r, "objectKind"),
+                                "signal" | "strategy" | "allocation"
+                            )
+                            && (field(r, "runKind") != "sweep" || cell.is_some())
+                    })
+                {
+                    return Err("Select a complete research run/cell in this workspace and name the immutable snapshot".into());
                 }
             }
             Command::RunCell {
@@ -1310,6 +1413,28 @@ impl QuantPanel {
                 }
                 self.feed.run_table = Some(v);
             }
+            ReadLibraryValues {
+                version_id,
+                start,
+                end,
+                as_of,
+                ..
+            } => {
+                if field(&v["meta"], "versionId") != version_id
+                    || matches!(&self.target,Target::Library{item_id:Some(item),..} if field(&v["meta"],"itemId")!=item)
+                    || !v["rows"].is_array()
+                    || !v["columns"].is_array()
+                {
+                    return Err("Immutable values identity or row shape mismatch".into());
+                }
+                self.feed.library_values = Some(v);
+                self.feed.library_values_query = Some((
+                    version_id.clone(),
+                    start.clone(),
+                    end.clone(),
+                    as_of.clone(),
+                ));
+            }
             ReadLibrary {
                 item_id,
                 version_id,
@@ -1418,6 +1543,8 @@ impl QuantPanel {
                         task_id,
                         action: "quant.start_run".into(),
                         cell_id: None,
+                        publication_run: None,
+                        publication_kind: None,
                         object_id: object_id.clone(),
                         origin_request: request_id,
                         progress: Value::Null,
@@ -1430,6 +1557,42 @@ impl QuantPanel {
                 } else {
                     self.finish_run(object_id, v)?;
                 }
+            }
+            PublishRun { run_id, .. } => {
+                let task_id = text(&v, "taskId")
+                    .filter(|id| id.starts_with("t_"))
+                    .ok_or("Missing original publication TaskRef")?;
+                if self.active_task.is_some() || text(&v, "versionId").is_some() {
+                    return Err("Malformed or duplicate publication task".into());
+                }
+                let run = self
+                    .feed
+                    .run
+                    .as_ref()
+                    .filter(|r| field(r, "runId") == run_id)
+                    .ok_or("Publication source run changed")?;
+                let kind = match field(run, "objectKind") {
+                    "strategy" => "strategy_returns",
+                    "signal" => "signal",
+                    "allocation" => "allocation",
+                    _ => return Err("Invalid publication kind".into()),
+                };
+                self.active_task = Some(ActiveTask {
+                    task_id,
+                    action: "quant.publish_snapshot".into(),
+                    cell_id: None,
+                    publication_run: Some(run_id.clone()),
+                    publication_kind: Some(kind.into()),
+                    object_id: field(run, "objectId").into(),
+                    origin_request: request_id,
+                    progress: Value::Null,
+                    cancel_attempted: false,
+                    cancel_uncertain: false,
+                    status_unavailable: false,
+                });
+                self.feed.last_task = None;
+                self.feed.last_publication = None;
+                self.poll_task()?;
             }
             RunCell {
                 object_id, cell_id, ..
@@ -1444,6 +1607,8 @@ impl QuantPanel {
                     task_id,
                     action: "quant.run_cell".into(),
                     cell_id: Some(cell_id.clone()),
+                    publication_run: None,
+                    publication_kind: None,
                     object_id: object_id.clone(),
                     origin_request: request_id,
                     progress: Value::Null,
@@ -1559,6 +1724,8 @@ impl QuantPanel {
         }
         let object_id = active.object_id.clone();
         let cell_id = active.cell_id.clone();
+        let publication_run = active.publication_run.clone();
+        let publication_kind = active.publication_kind.clone();
         let progress = active.progress.clone();
         match field(&v, "state") {
             "completed" | "failed" | "cancelled" => {
@@ -1572,7 +1739,30 @@ impl QuantPanel {
                 self.unknown = None;
                 if field(&v, "state") == "completed" {
                     let result = v.get("result").cloned().ok_or("Missing task result")?;
-                    if let Some(cell) = cell_id {
+                    if let Some(run) = publication_run {
+                        if field(&result, "runId") != run
+                            || text(&result, "sourceRunId").is_some_and(|s| s != run)
+                            || text(&result, "kind") != publication_kind
+                            || result["version"].as_u64().is_none_or(|v| v == 0)
+                            || result["rowCount"].as_u64().is_none_or(|v| v == 0)
+                        {
+                            return Err(
+                                "Publication receipt mismatch; inspect original immutable library"
+                                    .into(),
+                            );
+                        }
+                        let item = text(&result, "itemId").ok_or("Missing published item id")?;
+                        let version =
+                            text(&result, "versionId").ok_or("Missing published version id")?;
+                        self.cancel_reads();
+                        self.set_target(Target::Library {
+                            item_id: Some(item),
+                            version_id: Some(version),
+                        });
+                        self.feed.last_publication = Some(result);
+                        self.feed.last_task = Some(v);
+                        self.refresh()?;
+                    } else if let Some(cell) = cell_id {
                         if field(&result, "objectId") != object_id
                             || field(&result, "cellId") != cell
                             || field(&result, "taskId") != task_id

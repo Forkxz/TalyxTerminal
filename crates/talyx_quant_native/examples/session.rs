@@ -26,6 +26,12 @@ fn main() {
                 "refresh" => p.refresh(),
                 "poll_task" => p.poll_task(),
                 "read_kernel" => p.read_kernel(),
+                "library_values" => p.read_library_values(
+                    v["start"].as_str().ok_or("Missing start")?.into(),
+                    v["end"].as_str().ok_or("Missing end")?.into(),
+                    v["as_of"].as_str().ok_or("Missing as-of")?.into(),
+                    v["cursor"].as_str().map(str::to_owned),
+                ),
                 "cancel_task" => p.request_cancel_task(),
                 "all" => p.set_all(v["value"].as_bool().ok_or("Missing all")?),
                 "search" => p.search(

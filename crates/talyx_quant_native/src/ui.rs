@@ -24,6 +24,13 @@ fn json_display(ui: &mut Ui, title: &str, v: &Value) {
         );
     });
 }
+fn table_cell<'a>(row: &'a Value, index: usize, column: &str) -> Option<&'a Value> {
+    if row.is_array() {
+        row.get(index)
+    } else {
+        row.get(column)
+    }
+}
 fn data_table(ui: &mut Ui, v: &Value) {
     let Some(rows) = v
         .get("rows")
@@ -67,8 +74,9 @@ fn data_table(ui: &mut Ui, v: &Value) {
             }
             ui.end_row();
             for row in rows {
-                for c in &columns {
-                    ui.label(compact(row.get(c).unwrap_or(&Value::Null)));
+                for (index, c) in columns.iter().enumerate() {
+                    let value = table_cell(row, index, c);
+                    ui.label(compact(value.unwrap_or(&Value::Null)));
                 }
                 ui.end_row();
             }
@@ -149,6 +157,7 @@ impl QuantPanel {
                     ui.strong("Review action");ui.label(match &command {
                         Command::DeleteObject{..}=>"Delete this research object and its project, using original Quant’s undo backup.",
                         Command::DeleteCell{..}=>"Delete this notebook cell.",
+                        Command::PublishRun{..}=>"Publish the completed research result as an original global immutable Quant Library snapshot. Only the selected run/cell is used.",
                         Command::RunCell{..}=>"Execute the current saved Python cell in the original notebook kernel. It can change variables and produce files; unsaved drafts are not executed. No automatic retry.",
                         Command::ControlKernel{op:KernelOp::Restart|KernelOp::Stop,..}=>"Stop or restart this exact original notebook kernel. Its in-memory variables will be discarded.",
                         Command::ControlKernel{..}=>"Interrupt only this exact current session/execution.",
@@ -941,6 +950,40 @@ impl QuantPanel {
                     }
                 });
         }
+        if run["state"] == "completed"
+            && matches!(
+                run["objectKind"].as_str(),
+                Some("signal" | "strategy" | "allocation")
+            )
+        {
+            ui.group(|ui| {
+                ui.heading("Publish immutable snapshot");
+                ui.label("Snapshot name");
+                ui.text_edit_singleline(&mut self.ui.publish_name);
+                ui.label("Note (optional)");
+                ui.text_edit_singleline(&mut self.ui.publish_note);
+                if ui
+                    .add_enabled(
+                        !self.busy() && !self.ui.publish_name.trim().is_empty(),
+                        egui::Button::new("Publish snapshot…"),
+                    )
+                    .clicked()
+                {
+                    let cell = match self.target() {
+                        Target::Run { cell, .. } => *cell,
+                        _ => None,
+                    };
+                    self.ui.confirm = Some(Command::PublishRun {
+                        run_id: id.into(),
+                        cell,
+                        name: self.ui.publish_name.clone(),
+                        note: (!self.ui.publish_note.is_empty())
+                            .then(|| self.ui.publish_note.clone()),
+                        request_id: self.publication_request_id(),
+                    });
+                }
+            });
+        }
         json_display(ui, "Run summary", &run);
         ui.horizontal_wrapped(|ui| {
             for (name, part) in [
@@ -1062,6 +1105,58 @@ impl QuantPanel {
             let res = self.more();
             self.report(res);
         }
-        ui.label("Publishing/importing and full snapshot reports still use original Quant.");
+        if version.is_some() {
+            ui.group(|ui| {
+                ui.heading("Point-in-time values");
+                ui.label("Start / end (YYYY-MM-DD), as-of (explicit date/time)");
+                ui.horizontal_wrapped(|ui| {
+                    ui.text_edit_singleline(&mut self.ui.library_start);
+                    ui.text_edit_singleline(&mut self.ui.library_end);
+                    ui.text_edit_singleline(&mut self.ui.library_as_of);
+                });
+                if ui.button("Read exact version values").clicked() {
+                    let res = self.read_library_values(
+                        self.ui.library_start.clone(),
+                        self.ui.library_end.clone(),
+                        self.ui.library_as_of.clone(),
+                        None,
+                    );
+                    self.report(res);
+                }
+                if let Some(page) = self.feed().library_values.clone() {
+                    ui.label(format!("{} rows", compact(&page["total"])));
+                    data_table(ui, &page);
+                    if let Some(cursor) = page["nextCursor"].as_str() {
+                        if ui.button("Next values page").clicked() {
+                            let res = self.read_library_values(
+                                self.ui.library_start.clone(),
+                                self.ui.library_end.clone(),
+                                self.ui.library_as_of.clone(),
+                                Some(cursor.into()),
+                            );
+                            self.report(res);
+                        }
+                    }
+                }
+            });
+        }
+        ui.label(
+            "Import, rerun, reference release and full snapshot reports still use original Quant.",
+        );
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn original_positional_table_rows_show_actual_values() {
+        let a = json!(["FQNTA", 42]);
+        let b = json!({"symbol":"FQNTA","value":42});
+        assert_eq!(table_cell(&a, 0, "symbol"), table_cell(&b, 0, "symbol"));
+        assert_eq!(table_cell(&a, 1, "value"), Some(&json!(42)));
+        assert_eq!(table_cell(&b, 1, "value"), Some(&json!(42)));
+        assert!(table_cell(&a, 2, "missing").is_none());
     }
 }
