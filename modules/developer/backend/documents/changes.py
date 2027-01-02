@@ -9,13 +9,19 @@ from uuid import uuid4
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
+from .native_journal import native_journal
+
 
 class DocumentChanges:
     def __init__(self, root, checkpoints):
+        self._native = native_journal()  # Fail closed before opening the original DB.
         self.path = root / "document-changes.sqlite3"
         self.checkpoints = checkpoints
         root.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db:
+            if self._native is not None:
+                self._native.initialize(db)
+                return
             db.execute("""CREATE TABLE IF NOT EXISTS changes (
                 call_id TEXT PRIMARY KEY, workspace TEXT, run_id TEXT, document TEXT NOT NULL,
                 uri TEXT NOT NULL, name TEXT NOT NULL, operation TEXT NOT NULL,
@@ -38,12 +44,17 @@ class DocumentChanges:
             checkpoint = self.checkpoints.create(call.call_id + "/" + label, [], [snapshot], max_bytes=None)["checkpoint"]
             refs.append(json.dumps(checkpoint))
         with closing(self._connect()) as db, db:
-            db.execute("INSERT INTO changes VALUES (?,?,?,?,?,?,?,?,?)",
-                       (call.call_id, call.workspace_id, call.caller.run["id"] if call.caller.run else None,
-                        after["documentId"], after["uri"], after["name"], operation, *refs))
+            values = (call.call_id, call.workspace_id, call.caller.run["id"] if call.caller.run else None,
+                      after["documentId"], after["uri"], after["name"], operation, *refs)
+            if self._native is not None:
+                self._native.insert(db, values)
+            else:
+                db.execute("INSERT INTO changes VALUES (?,?,?,?,?,?,?,?,?)", values)
 
     def list(self, call_ids, run_id):
         with closing(self._connect()) as db:
+            if self._native is not None:
+                return self._native.list_changes(db, json.dumps(call_ids), run_id)
             rows = db.execute("""SELECT call_id,document,uri,name,operation FROM changes
                 WHERE call_id IN (SELECT value FROM json_each(?)) AND (? IS NULL OR run_id=?)""",
                               (json.dumps(call_ids), run_id, run_id))
@@ -57,7 +68,7 @@ class DocumentChanges:
 
     def read_pair(self, call_id):
         with closing(self._connect()) as db:
-            row = db.execute("SELECT operation,original,changed FROM changes WHERE call_id=?", (call_id,)).fetchone()
+            row = self._native.read_pair(db, call_id) if self._native is not None else db.execute("SELECT operation,original,changed FROM changes WHERE call_id=?", (call_id,)).fetchone()
         if row is None:
             raise ContractError("not_found", t("No shared-document change was recorded for this call."))
         original = self.checkpoints.read(json.loads(row[1]))["documents"][0]
@@ -67,13 +78,16 @@ class DocumentChanges:
     def update_redo(self, call_id, snapshot):
         """Update the redo target checkpoint for ``call_id`` (e.g. preserving post-AI user edits before Undo)."""
         with closing(self._connect()) as db, db:
-            row = db.execute("SELECT changed FROM changes WHERE call_id=?", (call_id,)).fetchone()
+            row = self._native.redo_target(db, call_id) if self._native is not None else db.execute("SELECT changed FROM changes WHERE call_id=?", (call_id,)).fetchone()
             if row is None:
                 return
             old_ref = json.loads(row[0])
             suffix = f"{call_id}/after-user/{uuid4().hex}"
             new_ref = self.checkpoints.create(suffix, [], [snapshot], max_bytes=None)["checkpoint"]
-            db.execute("UPDATE changes SET changed=? WHERE call_id=?", (json.dumps(new_ref), call_id))
+            if self._native is not None:
+                self._native.update_redo(db, call_id, json.dumps(new_ref))
+            else:
+                db.execute("UPDATE changes SET changed=? WHERE call_id=?", (json.dumps(new_ref), call_id))
         if old_ref != new_ref:
             try:
                 self.checkpoints.release(old_ref)
@@ -82,7 +96,11 @@ class DocumentChanges:
 
     def forget_workspace(self, workspace):
         with closing(self._connect()) as db, db:
-            for row in db.execute("SELECT original,changed FROM changes WHERE workspace=?", (workspace,)):
+            refs = self._native.workspace_refs(db, workspace) if self._native is not None else db.execute("SELECT original,changed FROM changes WHERE workspace=?", (workspace,))
+            for row in refs:
                 for reference in row:
                     self.checkpoints.release(json.loads(reference))
-            db.execute("DELETE FROM changes WHERE workspace=?", (workspace,))
+            if self._native is not None:
+                self._native.forget_workspace(db, workspace)
+            else:
+                db.execute("DELETE FROM changes WHERE workspace=?", (workspace,))
