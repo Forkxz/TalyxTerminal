@@ -35,6 +35,8 @@ class ProductGuard:
         self.chart_id=None
         self.save=None
         self.edit_attempted=False
+        self.indicator_attempts=0
+        self.indicator_id=None
         self.discard_on_reopen=None
         self.reopen_wait_old=False
 
@@ -194,27 +196,55 @@ class ProductGuard:
         if module=="market":
             raise invalid("Market private HTTP remains read-only compatibility")
         if module=="chart":
-            # One existing synthetic anchor edit via the original private
-            # route. Original session, workspace, proxy and worker revision
-            # checks still execute. Never admit deletion/addition/foreign data.
+            # Genuine original catalog and narrowly reviewed built-in SMA
+            # operations against the one owned synthetic chart. Original
+            # proxy/session/revision/document schema remains authoritative.
             from host.native_dirty_save import read_rows
-            import math
+            import math,re
             try:
-                value=json.loads(body);command,=value["commands"]
-                points=command["patch"]["points"];point,=points
-                rows=read_rows(self.profile/"host-data",self.scope["workspace"])
-                row,=rows
-                valid=(method=="POST" and path=="charts/commit" and not self.edit_attempted
-                       and self.save.active is None and self.save.pending_post is None
+                value=json.loads(body)
+                idle=self.save.active is None and self.save.pending_post is None
+                if method=="POST" and path=="indicators/catalog" and value=={} and idle:
+                    return
+                command,=value["commands"]
+                row,=read_rows(self.profile/"host-data",self.scope["workspace"])
+                exact=(method=="POST" and path=="charts/commit" and idle
                        and set(value)=={"chartId","baseRevision","commands","syncChartIds"}
                        and value["chartId"]==row[0]==self.chart_id and type(value["baseRevision"]) is int
-                       and value["baseRevision"]==row[2]==row[4] and row[3]==row[5] and value["syncChartIds"]==[]
+                       and value["baseRevision"]==row[2] and value["syncChartIds"]==[])
+                if not exact:raise ValueError("Foreign Chart commit")
+                doc=json.loads(row[3]);indicators=doc["indicators"]
+                # Original Chart creation includes its canonical built-in volume
+                # record even though volume has zero separate Pine outputs.
+                volume={"id":"volume","definition":{"source":"builtin","id":"volume"},
+                        "params":{},"paneId":"price","visible":True,"name":None,"styles":{}}
+                if command.get("type")=="indicator.add":
+                    record=command["value"];identifier=record["id"]
+                    valid=(self.indicator_attempts==0 and indicators==[volume] and isinstance(identifier,str)
+                           and re.fullmatch(r"ind-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+",identifier)
+                           and command=={"type":"indicator.add","value":{"id":identifier,"definition":{"source":"builtin","id":"sma"},
+                               "params":{"period":20},"paneId":"price","visible":True,"name":None,"styles":{}}})
+                    if not valid:raise ValueError("Only initial reviewed synthetic SMA is selected")
+                    self.indicator_attempts=1;self.indicator_id=identifier
+                    return
+                if command.get("type")=="indicator.update":
+                    patch=command["patch"];period=patch["params"]["period"]
+                    peer,record=indicators
+                    valid=(self.indicator_attempts==1 and peer==volume and self.indicator_id==record["id"]==command["id"]
+                           and record["definition"]=={"source":"builtin","id":"sma"} and type(period) is int and 1<=period<=120
+                           and command=={"type":"indicator.update","id":self.indicator_id,"patch":{"params":{"period":period}}})
+                    if not valid:raise ValueError("Only exact reviewed selected SMA period update")
+                    self.indicator_attempts=2
+                    return
+                points=command["patch"]["points"];point,=points
+                valid=(not self.edit_attempted and self.indicator_attempts==0
+                       and row[2]==row[4] and row[3]==row[5]
                        and command=={"type":"drawing.update","id":"native-product-anchor","patch":{"points":points}}
                        and set(point)=={"time","price"} and type(point["time"]) is int
                        and type(point["price"]) in (int,float) and math.isfinite(point["price"]))
             except (ValueError,TypeError,KeyError,IndexError,OverflowError):
                 valid=False
-            if not valid:raise invalid("Exact disposable Chart stored anchor edit required")
+            if not valid:raise invalid("Exact reviewed disposable Chart anchor/SMA edit required")
             self.edit_attempted=True
         if self.save is not None and self.save.pending_post is not None:
             if module!="developer" or method!="GET" or unquote(path) not in {f"documents/{id}/text" for id in self.save.pending_post["developer_ids"]}:
@@ -294,6 +324,8 @@ class ProductGuard:
                     raise invalid("Exact saved Chart slot required")
                 self.chart_id=charts[0]
                 self.edit_attempted=False
+                self.indicator_attempts=0
+                self.indicator_id=None
                 self.modules={m:self._module(m) for m in MODULES}
                 self.ticket="";self.session=session;self.reopen_wait_old=False
                 return {"workspaceId":ws,"snapshotId":data["snapshot"],"revision":data["revision"],

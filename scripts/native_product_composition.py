@@ -107,12 +107,43 @@ def freeze(root,profile,archives):
     (folder/"composition.json").write_text(json.dumps(evidence,sort_keys=True))
     return evidence
 
+def freeze_packaged(root,profile,manifest):
+    config=pins()
+    if manifest["modulePins"]!=config:raise RuntimeError("Packaged product pin manifest mismatch")
+    folder=profile/"composition-input";folder.mkdir(mode=0o700)
+    for module,meta in config["modules"].items():
+        raw=exact_archive(root/"preview-artifacts/archives"/meta["archive"],meta["archiveSha256"])
+        bundle_files(raw,meta);(folder/meta["archive"]).write_bytes(raw)
+        if not manifest["moduleBlobs"].get(module):raise RuntimeError("Missing packaged original source inventory")
+    for name,sha in config["sdkReferenceFiles"].items():
+        if hash_file(root/name)!=sha:raise RuntimeError("Exact packaged SDK reference changed")
+    evidence={**config,"shellHead":manifest["shellBase"],"shellSourceTree":manifest["shellSourceTree"],
+              "pinManifestSha256":hash_file(PIN_PATH),"packaged":True,"moduleBlobs":manifest["moduleBlobs"]}
+    (folder/"composition.json").write_text(json.dumps(evidence,sort_keys=True));return evidence
+
+def extract_packaged_source(root,module,destination,expected):
+    source=root/"modules"/module;actual=set();destination.mkdir(mode=0o700)
+    for file in source.rglob("*"):
+        if file.is_symlink():raise RuntimeError("Packaged module source link refused")
+        if file.is_dir():continue
+        path=file.relative_to(source).as_posix()
+        if path not in expected or not file.is_file() or file.stat().st_size>MAX_MEMBER:raise RuntimeError("Unexpected packaged original source file")
+        raw=file.read_bytes();blob=hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
+        if blob!=expected[path]:raise RuntimeError("Packaged original source blob mismatch")
+        dst=destination/path;dst.parent.mkdir(parents=True,exist_ok=True)
+        with dst.open("xb") as out:out.write(raw)
+        actual.add(path)
+    if actual!=set(expected):raise RuntimeError("Incomplete packaged original source inventory")
+
 def stage(root,profile,module,destination):
     config=pins();meta=config["modules"][module];folder=profile/"composition-input"
     evidence=json.loads((folder/"composition.json").read_bytes())
     if evidence["modules"]!=config["modules"] or evidence["pinManifestSha256"]!=hash_file(PIN_PATH):
         raise RuntimeError("Frozen product composition manifest mismatch")
-    extract_source(root,module,destination,meta)
+    if evidence.get("packaged") is True:
+        extract_packaged_source(root,module,destination,evidence["moduleBlobs"][module])
+    else:
+        extract_source(root,module,destination,meta)
     files=bundle_files(exact_archive(folder/meta["archive"],meta["archiveSha256"]),meta)
     target=destination/meta["destination"]
     target.mkdir(parents=True,mode=0o700)

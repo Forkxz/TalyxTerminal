@@ -27,6 +27,7 @@ use talyx_chart_native::{
     controls::{Action, Controls},
     drawing_commit::DrawingReview,
     drawing_editor_ui::{DrawingEditorUi, EditorContext, EditorEvent, EditorMode},
+    indicator_editor::Editor as IndicatorEditor,
 };
 use talyx_developer_native as developer;
 use talyx_quant_native as quant;
@@ -51,6 +52,7 @@ struct Mount {
     chart_participant: Option<ChartPanelParticipant>,
     chart_epoch: u64,
     chart_editor: DrawingEditorUi,
+    indicator_editor: IndicatorEditor,
     chart_controls: Option<Controls>,
     chart_inflight: Option<EditIntent>,
     chart_edit_error: Option<String>,
@@ -217,6 +219,7 @@ impl Mount {
             chart_participant: None,
             chart_epoch: 0,
             chart_editor: DrawingEditorUi::default(),
+            indicator_editor: IndicatorEditor::default(),
             chart_controls: None,
             chart_inflight: None,
             chart_edit_error: None,
@@ -294,6 +297,8 @@ impl Mount {
                             }
                             let editable = self.chart_controls.is_some()
                                 && self.ready
+                                && !self.indicator_editor.capture_blocked()
+                                && !self.chart_controls.as_ref().is_some_and(|c| c.pending)
                                 && view.completed.is_none();
                             self.chart_editor.show_stored(
                                 ui,
@@ -317,6 +322,19 @@ impl Mount {
                     };
                     if let Some(e) = &self.chart_edit_error {
                         ui.colored_label(egui::Color32::LIGHT_RED, e);
+                    }
+                    ui.checkbox(&mut self.indicator_editor.open, "Indicators");
+                    if self.indicator_editor.open {ui.small("Disposable preview: reviewed built-in SMA add/update; other catalog entries are not qualified.");}
+                    let available = self.ready && self.chart_controls.is_some() && c.loaded()
+                        && c.error.is_none() && !c.presentation_pending();
+                    let busy = self.chart_inflight.is_some()
+                        || self.chart_controls.as_ref().is_some_and(|c| c.pending)
+                        || self.chart_participant.as_ref().is_none_or(|p| p.settle()!=Settle::Ready)
+                        || self.save_flow.is_some() || self.save_terminal.is_some();
+                    if let Some(action) = self.indicator_editor.show(ui.ctx(), c.product_feed(), available, busy) {
+                        if self.chart_controls.as_mut().is_some_and(|controls| controls.send(action.clone())) {
+                            self.indicator_editor.sent(&action);
+                        }
                     }
                     c.ui(ui);
                     if let Some(event) = event {
@@ -817,6 +835,8 @@ impl Mount {
             self.save_terminal=Some(SaveTerminal{message:"Workspace save receipt unavailable; inspect original persisted state and module effects; no retry".into(),revision:None,ticket:None});
             self.save_flow = None;
         }
+        let retirement = self.indicator_editor.retire_owner();
+        self.indicator_editor.inherit_retirement(retirement);
         self.chart_controls = None;
         self.chart = None;
         self.market = None;
@@ -850,6 +870,10 @@ impl Mount {
             return;
         }
         if epoch != self.chart_epoch {
+            if self.chart_epoch != 0 {
+                let retirement = self.indicator_editor.retire_owner();
+                self.indicator_editor.inherit_retirement(retirement);
+            }
             if participant.open(id, epoch).is_err() {
                 return;
             }
@@ -857,10 +881,19 @@ impl Mount {
         }
         if canvas.error.is_some() || !canvas.loaded() || canvas.presentation_pending() {
             let _ = participant.disconnected(id, epoch);
+            if canvas.error.is_some() && self.indicator_editor.blocked() {
+                let retirement = self.indicator_editor.retire_owner();
+                self.indicator_editor.inherit_retirement(retirement);
+            }
             return;
         }
         if let Some(response) = self.chart_controls.as_mut().and_then(|c| c.poll()) {
-            if let Some(intent) = self.chart_inflight.take() {
+            if matches!(
+                response.action,
+                Action::ReadIndicatorCatalog(_) | Action::CommitIndicator(_)
+            ) {
+                self.indicator_editor.receive(&response);
+            } else if let Some(intent) = self.chart_inflight.take() {
                 let _ = participant.acknowledge(
                     &intent,
                     &response.action,
@@ -870,8 +903,14 @@ impl Mount {
             }
         }
         let _ = participant.observe(id, epoch, canvas.product_feed());
+        self.indicator_editor.observe(canvas.product_feed());
     }
     fn chart_event(&mut self, event: EditorEvent) -> Result<(), String> {
+        if self.indicator_editor.capture_blocked()
+            || self.chart_controls.as_ref().is_some_and(|c| c.pending)
+        {
+            return Err("Settle the original indicator edit before drawing changes".into());
+        }
         let c = self.chart.as_ref().ok_or("Chart unavailable")?;
         let feed = c.product_feed();
         let p = self
@@ -938,7 +977,9 @@ impl Mount {
         Ok(())
     }
     fn can_save(&self) -> bool {
-        self.ready
+        !self.indicator_editor.capture_blocked()
+            && !self.chart_controls.as_ref().is_some_and(|c| c.pending)
+            && self.ready
             && self
                 .worker
                 .as_ref()
@@ -1021,6 +1062,13 @@ impl Mount {
                     {
                         self.save_failure(
                             "Foreign original Developer preparation refused".into(),
+                            flow,
+                        );
+                        return;
+                    }
+                    if self.indicator_editor.capture_blocked() {
+                        self.save_failure(
+                            "Original Chart indicator edit did not settle before capture".into(),
                             flow,
                         );
                         return;
@@ -1253,7 +1301,8 @@ impl Mount {
         );
     }
     fn unsaved(&self, grid: &Value) -> bool {
-        self.chart_participant.as_ref().is_some_and(|p| p.dirty())
+        self.indicator_editor.capture_blocked()
+            || self.chart_participant.as_ref().is_some_and(|p| p.dirty())
             || grid != &self.baseline_grid
             || self.quant.capture_state() != self.baseline[&ModuleKey::Quant]
             || serde_json::to_value(self.agent.capture_state())
@@ -1267,6 +1316,11 @@ impl Mount {
                 .is_some_and(|m| m.state != self.market_state)
     }
     fn can_depart(&self) -> bool {
+        if self.indicator_editor.capture_blocked()
+            || self.chart_controls.as_ref().is_some_and(|c| c.pending)
+        {
+            return false;
+        }
         if self.save_flow.is_some() || self.discard_requested || self.discard_sent {
             return false;
         }
@@ -1330,6 +1384,8 @@ impl ProductWorkspace {
                 && m.appearance.pending.is_empty()
                 && !m.agent.busy()
             {
+                let retirement = m.indicator_editor.retire_owner();
+                m.indicator_editor.inherit_retirement(retirement);
                 m.worker = None;
                 m.chart = None;
                 self.retired = true;
@@ -1540,6 +1596,8 @@ impl ProductWorkspace {
         }
         if m.rendered.len() != 5 {
             if m.worker.is_some() {
+                let retirement = m.indicator_editor.retire_owner();
+                m.indicator_editor.inherit_retirement(retirement);
                 self.retired = true;
                 m.worker = None;
             }
@@ -1665,6 +1723,8 @@ impl ProductWorkspace {
     pub fn retire(&mut self) {
         self.retired = true;
         if let Some(m) = &mut self.mount {
+            let retirement = m.indicator_editor.retire_owner();
+            m.indicator_editor.inherit_retirement(retirement);
             m.chart = None;
             m.worker = None;
         }

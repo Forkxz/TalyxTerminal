@@ -909,3 +909,101 @@ Original default path remains Python.
 
 No production rollout, broad memory/latency guarantee, native credential
 storage, signed package, Mac/Windows or actual external provider claims.
+
+## Gate 12: runnable prebuilt Linux native preview
+
+The clean package is `Talyx_Native_Linux_x86_64_Preview_Gate12_Pine.tar.gz`
+(52,239,726 bytes, SHA256
+`a2b56dfa5956c004253f710b6d4eb91ccb11f827b623f00994422c786df0c5fc`).
+It extracts to `gate12-assembly-pine/`, containing `launch.sh`,
+`README-NATIVE-PREVIEW.txt`, `requirements-python.txt`, exact original
+Host/SDK and module sources, prebuilt Rust binaries, private artifacts
+and 1,796 manifest-verified files. Manifest SHA256
+`0c5ad1b225132e63da705ed40b5eb679364ce429a6c9932f40a39c41ecb6586a`,
+exact built staged source tree
+`6a3813ab49859350f2588e1d9b34e324c202cea1`.
+Later test-only physical locator corrections and this evidence document
+are not part of the assembled runtime source. Shell binary SHA256
+`2420b791ff7e1b4cb0fca496d9ca99e73dc8b7aef100cb805709d87631f00fb6`.
+
+Launch on a Linux x86_64 desktop with OpenGL/Mesa, Linux pidfd support
+and a matching **external CPython 3.12 environment**:
+
+```sh
+tar -xzf Talyx_Native_Linux_x86_64_Preview_Gate12_Pine.tar.gz
+cd gate12-assembly-pine
+TALYX_PYTHON=/absolute/path/to/qualified/python3.12 ./launch.sh
+```
+
+An existing compatible environment is required, or install the exact
+listed dependency versions into a separate Python environment outside
+the extracted package. Do not install a venv or write reports into
+the immutable extracted folder; an optional report path must be
+outside it. The package does not include a Python interpreter. Actual
+qualification used the restored CPython3.12 runtime and observed
+dependency versions, not a fresh end-user pip installation. No Git,
+Cargo, source checkout, cache or network downloads used during launch.
+This is an explicit disposable preview with synthetic data, not an
+installer or production profile migration.
+
+* Exact independent pins: Chart shared UI
+  `546b34421d86bd846412ee9e0fd514b96cd84c8d` (original Chart worker
+  preserved); Agent `520a9034919de8eae2bb7efd3a1df7af37084309` ABI4;
+  Quant `194b002f0a488eb3074edd6df7ff906c052cb7d7` ABI9; Developer
+  worker `3095e1677d66d20401ac842e06e44f658823ca5a` ABI8, native UI
+  `176a699714f7661c85566571bd898678e6f52127`. Original Market unchanged
+  with the same local synthetic fixture. Actual mapped libraries and
+  exact original worker generations verified.
+* Linux Pine prerequisite: the original project's existing hash-verified
+  patch routine applied at build to the exact official CP312 manylinux
+  upstream 6.10.7 wheel SHA256
+  `379aff2719a7225f68b40de4e954f5da0ef78009d3c44e24dcad826a52da97a7`,
+  resulting exact patched wheel SHA256
+  `f732e7aef72a799e0b114368a74ac60e3b58e60bbe27758c3336e66cfdf85500`.
+  Original patch ID and per-file identity in package manifest. Original
+  root-first SDK/Pine process loads these extracted files; no installed
+  Python modifications or runtime fetch. Original Mac/Windows wheels
+  unchanged. Build requires the exact upstream Linux wheel (official
+  URL/hash in builder); launch already includes its patched result.
+* Actual clean extracted package, genuine five-pane window and same
+  original scope. Physical original catalog, reviewed SMA add period20
+  (revision3; 101 non-null original Pine output rows) and reviewed
+  period7 update (revision4; 114 non-null rows). Before confirmation
+  exact original raw rows/snapshot unchanged; prior saved rows and
+  original Volume/anchor unchanged until save. Shared Chart editor's
+  own capture/retirement guard blocks unsettled work. Both physical
+  confirmations verified actual original receipt and authoritative feed,
+  not optimistic. Original Pine output SHA256 after update and after
+  genuine saved workspace reopen exactly
+  `842ad5edbe4794ace32d666cccf3f2d9b7016f66e4db0cfb17f6609fc69fe2f7`.
+  Full original workspace save/actual callbacks, exact current/saved
+  Chart columns, new original window session, Market/Quant/Agent/Developer
+  other assets unchanged. Preview selects only the reviewed built-in
+  SMA edits, not blanket indicator or user-script write admission.
+* Same packaged session then actual owned Quant Worker SIGKILL/restart:
+  SDK PID47 to460, registry generation6 to44, actual exact ABI9 binary
+  `cdc9a758769dfabb027ef18ab3a272595edcf446734ebb203f7f8c27da287929`
+  observed in both generations. Old scope retired, saved state exact,
+  23 tracked process owners exited, original Runtime/Host closed,
+  private profile removed. Runtime Git/Cargo/rustc traps never invoked;
+  original Python egress audit zero blocked network (no OS-level
+  network isolation claim). Entire extracted 1,796-file manifest
+  verified unchanged again after actual product exit.
+
+Failed qualification evidence retained: first archive lacked exact
+original synthetic ReplayEgress import; original Market startup failed
+and identity was refused, all workers cleaned. Next original initial
+Chart record had canonical Volume; the strict scope now requires that
+actual exact peer rather than wrongly assuming empty indicators.
+Unpatched Linux upstream engine then lacked original runner_context;
+fixed by the existing hash-verified patch as above. Actual physical
+add succeeded; test-only Period field locator correction then verified
+the full final flow. No authority or case-specific outcome fabricated.
+
+This Linux native preview is a usable product integration milestone,
+not entire all-Rust parity: original Python Host authorization/SDK and
+remaining business/wrappers, Market provider compatibility (deferred),
+broader native indicator/Chart interactions, Quant Notebook interactive
+kernel, Agent file picker/provider configuration/live models, Developer
+external IDE/language integrations, normal persistent user profiles,
+and signed Mac/Windows installation remain separate acceptance gaps.

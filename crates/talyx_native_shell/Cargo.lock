@@ -2633,7 +2633,7 @@ dependencies = [
 [[package]]
 name = "talyx-agent-native"
 version = "0.1.0"
-source = "git+https://github.com/Forkxz/TalyxTerminal.git?rev=2ebb581a531b88e9e739a92d027a0ca984e35da1#2ebb581a531b88e9e739a92d027a0ca984e35da1"
+source = "git+https://github.com/Forkxz/TalyxTerminal.git?rev=520a9034919de8eae2bb7efd3a1df7af37084309#520a9034919de8eae2bb7efd3a1df7af37084309"
 dependencies = [
  "egui",
  "regex",
@@ -2645,7 +2645,7 @@ dependencies = [
 [[package]]
 name = "talyx-chart-native"
 version = "0.1.0"
-source = "git+https://github.com/Forkxz/TalyxTerminal.git?rev=693e876c82f1b8c85438c0e3f62ab059f747f140#693e876c82f1b8c85438c0e3f62ab059f747f140"
+source = "git+https://github.com/Forkxz/TalyxTerminal.git?rev=546b34421d86bd846412ee9e0fd514b96cd84c8d#546b34421d86bd846412ee9e0fd514b96cd84c8d"
 dependencies = [
  "chrono",
  "eframe",
@@ -2697,7 +2697,7 @@ dependencies = [
 [[package]]
 name = "talyx-quant-native"
 version = "0.1.0"
-source = "git+https://github.com/Forkxz/TalyxTerminal.git?rev=95270744125b42b203866b631f313ba31f65dcf7#95270744125b42b203866b631f313ba31f65dcf7"
+source = "git+https://github.com/Forkxz/TalyxTerminal.git?rev=194b002f0a488eb3074edd6df7ff906c052cb7d7#194b002f0a488eb3074edd6df7ff906c052cb7d7"
 dependencies = [
  "chrono",
  "egui",

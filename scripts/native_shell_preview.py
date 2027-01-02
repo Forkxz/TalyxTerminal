@@ -353,6 +353,12 @@ def await_health(identity: dict, child: subprocess.Popen, deadline: float, mode:
 def run_preview(args, report: dict) -> int:
     # Reserve a kernel loopback port before building or starting anything.
     # No probing or connecting to a possibly existing foreign Host.
+    package=None
+    if args.packaged_product:
+        from native_product_package import verify
+        package=verify(ROOT)
+        report["prebuiltPackage"]={"shellSourceTree":package["shellSourceTree"],"manifestSha256":hash_file(ROOT/"native-preview-manifest.json"),
+                                   "fileCount":len(package["files"]),"runtimeGitCargo":False}
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserved:
         reserved.bind(("127.0.0.1", args.port))
         port = reserved.getsockname()[1]
@@ -364,14 +370,18 @@ def run_preview(args, report: dict) -> int:
                    "--manifest-path", str(CRATE / "Cargo.toml"), "--target-dir", str(target)]
         if args.demo:
             command.extend(["--features",MODES[args.demo][1],"--jobs","1"])
-        subprocess.run(command, cwd=ROOT, check=True)
-        binary = target / "release" / "talyx-native-shell"
+        if package is None:
+            subprocess.run(command, cwd=ROOT, check=True)
+            binary = target / "release" / "talyx-native-shell"
+        else:
+            binary = ROOT/"preview-artifacts/talyx-native-shell"
         report.update(binarySha256=hash_file(binary), cargoLockSha256=hash_file(CRATE / "Cargo.lock"),
                       pythonLockSha256=hash_file(ROOT / "uv.lock"), python=sys.version.split()[0],
                       pythonDistributions=sorted(f"{d.metadata['Name']}=={d.version}" for d in importlib.metadata.distributions()
                                                  if d.metadata.get("Name")),
                       build="cargo build --release --locked --offline --no-default-features --bin talyx-native-shell")
-        if args.demo:
+        if package is not None:report["build"]="verified prebuilt package (no runtime compiler)"
+        elif args.demo:
             report["build"] += f" --features {MODES[args.demo][1]} --jobs 1"
         prefix="talyx-native-market-preview-" if args.demo in ("chart-market","quant","workspace","native-plugins") else "talyx-native-preview-"
         with tempfile.TemporaryDirectory(prefix=prefix) as folder:
@@ -387,23 +397,43 @@ def run_preview(args, report: dict) -> int:
             report["profile"] = str(profile)
             env = child_environment(profile)
             if args.native_runtime:
-                from native_product_runtime import freeze
-                report["nativeRuntimeArtifacts"]=freeze(ROOT,profile)
+                if package is not None:
+                    from native_product_package import freeze_runtime
+                    report["nativeRuntimeArtifacts"]=freeze_runtime(ROOT,profile,package)
+                else:
+                    from native_product_runtime import freeze
+                    report["nativeRuntimeArtifacts"]=freeze(ROOT,profile)
             if args.native_host_records:
-                from host.native_host_records import freeze as freeze_records
-                report["nativeHostRecords"]=freeze_records(ROOT,profile)
+                if package is not None:
+                    from native_product_package import freeze_store
+                    report["nativeHostRecords"]=freeze_store(ROOT,profile,package,"native-host-records")
+                else:
+                    from host.native_host_records import freeze as freeze_records
+                    report["nativeHostRecords"]=freeze_records(ROOT,profile)
             if args.native_host_settings:
-                from host.native_host_settings import freeze as freeze_settings
-                report["nativeHostSettings"]=freeze_settings(ROOT,profile)
+                if package is not None:
+                    from native_product_package import freeze_store
+                    report["nativeHostSettings"]=freeze_store(ROOT,profile,package,"native-host-settings")
+                else:
+                    from host.native_host_settings import freeze as freeze_settings
+                    report["nativeHostSettings"]=freeze_settings(ROOT,profile)
             if args.native_workspace_storage:
-                from host.native_workspace_repository import freeze as freeze_repository
-                report["nativeWorkspaceRepository"]=freeze_repository(ROOT,profile)
+                if package is not None:
+                    from native_product_package import freeze_store
+                    report["nativeWorkspaceRepository"]=freeze_store(ROOT,profile,package,"native-workspace-repository")
+                else:
+                    from host.native_workspace_repository import freeze as freeze_repository
+                    report["nativeWorkspaceRepository"]=freeze_repository(ROOT,profile)
             if args.native_host_transport is not None:
                 from native_host_transport import freeze as freeze_transport
                 report["nativeHostTransport"]=freeze_transport(profile,args.native_host_transport.resolve())
             if args.composed_native_modules is not None:
-                from native_product_composition import freeze as freeze_composition
-                report["composition"]=freeze_composition(ROOT,profile,args.composed_native_modules.resolve())
+                if package is not None:
+                    from native_product_composition import freeze_packaged
+                    report["composition"]=freeze_packaged(ROOT,profile,package)
+                else:
+                    from native_product_composition import freeze as freeze_composition
+                    report["composition"]=freeze_composition(ROOT,profile,args.composed_native_modules.resolve())
             if args.test_layout_rollback:
                 env["TALYX_NATIVE_LAYOUT_ROLLBACK_TEST"]="yes"
             if args.test_product_rollback:
@@ -544,6 +574,7 @@ def main() -> int:
     if len(sys.argv)==6 and sys.argv[1]=="--internal-demo-native-settings" and sys.argv[2]=="native-plugins":
         return host_child(Path(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5]),sys.argv[2],native_runtime=True,composed=True,native_transport=True,native_workspace_storage=True,native_settings=True)
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--packaged-product",action="store_true",help="Launch the exact clean extracted Linux native preview package")
     parser.add_argument("--confirm-disposable", action="store_true", required=True)
     parser.add_argument("--port", type=int, default=0, help="Loopback port; default kernel-selected")
     parser.add_argument("--startup-timeout",type=float,default=None)
@@ -560,6 +591,16 @@ def main() -> int:
     parser.add_argument("--test-product-late-failure",action="store_true",help=argparse.SUPPRESS)
     parser.add_argument("--report", type=Path, help="Optional new JSON evidence file (refuses overwrite)")
     args = parser.parse_args()
+    if args.packaged_product:
+        from native_host_transport import WHEEL
+        if (args.demo or args.native_runtime or args.native_host_records or args.native_host_settings or
+            args.native_workspace_storage or args.native_host_transport or args.composed_native_modules or
+            args.test_layout_rollback or args.test_product_rollback or args.test_product_late_failure):
+            parser.error("Packaged preview selects its own exact five-worker configuration")
+        args.demo="native-plugins";args.native_runtime=True;args.native_host_records=True
+        args.native_host_settings=True;args.native_workspace_storage=True
+        args.native_host_transport=ROOT/"preview-artifacts"/WHEEL
+        args.composed_native_modules=ROOT/"preview-artifacts/archives"
     if args.native_host_records and not args.native_host_settings:parser.error("Native Host records require explicit native Host settings")
     if args.native_host_settings and not args.native_workspace_storage:parser.error("Native Host settings require explicit native workspace storage")
     if args.native_workspace_storage and args.native_host_transport is None:parser.error("Native workspace storage requires explicit native Host transport")

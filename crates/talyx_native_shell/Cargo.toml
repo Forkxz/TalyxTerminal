@@ -28,10 +28,10 @@ fixture-workspace-preview = ["fixture-native-editor", "fixture-quant-preview", "
 fixture-native-plugins = ["fixture-workspace-preview", "dep:talyx-quant-native", "dep:talyx-agent-native", "dep:talyx-developer-native"]
 
 [dependencies]
-talyx-quant-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "95270744125b42b203866b631f313ba31f65dcf7", default-features = false, optional = true }
-talyx-agent-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "2ebb581a531b88e9e739a92d027a0ca984e35da1", optional = true }
+talyx-quant-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "194b002f0a488eb3074edd6df7ff906c052cb7d7", default-features = false, optional = true }
+talyx-agent-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "520a9034919de8eae2bb7efd3a1df7af37084309", optional = true }
 talyx-developer-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "176a699714f7661c85566571bd898678e6f52127", optional = true }
-talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "693e876c82f1b8c85438c0e3f62ab059f747f140", default-features = false }
+talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "546b34421d86bd846412ee9e0fd514b96cd84c8d", default-features = false }
 egui-charts = { git = "https://github.com/userFRM/egui-charts.git", rev = "125bae96e92a5720a72c5bd3d6ee35f0c781bd62", default-features = false, features = ["widget", "studies", "drawings", "timezones"] }
 eframe = { version = "=0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
