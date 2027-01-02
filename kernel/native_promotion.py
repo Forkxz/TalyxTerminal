@@ -34,6 +34,13 @@ class NativePromotion:
             lib.talyx_runtime_promote_send_prepare.restype=ctypes.c_uint64
             lib.talyx_runtime_promote_send_commit.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64,ctypes.POINTER(ctypes.c_uint64)]
             lib.talyx_runtime_promote_send_commit.restype=ctypes.c_int32
+        self.recorded_enabled=getattr(self.registry,"recorded_waiting",False)
+        if self.recorded_enabled:
+            lib.talyx_runtime_promote_recorded_prepare.argtypes=lib.talyx_runtime_promote_send_prepare.argtypes
+            lib.talyx_runtime_promote_recorded_prepare.restype=ctypes.c_uint64
+            lib.talyx_runtime_promote_recorded_commit.argtypes=lib.talyx_runtime_promote_send_commit.argtypes
+            lib.talyx_runtime_promote_recorded_commit.restype=ctypes.c_int32
+        self.recorded_commits=0;self.recorded_refusals=0
         self.commits=0;self.refusals=0;self.preflight_faults=0;self.ambiguous=0
         self.send_commits=0;self.send_refusals=0;self.send_ambiguous=0
     @staticmethod
@@ -99,7 +106,7 @@ class NativePromotion:
     @staticmethod
     def _same(rows,before):
         return len(rows)==len(before) and all(a is b for a,b in zip(rows,before))
-    def admit(self,ledger,host_id,value,row,*,forward=None):
+    def admit(self,ledger,host_id,value,row,*,forward=None,recorded=None):
         q=self.queue;reg=self.registry;kind=row.kind
         if q.records.get(row.ticket) is not row:return False
         if not (value.origin is row.item.origin and value.origin_id==row.item.origin_id
@@ -109,21 +116,49 @@ class NativePromotion:
             self._refuse(row,self._error(kind));return False
         gate=self.router.native_send if forward is not None else None
         conn=value.provider.framing if gate is not None else None
+        def current():
+            if recorded is not None:
+                return (self.recorded_enabled and recorded.waiting is row and recorded.row.call is value
+                        and self.router.native_recorded.pending is recorded and self.router.native_recorded._current(recorded))
+            return gate._current(value,conn,route,waiting=True)
         if gate is not None:
             envelope,body,route=forward
-            if not self.send_enabled or not gate._current(value,conn,route,waiting=True):
+            if not self.send_enabled or not current():
                 self.send_refusals+=1;self._refuse(row,self._error(kind));return False
             try:head,body=conn.prepare_frame(envelope,body)
             except Exception:
                 self.send_refusals+=1;self._refuse(row,self._error(kind));return False
         try:
-            candidate=ledger.candidate(host_id,value)
+            candidate=recorded.row if recorded is not None else ledger.candidate(host_id,value)
         except Exception:
             self.preflight_faults+=1;self._quarantine(ledger);return False
         if candidate is None:
             self.refusals+=1;self._refuse(row,self._error(kind));return False
         plan=0;committed=False;attempted=False;ambiguous=False
-        saved_fail=None
+        saved_fail=None;detached=False
+        def quarantine_recorded():
+            # Initial promotion only stores a private frame, never FIFO bytes.
+            # Undo exact provisional plan and independently reconcile exact
+            # waiting inventory. No fallback dispatch or retry.
+            try:
+                self.router.native_recorded._abort(recorded)
+                if q.poisoned or ledger.poisoned:raise ValueError("recorded waiting domain")
+                actual=q._invoke(5)
+                if actual==list(q.records):
+                    if q.records.get(row.ticket) is row:self._refuse(row,CallUnavailable(False))
+                    elif detached:self.router._native_failure(host_id,value,CallUnavailable(False))
+                    return
+                if (q.records.get(row.ticket) is row and
+                    actual==[x for x in q.records if x!=row.ticket]):
+                    del q.records[row.ticket]
+                    q._snapshot(q.records)
+                    q.fail(row.item,CallUnavailable(False));return
+                raise ValueError("recorded waiting reconciliation")
+            except Exception:
+                pending=q.records.get(row.ticket) is row
+                self._quarantine(ledger)
+                if not pending:self.router._native_failure(host_id,value,CallUnavailable(False))
+
         def restore_fail():
             if saved_fail is not None:row.item.fail=saved_fail
         def attempted_fail(error):
@@ -150,7 +185,7 @@ class NativePromotion:
                 size=8+len(head)+len(body)
                 if expected==1 and (beforefifo[1]+size>_QUEUE or beforefifo[2]>=LIMIT):expected=5
                 output=(ctypes.c_uint64*6)()
-                plan=self.lib.talyx_runtime_promote_send_prepare(*args,NativeConnection._ptr(head),len(head),NativeConnection._ptr(body),len(body),output)
+                plan=(self.lib.talyx_runtime_promote_recorded_prepare if recorded is not None else self.lib.talyx_runtime_promote_send_prepare)(*args,NativeConnection._ptr(head),len(head),NativeConnection._ptr(body),len(body),output)
             expect=[expected,row.ticket,candidate.ticket if expected==1 else 0,kind,candidate.provider]
             if gate is not None:expect.append(beforefifo[9])
             if not plan or list(output)!=expect:
@@ -162,7 +197,7 @@ class NativePromotion:
                 # only if still pending. No stale-plan send or replay.
                 currentfifo=gate._versioned_snapshot(candidate.provider)
                 if (not self._same(q.records.values(),beforeq) or not self._same(ledger.records.values(),beforea)
-                        or currentfifo!=beforefifo or not gate._current(value,conn,route,waiting=True)):
+                        or currentfifo!=beforefifo or not current()):
                     if self.lib.talyx_runtime_promote_free(self.runtime.handle,plan)!=0:raise ValueError("stale prepare release")
                     plan=0
                     q._snapshot(q.records)
@@ -188,14 +223,19 @@ class NativePromotion:
             attempted=True
             if gate is None:ack=self.lib.talyx_runtime_promote_commit(self.runtime.handle,plan,commit_now)
             else:
-                saved_fail=row.item.fail;row.item.fail=attempted_fail
+                if recorded is None:saved_fail=row.item.fail;row.item.fail=attempted_fail
                 out=(ctypes.c_uint64*10)()
-                ack=self.lib.talyx_runtime_promote_send_commit(self.runtime.handle,plan,commit_now,out)
+                if recorded is not None:
+                    recorded.plan=plan
+                    ack=self.lib.talyx_runtime_promote_recorded_commit(self.runtime.handle,plan,commit_now,out)
+                else:ack=self.lib.talyx_runtime_promote_send_commit(self.runtime.handle,plan,commit_now,out)
             if ack!=expected:
                 self.ambiguous+=1;ambiguous=True;raise ValueError("ambiguous native promotion commit")
             committed=True;self.commits+=1
             q._snapshot(x.ticket for x in beforeq if x is not row)
-            ledger._snapshot([*(x.ticket for x in beforea),*([candidate.ticket] if expected==1 else [])])
+            ledger._snapshot([*(x.ticket for x in beforea),*([candidate.ticket] if expected==1 else [])],
+                             **({"provisional":{x.ticket for x in beforea if x.call.record_phase=="unsent"}|
+                                 ({candidate.ticket} if expected==1 else set())} if recorded is not None else {}))
             if (len(q.records)!=len(beforeq) or any(a is not b for a,b in zip(q.records.values(),beforeq))
                     or len(ledger.records)!=len(beforea) or any(a is not b for a,b in zip(ledger.records.values(),beforea))):
                 raise ValueError("promotion mirror version")
@@ -203,9 +243,9 @@ class NativePromotion:
             if gate is not None:
                 fact=[kind,candidate.ticket,candidate.origin,candidate.provider,active_request]
                 expectedfifo=([beforefifo[0]+size,beforefifo[1]+size,beforefifo[2]+1,*fact,size,beforefifo[9]+1]
-                              if expected==1 else beforefifo)
+                              if expected==1 and recorded is None else beforefifo)
                 if (list(out)!=expectedfifo or gate._versioned_snapshot(candidate.provider)!=expectedfifo
-                        or not gate._current(value,conn,route,waiting=True)):
+                        or not current()):
                     raise ValueError("promotion send queue acknowledgement")
         except BaseException as exc:
             if gate is None and not isinstance(exc,Exception):raise
@@ -221,7 +261,8 @@ class NativePromotion:
                 try:self.lib.talyx_runtime_promote_abort(self.runtime.handle,row.ticket,row.provider,row.origin,candidate.provider,kind)
                 except Exception:pass
             restore_fail()
-            if gate is not None and attempted:self._quarantine_send(ledger,host_id,value,row,conn)
+            if recorded is not None:quarantine_recorded()
+            elif gate is not None and attempted:self._quarantine_send(ledger,host_id,value,row,conn)
             else:self._quarantine(ledger)
             if not isinstance(exc,Exception):raise
             return False
@@ -231,16 +272,19 @@ class NativePromotion:
                 # No callback should run during release either. Revalidate all
                 # three native states and original mirrors before pump/install.
                 q._snapshot(x.ticket for x in beforeq if x is not row)
-                ledger._snapshot([*(x.ticket for x in beforea),*([candidate.ticket] if expected==1 else [])])
+                ledger._snapshot([*(x.ticket for x in beforea),*([candidate.ticket] if expected==1 else [])],
+                             **({"provisional":{x.ticket for x in beforea if x.call.record_phase=="unsent"}|
+                                 ({candidate.ticket} if expected==1 else set())} if recorded is not None else {}))
                 if (not self._same(q.records.values(),beforeq) or not self._same(ledger.records.values(),beforea)
                         or gate._versioned_snapshot(candidate.provider)!=expectedfifo
-                        or not gate._current(value,conn,route,waiting=True)):
+                        or not current()):
                     raise ValueError("promotion release state changed")
                 ledger._validate()
         except BaseException as exc:
             if gate is None and not isinstance(exc,Exception):raise
             self.ambiguous+=1;restore_fail()
-            if gate is not None:self._quarantine_send(ledger,host_id,value,row,conn)
+            if recorded is not None:quarantine_recorded()
+            elif gate is not None:self._quarantine_send(ledger,host_id,value,row,conn)
             else:self._quarantine(ledger)
             if not isinstance(exc,Exception):raise
             return False
@@ -250,14 +294,19 @@ class NativePromotion:
         # installing the original Python mirror itself fails.
         if gate is not None and expected==1:
             try:
-                del q.records[row.ticket]
+                del q.records[row.ticket];detached=True
                 ledger.install(candidate)
+                if recorded is not None:
+                    self.recorded_commits+=1
+                    return True # Only the Stage80 original record callback may enqueue.
                 if kind==2:value.sent=True
                 self.send_commits+=1
                 conn.pump_accepted_frame(size)
                 if kind==2 and self.router.subscriptions.get(host_id) is value:self.router._native_stream_ack(value)
             except BaseException as exc:
-                self.ambiguous+=1;self._quarantine_send(ledger,host_id,value,row,conn)
+                self.ambiguous+=1
+                if recorded is not None:quarantine_recorded()
+                else:self._quarantine_send(ledger,host_id,value,row,conn)
                 if not isinstance(exc,Exception):raise
                 return False
             return True
@@ -266,7 +315,8 @@ class NativePromotion:
             ledger.install(candidate)
             return True
         self.refusals+=1
-        if gate is not None:self.send_refusals+=1
+        if recorded is not None:self.recorded_refusals+=1
+        elif gate is not None:self.send_refusals+=1
         error=(ContractError("unavailable",t("{module} did not start in time",module=row.item.module),execution="not_started",effects="none")
                if expected==4 else self._error(kind))
         q.fail(row.item,error);return False

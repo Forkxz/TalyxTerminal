@@ -42,8 +42,8 @@ if os.environ.get("TALYX_MODULE")=="echo":
         return raw
     wire.frame=_native_fixture_frame
 """
-def fixture(selected,registry=False,coordinated=False,unified=False,promotion=False,owned=False,direct=False,triple=False,recorded=False):
-    f=NativeWorkerFixture(BINARY,SHA,**(({"waiting_binary":LIB,"waiting_digest":DIGEST,"inflight":True} if selected else {}) | ({'native_socket':True,'registry':True,'coordinated':coordinated,'unified':unified,'promotion':promotion,'owned_sockets':owned,'direct_send':direct,'promotion_send':triple,'recorded_send':recorded,'inflight':True,'streams':True,'events':True} if registry else {})))
+def fixture(selected,registry=False,coordinated=False,unified=False,promotion=False,owned=False,direct=False,triple=False,recorded=False,recorded_waiting=False):
+    f=NativeWorkerFixture(BINARY,SHA,**(({"waiting_binary":LIB,"waiting_digest":DIGEST,"inflight":True} if selected else {}) | ({'native_socket':True,'registry':True,'coordinated':coordinated,'unified':unified,'promotion':promotion,'owned_sockets':owned,'direct_send':direct,'promotion_send':triple,'recorded_send':recorded,'recorded_waiting':recorded_waiting,'inflight':True,'streams':True,'events':True} if registry else {})))
     setup(f);entry=f.official/"echo/backend/entry.py";entry.write_text(entry.read_text()+EXTRA);write_contract(f.official/"echo")
     consumer=f.official/"consumer/backend/entry.py"
     consumer.write_text(consumer.read_text()+"""

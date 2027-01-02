@@ -389,8 +389,20 @@ class Router:
                 on_end(None, exc.to_dict())
             return
 
+        recorded_wait_scope=(self.native_recorded.waiting_scope(origin,caller,route)
+                             if original_resolution and self.native_recorded is not None else None)
         def send(endpoint: Endpoint,promotion=None) -> None:
             call=_Call(origin,origin_id,endpoint,capability,caller,route.effects,on_end)
+            if promotion is not None and recorded_wait_scope is not None:
+                # Selected original authorization is immutable for this pending
+                # write; losing it cannot silently switch to pair-only send.
+                if (recorded_wait_scope!=(caller,route.module,tuple(route.effects))
+                        or not self.native_recorded.selected(origin,endpoint,caller,route,waiting=True)):
+                    from .native_calls import CallUnavailable
+                    self.native_promotion._refuse(promotion,CallUnavailable(False))
+                    return
+                self.native_recorded.dispatch(host_id,call,{"t":"call","id":host_id,"cap":capability,"from":caller},body,route,waiting=promotion)
+                return
             if (self.native_recorded is not None and original_resolution and promotion is None
                     and self.native_recorded.selected(origin,endpoint,caller,route)):
                 self.native_recorded.dispatch(host_id,call,{"t":"call","id":host_id,"cap":capability,"from":caller},body,route)

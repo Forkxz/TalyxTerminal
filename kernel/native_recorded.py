@@ -22,6 +22,7 @@ class Transaction:
     capability:str
     origin_id:str
     effects:tuple
+    waiting:object=None
     plan:int=0
     guarded:bool=False
     record:object=None
@@ -46,6 +47,7 @@ class NativeRecorded:
         lib.talyx_recorded_send_abort.argtypes=[ctypes.c_void_p]+[ctypes.c_uint64]*5;lib.talyx_recorded_send_abort.restype=ctypes.c_int32
         lib.talyx_recorded_send_free.argtypes=[ctypes.c_void_p,ctypes.c_uint64];lib.talyx_recorded_send_free.restype=ctypes.c_int32
         self.ledger.recorded_enabled=True
+        self.waiting_enabled=getattr(router.native_registry,"recorded_waiting",False)
         self.prepared=0;self.commits=0;self.refusals=0;self.ambiguous=0
 
     def bind_host(self,host):
@@ -53,21 +55,35 @@ class NativeRecorded:
         self.host=host
 
     @staticmethod
-    def selected(origin,provider,caller,route):
+    def selected(origin,provider,caller,route,*,waiting=False):
         from host.supervisor import ModuleEndpoint
         return (type(origin) is ModuleEndpoint and type(provider) is ModuleEndpoint
                 and origin is not provider and origin.module!=provider.module
                 and caller["origin"]=="module" and caller["module"]==origin.module
-                and origin.process.state=="ready" and route.endpoint is provider
+                and origin.process.state=="ready" and (route.endpoint is None if waiting else route.endpoint is provider)
                 and "write" in route.effects and "delete" not in route.effects)
+
+    def waiting_scope(self,origin,caller,route):
+        from host.supervisor import ModuleEndpoint
+        if (self.waiting_enabled and type(origin) is ModuleEndpoint and route.endpoint is None
+                and origin.module!=route.module and caller.get("origin")=="module" and caller.get("module")==origin.module
+                and origin.process.state=="ready" and "write" in route.effects and "delete" not in route.effects):
+            # Capture the original authorized pending request before its
+            # asynchronous wait, not a later mutable route/caller image.
+            return (dict(caller),route.module,tuple(route.effects))
+        return None
 
     def _current(self,t):
         call=t.row.call;origin=call.origin;provider=call.provider;reg=self.router.native_registry
-        if (self.host is None or self.host.router is not self.router or t.route.endpoint is not provider
+        if (self.host is None or self.host.router is not self.router or (t.route.endpoint is not None if t.waiting is not None else t.route.endpoint is not provider)
                 or t.route.module!=provider.module or call.caller is not t.caller_obj or call.caller!=t.caller_snapshot
                 or call.capability!=t.capability or call.origin_id!=t.origin_id
                 or tuple(call.effects)!=t.effects or tuple(t.route.effects)!=t.effects
                 or call.caller["origin"]!="module" or call.caller["module"]!=origin.module):
+            return False
+        if t.waiting is not None and (t.waiting.item.origin is not origin or t.waiting.item.origin_id!=t.origin_id
+                or t.waiting.item.module!=provider.module or t.waiting.origin!=t.row.origin
+                or t.waiting.kind!=1 or reg.slots.get(provider.module)!=t.waiting.provider):
             return False
         for ep,key,conn in ((origin,t.row.origin,origin.framing),(provider,t.row.provider,t.conn)):
             if (not self.router._native_stream_current(ep) or ep.writer is not conn or ep.framing is not conn
@@ -179,41 +195,57 @@ class NativeRecorded:
         if t is not None and t.row.host_id==host_id and t.row.call is call:self._unknown(t)
         else:self.router._native_failure(host_id,call,CallUnavailable(True))
 
-    def dispatch(self,host_id,call,envelope,body,route):
+    def dispatch(self,host_id,call,envelope,body,route,*,waiting=None):
+        prom=self.router.native_promotion
+        def refuse():
+            self.refusals+=1
+            if waiting is not None:prom._refuse(waiting,CallUnavailable(False))
+            else:self.router._native_failure(host_id,call,CallUnavailable(False))
         if self.pending is not None:
             # Only one bounded synchronous record callback/unsent frame.
-            self.refusals+=1;self.router._native_failure(host_id,call,CallUnavailable(False));return
-        l=self.ledger;gate=self.gate;call.record_phase="unsent";attempted=False;t=None
+            refuse();return
+        l=self.ledger;gate=self.gate;call.record_phase="unsent";attempted=False;t=None;admitted=False
         try:
             row=l.candidate(host_id,call)
             if row is None:
-                self.refusals+=1;self.router._native_failure(host_id,call,CallUnavailable(False));return
+                refuse();return
             t=Transaction(row,call.provider.framing,route,body,call.on_end,call.caller,dict(call.caller),
-                          call.capability,call.origin_id,tuple(call.effects));self.pending=t
+                          call.capability,call.origin_id,tuple(call.effects),waiting=waiting);self.pending=t
             if not self._current(t) or host_id in self.host.calls.open:raise CallUnavailable(False)
             before=list(l.records.values());phases=self._pending_phases()
             l._snapshot(r.ticket for r in before)
             head,encoded=t.conn.prepare_frame(envelope,body);size=8+len(head)+len(encoded)
             fifo=gate._versioned_snapshot(row.provider)
-            expected=2 if len(before)>=_LIMIT else 3 if fifo[1]+size>_QUEUE or fifo[2]>=_LIMIT else 1
-            out=(ctypes.c_uint64*6)()
-            t.plan=self.lib.talyx_recorded_send_prepare(self.runtime.handle,*self._facts(t),
-                            NativeConnection._ptr(head),len(head),NativeConnection._ptr(encoded),len(encoded),out)
-            fact=[row.ticket,row.origin,row.provider,row.request]
-            if not t.plan:
-                # Native explicit prequeue refusal, or wrong exact generation.
-                # Validate unchanged active/FIFO before calling it unsent.
-                l._snapshot(r.ticket for r in before)
-                if gate._versioned_snapshot(row.provider)!=fifo or (any(out) and (out[0]!=expected or expected==1 or list(out[1:])!=[*fact,fifo[9]])):
-                    raise ValueError("recorded prequeue refusal mismatch")
-                self._unsent(t,CallUnavailable(False));return
-            if expected!=1 or list(out)!=[1,*fact,fifo[9]]:
-                raise ValueError("recorded prepare acknowledgement")
-            l._snapshot([*(r.ticket for r in before),row.ticket],provisional=phases|{row.ticket})
-            if (gate._versioned_snapshot(row.provider)!=fifo or len(l.records)!=len(before)
-                    or any(a is not b for a,b in zip(l.records.values(),before))):
-                raise ValueError("recorded prepared state")
-            l.install(row);self.prepared+=1
+            if waiting is not None:
+                # Original waiting selector atomically publishes only the exact
+                # provisional active row and private frame; no actual FIFO yet.
+                if not prom.admit(l,host_id,call,waiting,forward=(envelope,body,route),recorded=t):return
+                admitted=True
+                if (gate._versioned_snapshot(row.provider)!=fifo or
+                        not prom._same(l.records.values(),[*before,row])):
+                    raise ValueError("recorded waiting provisional receipt")
+                self.prepared+=1
+            else:
+                expected=2 if len(before)>=_LIMIT else 3 if fifo[1]+size>_QUEUE or fifo[2]>=_LIMIT else 1
+                out=(ctypes.c_uint64*6)()
+                t.plan=self.lib.talyx_recorded_send_prepare(self.runtime.handle,*self._facts(t),
+                                NativeConnection._ptr(head),len(head),NativeConnection._ptr(encoded),len(encoded),out)
+                fact=[row.ticket,row.origin,row.provider,row.request]
+                if not t.plan:
+                    # Native explicit prequeue refusal, or wrong exact generation.
+                    # Validate unchanged active/FIFO before calling it unsent.
+                    l._snapshot(r.ticket for r in before)
+                    if gate._versioned_snapshot(row.provider)!=fifo or (any(out) and (out[0]!=expected or expected==1 or list(out[1:])!=[*fact,fifo[9]])):
+                        raise ValueError("recorded prequeue refusal mismatch")
+                    self._unsent(t,CallUnavailable(False));return
+                if expected!=1 or list(out)!=[1,*fact,fifo[9]]:
+                    raise ValueError("recorded prepare acknowledgement")
+                l._snapshot([*(r.ticket for r in before),row.ticket],provisional=phases|{row.ticket})
+                if (gate._versioned_snapshot(row.provider)!=fifo or len(l.records)!=len(before)
+                        or any(a is not b for a,b in zip(l.records.values(),before))):
+                    raise ValueError("recorded prepared state")
+                l.install(row);self.prepared+=1
+                admitted=True
             # Original method, original caller/body, exact original active row.
             self.router.record(call.caller,call.capability,body,host_id)
             if call.ended or l.records.get(host_id) is not row:
@@ -245,7 +277,12 @@ class NativeRecorded:
             call.record_phase="sent";self.commits+=1
             t.conn.pump_accepted_frame(size)
         except BaseException as exc:
-            if t is not None:
+            if waiting is not None and not admitted:
+                # Before verified promotion, original pending failure owns
+                # settlement; no fabricated active callback or auto retry.
+                if prom.queue.records.get(waiting.ticket) is waiting:refuse()
+                elif t is not None and l.records.get(host_id) is t.row:self._unsent(t,CallUnavailable(False))
+            elif t is not None:
                 if attempted:self._unknown(t)
                 else:self._unsent(t,CallUnavailable(False))
             else:

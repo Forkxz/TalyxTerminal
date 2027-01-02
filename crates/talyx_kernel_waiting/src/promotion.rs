@@ -4,6 +4,7 @@ use super::{
     Fact, Waiting,
     calls::Calls,
     framing::socket::{FULL as FIFO_FULL, QueuedFrame, SendFact},
+    recorded_send::RecordedPlan,
     runtime::{NEXT_PLAN, Runtime},
     streams::Streams,
 };
@@ -35,6 +36,9 @@ pub(super) struct Promotion {
     waiting: (Waiting, Waiting),
     target: Target,
     send: Option<SendPlan>,
+    recorded: bool,
+    active_ticket: u64,
+    active_request: u64,
     pub(super) used: bool,
 }
 #[unsafe(no_mangle)]
@@ -108,6 +112,7 @@ pub unsafe extern "C" fn talyx_runtime_promote_prepare(
             now,
             out,
             None,
+            false,
         )
     }
 }
@@ -161,6 +166,59 @@ pub unsafe extern "C" fn talyx_runtime_promote_send_prepare(
             now,
             out,
             Some((head, body)),
+            false,
+        )
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_promote_recorded_prepare(
+    h: *mut c_void,
+    ticket: u64,
+    slot: u64,
+    origin: u64,
+    request: u64,
+    kind: u64,
+    deadline: u64,
+    provider: u64,
+    active_ticket: u64,
+    active_request: u64,
+    now: u64,
+    head: *const u8,
+    a: usize,
+    body: *const u8,
+    b: usize,
+    out: *mut u64,
+) -> u64 {
+    if head.is_null()
+        || a == 0
+        || a > 1024 * 1024
+        || b > 16 * 1024 * 1024
+        || (b > 0 && body.is_null())
+    {
+        return 0;
+    }
+    let head = unsafe { slice::from_raw_parts(head, a) };
+    let body = if b == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(body, b) }
+    };
+    unsafe {
+        prepare(
+            h,
+            ticket,
+            slot,
+            origin,
+            request,
+            kind,
+            deadline,
+            provider,
+            active_ticket,
+            active_request,
+            now,
+            out,
+            Some((head, body)),
+            true,
         )
     }
 }
@@ -178,6 +236,7 @@ unsafe fn prepare(
     now: u64,
     out: *mut u64,
     frame: Option<(&[u8], &[u8])>,
+    recorded: bool,
 ) -> u64 {
     if h.is_null()
         || out.is_null()
@@ -196,6 +255,15 @@ unsafe fn prepare(
             || !r.plan.is_null()
             || !r.registry.ready_exact(slot, provider)
             || !r.registry.active_exact(origin)
+        {
+            return 0;
+        }
+        if recorded
+            && (kind != 1
+                || origin == provider
+                || r.recorded.is_some()
+                || !r.registry.ready_module_exact(origin)
+                || !r.sockets.contains_key(&origin))
         {
             return 0;
         }
@@ -223,7 +291,11 @@ unsafe fn prepare(
             let code = if expired {
                 0
             } else {
-                after.promote_existing(active_ticket, provider, origin, active_request)
+                if recorded {
+                    after.reserve_recorded(active_ticket, provider, origin, active_request)
+                } else {
+                    after.promote_existing(active_ticket, provider, origin, active_request)
+                }
             };
             (code, Target::Call(before, after))
         } else {
@@ -317,6 +389,9 @@ unsafe fn prepare(
             waiting: (old, next),
             target,
             send,
+            recorded,
+            active_ticket,
+            active_request,
             used: false,
         });
         id
@@ -327,7 +402,7 @@ unsafe fn prepare(
 /// monotonic deadline check before any swap. Status ACK as above.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn talyx_runtime_promote_commit(h: *mut c_void, id: u64, now: u64) -> i32 {
-    unsafe { commit(h, id, now, std::ptr::null_mut()) }
+    unsafe { commit(h, id, now, std::ptr::null_mut(), false) }
 }
 /// Commit versioned FIFO plan once, exact original waiting/active and
 /// outbound FIFO version+state. Output exact post FIFO snapshot, no pump.
@@ -341,9 +416,21 @@ pub unsafe extern "C" fn talyx_runtime_promote_send_commit(
     if out.is_null() {
         return -1;
     }
-    unsafe { commit(h, id, now, out) }
+    unsafe { commit(h, id, now, out, false) }
 }
-unsafe fn commit(h: *mut c_void, id: u64, now: u64, out: *mut u64) -> i32 {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_promote_recorded_commit(
+    h: *mut c_void,
+    id: u64,
+    now: u64,
+    out: *mut u64,
+) -> i32 {
+    if out.is_null() {
+        return -1;
+    }
+    unsafe { commit(h, id, now, out, true) }
+}
+unsafe fn commit(h: *mut c_void, id: u64, now: u64, out: *mut u64, recorded: bool) -> i32 {
     if h.is_null() || now == 0 {
         return -1;
     }
@@ -352,7 +439,7 @@ unsafe fn commit(h: *mut c_void, id: u64, now: u64, out: *mut u64) -> i32 {
         let Some(p) = r.promotion.as_mut() else {
             return -1;
         };
-        if p.id != id || p.used || p.send.is_some() != !out.is_null() {
+        if p.id != id || p.used || p.recorded != recorded || p.send.is_some() != !out.is_null() {
             return -1;
         }
         p.used = true;
@@ -360,6 +447,13 @@ unsafe fn commit(h: *mut c_void, id: u64, now: u64, out: *mut u64) -> i32 {
             || !r.registry.active_exact(p.row.origin)
             || (*r.waiting) != p.waiting.0
             || (now >= p.row.deadline) != (p.status == EXPIRED)
+        {
+            return -1;
+        }
+        if recorded
+            && (r.recorded.is_some()
+                || !r.registry.ready_module_exact(p.row.origin)
+                || !r.sockets.contains_key(&p.row.origin))
         {
             return -1;
         }
@@ -386,11 +480,34 @@ unsafe fn commit(h: *mut c_void, id: u64, now: u64, out: *mut u64) -> i32 {
         } else {
             None
         };
+        // A recorded promotion publishes only the provisional active row and
+        // the private Stage80 plan. It cannot enqueue bytes or pump.
+        let pending = if recorded && p.status == ADMIT {
+            let Target::Call(_, after) = &p.target else {
+                return -1;
+            };
+            let send = p.send.as_mut().unwrap();
+            Some(RecordedPlan::promoted(
+                p.id,
+                p.active_ticket,
+                p.row.origin,
+                p.provider,
+                p.active_request,
+                after.clone(),
+                send.before,
+                send.frame.take().expect("prepared private frame"),
+            ))
+        } else {
+            None
+        };
         // All three writes are reserved/no callback/no pump.
         *r.waiting = std::mem::take(&mut p.waiting.1);
         match &mut p.target {
             Target::Call(_, after) => *r.calls = std::mem::take(after),
             Target::Stream(_, after) => *r.streams = std::mem::take(after),
+        }
+        if recorded {
+            r.recorded = pending;
         }
         if let Some(socket) = socket {
             if let Some(frame) = p.send.as_mut().unwrap().frame.take() {

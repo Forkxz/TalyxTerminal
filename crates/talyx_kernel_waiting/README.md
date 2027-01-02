@@ -672,3 +672,52 @@ records once. Rust unit native real loopback phase/abort/reply/capacity/
 version/retire evidence, prior original/selected and default gated tests.
 No live user profile, Market/provider or Chart code, production activation,
 Mac/Windows or performance claim.
+
+### Selected waiting recorded write (Stage81)
+
+A separate explicit fixture-only `recorded_waiting=True` requires the existing
+recorded/direct/promotion/unified owned-socket stack. It selects a genuine
+original authenticated ready distinct module-origin write originally resolved
+to a not-yet-ready module. Delete, platform, AI/code, user, nonselected and
+original production paths are unchanged. The original authorized scalar caller,
+logical module and effects are captured on admission, bound to the exact
+waiting ticket, original origin/request and current exact provider generation
+at readiness. A stale selected request cannot fall back to the old pair path.
+
+The existing promotion selector prepares exact FIFO head, fresh monotonic
+waiting deadline, original active admission and actual outbound version/frame.
+The recorded variant atomically removes the waiting row, installs only a
+provisional active row and transfers the bounded private frame into the existing
+Stage80 RecordedPlan (same exact plan ID). It never enqueues or pumps. Old
+pair or triple commit cannot consume this recorded plan. Capacity or expiry
+removes only the waiting row. Independent mirror/phase/FIFO acknowledgement
+checks precede the original active mirror installation. An initial malformed
+acknowledgement cannot imply a sent frame: exact unused plan/provisional abort
+and authoritative ordered waiting inventory reconciliation settle the original
+pending request once, or quarantine implicated ledgers if verification fails.
+
+Only the shared existing Stage80 original Host.record callback and exact
+CallLog attachment may then commit actual FIFO bytes. Reentry/cancel/failure
+before FIFO commit is not_started, with original terminal-only SQLite log once
+if begun and no cancel frame to unqueued work. A malformed actual FIFO commit
+or accepted partial delivery is unknown; old socket closes and work never
+replays. Waiting deadline applies at original ready barrier, not an invented
+later execution deadline. No generic SQL, auth, routing, or record executor.
+Per-socket limits are unchanged; this does not establish Runtime-wide queued
+and staged memory limits. Lifetime retired metadata/RSS and fixed-live
+multi-SDK slow-drain aggregate budget remain separate qualifications.
+
+Linux disposable original Host/SDK fixture only; no production activation,
+real account/profile, Market/source/provider, Chart, Mac or Windows change.
+
+`tests/live_recorded_waiting.py` verifies the actual late original SDK and
+module-origin call, exact waiting removal/empty provisional FIFO, original
+durable terminal log and no duplicate delivery; pre/after-record exceptions
+and cancellations, actual provider closure, wrong generation, hidden plan,
+cancel during prepare, both forged-before and lost-after initial transfer ACK,
+and forged-before/lost-after actual FIFO ACK. Additional actual authorized
+route mutation, FIFO ABA from independent genuine stream, original stop/restart,
+unmodified 30-second waiting expiry, paused late SDK 56×1MiB admission/refusal
+and actual SDK SIGKILL after accepted partial FIFO transfer verify exact once
+terminal and no replay. Unit real loopback verifies old triple ABI refuses
+recorded plan and only existing recorded commit may enqueue.

@@ -21,6 +21,32 @@ pub(super) struct RecordedPlan {
     frame: Option<QueuedFrame>,
     used: bool,
 }
+impl RecordedPlan {
+    pub(super) fn promoted(
+        id: u64,
+        ticket: u64,
+        origin: u64,
+        provider: u64,
+        request: u64,
+        active: Calls,
+        queue: [u64; 10],
+        frame: QueuedFrame,
+    ) -> Self {
+        Self {
+            id,
+            key: Key {
+                ticket,
+                origin,
+                provider,
+                request,
+            },
+            active,
+            queue,
+            frame: Some(frame),
+            used: false,
+        }
+    }
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn talyx_recorded_send_abi() -> u32 {
     1
@@ -338,6 +364,83 @@ mod tests {
             );
             assert_eq!(talyx_recorded_send_commit(h, plan, ack.as_mut_ptr()), -1);
             assert_eq!(talyx_recorded_send_abort(h, plan, 4, o, p, 13), 0);
+            assert_eq!(talyx_runtime_socket_free(h, o), 0);
+            assert_eq!(talyx_runtime_socket_free(h, p), 0);
+            talyx_runtime_free(h);
+        }
+    }
+    #[test]
+    fn actual_waiting_private_transfer_requires_original_recorded_commit() {
+        use crate::promotion::*;
+        unsafe {
+            let h = talyx_runtime_new();
+            let (_, o, _origin) = worker(h);
+            let (slot, p, mut peer) = worker(h);
+            let mut ws = [0; 1000];
+            let mut rows = [0; 4096];
+            let mut prepare = [0; 6];
+            let mut snap = [0; 10];
+            assert_eq!(
+                talyx_runtime_waiting_apply(h, 1, 1, slot, o, 1, 1, 20, ws.as_mut_ptr(), 1000),
+                0
+            );
+            let bytes = b"opaque";
+            let plan = talyx_runtime_promote_recorded_prepare(
+                h,
+                1,
+                slot,
+                o,
+                1,
+                1,
+                20,
+                p,
+                1,
+                2,
+                10,
+                b"{}".as_ptr(),
+                2,
+                bytes.as_ptr(),
+                bytes.len(),
+                prepare.as_mut_ptr(),
+            );
+            assert_ne!(plan, 0);
+            assert_eq!(prepare, [1, 1, 1, 1, p, 0]);
+            assert_eq!(
+                talyx_runtime_promote_send_commit(h, plan, 11, snap.as_mut_ptr()),
+                -1
+            );
+            assert_eq!(
+                talyx_runtime_promote_recorded_commit(h, plan, 11, snap.as_mut_ptr()),
+                1
+            );
+            assert_eq!(snap, [0; 10]);
+            assert_eq!(
+                talyx_runtime_waiting_apply(h, 5, 0, 0, 0, 0, 0, 0, ws.as_mut_ptr(), 1000),
+                0
+            );
+            assert_eq!(
+                talyx_runtime_calls_apply(h, 6, 0, 0, 0, 0, rows.as_mut_ptr(), 4096),
+                1
+            );
+            assert_eq!(rows[0], 3); // exact provisional active
+            assert_eq!(
+                talyx_runtime_calls_apply(h, 2, 1, p, 0, 0, rows.as_mut_ptr(), 4096),
+                0
+            );
+            assert_eq!(talyx_runtime_promote_free(h, plan), 0);
+            assert_eq!(
+                talyx_runtime_send_versioned_snapshot(h, p, snap.as_mut_ptr()),
+                0
+            );
+            assert_eq!(snap, [0; 10]);
+            assert_eq!(talyx_recorded_send_commit(h, plan, snap.as_mut_ptr()), 1);
+            assert_eq!(snap, [16, 16, 1, 1, 1, o, p, 2, 16, 1]);
+            assert_eq!(talyx_recorded_send_free(h, plan), 0);
+            assert_eq!(talyx_runtime_socket_pump(h, p), 0);
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut raw = [0; 16];
+            peer.read_exact(&mut raw).unwrap();
+            assert_eq!(&raw[8..], b"{}opaque");
             assert_eq!(talyx_runtime_socket_free(h, o), 0);
             assert_eq!(talyx_runtime_socket_free(h, p), 0);
             talyx_runtime_free(h);
