@@ -558,8 +558,9 @@ impl Editor {
     }
 }
 
-/// Original display override is a decimal precision, not a modified
-/// canonical price. Unsupported/malformed display values use Market.
+/// Existing scene replaces local geometry when the authoritative type/series
+/// changes. The embedding must refuse configuration admission if any local
+/// editable drawing remains, or the original mounted drawing ledger is busy.
 pub fn no_local_geometry(chart: &egui_charts::widget::Chart) -> bool {
     !chart
         .drawings()
@@ -568,10 +569,47 @@ pub fn no_local_geometry(chart: &egui_charts::widget::Chart) -> bool {
         .any(|d| d.user_edit_enabled)
 }
 
+/// Original display override is a decimal precision, not a modified
+/// canonical price. Unsupported/malformed display values use Market.
 pub fn display_precision(doc: &Document) -> Option<u8> {
     doc.display
         .get("precision")
         .and_then(Value::as_u64)
         .filter(|x| *x <= 8)
         .map(|x| x as u8)
+}
+
+#[cfg(test)]
+mod capture_guard {
+    use super::*;
+    use crate::wire::{Message, parse};
+    #[test]
+    fn staged_configuration_and_review_block_actual_owner_capture() {
+        let mut feed = Feed::default();
+        for line in include_str!("../tests/fixtures/alert_chart_fixture.ndjson").lines() {
+            if let Message::Frame(frame) = parse(line.as_bytes()).unwrap() {
+                feed.apply(frame).unwrap();
+            }
+        }
+        let mut editor = Editor::default();
+        assert!(!editor.capture_blocked());
+        editor.stage(&feed, Change::ChartType("line".into()));
+        assert_eq!(editor.capture_state(), CaptureState::LocalDraft);
+        editor.review = editor.staged.take();
+        assert_eq!(editor.capture_state(), CaptureState::Reviewed);
+        let action = Action::CommitChartConfiguration(editor.review.clone().unwrap());
+        editor.sent(&action);
+        assert_eq!(editor.capture_state(), CaptureState::AwaitingReceipt);
+        let receipt = editor.retire_owner();
+        assert_eq!(receipt, OwnerRetirement::DispatchedUnknown);
+        let mut next = Editor::default();
+        next.inherit_retirement(receipt);
+        next.receive(&Response {
+            action,
+            http_status: Some(409),
+            result: Err("late rejection".into()),
+        });
+        assert!(next.capture_blocked());
+        assert_eq!(next.capture_state(), CaptureState::OutcomeUnknown);
+    }
 }

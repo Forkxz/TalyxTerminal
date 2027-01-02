@@ -151,11 +151,21 @@ fn original_persisted_toolbar_type_timeframe_and_scales() {
         false,
     );
     assert_eq!(
-        s.chart.price_scale().options().mode,
+        s.chart
+            .series_price_scale(SeriesId::MAIN)
+            .unwrap()
+            .options()
+            .mode,
         PriceScaleMode::Logarithmic
     );
     commit(&w, &mut c, &mut f, &mut s, Change::Invert(true), true);
-    assert!(s.chart.price_scale().options().invert_scale);
+    assert!(
+        s.chart
+            .series_price_scale(SeriesId::MAIN)
+            .unwrap()
+            .options()
+            .invert_scale
+    );
     commit(
         &w,
         &mut c,

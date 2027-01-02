@@ -121,10 +121,22 @@ fn exact_display_patch_preserves_opaque_values_and_shared_renderer_scale() {
         Some(SeriesScale::Left)
     );
     assert_eq!(
-        scene.chart.price_scale().options().mode,
+        scene
+            .chart
+            .series_price_scale(SeriesId::MAIN)
+            .unwrap()
+            .options()
+            .mode,
         PriceScaleMode::Logarithmic
     );
-    assert!(scene.chart.price_scale().options().invert_scale);
+    assert!(
+        scene
+            .chart
+            .series_price_scale(SeriesId::MAIN)
+            .unwrap()
+            .options()
+            .invert_scale
+    );
     let r = Review::new(&f, Change::Precision(Some(3))).unwrap();
     let mut expected = doc_value(&f);
     expected["display"]["precision"] = json!(3);
