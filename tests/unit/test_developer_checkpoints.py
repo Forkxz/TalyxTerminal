@@ -65,3 +65,23 @@ def test_failed_capture_keeps_previous_fixed_content(tmp_path, monkeypatch):
     assert failure.value.code == "checkpoint_failed"
     assert store.read(saved["checkpoint"])["documents"][0]["content"] == "draft"
     assert store.submission("failed", []) is None
+
+def test_release_requires_matching_reference_and_only_removes_immutable_record(tmp_path):
+    store = CheckpointStore(tmp_path)
+    first = store.create("one", [], [captured("first")])
+    other = store.create("two", [], [captured("other")])
+    first_path = store.root / (first["checkpoint"]["checkpointId"] + ".json")
+    other_path = store.root / (other["checkpoint"]["checkpointId"] + ".json")
+    original = first_path.read_bytes()
+    sentinel = other_path.read_bytes()
+    with pytest.raises(ContractError) as failure:
+        store.release({**first["checkpoint"], "digest": "0" * 64})
+    assert failure.value.code == "checkpoint_damaged"
+    assert first_path.read_bytes() == original and other_path.read_bytes() == sentinel
+    store.release(first["checkpoint"])
+    store.release(first["checkpoint"])
+    assert not first_path.exists() and other_path.read_bytes() == sentinel
+    with pytest.raises(ContractError) as failure:
+        store.read(first["checkpoint"])
+    assert failure.value.code == "source_unavailable"
+    assert store.read(other["checkpoint"])["documents"][0]["content"] == "other"
