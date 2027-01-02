@@ -31,7 +31,8 @@ def _now() -> str:
 class Tasks:
     """Long tasks: a task action answers with a task id at once; the module's SDK reports progress and the end."""
 
-    def __init__(self, cancel: Callable[[str, str], None]):
+    def __init__(self, cancel: Callable[[str, str], None], native=None):
+        self.native = native
         self.cancel_in_module = cancel
         self.tasks: dict[str, dict] = {}
         self.ended: dict[str, float] = {}       # task id -> when it ended, oldest first
@@ -45,25 +46,43 @@ class Tasks:
             if caller["origin"] != "module" or not action.startswith(caller["module"] + "."):
                 raise ContractError("permission_denied", t("Only a module's SDK records its own tasks"))
             module_owner = caller["module"]
-        self._forget()
+        if self.native is None:
+            self._forget()
         task_id = "t_" + secrets.token_hex(8)
-        self.tasks[task_id] = {"taskId": task_id, "action": action, "module": module_owner,
+        row = {"taskId": task_id, "action": action, "module": module_owner,
                                "workspaceId": caller.get("workspaceId"), "state": "running", "progress": None,
                                "result": None, "error": None}
+        if self.native is None:
+            self.tasks[task_id] = row
+        elif self.native.call("task_start", row=row, cutoff=time.monotonic()-ENDED_SECONDS) != task_id:
+            raise RuntimeError("Native task start receipt mismatch")
         return {"taskId": task_id}
 
     def get(self, task_id: str) -> dict:
+        if self.native is not None:
+            row = self.native.call("task_get", id=task_id)
+            if row is None:
+                raise ContractError("not_found", t("No task {task_id}", task_id=task_id))
+            if row["taskId"] != task_id:
+                raise RuntimeError("Native task identity mismatch")
+            return row
         try:
             return self.tasks[task_id]
         except KeyError:
             raise ContractError("not_found", t("No task {task_id}", task_id=task_id)) from None
 
     def progress(self, module: str, task_id: str, value) -> None:
+        if self.native is not None:
+            self.native.call("task_progress", module=module, id=task_id, value=value)
+            return
         task = self.tasks.get(task_id)
         if task is not None and task["module"] == module:
             task["progress"] = value
 
     def end(self, module: str, task_id: str, result, error: dict | None) -> None:
+        if self.native is not None:
+            self.native.call("task_end", module=module, id=task_id, result=result, error=error, now=time.monotonic())
+            return
         task = self.tasks.get(task_id)
         if task is None or task["module"] != module:
             return
@@ -85,9 +104,17 @@ class Tasks:
         task = self.get(task_id)
         if task["state"] == "running":
             self.cancel_in_module(task["module"], task_id)
+            if self.native is not None:
+                return self.get(task_id)
         return task
 
     def module_gone(self, module: str) -> None:
+        if self.native is not None:
+            error = ContractError(
+                "provider_restarted", t("{module} restarted while the task ran; whether it finished is unknown", module=module),
+                execution="unknown", effects="may_have_occurred").to_dict()
+            self.native.call("task_gone", module=module, error=error, now=time.monotonic())
+            return
         for task in self.tasks.values():
             if task["module"] == module and task["state"] == "running":
                 task.update(state="failed", error=ContractError(
@@ -99,7 +126,7 @@ class Tasks:
 class CallLog:
     """The call record indexed by Host call ID and code run ID. Disk I/O stays off the event loop."""
 
-    def __init__(self, folder: Path, days: int = CALL_DAYS):
+    def __init__(self, folder: Path, days: int = CALL_DAYS, native=None):
         self.folder, self.days = folder, days
         self.path = folder / "calls.sqlite3"
         self.dispatch = itertools.count()
@@ -109,16 +136,25 @@ class CallLog:
         self.writing: asyncio.Task | None = None
         self.swept: str | None = None
         folder.mkdir(parents=True, exist_ok=True)
+        self.native = native.bind(folder) if native is not None else None
 
     def begin(self, caller: dict, capability: str, body: bytes, call_id: str) -> None:
         summary = body[:300].decode("utf-8", "replace")
-        self.open[call_id] = {"_dispatch": next(self.dispatch), "callId": call_id, "capability": capability, "caller": caller, "startedAt": _now(),
+        dispatch = next(self.dispatch) if self.native is None else self.native.call("call_begin", id=call_id)
+        if type(dispatch) is not int or dispatch < 0:
+            raise RuntimeError("Native call dispatch receipt mismatch")
+        self.open[call_id] = {"_dispatch": dispatch, "callId": call_id, "capability": capability, "caller": caller, "startedAt": _now(),
                               "endedAt": None, "ok": None, "error": None, "summary": summary}
 
     def end(self, call_id: str, error: dict | None) -> None:
-        record = self.open.pop(call_id, None)
+        record = self.open.get(call_id)
         if record is None:
             return
+        if self.native is not None:
+            n = self.native.call("call_end", id=call_id, dispatch=record["_dispatch"])
+            if n != record["_dispatch"]:
+                raise RuntimeError("Native call terminal receipt mismatch")
+        self.open.pop(call_id)
         record.update(endedAt=_now(), ok=error is None, error=error["code"] if error else None)
         dispatch = record.pop("_dispatch")
         self.recent_calls.append(record)
@@ -152,8 +188,13 @@ class CallLog:
     def _append(self, records: list[dict]) -> None:
         entries = [(r["callId"], (r["caller"].get("run") or {}).get("id"), r["startedAt"][:10], orjson.dumps(r))
                    for r in records]
-        with closing(self._connect()) as db, db:
-            db.executemany("INSERT OR IGNORE INTO calls VALUES (?, ?, ?, ?)", entries)
+        if self.native is not None:
+            rows = [{"id": i, "run": run, "day": day, "record": raw.decode("utf-8")} for i, run, day, raw in entries]
+            if self.native.call("append", db=True, rows=rows) != len(rows):
+                raise RuntimeError("Native call record append receipt mismatch")
+        else:
+            with closing(self._connect()) as db, db:
+                db.executemany("INSERT OR IGNORE INTO calls VALUES (?, ?, ?, ?)", entries)
         today = datetime.now(UTC).date().isoformat()
         if self.swept != today:
             self.sweep()
@@ -178,6 +219,20 @@ class CallLog:
             return record
 
         def read() -> list[dict]:
+            if self.native is not None:
+                rows = self.native.call("lookup", db=True, ids=call_ids, run=run_id)
+                if run_id is None and len(rows) != len(call_ids):
+                    raise RuntimeError("Native call lookup receipt mismatch")
+                records = []
+                for index, row in enumerate(rows):
+                    if row is None:
+                        raise ContractError("not_found", t("No recorded call {call_id}", call_id=call_ids[index]))
+                    record = public((row,))
+                    if ((run_id is None and record["callId"] != call_ids[index]) or
+                        (run_id is not None and (record["caller"].get("run") or {}).get("id") != run_id)):
+                        raise RuntimeError("Native call lookup identity mismatch")
+                    records.append(record)
+                return records
             with closing(self._connect()) as db:
                 if run_id is not None:
                     rows = db.execute("SELECT record FROM calls WHERE run = ? "
@@ -195,8 +250,11 @@ class CallLog:
     def sweep(self, today: datetime | None = None) -> None:
         today = today or datetime.now(UTC)
         cutoff = (today - timedelta(days=self.days)).date().isoformat()
-        with closing(self._connect()) as db, db:
-            db.execute("DELETE FROM calls WHERE day < ?", (cutoff,))
+        if self.native is not None:
+            self.native.call("sweep", db=True, cutoff=cutoff)
+        else:
+            with closing(self._connect()) as db, db:
+                db.execute("DELETE FROM calls WHERE day < ?", (cutoff,))
         self.swept = today.date().isoformat()
 
 
@@ -205,6 +263,7 @@ class Runs:
 
     def __init__(self, url: Callable[[], str], calls: CallLog):
         self.url, self.log = url, calls
+        self.native = calls.native
         self.runs: dict[str, dict] = {}
         self.by_token: dict[str, str] = {}
 
@@ -212,10 +271,14 @@ class Runs:
         if caller["origin"] != "module":
             raise ContractError("permission_denied", t("Runs are started by modules"))
         cutoff = time.time() - ENDED_SECONDS
-        for run_id, run in list(self.runs.items()):
-            if run["ended"] and run["ended"] < cutoff:
-                del self.runs[run_id]
         run_id = "r_" + secrets.token_hex(8)
+        expired = [rid for rid, run in self.runs.items() if run["ended"] and run["ended"] < cutoff]
+        if self.native is not None:
+            # Only run ID/module/time crosses ABI, never the run token or context.
+            if self.native.call("run_start", id=run_id, module=caller["module"], cutoff=cutoff) != expired:
+                raise RuntimeError("Native run lifetime receipt mismatch")
+        for rid in expired:
+            del self.runs[rid]
         token = secrets.token_urlsafe(32)
         self.runs[run_id] = {"id": run_id, "module": caller["module"], "workspaceId": workspace_id,
                              "context": context, "conversation": conversation, "token": token, "started": time.time(),
@@ -228,6 +291,8 @@ class Runs:
         if run_id is None:
             raise ContractError("permission_denied", t("Unknown or ended run token"))
         run = self.runs[run_id]
+        if self.native is not None and self.native.call("run_active", id=run_id, module=run["module"]) is not True:
+            raise ContractError("permission_denied", t("Unknown or ended run token"))
         return {"origin": "code", "module": run["module"], "workspaceId": run["workspaceId"],
                 "run": {"id": run_id, "context": run["context"],
                         **({"conversation": run["conversation"]} if run["conversation"] else {})}}
@@ -235,6 +300,8 @@ class Runs:
     def _own(self, caller: dict, run_id: str) -> dict:
         run = self.runs.get(run_id)
         if run is None or caller.get("module") != run["module"]:
+            raise ContractError("not_found", t("No run {run_id} of this module", run_id=run_id))
+        if self.native is not None and self.native.call("run_own", id=run_id, module=caller["module"]) is not True:
             raise ContractError("not_found", t("No run {run_id} of this module", run_id=run_id))
         return run
 
@@ -245,5 +312,8 @@ class Runs:
     def end(self, caller: dict, run_id: str) -> None:
         """The token stops working; the run is kept ``ENDED_SECONDS`` for whoever still reads its calls."""
         run = self._own(caller, run_id)
+        now = time.time()
+        if self.native is not None and self.native.call("run_end", id=run_id, module=caller["module"], now=now) is not True:
+            raise RuntimeError("Native run end receipt mismatch")
         self.by_token.pop(run["token"], None)
-        run["ended"] = run["ended"] or time.time()
+        run["ended"] = run["ended"] or now

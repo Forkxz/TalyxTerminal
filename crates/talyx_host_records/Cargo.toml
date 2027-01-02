@@ -1,0 +1,14 @@
+[package]
+name = "talyx-host-records"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Owner-bound original Host task, run and call record lifecycle"
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+libc = "=0.2.192"
+serde_json = { version = "=1.0.158", features = ["preserve_order", "float_roundtrip"] }
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
+talyx-workspace-recovery = { path = "../talyx_workspace_recovery" }

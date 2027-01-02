@@ -39,6 +39,7 @@ def main():
     if native_transport:args+=("--native-host-transport",native_transport)
     if os.environ.get("TALYX_PRODUCT_NATIVE_WORKSPACE_STORAGE")=="yes":args+=("--native-workspace-storage",)
     if os.environ.get("TALYX_PRODUCT_NATIVE_HOST_SETTINGS")=="yes":args+=("--native-host-settings",)
+    if os.environ.get("TALYX_PRODUCT_NATIVE_HOST_RECORDS")=="yes":args+=("--native-host-records",)
     proc=demo.launch("native-plugins",out/"native-plugins.json",*args,
                      env=dict(os.environ,TALYX_NATIVE_DISPOSABLE_LAUNCHER_TEST="yes"))
     win=None

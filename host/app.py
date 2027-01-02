@@ -132,6 +132,7 @@ class HostConfig:
     native_catalog_binary: Path | None = None     # explicit local, read-only Rust catalog opt-in
     native_catalog_sha256: str | None = None
     native_catalog_persistent: bool = False        # separate private Linux helper opt-in
+    native_host_records: Any = field(default=None, repr=False)  # exact private product owner only
     native_host_settings: Any = field(default=None, repr=False)  # exact private product owner only
     native_workspace_repository: Any = field(default=None, repr=False)  # exact private product owner only
     native_worker_fixture: NativeWorkerFixture | None = field(default=None, repr=False)  # in-process disposable Linux only
@@ -421,7 +422,7 @@ class Host:
         )
         self.staging = StagingStore(self.catalog.installed_root)
         self.module_sources = ModuleSourcesStore(data / "platform" / "module-sources.json")
-        self.calls = CallLog(data / "platform" / "calls")
+        self.calls = CallLog(data / "platform" / "calls", native=self.config.native_host_records)
         self.workspaces = Workspaces(
             data / "platform",
             self.config.user_dir / "workspaces",
@@ -523,7 +524,7 @@ class Host:
         self.asked: dict[str, tuple[ModuleProcess, asyncio.Future]] = {}
         self.sessions: dict[str, Endpoint] = {}
         self.shell_sessions: list[str] = []
-        self.tasks = Tasks(self.cancel_task)
+        self.tasks = Tasks(self.cancel_task, native=self.config.native_host_records)
         self.runs = Runs(lambda: f"http://127.0.0.1:{self.config.port}/api/runs/call", self.calls)
         self.community = CommunityService(self)
         self.migration = MigrationService(self)

@@ -854,3 +854,58 @@ synthetic product acceptance, not actual Mac/Windows or production
 rollout. Remaining shared Host task/run/record lifecycle and packaged
 native product launch must be assessed separately while preserving
 original business and authority contracts.
+
+## Gate 11: original Host tasks/runs/call records
+
+Explicit composed Linux product `--native-host-records` requires all
+Gate 10 selected components. The new `crates/talyx_host_records` library
+owns original task admission/state/progress/terminal/expiry, run
+ownership/lifetime decisions and recorded-call dispatch/terminal
+admission, plus the original fixed calls.sqlite3 SQL repository
+(identical tables/indexes, WAL, INSERT OR IGNORE, ordered read and day
+retention). Only the held original HostInstance lock and exact disposable
+calls directory are admitted; no arbitrary path or SQL API. Native
+storage receives original orjson record bytes, not a new serialization.
+SQLite remains off the event loop. Original Python retains caller
+authentication, token generation/map and actual context association,
+the original callback identity and recent/unwritten queues, original
+permission/localization and SDK task execution. Native checks authenticate
+no additional capability. This is not an Agent/Quant/Developer job
+executor or journal. Selected limits: 65,536 live records per lifecycle
+state and 32 MiB per request/response (not a process memory bound).
+Original default path remains Python.
+
+* Genuine original authenticated echo SDK worker: three actual tasks
+  completed with progress, cancelled, and failed provider_restarted on
+  real worker reload. Original code run HTTP token established exact
+  original caller/workspace/context and one actual durable CallLog row,
+  original user start-token permission denied. Native/default/native
+  three actual Host generations opened the same database; all original
+  raw rows retained, 3 records total after three original runs.
+  Direct disposable exact owner tests additionally verified actual
+  native expiry, token revocation, foreign/incorrect module refusal,
+  duplicate terminal, dispatch order vs terminal order, requested read
+  order, and original day sweep. No live provider or arbitrary user code.
+* Actual physical five-pane native product, same Gate 10 pins and
+  verified selected record owner: reviewed Chart edit and Developer
+  draft checkpoint, original save/callbacks, new original session and
+  exact fresh saved layout. Market/Quant/Agent and unrelated file
+  unchanged. The product actually admitted/ended/appended one original
+  recorded call; sweep1, dispatch1, terminal1, append1, open0, closed;
+  task/run workflows were verified separately in the genuine original
+  SDK fixture, not inferred from the desktop. All 23 tracked worker
+  processes exited and private profile removed.
+* Library ABI1 binary SHA256
+  `8f9619d6280a5ca41610c14fcd04d8965da5297b7478ba82f17c2f4b5e487d1b`;
+  lock SHA256
+  `bcc7d4b67c904d2c6563b48b7b97730acd53f598511391a45dc9b612228994a6`.
+  Product Shell binary remained exact Gate10
+  `82e8fbd4cfc1cd92971e43fa55e6821cac1c8897d761320449494ca8c0baa515`.
+  Native locked release, focused original records/settings tests (12)
+  passed. First product diagnostic accepted actual workers but test-only
+  locator omitted the new internal mode; staged test-only correction
+  passed the full physical workflow. Another prelaunch probe correctly
+  refused unstaged source; no integrity check was relaxed.
+
+No production rollout, broad memory/latency guarantee, native credential
+storage, signed package, Mac/Windows or actual external provider claims.
