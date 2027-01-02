@@ -57,7 +57,7 @@ class Native:
                 value = await self.platform.call(endpoint["name"], endpoint["input"], workspace=self.workspace)
             else:
                 routes = self.platform.process("developer").ready_info["routes"]
-                assert endpoint["path"].startswith(("/projects", "/documents")) or (endpoint["method"] == "POST" and endpoint["path"] == "/language/resolve" and set(endpoint["body"]) == {"documentId"})
+                assert endpoint["path"].startswith(("/projects", "/documents")) or (endpoint["method"] == "GET" and endpoint["path"] == "/help" and endpoint["body"] is None) or (endpoint["method"] == "POST" and endpoint["path"] == "/language/resolve" and set(endpoint["body"]) == {"documentId"})
                 async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
                     response = await client.request(endpoint["method"], f"http://127.0.0.1:{routes['port']}{endpoint['path']}",
                                                     json=endpoint["body"], headers={"x-talyx-route-secret": routes["secret"],

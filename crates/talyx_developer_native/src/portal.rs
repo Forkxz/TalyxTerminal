@@ -168,10 +168,46 @@ pub enum HandoffKind {
     Logs {
         module_id: String,
     },
+    ReferenceDefinitions,
+    ReferenceCatalog {
+        cursor: u64,
+    },
+    ReferenceGuide {
+        module: String,
+        topic: Option<String>,
+        cursor: u64,
+    },
     Ide {
         project_id: String,
         route: Endpoint,
     },
+}
+impl HandoffKind {
+    /// Exact original user-authorized read action. Other operations are not
+    /// implemented here and must use the Shell's existing authority.
+    pub fn read_action(&self) -> Option<Endpoint> {
+        let (name, input) = match self {
+            Self::Logs { module_id } => (
+                "platform.modules.logs",
+                json!({"id":module_id,"tail":LOG_TAIL,"maxChars":LOG_CHARS}),
+            ),
+            Self::ReferenceDefinitions => ("platform.modules.definitions", json!({})),
+            Self::ReferenceCatalog { cursor } => ("platform.ai.catalog", json!({"cursor":cursor})),
+            Self::ReferenceGuide {
+                module,
+                topic,
+                cursor,
+            } => (
+                "platform.ai.guide",
+                json!({"module":module,"topic":topic,"cursor":cursor}),
+            ),
+            _ => return None,
+        };
+        Some(Endpoint::Action {
+            name: name.into(),
+            input,
+        })
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Handoff {
@@ -182,7 +218,7 @@ pub struct Handoff {
 #[derive(Default)]
 pub(super) struct Portal {
     data: Option<PortalData>,
-    help: Vec<HelpItem>,
+    pub(super) help: Vec<HelpItem>,
     help_cursor: Option<String>,
     status: BTreeMap<String, ProjectModule>,
     created: Option<CreatedModule>,
@@ -194,10 +230,11 @@ pub(super) struct Portal {
     template: Option<(String, String)>,
     output_input: String,
     show_portal: bool,
-    show_help: bool,
+    pub(super) show_help: bool,
     show_module: bool,
     confirmation: Option<(String, ModuleOperation)>,
     forget_dialog: Option<String>,
+    pub(super) references: crate::reference::References,
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -209,11 +246,17 @@ pub struct PortalState {
     pub created: Option<CreatedModule>,
     pub packaged: Option<PackageReceipt>,
     pub pending_handoff: Option<Handoff>,
+    pub references: ReferenceState,
 }
 #[derive(Clone, Debug)]
 pub(super) enum PortalOp {
     Read,
     Help(Option<String>),
+    ReferenceSupports,
+    ReferenceSource {
+        title: String,
+        source: Source,
+    },
     Entry(PortalEntry),
     Create {
         provider: String,
@@ -239,6 +282,11 @@ impl PortalOp {
         match self {
             Self::Read => action("portal.read", json!({})),
             Self::Help(cursor) => action("help", json!({"cursor":cursor,"limit":50})),
+            Self::ReferenceSupports => route("GET", "/help".into(), None),
+            Self::ReferenceSource { source, .. } => action(
+                "documents.read_source",
+                json!({"source":source,"full":true}),
+            ),
             Self::Entry(entry) => action(
                 "entries.open",
                 json!({"moduleId":entry.module_id,"supportId":entry.support_id,"entryId":entry.entry_id}),
@@ -331,6 +379,7 @@ impl Workbench {
             created: self.portal.created.clone(),
             packaged: self.portal.packaged.clone(),
             pending_handoff: self.portal.pending.as_ref().map(|(h, _, _)| h.clone()),
+            references: self.reference_state(),
         }
     }
     pub(super) fn handoff_busy(&self) -> bool {
@@ -517,7 +566,7 @@ impl Workbench {
         }));
         Ok(())
     }
-    fn issue_handoff(
+    pub(super) fn issue_handoff(
         &mut self,
         operation: HandoffKind,
         project: Option<String>,
@@ -659,16 +708,24 @@ impl Workbench {
         {
             return false;
         }
-        let (_, project, _) = self.portal.pending.take().expect("checked");
+        let (handoff, project, _) = self.portal.pending.take().expect("checked");
+        let read_only = handoff.operation.read_action().is_some();
         match outcome {
-            Outcome::Ok { .. } => {
+            Outcome::Ok { value } => {
+                if read_only {
+                    if let Err(error) = self.apply_read_handoff(&handoff.operation, value, project)
+                    {
+                        self.error(error);
+                    }
+                    return true;
+                }
                 if let Some(project) = project {
                     self.queue.push_back(Op::Portal(PortalOp::Status(project)));
                 }
                 self.queue.push_back(Op::Portal(PortalOp::Read));
             }
             Outcome::Error { error } => {
-                if error.outcome_unknown {
+                if error.outcome_unknown && !read_only {
                     if let Some(project) = project {
                         self.portal.status.remove(&project);
                     }
@@ -711,6 +768,10 @@ impl Workbench {
                 }
                 self.portal.help.extend(rows);
                 self.portal.help_cursor = next;
+            }
+            PortalOp::ReferenceSupports => self.apply_reference_supports(value)?,
+            PortalOp::ReferenceSource { title, source } => {
+                self.apply_reference_source(title, source, value)?
             }
             PortalOp::Entry(_) => {
                 if let Some(target) = value.get("openTarget").filter(|v| !v.is_null()) {
@@ -957,7 +1018,7 @@ impl Workbench {
                             )
                             .clicked()
                         {
-                            let r = self.open_help(index);
+                            let r = self.view_help(index);
                             self.show_error(r);
                         }
                     }

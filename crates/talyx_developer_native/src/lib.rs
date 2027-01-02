@@ -11,6 +11,8 @@ use embeds::{Destination, EmbeddedView};
 mod utilities;
 pub use utilities::*;
 use utilities::{Utilities, UtilityOp};
+mod reference;
+pub use reference::*;
 mod portal;
 pub use portal::*;
 use portal::{Portal, PortalOp};
@@ -1560,6 +1562,7 @@ impl Workbench {
             ui.label("Developer: waiting for original worker");
         }
         self.paint_portal(ui);
+        self.paint_reference_views(ui);
         self.paint_utilities(ui);
         let projects = self.projects.values().cloned().collect::<Vec<_>>();
         if !self.editor {

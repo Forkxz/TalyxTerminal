@@ -99,3 +99,78 @@ fn portal_only_opens_a_declared_entry_and_typed_target() {
     );
     assert!(w.take_request().is_none());
 }
+#[test]
+fn read_reference_catalog_and_logs_have_exact_platform_action_shapes() {
+    use talyx_developer_native::Endpoint;
+    let action = HandoffKind::Logs {
+        module_id: "fixture".into(),
+    }
+    .read_action()
+    .unwrap();
+    assert!(
+        matches!(action,Endpoint::Action{name,input} if name=="platform.modules.logs"&&input==json!({"id":"fixture","tail":300,"maxChars":12000}))
+    );
+    let action = HandoffKind::ReferenceGuide {
+        module: "fixture".into(),
+        topic: Some("guide".into()),
+        cursor: 5,
+    }
+    .read_action()
+    .unwrap();
+    assert!(
+        matches!(action,Endpoint::Action{name,input} if name=="platform.ai.guide"&&input==json!({"module":"fixture","topic":"guide","cursor":5}))
+    );
+    assert!(
+        HandoffKind::Enable {
+            module_id: "fixture".into()
+        }
+        .read_action()
+        .is_none()
+    );
+    let mut w = model();
+    w.module_status("p").unwrap();
+    let r = w.take_request().unwrap();
+    ok(
+        &mut w,
+        r,
+        json!({"module":{"id":"fixture","name":"Fixture","directory":"/fixture","installed":false},"runtime":{"enabled":true,"state":"ready","problem":null,"source":"official"}}),
+    );
+    w.request_module_operation("p", ModuleOperation::Logs, true)
+        .unwrap();
+    let h = w.take_handoff().unwrap();
+    assert!(w.complete_handoff(&scope(),h.id,Outcome::Ok{value:json!({"moduleId":"other","state":"ready","totalLines":0,"truncatedLines":0,"truncatedChars":false,"lines":[]})}));
+    assert!(w.reference_state().logs.is_none());
+    assert!(w.take_request().is_none());
+    w.request_module_operation("p", ModuleOperation::Logs, true)
+        .unwrap();
+    let h = w.take_handoff().unwrap();
+    assert!(w.complete_handoff(&scope(),h.id,Outcome::Ok{value:json!({"moduleId":"fixture","state":"ready","totalLines":2,"truncatedLines":1,"truncatedChars":false,"lines":[{"seq":2,"ts":"2027-01-02T00:00:00Z","text":"redacted startup"}]})}));
+    assert_eq!(
+        w.reference_state().logs.unwrap().text(),
+        "[2027-01-02T00:00:00Z] redacted startup"
+    );
+    assert!(w.take_request().is_none());
+}
+#[test]
+fn markdown_preserves_inert_code_tables_and_unicode() {
+    use talyx_developer_native::{MarkdownBlock, markdown_blocks};
+    let text = "---\nname: hidden\n---\n# 参考\n\n| A | B |\n| --- | --- |\n| `x|y` | a\\|b |\n\n```python\nprint('sample')\n```\n\n> [external](https://example.invalid)\n- list\n";
+    let blocks = markdown_blocks(text);
+    assert_eq!(blocks[0], MarkdownBlock::Heading(1, "参考".into()));
+    assert_eq!(
+        blocks[1],
+        MarkdownBlock::Table(
+            vec!["A".into(), "B".into()],
+            vec![vec!["`x|y`".into(), "a|b".into()]]
+        )
+    );
+    assert_eq!(
+        blocks[2],
+        MarkdownBlock::Code("python".into(), "print('sample')".into())
+    );
+    assert_eq!(
+        blocks[3],
+        MarkdownBlock::Quote("[external](https://example.invalid)".into())
+    );
+    assert_eq!(blocks[4], MarkdownBlock::List("-".into(), "list".into()));
+}

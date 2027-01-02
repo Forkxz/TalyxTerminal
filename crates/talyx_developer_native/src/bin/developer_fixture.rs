@@ -137,6 +137,15 @@ fn run(model: &mut Option<Workbench>, v: Value) -> Result<Value, String> {
         "help" => app.refresh_help()?,
         "more_help" => app.more_help()?,
         "open_help" => app.open_help(v["index"].as_u64().ok_or("Missing index")? as usize)?,
+        "view_help" => app.view_help(v["index"].as_u64().ok_or("Missing index")? as usize)?,
+        "reference_catalog" => app.refresh_reference_docs()?,
+        "reference_item" => app.open_reference_item(
+            v["group"].as_u64().ok_or("Missing group")? as usize,
+            v["index"].as_u64().ok_or("Missing index")? as usize,
+        )?,
+        "reference_editor" => app.reference_open_editor()?,
+        "reference_close" => app.close_reference()?,
+        "logs_refresh" => app.refresh_module_logs()?,
         "portal_entry" => app.open_portal_entry(get(&v, "provider")?, get(&v, "entry")?)?,
         "portal_project" => app.open_portal_project(get(&v, "root")?)?,
         "create_module" => app.create_module(
