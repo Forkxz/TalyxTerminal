@@ -26,6 +26,17 @@ async def main():
     with tempfile.TemporaryDirectory(prefix="talyx-chart-configuration-") as directory:
         root=Path(directory)
         official=prepare(root/"modules",("market",))
+        # Original Host reconstructs PYTHONPATH from the official module's
+        # import parent, not the calling process's inherited PYTHONPATH.
+        # Supply the verified patched PyneCore runtime only in this temporary
+        # fixture root, never in the shared venv or original repository.
+        if (pine_site:=os.environ.get("TALYX_NATIVE_PATCHED_PYNE_SITE")):
+            site=Path(pine_site).resolve(strict=True)
+            package=site/"pynecore"
+            assert (package/"core/runner_context.py").is_file(), "Patched PineCore required"
+            (root/"pynecore").symlink_to(package,target_is_directory=True)
+            for metadata in site.glob("pynesys_pynecore-*.dist-info"):
+                (root/metadata.name).symlink_to(metadata,target_is_directory=True)
         # Original test Market fixture is minute-only. Adapt only its copied,
         # disposable rows source, not original Market or Chart/Host. Aggregate
         # actual deterministic warmup minute rows into complete 5m source

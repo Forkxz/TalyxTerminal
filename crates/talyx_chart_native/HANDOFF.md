@@ -145,3 +145,27 @@ The branch is suitable for continued development and a disposable opt-in
 preview. Do not describe it as a completed Electron replacement, do not
 merge either migration branch automatically, and do not duplicate Chart
 logic in Shell.
+
+## Persisted Chart configuration integration boundary
+
+Consume the shared `chart_configuration::{Editor, Change, Review, Sent}`
+with existing `controls::Action::CommitChartConfiguration`. Each mounted
+Chart owner has its own Editor; pass actual original owner availability and
+busy state to `show`, and include all competing Chart editors/operations and
+`!chart_configuration::no_local_geometry(&scene.chart)` in busy admission.
+Do not emit another chart type/timeframe request or maintain a local document.
+Call `sent` only after the original action is admitted; route the exact
+receipt to `receive` and current authoritative Feed to `observe`. Observe
+while the UI is closed as well. `capture_blocked()` must participate in both
+prepare and capture of the exact mounted owner; configuration drafts/reviews
+and dispatched/unknown outcomes block other Chart mutations and saving.
+Use `retire_owner()` only after the embedding's actual authorized revocation,
+and inherit `DispatchedUnknown` into the replacement owner via
+`inherit_retirement`. Do not erase unknown dispatch by a UI close, new
+connection or unrelated response. Shell retains actual workspace lifecycle,
+permissions and ownership; its existing participant/lifecycle gates still
+apply. The shared Scene applies original scale/precision; Feed retains
+ordinary same canonical rows and retires true changed series. No changes to
+Shell or Market, original Host endpoints, provider, alert authority or
+workspace writer are required. Integrate by an explicit tested Chart pin
+in the next Shell product gate; the current Shell package pin is unchanged.

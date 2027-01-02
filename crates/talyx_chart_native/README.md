@@ -1887,3 +1887,51 @@ workspace persistence or expose draft content, and do not duplicate the
 Shell's Host/session lifecycle. Two focused unit tests plus the previous
 four indicator tests passed; actual composed product acceptance belongs
 to the Shell integration gate.
+
+#### Persisted original Chart configuration
+
+The Chart-owned `chart_configuration::Editor` stages and reviews changes to
+11 ordinary chart types, standard same-instrument minute/hour/day/week
+intervals, regular/log/percent/indexed scale mode, inversion, scale side,
+and precision (0–8 or Market default). The original `charts/commit` is the
+only transaction; a matching HTTP receipt and authoritative document plus
+complete presentation are both required. A new timeframe's original
+backend-generated series identity is never fabricated by the client.
+Timeframe changes exclude imported data, comparisons, research layers,
+nonstandard price bases and unsupported intervals. Local drawing geometry,
+other editor drafts or in-flight Chart operations block admission. The
+standalone local visual picker remains a separate preview, not a saved edit.
+
+The shared Feed now distinguishes exact same-canonical-row ordinary type
+changes from projected/timeframe changes, matching the original standard
+`flows.series_spec`. Only the same chart, instrument, series and projection
+may retain canonical rows across a supported ordinary type switch. Existing
+visual/indicator review identity and scene ownership remain strict; actual
+new-series/projected generations still retire prior rows. Precision is
+applied by shared `ChartScene`, with no change to canonical prices.
+
+Linux functional acceptance (locked unoptimized test build, debug info off):
+5 configuration tests, 45 existing stream parity tests, and original Host
+plus Chart/Pine Worker fixture. Original revision 1 had 50 coherent 1m bars
+and matching default Pine Volume values. Candles → line rev2 retained all
+50 rows; 5m rev3 retired the old rows then installed 9 complete five-minute
+bars with original backend identity and matching recomputed Pine Volume.
+Log, invert, left and precision 3 committed through rev7; original live
+status and no problem, unchanged peer Chart, saved SQLite fields and Host
+snapshot. No workspace save from the native editor. The original minute
+fixture was aggregated only in the disposable copied Market module. A first
+real run exposed the original standard-feed type switch without replacement;
+the targeted Feed correction passed. A separate startup failure traced to
+the unpatched shared Pine runtime, not the configuration, and the final run
+used the exact previously qualified Linux CP312 patched wheel solely in the
+disposable module import root. Real provider, physical click acceptance,
+Mac/Windows installation, range/custom interval/complex-type changes and
+multi-chart propagation are not claimed.
+
+```sh
+cargo test --locked --manifest-path crates/talyx_chart_native/Cargo.toml --test chart_configuration --test stream_parity
+# Point to an unpacked project-qualified patched PineCore wheel/site directory
+# only if the original Host Python environment does not already contain it.
+TALYX_NATIVE_PATCHED_PYNE_SITE=/path/to/qualified-patched-pyne-site \
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_chart_native/tests/verify_live_chart_configuration.py
+```
