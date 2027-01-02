@@ -153,6 +153,17 @@ fn original_catalog_indicator_add_and_settings() {
         .unwrap();
     assert_eq!(actual["params"][&length.id], n);
     assert_eq!(actual["styles"][&plot]["lineWidth"], 2);
+    read_until(&w, &mut feed, |f| {
+        f.indicators
+            .get(&instance)
+            .is_some_and(|d| d.rows.plots.values().any(|rows| !rows.is_empty()))
+            || f.indicator_errors.contains_key(&instance)
+    });
+    assert!(
+        !feed.indicator_errors.contains_key(&instance),
+        "updated original Pine output failed: {:?}",
+        feed.indicator_errors
+    );
     println!(
         "PASS original catalog, revision 2 added {}, real output, revision 3 exact original settings {}",
         instance, plot
