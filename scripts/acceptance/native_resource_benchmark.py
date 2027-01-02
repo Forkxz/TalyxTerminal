@@ -23,7 +23,7 @@ def resource_fixture(mode):
     assert mode in RESOURCE_MODES
     return multi_fixture(outbound_budget=(48*M,M),batched_read_status=True,
                          receive_budget=RECEIVE_CAP if mode!="resource-off" else None,
-                         waiting_budget=WAITING_CAP if mode=="resource-both" else None)
+                         waiting_budget=WAITING_CAP if mode.startswith("resource-both") else None,bulk_receive=mode.endswith("-bulk"))
 
 def inspect_resources(p,mode,owners):
     q=p.host.router.native_waiting;rt=q.runtime
@@ -31,7 +31,8 @@ def inspect_resources(p,mode,owners):
     assert rt.socket_count()==owners
     assert rt.batched_read_status and rt.budget==(48*M,M)
     assert rt.receive_budget==(RECEIVE_CAP if mode!="resource-off" else None)
-    assert rt.waiting_budget==(WAITING_CAP if mode=="resource-both" else None)
+    assert rt.waiting_budget==(WAITING_CAP if mode.startswith("resource-both") else None)
+    assert rt.bulk_receive==mode.endswith("-bulk")
     current={}
     for m in names:
         proc=p.process(m);conn=proc.endpoint.framing
@@ -89,7 +90,7 @@ def add_max_fixture(f):
         p=f.official/name/"backend/entry.py";p.write_text(p.read_text()+extra);write_contract(f.official/name)
 
 async def legal_max():
-    f,bases=resource_fixture("resource-both")
+    f,bases=resource_fixture("resource-both-bulk" if "--bulk" in sys.argv else "resource-both")
     add_max_fixture(f)
     try:
         async with actual(f,True) as p:

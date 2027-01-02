@@ -16,8 +16,8 @@ class RuntimeUnavailable(ContractError):
 
 _DOMAINS=frozenset(("waiting","calls","streams","events","registry"))
 class NativeRuntime:
-    def __init__(self,lib,*,budget=None,batched_read_status=False,receive_budget=None,waiting_budget=None):
-        if type(batched_read_status) is not bool:raise RuntimeUnavailable()
+    def __init__(self,lib,*,budget=None,batched_read_status=False,receive_budget=None,waiting_budget=None,bulk_receive=False):
+        if type(batched_read_status) is not bool or type(bulk_receive) is not bool or (bulk_receive and receive_budget is None):raise RuntimeUnavailable()
         self.lib=lib;self.thread=threading.get_ident()
         lib.talyx_runtime_abi.argtypes=[];lib.talyx_runtime_abi.restype=ctypes.c_uint32
         if lib.talyx_runtime_abi()!=1:raise RuntimeUnavailable()
@@ -30,6 +30,7 @@ class NativeRuntime:
         self.claims=set();self.used=set();self.sockets={}
         self.budget=budget
         self.receive_budget=receive_budget
+        self.bulk_receive=bulk_receive
         self.waiting_budget=waiting_budget
         self.batched_read_status=batched_read_status
         if batched_read_status:
@@ -66,6 +67,11 @@ class NativeRuntime:
                 lib.talyx_runtime_resources.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64),ctypes.c_size_t]
                 lib.talyx_runtime_resources.restype=ctypes.c_int32
                 if lib.talyx_runtime_receive_budget_abi()!=1 or lib.talyx_runtime_receive_budget_configure(self.handle,*receive_budget)!=0:raise RuntimeUnavailable()
+                if bulk_receive:
+                    lib.talyx_runtime_receive_bulk_abi.argtypes=[];lib.talyx_runtime_receive_bulk_abi.restype=ctypes.c_uint32
+                    lib.talyx_runtime_receive_bulk.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64),ctypes.c_size_t]
+                    lib.talyx_runtime_receive_bulk.restype=ctypes.c_int32
+                    if lib.talyx_runtime_receive_bulk_abi()!=1:raise RuntimeUnavailable()
             except (AttributeError,RuntimeUnavailable):
                 lib.talyx_runtime_free(self.handle);self.handle=None;raise RuntimeUnavailable() from None
         if waiting_budget is not None:
@@ -136,6 +142,7 @@ class NativeRuntime:
         # Independently sum the exact immutable scalar resource projection;
         # native owns all allocations and no payload is sent to this query.
         if self.receive_budget is None:return None
+        if self.bulk_receive:return self._receive_bulk_state()
         self._owner();raw=(ctypes.c_uint64*6)()
         if self.lib.talyx_runtime_receive_budget_snapshot(self.handle,raw,6)!=0:raise RuntimeUnavailable()
         limit,owner,headroom,allocated,charge,count=raw
@@ -151,6 +158,25 @@ class NativeRuntime:
         if self.lib.talyx_runtime_resources(self.handle,allrows,44)!=0:raise RuntimeUnavailable()
         if (allrows[17]!=count or allrows[23]!=sum(p for p,_ in owners.values()) or allrows[25]!=cap
                 or allocated!=cap or charge!=used or not cap<=charge<=limit):raise RuntimeUnavailable()
+        return {"limit":limit,"per_owner":owner,"headroom":headroom,"allocated":allocated,"charged":charge,"owners":owners}
+    def _receive_bulk_state(self):
+        self._owner()
+        keys=sorted(self.sockets)
+        if len(keys)>65536:raise RuntimeUnavailable()
+        n=9+4*len(keys)
+        raw=(ctypes.c_uint64*n)()
+        if self.lib.talyx_runtime_receive_bulk(self.handle,raw,n)!=0:raise RuntimeUnavailable()
+        limit,owner,headroom,allocated,charge,count,count2,pending,cap2=raw[:9]
+        if (limit,owner,headroom)!=self.receive_budget or count!=count2 or count!=len(keys):raise RuntimeUnavailable()
+        owners={}
+        for i,key in enumerate(keys):
+            got,p,l,c=raw[9+4*i:13+4*i]
+            if got!=key or not 0<=p<=l<=c<=owner:raise RuntimeUnavailable()
+            owners[key]=(p,c)
+        cap=sum(c for _,c in owners.values())
+        used=sum(max(c,headroom) for _,c in owners.values())
+        if (pending!=sum(p for p,_ in owners.values()) or cap2!=cap or allocated!=cap
+                or charge!=used or not cap<=charge<=limit):raise RuntimeUnavailable()
         return {"limit":limit,"per_owner":owner,"headroom":headroom,"allocated":allocated,"charged":charge,"owners":owners}
     @staticmethod
     def receive_allowance(state,key):

@@ -48,16 +48,24 @@ impl Socket {
     /// Passive diagnostic, never peeks/drains/changes poison or generation.
     /// pending, allocated wire, frames, raw capacity, descriptor capacity,
     /// decoder pending, decoder len, decoder capacity, poisoned.
+    pub(crate) fn decoder_resources(&self) -> [u64; 3] {
+        [
+            self.decoder.pending() as u64,
+            self.decoder.buf.len() as u64,
+            self.decoder.buf.capacity() as u64,
+        ]
+    }
     pub(crate) fn resources(&self) -> [u64; 9] {
+        let [pending, len, capacity] = self.decoder_resources();
         [
             self.pending as u64,
             self.allocated as u64,
             self.queue.len() as u64,
             self.queue.iter().map(|f| f.resources()[1]).sum(),
             (self.queue.capacity() * std::mem::size_of::<QueuedFrame>()) as u64,
-            self.decoder.pending() as u64,
-            self.decoder.buf.len() as u64,
-            self.decoder.buf.capacity() as u64,
+            pending,
+            len,
+            capacity,
             u64::from(self.poison != 0),
         ]
     }

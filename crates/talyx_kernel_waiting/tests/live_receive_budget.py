@@ -138,7 +138,7 @@ async def scenario(aggregate=True):
         assert all(c.is_closing() and not c.read_registered and not c.write_registered for c in current)
         print("PASS actual receive budget","aggregate" if aggregate else "per-owner","two SDK partial frames, healthy peer, exact retirement/refund, complete once, cancel, kill, fresh generation, Host teardown",flush=True)
     finally:f.close()
-async def forged_receipt():
+async def forged_receipt(corrupt="aggregate",bulk=False):
     f,bases=fixture(12*M,8*M,M)
     try:
         async with actual(f,True) as p:
@@ -148,7 +148,8 @@ async def forged_receipt():
             key=conn.registry_key;workers=[identity(x) for x in ownership(p,"late",True)]
             peer=p.process("sample_ext").endpoint.framing
             original_recv=lib.talyx_runtime_socket_recv
-            original_snapshot=lib.talyx_runtime_receive_budget_snapshot
+            name="talyx_runtime_receive_bulk" if bulk else "talyx_runtime_receive_budget_snapshot"
+            original_snapshot=getattr(lib,name)
             arm=[];fired=[]
             def actual_receive(h,k):
                 n=original_recv(h,k)
@@ -157,20 +158,33 @@ async def forged_receipt():
             def wrong_snapshot(h,out,n):
                 rc=original_snapshot(h,out,n)
                 if rc==0 and arm and not fired:
-                    out[4]+=1;fired.append(arm.pop())
+                    if corrupt=="aggregate":out[4]+=1
+                    elif corrupt=="count":out[6]-=1
+                    elif corrupt=="foreign":out[9]+=65536
+                    elif corrupt=="duplicate":out[13]=out[9]
+                    elif corrupt=="reordered":
+                        x=list(out[9:13]);out[9:13]=out[13:17];out[13:17]=x
+                    elif corrupt=="length":out[11]=out[12]+1
+                    elif corrupt=="stale":
+                        # Full internally consistent zero-pending receipt cannot
+                        # pass exact observed positive recv and unchanged peers.
+                        idx=next(i for i in range(9,n,4) if out[i]==key)
+                        out[7]-=out[idx+1];out[idx+1]=0
+                    else:raise AssertionError(corrupt)
+                    fired.append(arm.pop())
                 return rc
             async with await authenticated(p) as a,await authenticated(p) as events:
                 await recv(a);await recv(events)
                 await send(events,{"t":"sub","id":"evt","sub":"evt","cap":"late.receive_probe"});await ack(events,"evt")
-                with patch.object(lib,"talyx_runtime_socket_recv",actual_receive),patch.object(lib,"talyx_runtime_receive_budget_snapshot",wrong_snapshot):
+                with patch.object(lib,"talyx_runtime_socket_recv",actual_receive),patch.object(lib,name,wrong_snapshot):
                     await send(a,{"t":"call","id":"fault","cap":"late.native_receive_probe"},{"tag":"fault","initial":2*M,"total":3*M})
                     await reply(a,"fault","provider_restarted","unknown")
-                assert fired and conn.reason=="receive-budget-receipt" and peer.handle
+                assert fired and conn.reason==("receive-budget-growth" if corrupt=="stale" else "receive-budget-receipt") and peer.handle
                 fresh=await verify_old(p,conn,old,workers)
                 assert fresh.registry_key!=key and peer.handle
                 await no_frame(events);state(p,"forged-receipt-retired")
                 await tail(a,"forged-receipt-healthy")
-                print("PASS actual forged post-read aggregate receipt",fired[0],"bytes consumed from genuine socket; exact old closed before decode, no event, fresh/peer healthy",flush=True)
+                print("PASS actual forged post-read",corrupt,"bulk",bulk,"receipt",fired[0],"bytes consumed from genuine socket; exact old closed before decode, no event, fresh/peer healthy",flush=True)
     finally:f.close()
 async def framing_regression(selected):
     from live_framing import NativeWorkerFixture
@@ -185,6 +199,19 @@ async def framing_regression(selected):
         await real_socket(True);await overflow(True);await cancelled_close(True)
     print("PASS original socket framing/overflow/cancelled shutdown regression receive selected",selected,flush=True)
 async def main():
+    if "--bulk" in sys.argv:
+        from live_framing import NativeWorkerFixture
+        original=NativeWorkerFixture.__init__
+        def configure(self,*args,**kwargs):
+            if kwargs.get("receive_budget") is not None:kwargs["bulk_receive"]=True
+            original(self,*args,**kwargs)
+        with patch.object(NativeWorkerFixture,"__init__",configure):
+            if "--framing" in sys.argv:
+                await framing_regression(True);return
+            await scenario(True);await scenario(False)
+            for name in ("aggregate","count","foreign","duplicate","reordered","length","stale"):
+                await forged_receipt(name,True)
+        return
     if "--framing" in sys.argv:
         await framing_regression("--selected" in sys.argv)
         return

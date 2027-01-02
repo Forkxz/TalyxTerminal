@@ -180,8 +180,8 @@ async def native_resource_recorded(input:ResourceTail,call:Call)->dict[str,int]:
     "Actual SDK module-origin recorded write while other peers are slow."
     return await CTX.call("echo.native_resource_write",{"n":input.n,"text":"X"*1024*1024})
 """
-def multi_fixture(*,outbound_budget=None,receive_budget=None,batched_read_status=False,waiting_budget=None):
-    f,base,late=setup_fixture(triple=True,recorded_waiting=True,module_read=True,outbound_budget=outbound_budget,receive_budget=receive_budget,batched_read_status=batched_read_status,waiting_budget=waiting_budget)
+def multi_fixture(*,outbound_budget=None,receive_budget=None,batched_read_status=False,waiting_budget=None,bulk_receive=False):
+    f,base,late=setup_fixture(triple=True,recorded_waiting=True,module_read=True,outbound_budget=outbound_budget,receive_budget=receive_budget,batched_read_status=batched_read_status,waiting_budget=waiting_budget,bulk_receive=bulk_receive)
     for name,dir in (("echo",base),("late",late)):
         path=dir/"entry.py";path.write_text(path.read_text()+MULTI_PROVIDER);write_contract(f.official/name)
     # Another exact existing fixture-approved module ID, not fake registry

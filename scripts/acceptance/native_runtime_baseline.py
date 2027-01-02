@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "sdk"), str(ROOT / "crates/talyx_worker_supervisor/tests")]
 MODES = ("default", "native-launch", "runtime", "runtime-budget")
-RESOURCE_MODES=("resource-off","resource-receive","resource-both")
+RESOURCE_MODES=("resource-off","resource-receive","resource-both","resource-receive-bulk","resource-both-bulk")
 ALL_MODES=MODES+("runtime-batched","runtime-budget-batched")+RESOURCE_MODES
 M=1024*1024
 RECEIVE_CAP=(64*M,17*M+64*1024+8,M)
@@ -190,7 +190,7 @@ if __name__=="__main__":
     if a.sustained and (a.profile or not 1<=a.sustained<=35):ap.error("--sustained 1..35 requires profiler off")
     if a.ffi_profile and not a.profile:ap.error("--ffi-profile requires --profile")
     resource=(a.child in RESOURCE_MODES) if a.child else any(m in RESOURCE_MODES for m in a.modes)
-    if resource and (not a.sustained or (not a.child and not all(m in RESOURCE_MODES for m in a.modes))):
+    if resource and (not (a.sustained or a.profile) or (not a.child and not all(m in RESOURCE_MODES for m in a.modes))):
         ap.error("resource benchmark requires isolated sustained resource modes")
     if a.child:
         assert ctypes.CDLL(None).prctl(36,1,0,0,0)==0

@@ -103,6 +103,69 @@ pub unsafe extern "C" fn talyx_runtime_receive_budget_snapshot(
     0
 }
 
+/// Optional bounded bulk scalar receipt. Exact current owner count is passed
+/// by the independently maintained Python registry, not a native allocation hint.
+/// Budget charge and decoder resource totals remain independent traversals.
+#[unsafe(no_mangle)]
+pub extern "C" fn talyx_runtime_receive_bulk_abi() -> u32 {
+    1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_receive_bulk(
+    h: *const c_void,
+    out: *mut u64,
+    n: usize,
+) -> i32 {
+    if h.is_null() || out.is_null() || !(9..=9 + 4 * 65536).contains(&n) || (n - 9) % 4 != 0 {
+        return -1;
+    }
+    let r = unsafe { &*h.cast::<Runtime>() };
+    let Some(b) = r.receive_budget else { return -1 };
+    if n != 9 + 4 * r.sockets.len() {
+        return -1;
+    }
+    let Some((used, charge)) = r.receive_charge(b) else {
+        return -1;
+    };
+    if charge > b.limit {
+        return -1;
+    }
+    let (mut count, mut pending, mut capacity) = (0u64, 0u64, 0u64);
+    // No payload/queue scan or registry mutation, stable sorted keys.
+    let row = unsafe { std::slice::from_raw_parts_mut(out, n) };
+    for ((key, socket), slot) in r.sockets.iter().zip(row[9..].chunks_exact_mut(4)) {
+        let a = socket.decoder_resources();
+        if !(a[0] <= a[1] && a[1] <= a[2] && a[2] <= b.owner) {
+            return -1;
+        }
+        slot.copy_from_slice(&[*key, a[0], a[1], a[2]]);
+        count += 1;
+        let Some(p) = pending.checked_add(a[0]) else {
+            return -1;
+        };
+        pending = p;
+        let Some(c) = capacity.checked_add(a[2]) else {
+            return -1;
+        };
+        capacity = c;
+    }
+    if capacity != used {
+        return -1;
+    }
+    row[..9].copy_from_slice(&[
+        b.limit,
+        b.owner,
+        b.headroom,
+        used,
+        charge,
+        r.sockets.len() as u64,
+        count,
+        pending,
+        capacity,
+    ]);
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +216,12 @@ mod tests {
                 0
             );
             assert_eq!(out, [131072, 131072, 65536, 0, 131072, 2]);
+            let mut bulk = [0u64; 17];
+            assert_eq!(talyx_runtime_receive_bulk(h, bulk.as_mut_ptr(), 16), -1);
+            assert_eq!(talyx_runtime_receive_bulk(h, bulk.as_mut_ptr(), 17), 0);
+            assert_eq!(&bulk[..9], &[131072, 131072, 65536, 0, 131072, 2, 2, 0, 0]);
+            assert_eq!(&bulk[9..], &[ids[0].1, 0, 0, 0, ids[1].1, 0, 0, 0]);
+
             assert_eq!(talyx_runtime_registry_apply(h, 5, ids[0].1, ids[0].0), 0);
             assert_eq!(talyx_runtime_socket_recv(h, ids[0].1), -1);
             assert_eq!(
@@ -160,6 +229,8 @@ mod tests {
                 0
             );
             assert_eq!(out, [131072, 131072, 65536, 0, 131072, 2]);
+            assert_eq!(talyx_runtime_receive_bulk(h, bulk.as_mut_ptr(), 17), 0);
+            assert_eq!(bulk[9], ids[0].1);
             let slot = talyx_runtime_registry_apply(h, 1, 0, 0) as u64;
             let key = talyx_runtime_registry_apply(h, 2, slot, 1) as u64;
             let (fd, _peer) = pair();
@@ -171,6 +242,9 @@ mod tests {
                 0
             );
             assert_eq!(out, [131072, 131072, 65536, 0, 65536, 1]);
+            assert_eq!(talyx_runtime_receive_bulk(h, bulk.as_mut_ptr(), 13), 0);
+            assert_eq!(bulk[9], ids[1].1);
+            assert_eq!(talyx_runtime_receive_bulk(h, bulk.as_mut_ptr(), 17), -1);
             let (fd, _peer) = pair();
             assert_eq!(talyx_runtime_socket_adopt(h, key, fd), 0);
             assert_eq!(talyx_runtime_registry_apply(h, 3, key, slot), 0);

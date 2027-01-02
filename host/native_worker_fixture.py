@@ -292,7 +292,7 @@ class NativeWorkerFixture:
     No CLI/environment/remote option, generic executable or arguments,
     or production Market/Chart/provider worker path.
     """
-    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False, native_socket=False, registry=False, coordinated=False, unified=False, promotion=False, owned_sockets=False, direct_send=False, promotion_send=False, recorded_send=False, recorded_waiting=False, module_read_send=False, outbound_budget=None, batched_read_status=False, receive_budget=None, waiting_budget=None):
+    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False, native_socket=False, registry=False, coordinated=False, unified=False, promotion=False, owned_sockets=False, direct_send=False, promotion_send=False, recorded_send=False, recorded_waiting=False, module_read_send=False, outbound_budget=None, batched_read_status=False, receive_budget=None, waiting_budget=None, bulk_receive=False):
         self._binary=_verified_binary(binary,digest)
         if (waiting_binary is None)!=(waiting_digest is None):raise NativeWorkerUnavailable()
         self._waiting_raw=_verified_binary(waiting_binary,waiting_digest) if waiting_binary is not None else None
@@ -339,6 +339,8 @@ class NativeWorkerFixture:
                     or not 0<waiting_budget[2]<=waiting_budget[1]<=waiting_budget[0]<2**63
                     or waiting_budget[2]>18*1024*1024):raise NativeWorkerUnavailable()
         self._waiting_budget=waiting_budget
+        if type(bulk_receive) is not bool or (bulk_receive and receive_budget is None):raise NativeWorkerUnavailable()
+        self._bulk_receive=bulk_receive
         self._receive_budget=receive_budget
         self._batched_read_status=batched_read_status
         self._outbound_budget=outbound_budget
@@ -403,7 +405,7 @@ class NativeWorkerFixture:
         if self._unified_enabled:
             from kernel.native_runtime import NativeRuntime
             lib=load_library(self._waiting_raw,self._waiting_digest)
-            self._runtime=NativeRuntime(lib,budget=self._outbound_budget,batched_read_status=self._batched_read_status,receive_budget=self._receive_budget,waiting_budget=self._waiting_budget)
+            self._runtime=NativeRuntime(lib,budget=self._outbound_budget,batched_read_status=self._batched_read_status,receive_budget=self._receive_budget,waiting_budget=self._waiting_budget,bulk_receive=self._bulk_receive)
             self._waiting=NativeWaiting(lib,runtime=self._runtime)
         else:self._waiting=load(self._waiting_raw,self._waiting_digest)
         return self._waiting
