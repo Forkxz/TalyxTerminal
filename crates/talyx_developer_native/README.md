@@ -50,7 +50,7 @@ The Shell owns its authenticated transport and workspace transaction.
 | Original embedded `text_editor` | Native controlled editor with delayed-owner-echo protection, LF normalization, keys/focus, assist request/answer and UTF-16 insertion offsets. Explicit native completion/inspect controls replace Monaco provider UI; Monaco-equivalent semantic highlighting/hover/autocomplete and native OS-window acceptance remain. |
 | Recovery listing / compare/checkpoint resolution and file history UI | Native list, compare and explicit history restore against original saved digest, reopen recovery, exact-version orphan discard, checkpoint conflict compare/keep-current/use-saved preserving the prior current input. |
 | New module templates, module packaging/reload, portal and SDK reference UI | Native SDK/help browser, original built-in template project generation, original real ZIP export, module status, UI handoff to original platform for install/reload/external editor; original backend remains authoritative. |
-| Actual language-service session, external editor, debug operations, task/agent development support | External editor / module runtime use typed platform handoffs only; no execution by this crate. Language-session, debugging and task/agent interaction remain with original authority. |
+| Actual language-service session, external editor, debug operations, task/agent development support | Native opt-in Python language session: real original resolution, typed socket lifecycle, current-version diagnostics, completion/hover/signature/definition/references review and explicit same-buffer completion insert/save. Multi-document sessions, automatic refresh, completion with additional edits, semantic syntax/inline Monaco UI, navigation and rename remain. External editor/module runtime use reviewed platform handoffs only; debug/task execution remains original. |
 | Actual integrated Dock, authenticated Host routing, cross-participant commit, Electron reopen on original workspace and macOS/Windows | Shell integration and release acceptance remain unverified |
 
 The `developer_fixture` binary is a disposable JSON-line test harness, NOT a
@@ -79,13 +79,15 @@ PYTHONPATH=.:sdk python -B crates/talyx_developer_native/tests/real_utilities.py
   /path/to/target/debug/developer_fixture
 PYTHONPATH=.:sdk python -B crates/talyx_developer_native/tests/real_portal.py \
   /path/to/target/debug/developer_fixture
+PYTHONPATH=.:sdk python -B crates/talyx_developer_native/tests/real_language.py \
+  /path/to/target/debug/developer_fixture
 PYTHONPATH=.:sdk python -B -m pytest -q tests/unit/test_developer_documents.py \
   tests/unit/test_developer_checkpoints.py tests/unit/test_developer_recovery.py \
   tests/unit/test_developer_project_view.py
 ```
 
 Verified in the isolated Linux environment: Rust 1.101.0, egui 0.37.0 locked;
-20 reducer/render tests, 38 original document/checkpoint/recovery/project-view Python tests; real Host + original Developer worker (50 actual requests), then distinct restarted Host/worker (11 actual requests) restoring 3 tabs and exact contents. The actual native embedded editor/proj view shares the authoritative buffer with the workbench: edits visible across both, read-only overlay refusal, last-group protection, exact superseded source receipt rejected, initial project root and outside path rejected. The controlled text editor tests UTF-16 offsets and late/stale/surrogate-split assist results independent of providers. Tested UTF-8 and CRLF
+22 reducer/render tests, 38 original document/checkpoint/recovery/project-view Python tests; real Host + original Developer worker (50 actual requests), then distinct restarted Host/worker (11 actual requests) restoring 3 tabs and exact contents. The actual native embedded editor/proj view shares the authoritative buffer with the workbench: edits visible across both, read-only overlay refusal, last-group protection, exact superseded source receipt rejected, initial project root and outside path rejected. The controlled text editor tests UTF-16 offsets and late/stale/surrogate-split assist results independent of providers. Tested UTF-8 and CRLF
 load, actual edits and source saves, read-only references, shared ID, wrong
 scope/reply ID, a true competing writer, disk changed after comparison, a real
 successful edit with deliberately lost acknowledgment (no automatic retry),
@@ -135,3 +137,34 @@ the integration must bind the original platform action and return the exact
 scope and receipt to `complete_handoff()`. Cancellation or ambiguous outcomes
 never trigger an automatic retry. No native process launch, installation,
 external editor, debugger or network activity is claimed by these tests.
+
+## Language session boundary
+
+The editor offers an explicit language-session control for a displayed Python
+file. `enable_language(document_id)` submits the original private
+`POST /language/resolve` via the ordinary Workbench queue. A null reply shows
+unavailable without opening a socket. On a matching original non-null reply,
+`take_language_command()` yields a `Connect` with a `LanguageTicket` and the
+encoded original private path, followed by exact-ticket `Send` and `Close`
+commands. The Shell must bind those to the authorized original module socket;
+never relabel or replay commands across generations. It supplies
+`language_connected`, `language_message`, and `language_disconnected` only for
+that actual ticket. There is no network or process implementation in this
+crate. The socket owner is responsible for its own resource limits and timeout.
+One explicitly selected Python document per workbench can be analyzed in this
+slice. Closing the view retires its session, newer input cancels outstanding
+feature requests, and exact UTF-16 completion selection applies a local edit
+through the existing versioned document path. Versionless diagnostics are
+not treated as exact current markers; server notification/command execution,
+snippet expansion and implicit edits to other files are not performed.
+
+The original no-language-support response was verified with a real Host
+and Developer worker (six actual requests, no socket). The existing repository
+deterministic Python language-server fixture was tested through the original
+LanguageService/LanguageServer relay, with the native controller receiving a
+completion, explicitly inserting it and the original Host committing the
+actual disposable file. The fixture process cleaned up. This is not the real
+basedpyright engine or production WebSocket acceptance: two original tests
+requiring the installed basedpyright package failed due its absence in this
+Linux environment. The original Monaco/frontend language path is retained
+for unmigrated behavior; Shell must not expose an unconnected session as ready.

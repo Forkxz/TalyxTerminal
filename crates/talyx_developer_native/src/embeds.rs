@@ -728,6 +728,10 @@ impl Workbench {
                 self.show_error(r);
             }
         });
+        self.language_toolbar(&document, ui, !blocked && !read_only && !review);
+        if let Some(current) = self.documents.get(&document) {
+            value = current.text.clone();
+        }
         for marker in props
             .markers()
             .iter()
@@ -791,6 +795,9 @@ impl Workbench {
                     .desired_width(f32::INFINITY)
                     .interactive(!blocked && !read_only && !review)
                     .show(ui);
+                if let Some(cursor) = output.cursor_range {
+                    self.language_cursor(&document, cursor.primary.index.into());
+                }
                 if output.response.changed() {
                     let r = self.view_edit(id, value.clone());
                     self.show_error(r);

@@ -3,7 +3,8 @@
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use talyx_developer_native::{
-    DocumentChanged, DocumentViewProps, ProjectViewProps, Reply, Scope, Source, Workbench,
+    DocumentChanged, DocumentViewProps, LanguageFeature, LanguageTicket, ProjectViewProps, Reply,
+    Scope, Source, Workbench,
 };
 fn get<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     v.get(key)
@@ -91,6 +92,34 @@ fn run(model: &mut Option<Workbench>, v: Value) -> Result<Value, String> {
             v["version"].as_u64().ok_or("Missing reviewed version")?,
             v["confirmed"].as_bool().unwrap_or(false),
         )?,
+        "language" => app.enable_language(id()?)?,
+        "language_stop" => app.disable_language(),
+        "language_connected" => {
+            let t: LanguageTicket =
+                serde_json::from_value(v["ticket"].clone()).map_err(|e| e.to_string())?;
+            return Ok(json!({"accepted":app.language_connected(&t)}));
+        }
+        "language_message" => {
+            let t: LanguageTicket =
+                serde_json::from_value(v["ticket"].clone()).map_err(|e| e.to_string())?;
+            return Ok(json!({"accepted":app.language_message(&t,v["message"].clone())}));
+        }
+        "language_apply" => app.apply_language_completion(
+            id()?,
+            v["index"].as_u64().ok_or("Missing index")? as usize,
+            v["confirmed"].as_bool().unwrap_or(false),
+        )?,
+        "language_feature" => {
+            let f: LanguageFeature =
+                serde_json::from_value(v["feature"].clone()).map_err(|e| e.to_string())?;
+            app.request_language(
+                id()?,
+                v["cursor"].as_u64().ok_or("Missing cursor")? as usize,
+                f,
+            )?;
+        }
+
+        "language_command" => return Ok(json!(app.take_language_command())),
         "history" => app.history(id()?)?,
         "compare_revision" => app.compare_revision(id()?, get(&v, "revision")?)?,
         "restore_revision" => app.restore_revision(

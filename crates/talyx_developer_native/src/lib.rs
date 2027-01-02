@@ -14,6 +14,9 @@ use utilities::{Utilities, UtilityOp};
 mod portal;
 pub use portal::*;
 use portal::{Portal, PortalOp};
+mod language;
+use language::Language;
+pub use language::*;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -309,6 +312,10 @@ enum Op {
     Restore(Checkpoint),
     Utility(UtilityOp),
     Portal(PortalOp),
+    LanguageResolve {
+        document: String,
+        generation: u64,
+    },
     Checkpoint {
         submission: String,
         selections: Vec<Value>,
@@ -405,6 +412,11 @@ impl Op {
             ),
             Self::Utility(op) => op.endpoint(),
             Self::Portal(op) => op.endpoint(),
+            Self::LanguageResolve { document, .. } => route(
+                "POST",
+                "/language/resolve".into(),
+                Some(json!({"documentId":document})),
+            ),
             Self::Restore(checkpoint) => action(
                 "documents.restore_checkpoint",
                 json!({"checkpoint":checkpoint}),
@@ -478,6 +490,7 @@ pub struct State {
     pub embedded: Vec<EmbeddedState>,
     pub utilities: UtilitiesState,
     pub portal: PortalState,
+    pub language: LanguageState,
 }
 
 /// One Developer session model, shared by multiple embedded views in a Shell
@@ -497,6 +510,7 @@ pub struct Workbench {
     view_turn: u64,
     utilities: Utilities,
     portal: Portal,
+    language: Language,
     queue: VecDeque<Op>,
     pending: Option<(u64, Op)>,
     next_id: u64,
@@ -562,6 +576,7 @@ impl Workbench {
             view_turn: 0,
             utilities: Utilities::default(),
             portal: Portal::default(),
+            language: Language::default(),
             queue: VecDeque::new(),
             pending: None,
             next_id: 1,
@@ -599,6 +614,7 @@ impl Workbench {
             embedded: self.embedded_states(),
             utilities: self.utilities_state(),
             portal: self.portal_state(),
+            language: self.language_state(),
         }
     }
     pub fn document(&self, id: &str) -> Option<&Document> {
@@ -1121,6 +1137,7 @@ impl Workbench {
         })
     }
     pub fn take_request(&mut self) -> Option<Request> {
+        self.reconcile_language();
         if self.pending.is_some() || self.handoff_busy() {
             return None;
         }
@@ -1148,10 +1165,12 @@ impl Workbench {
                             doc.uncertain = true;
                         }
                     }
+                    self.language_resolution_failed(&op);
                     self.error(err);
                 }
             }
             Outcome::Error { error } => {
+                self.language_resolution_failed(&op);
                 if op.writing() {
                     if let Some(doc) = op.document().and_then(|id| self.documents.get_mut(id)) {
                         doc.uncertain = true;
@@ -1376,6 +1395,10 @@ impl Workbench {
             Op::Restore(checkpoint) => self.initial_checkpoint(checkpoint, value)?,
             Op::Utility(op) => self.apply_utility(op, value)?,
             Op::Portal(op) => self.apply_portal(op, value)?,
+            Op::LanguageResolve {
+                document,
+                generation,
+            } => self.accept_language_resolution(document, *generation, value)?,
             Op::Checkpoint {
                 submission,
                 selections,
@@ -1734,20 +1757,26 @@ impl Workbench {
                                     });
                             }
                         }
+                        self.language_toolbar(&id, ui, !blocked && !read_only && !review);
+                        if let Some(current) = self.documents.get(&id) {
+                            text = current.text.clone();
+                        }
                         let save_shortcut =
                             ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
                         egui::ScrollArea::vertical()
                             .id_salt(("editor", &id))
                             .show(ui, |ui| {
-                                let response = ui.add(
-                                    egui::TextEdit::multiline(&mut text)
-                                        .code_editor()
-                                        .desired_width(f32::INFINITY)
-                                        .desired_rows(22)
-                                        .interactive(!blocked && !read_only && !review)
-                                        .id_salt(&id),
-                                );
-                                if response.changed() {
+                                let output = egui::TextEdit::multiline(&mut text)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(22)
+                                    .interactive(!blocked && !read_only && !review)
+                                    .id_salt(&id)
+                                    .show(ui);
+                                if let Some(cursor) = output.cursor_range {
+                                    self.language_cursor(&id, cursor.primary.index.into());
+                                }
+                                if output.response.changed() {
                                     let r = self.edit(&id, text);
                                     self.show_error(r);
                                 }

@@ -261,3 +261,122 @@ fn native_ui_renders_real_editor_state() {
     assert!(!ctx.tessellate(out.shapes, out.pixels_per_point).is_empty());
     out.textures_delta.clear();
 }
+
+#[test]
+fn language_native_session_exact_scope_and_current_buffer() {
+    use talyx_developer_native::{LanguageCommand, LanguageFeature};
+    let mut w = fixture();
+    open(&mut w, false);
+    w.enable_language("doc:1").unwrap();
+    let r = w.take_request().unwrap();
+    assert!(
+        matches!(&r.endpoint,Endpoint::Route{path,body:Some(body),..} if path=="/language/resolve"&&body["documentId"]=="doc:1")
+    );
+    ok(
+        &mut w,
+        &r,
+        json!({"session":"fixture-session","uri":"file:///fixture/a.py","rootUri":"file:///fixture"}),
+    );
+    let LanguageCommand::Connect { ticket, path } = w.take_language_command().unwrap() else {
+        panic!("missing open")
+    };
+    assert_eq!(path, "/language/sessions/fixture-session");
+    let mut foreign = ticket.clone();
+    foreign.scope.epoch += 1;
+    assert!(!w.language_connected(&foreign));
+    assert!(w.language_connected(&ticket));
+    let LanguageCommand::Send { message, .. } = w.take_language_command().unwrap() else {
+        panic!()
+    };
+    assert_eq!(message["method"], "initialize");
+    assert!(!w.language_message(
+        &foreign,
+        json!({"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}})
+    ));
+    assert!(w.language_message(
+        &ticket,
+        json!({"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}})
+    ));
+    for method in ["initialized", "textDocument/didOpen"] {
+        let LanguageCommand::Send { message, .. } = w.take_language_command().unwrap() else {
+            panic!()
+        };
+        assert_eq!(message["method"], method);
+        if method.ends_with("didOpen") {
+            assert_eq!(message["params"]["textDocument"]["text"], "before");
+        }
+    }
+    w.edit("doc:1", "a😀\r\nb".into()).unwrap();
+    w.request_language("doc:1", 2, LanguageFeature::Completion)
+        .unwrap();
+    let LanguageCommand::Send { message, .. } = w.take_language_command().unwrap() else {
+        panic!()
+    };
+    assert_eq!(message["method"], "textDocument/didChange");
+    assert_eq!(message["params"]["contentChanges"][0]["text"], "a😀\nb");
+    let LanguageCommand::Send { message, .. } = w.take_language_command().unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        message["params"]["position"],
+        json!({"line":0,"character":3})
+    );
+    let id = message["id"].as_u64().unwrap();
+    assert!(!w.language_message(&ticket,json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///fixture/a.py","version":1,"diagnostics":[{"message":"stale"}]}})));
+    assert!(w.language_message(&ticket,json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///fixture/a.py","version":2,"diagnostics":[{"message":"current"}]}})));
+    assert!(w.language_message(
+        &ticket,
+        json!({"jsonrpc":"2.0","id":id,"result":[{"label":"x"}]})
+    ));
+    assert_eq!(w.language_state().result.unwrap()[0]["label"], "x");
+    w.request_language("doc:1", 4, LanguageFeature::Hover)
+        .unwrap();
+    let LanguageCommand::Send { message, .. } = w.take_language_command().unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        message["params"]["position"],
+        json!({"line":1,"character":0})
+    );
+    let old = message["id"].as_u64().unwrap();
+    w.edit("doc:1", "new input".into()).unwrap();
+    assert!(!w.language_message(&ticket, json!({"jsonrpc":"2.0","id":old,"result":"stale"})));
+    assert!(w.language_state().result.is_none());
+    assert!(w.apply_language_completion("doc:1", 0, true).is_err());
+    w.edit("doc:1", "a😀\r\nb".into()).unwrap();
+    w.request_language("doc:1", 2, LanguageFeature::Completion)
+        .unwrap();
+    let mut request_id = None;
+    while let Some(LanguageCommand::Send { message, .. }) = w.take_language_command() {
+        if message["method"] == "textDocument/completion" {
+            request_id = message["id"].as_u64();
+        }
+    }
+    assert!(w.language_message(&ticket,json!({"jsonrpc":"2.0","id":request_id.unwrap(),"result":[
+        {"label":"split","textEdit":{"range":{"start":{"line":0,"character":2},"end":{"line":0,"character":3}},"newText":"x"}},
+        {"label":"command","command":{"command":"anything"}},
+        {"label":"valid","textEdit":{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"newText":"done"}}
+    ]})));
+    assert!(w.apply_language_completion("doc:1", 0, true).is_err());
+    assert!(w.apply_language_completion("doc:1", 1, true).is_err());
+    assert!(w.apply_language_completion("doc:1", 2, false).is_err());
+    w.apply_language_completion("doc:1", 2, true).unwrap();
+    assert_eq!(w.document("doc:1").unwrap().text, "adone\r\nb");
+    assert!(w.apply_language_completion("doc:1", 2, true).is_err());
+    w.disable_language();
+    assert!(
+        matches!(w.take_language_command(),Some(LanguageCommand::Close{ticket:t}) if t==ticket)
+    );
+    assert!(!w.language_message(&ticket, json!({"jsonrpc":"2.0","id":old,"result":"stale"})));
+}
+
+#[test]
+fn language_unavailable_original_resolution_no_socket() {
+    let mut w = fixture();
+    open(&mut w, false);
+    w.enable_language("doc:1").unwrap();
+    let r = w.take_request().unwrap();
+    ok(&mut w, &r, json!({"session":null}));
+    assert_eq!(w.language_state().status, "unavailable");
+    assert!(w.take_language_command().is_none());
+}
