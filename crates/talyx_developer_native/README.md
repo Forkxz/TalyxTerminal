@@ -168,3 +168,35 @@ basedpyright engine or production WebSocket acceptance: two original tests
 requiring the installed basedpyright package failed due its absence in this
 Linux environment. The original Monaco/frontend language path is retained
 for unmigrated behavior; Shell must not expose an unconnected session as ready.
+
+## Native reference reader and logs
+
+The module owns an inert Markdown reference reader: original Developer
+`help` source items use `documents.read_source {source, full:true}` without
+implicitly mounting a tab. Explicit **Open in editor** admits the original
+source through the existing reference-open path. Grouped supports use the
+original GET `/help`; the rich catalog/guide requests are typed read-only
+`HandoffKind::ReferenceDefinitions`, `ReferenceCatalog {cursor}`,
+`ReferenceGuide {module, topic, cursor}`. The Shell may call
+`HandoffKind::read_action()` to obtain the exact original authorized platform
+action and must pass the actual outcome back to `complete_handoff` with the
+same scope and id. Handoff IDs are separate from ordinary developer requests;
+reject foreign/stale/replayed results. Catalog revision/paging is validated,
+guides are bounded (16 pages, 16 MiB). No active external URLs, HTML execution,
+network requests, or image downloads; link labels are inert. Body styles
+and Markdown code/tables/headings/list/quotes are native; translations remain
+the original catalog strings.
+
+`HandoffKind::Logs {module_id}` now renders the original secret-redacted
+`platform.modules.logs {id, tail:300, maxChars:12000}` receipt with module
+identity, state, shown/total lines, truncation marker and bounded ordered
+lines. Refresh reuses the original selected project; **Copy** is only an
+explicit local egui clipboard action. No unredacted log reading or alternate
+log source, no module process code, no IDE/debug/external execution.
+
+The module-owned controller can be tested with `tests/real_reference.py`
+using the actual authorized original Worker/Host and disposable fixtures.
+The Shell owns the real platform dispatch: this crate exposes typed
+operations and validates receipts, not a second Host transport. The Shell's
+product integration must independently accept these read-only handoffs and
+use the pinned UI crate before claiming end-to-end GUI catalog/log parity.
