@@ -40,7 +40,7 @@ async def run_mode(root,library=None):
             return await host.call("developer."+action,payload,workspace=ws)
         project=await call("projects.open",{"directory":str(folder)})
         pid=project["projectId"]
-        assert any("Native Developer storage loaded ABI 4" in line for line in host.process("developer").output)==bool(library)
+        assert any("Native Developer storage loaded ABI 5" in line for line in host.process("developer").output)==bool(library)
         all_rows=[];cursor=None
         while True:
             request={"projectId":pid,"path":"","limit":2}

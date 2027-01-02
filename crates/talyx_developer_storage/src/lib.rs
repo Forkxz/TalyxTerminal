@@ -42,7 +42,7 @@ fn contract(error_class: &O<'_>, translate: &O<'_>, code: &str, message: &str) -
 }
 #[pyfunction]
 fn abi_version() -> u32 {
-    4
+    5
 }
 
 /// Original caller owns ProjectService.lock across this whole operation.
@@ -702,6 +702,385 @@ fn project_read<'p>(
     out.set_item("version", hash(&data)?)?;
     Ok(out)
 }
+/// Original selected synthetic reference availability and stable identity;
+/// the caller acquires original RLock before enrolling in its original map.
+#[pyfunction]
+fn reference_key<'p>(
+    file: &O<'p>,
+    identity: &O<'p>,
+    normcase: &O<'p>,
+    translate: &O<'p>,
+    error_class: &O<'p>,
+) -> PyResult<(O<'p>, O<'p>)> {
+    if !truth(file, "is_file")? {
+        return Err(contract(
+            error_class,
+            translate,
+            "source_unavailable",
+            "This reference file is unavailable.",
+        ));
+    }
+    let parent_identity = identity.call1((file.getattr("parent")?,))?;
+    let normalized = normcase.call1((file.str()?,))?;
+    let value = normalized
+        .call_method1("__add__", (":",))?
+        .call_method1("__add__", (&parent_identity,))?;
+    let digest = hash(&value.call_method0("encode")?)?;
+    let id = PyString::new(file.py(), "reference-").call_method1(
+        "__add__",
+        (digest.get_item(pyo3::types::PySlice::new(file.py(), 0, 32, 1))?,),
+    )?;
+    Ok((id, parent_identity))
+}
+/// Only original owner's non-project reference map under the original RLock.
+/// No additional file or root authority.
+#[pyfunction]
+fn reference_enroll<'p>(
+    service: &O<'p>,
+    file: &O<'p>,
+    id: &O<'p>,
+    parent_identity: &O<'p>,
+) -> PyResult<O<'p>> {
+    let project = PyDict::new(service.py());
+    project.set_item("projectId", id)?;
+    project.set_item("name", file.getattr("name")?)?;
+    project.set_item("root", file.getattr("parent")?.str()?)?;
+    project.set_item("kind", "reference")?;
+    project.set_item("rootIdentity", parent_identity)?;
+    project.set_item("readOnly", true)?;
+    project.set_item("referenceFile", file.getattr("name")?)?;
+    let enlisted = service
+        .getattr("references")?
+        .call_method1("setdefault", (id, project))?;
+    service.call_method1("summary", (enlisted,))
+}
+/// Original caller resolved URI via platform file_path once. Exact registered
+/// project/reference matching, deepest stable ordering and previous-root alias
+/// rules. Every selected existing path re-enters original path authorization.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+fn project_locate<'p>(
+    service: &O<'p>,
+    file: &O<'p>,
+    project_id: &O<'p>,
+    register: &O<'p>,
+    reference: &O<'p>,
+    path_cls: &O<'p>,
+    normcase: &O<'p>,
+    canonical_uri: &O<'p>,
+    translate: &O<'p>,
+    error_class: &O<'p>,
+) -> PyResult<D<'p>> {
+    let mut file = file.clone();
+    let explicit = project_id.is_truthy()?;
+    let allow_register = register.is_truthy()?;
+    let refs = service.getattr("references")?;
+    if explicit
+        && project_id
+            .call_method1("startswith", ("reference-",))?
+            .is_truthy()?
+        && !refs.contains(project_id)?
+    {
+        let restored = service.call_method1("_reference", (&file,))?;
+        if !restored.get_item("projectId")?.eq(project_id)? {
+            return Err(contract(
+                error_class,
+                translate,
+                "source_replaced",
+                "The reference directory changed. Open the reference again.",
+            ));
+        }
+    }
+    let mut candidates = Vec::new();
+    if explicit {
+        candidates.push(service.call_method1("get", (project_id,))?);
+    } else {
+        candidates.extend(
+            service
+                .call_method0("list")?
+                .try_iter()?
+                .collect::<PyResult<Vec<_>>>()?,
+        );
+        if !allow_register {
+            for project in refs.call_method0("values")?.try_iter()? {
+                candidates.push(service.call_method1("summary", (project?,))?);
+            }
+        }
+    }
+    let mut ranked = Vec::new();
+    for project in candidates {
+        ranked.push((project.get_item("root")?.len()?, project));
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, project) in ranked {
+        let root = path_cls
+            .call1((project.get_item("root")?,))?
+            .call_method0("resolve")?;
+        let previous = project.call_method1("get", ("previousRoot",))?;
+        if explicit
+            && previous.is_truthy()?
+            && file
+                .call_method1("is_relative_to", (&previous,))?
+                .is_truthy()?
+        {
+            file = root.call_method1(
+                "__truediv__",
+                (file.call_method1("relative_to", (&previous,))?,),
+            )?;
+        }
+        if !file.call_method1("is_relative_to", (&root,))?.is_truthy()? {
+            continue;
+        }
+        if project.call_method1("get", ("readOnly",))?.is_truthy()? {
+            let selected =
+                root.call_method1("__truediv__", (project.get_item("referenceFile")?,))?;
+            if !normcase
+                .call1((file.str()?,))?
+                .eq(normcase.call1((selected.str()?,))?)?
+            {
+                continue;
+            }
+        }
+        let relative = file
+            .call_method1("relative_to", (&root,))?
+            .call_method0("as_posix")?;
+        service.call_method1("path", (project.get_item("projectId")?, &relative))?;
+        let out = PyDict::new(service.py());
+        out.set_item("project", project)?;
+        out.set_item("path", relative)?;
+        out.set_item("uri", canonical_uri.call1((&file,))?)?;
+        return Ok(out);
+    }
+    if allow_register {
+        let project = if reference.is_truthy()? {
+            service.call_method1("_reference", (&file,))?
+        } else {
+            service.call_method1("open", (file.getattr("parent")?.str()?,))?
+        };
+        let out = PyDict::new(service.py());
+        out.set_item("project", project)?;
+        out.set_item("path", file.getattr("name")?)?;
+        out.set_item("uri", canonical_uri.call1((&file,))?)?;
+        return Ok(out);
+    }
+    Err(contract(
+        error_class,
+        translate,
+        "source_unavailable",
+        "This file does not belong to an open project.",
+    ))
+}
+/// Actual original shared buffer identity; original identity encoding/hash
+/// callback and original records dict preserve existing identity and order.
+#[pyfunction]
+fn document_existing<'p>(
+    service: &O<'p>,
+    source: &O<'p>,
+    source_identity: &O<'p>,
+) -> PyResult<O<'p>> {
+    let identity = source_identity.call1((source,))?;
+    for record in service
+        .getattr("records")?
+        .call_method0("values")?
+        .try_iter()?
+    {
+        let record = record?;
+        if source_identity
+            .call1((record.get_item("source")?,))?
+            .eq(&identity)?
+        {
+            return Ok(record);
+        }
+    }
+    Ok(service.py().None().into_bound(service.py()))
+}
+/// Select exactly the original enabled provider snapshot. No invocation,
+/// credentials, authorization/permission override or provider lookup outside
+/// the user's original Developer instance.
+#[pyfunction]
+fn document_provider(
+    developer: &O<'_>,
+    source: &O<'_>,
+    translate: &O<'_>,
+    error_class: &O<'_>,
+) -> PyResult<bool> {
+    let parts = source
+        .get_item("providerId")?
+        .call_method1("partition", (":",))?;
+    let module = parts.get_item(0)?;
+    let provider = parts.get_item(2)?;
+    let mut first = None;
+    let implementations = developer.call_method1("implementations", ("document_source",))?;
+    for item in implementations.try_iter()? {
+        let item = item?;
+        if item.get_item("moduleId")?.eq(&module)?
+            && item.get_item("id")?.eq(&provider)?
+            && first.is_none()
+        {
+            first = Some(item);
+        }
+    }
+    if let Some(item) = first {
+        return item
+            .get_item("descriptor")?
+            .call_method1("get", ("readOnly",))?
+            .is_truthy();
+    }
+    Err(contract(
+        error_class,
+        translate,
+        "unavailable",
+        "Choose an available document source provider.",
+    ))
+}
+/// Prepare file source/context at original owner and original async lock,
+/// using same canonical/locate/path callbacks. Caller deep-copied source.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+fn document_file_context<'p>(
+    service: &O<'p>,
+    source: &O<'p>,
+    value: &O<'p>,
+    register: &O<'p>,
+    file_path: &O<'p>,
+    canonical_uri: &O<'p>,
+    path_cls: &O<'p>,
+) -> PyResult<Bound<'p, PyTuple>> {
+    let uri = canonical_uri.call1((file_path.call1((source.get_item("uri")?,))?,))?;
+    source.set_item("uri", &uri)?;
+    let kwargs = PyDict::new(service.py());
+    kwargs.set_item("register", register)?;
+    kwargs.set_item(
+        "reference",
+        value.call_method1("get", ("reference", false))?,
+    )?;
+    let located = service.getattr("projects")?.call_method(
+        "locate",
+        (&uri, source.call_method1("get", ("projectId",))?),
+        Some(&kwargs),
+    )?;
+    let project = located.get_item("project")?;
+    let uri = located.get_item("uri")?;
+    let name = path_cls
+        .call1((located.get_item("path")?,))?
+        .getattr("name")?;
+    let source = PyDict::new(service.py());
+    source.set_item("kind", "file")?;
+    source.set_item("uri", &uri)?;
+    source.set_item("projectId", project.get_item("projectId")?)?;
+    let context = PyDict::new(service.py());
+    context.set_item("contextId", project.get_item("contextId")?)?;
+    context.set_item("projectId", project.get_item("projectId")?)?;
+    context.set_item("rootUri", project.get_item("rootUri")?)?;
+    context.set_item("languageMaterials", PyList::empty(service.py()))?;
+    let readonly = project.call_method1("get", ("readOnly",))?.is_truthy()?;
+    PyTuple::new(
+        service.py(),
+        [
+            source.into_any(),
+            uri,
+            name,
+            context.into_any(),
+            readonly.into_pyobject(service.py())?.to_owned().into_any(),
+        ],
+    )
+}
+/// Real original document admission after the original awaited source_read.
+/// The original caller holds async lock; original existing/reloaded, UUID,
+/// copy and source identity semantics are retained. Returned candidate is
+/// committed once by original Python recovery writer/event publisher.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+fn document_admit<'p>(
+    service: &O<'p>,
+    source: &O<'p>,
+    loaded: &O<'p>,
+    existing: &O<'p>,
+    register: &O<'p>,
+    uri: &O<'p>,
+    name: &O<'p>,
+    context: &O<'p>,
+    read_only: &O<'p>,
+    source_identity: &O<'p>,
+    uuid: &O<'p>,
+    path_cls: &O<'p>,
+    languages: &O<'p>,
+    deepcopy: &O<'p>,
+    translate: &O<'p>,
+    error_class: &O<'p>,
+) -> PyResult<O<'p>> {
+    if !register.is_truthy()?
+        && existing.is_none()
+        && !loaded.call_method1("get", ("exists", true))?.is_truthy()?
+    {
+        return Err(contract(
+            error_class,
+            translate,
+            "not_found",
+            "This source does not exist and has no shared buffer.",
+        ));
+    }
+    let mut uri = uri.clone();
+    let mut name = name.clone();
+    let mut context = context.clone();
+    let mut read_only = read_only.clone();
+    if source.get_item("kind")?.eq("contribution")? {
+        uri = loaded.call_method1("get", ("canonicalUri",))?;
+        if !uri.is_truthy()? {
+            uri = PyString::new(service.py(), "talyx-source:/")
+                .call_method1("__add__", (source_identity.call1((source,))?,))?;
+        }
+        context = loaded.get_item("context")?;
+        name = loaded.get_item("name")?;
+        if !read_only.is_truthy()? {
+            read_only = loaded.call_method1("get", ("readOnly", false))?;
+        }
+    }
+    if existing.is_truthy()? {
+        let record = deepcopy.call1((existing,))?;
+        record.set_item("source", source)?;
+        record.set_item("context", context)?;
+        record.set_item("readOnly", read_only)?;
+        service.call_method1("reloaded", (&record, loaded))?;
+        return Ok(record);
+    }
+    let record = PyDict::new(service.py());
+    record.set_item(
+        "documentId",
+        PyString::new(service.py(), "document:")
+            .call_method1("__add__", (uuid.call0()?.getattr("hex")?,))?,
+    )?;
+    record.set_item("source", source)?;
+    record.set_item("uri", uri)?;
+    record.set_item("name", &name)?;
+    record.set_item("context", context)?;
+    record.set_item("content", loaded.get_item("content")?)?;
+    record.set_item("baseContent", loaded.get_item("content")?)?;
+    record.set_item("baseVersion", loaded.get_item("version")?)?;
+    record.set_item("version", 1)?;
+    record.set_item("conflict", false)?;
+    record.set_item("readOnly", read_only)?;
+    record.set_item("error", service.py().None())?;
+    record.set_item("stat", loaded.call_method1("get", ("stat",))?)?;
+    let mut language = loaded.call_method1("get", ("language",))?;
+    if !language.is_truthy()? {
+        let suffix = path_cls
+            .call1((name,))?
+            .getattr("suffix")?
+            .call_method0("lower")?;
+        language = languages.call_method1("get", (suffix, "plaintext"))?;
+    }
+    record.set_item("language", language)?;
+    record.set_item(
+        "externalState",
+        if loaded.call_method1("get", ("exists", true))?.is_truthy()? {
+            "present"
+        } else {
+            "deleted"
+        },
+    )?;
+    Ok(record.into_any())
+}
 #[pymodule]
 fn talyx_developer_storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(abi_version, m)?)?;
@@ -716,5 +1095,12 @@ fn talyx_developer_storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(project_stat, m)?)?;
     m.add_function(wrap_pyfunction!(project_children, m)?)?;
     m.add_function(wrap_pyfunction!(project_read, m)?)?;
+    m.add_function(wrap_pyfunction!(reference_key, m)?)?;
+    m.add_function(wrap_pyfunction!(reference_enroll, m)?)?;
+    m.add_function(wrap_pyfunction!(project_locate, m)?)?;
+    m.add_function(wrap_pyfunction!(document_existing, m)?)?;
+    m.add_function(wrap_pyfunction!(document_provider, m)?)?;
+    m.add_function(wrap_pyfunction!(document_file_context, m)?)?;
+    m.add_function(wrap_pyfunction!(document_admit, m)?)?;
     Ok(())
 }

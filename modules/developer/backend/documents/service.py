@@ -166,6 +166,9 @@ class DocumentService:
         return True
 
     def existing(self, source):
+        native = native_storage()
+        if native is not None:
+            return native.document_existing(self, source, source_identity)
         identity = source_identity(source)
         return next((record for record in self.records.values() if source_identity(record["source"]) == identity), None)
 
@@ -179,25 +182,40 @@ class DocumentService:
     async def load_source(self, value, call, *, register):
         by = origin(call)
         async with self.lock:
-            source = copy.deepcopy(value["source"])
-            if source["kind"] == "file":
-                source["uri"] = canonical_uri(file_path(source["uri"]))
-                located = self.projects.locate(source["uri"], source.get("projectId"), register=register,
-                                               reference=value.get("reference", False))
-                project, uri, name = located["project"], located["uri"], Path(located["path"]).name
-                source = {"kind": "file", "uri": uri, "projectId": project["projectId"]}
-                context = {"contextId": project["contextId"], "projectId": project["projectId"], "rootUri": project["rootUri"],
-                           "languageMaterials": []}
-                read_only = bool(project.get("readOnly"))
+            native = native_storage()
+            if native is not None:
+                source = copy.deepcopy(value["source"])
+                if source["kind"] == "file":
+                    source, uri, name, context, read_only = native.document_file_context(
+                        self, source, value, register, file_path, canonical_uri, Path)
+                else:
+                    uri = name = context = None
+                    read_only = native.document_provider(self.developer, source, t, ContractError)
             else:
-                module, _, provider = source["providerId"].partition(":")
-                found = [item for item in self.developer.implementations("document_source")
-                         if item["moduleId"] == module and item["id"] == provider]
-                if not found:
-                    raise ContractError("unavailable", t("Choose an available document source provider."))
-                read_only = bool(found[0]["descriptor"].get("readOnly"))
+                source = copy.deepcopy(value["source"])
+                if source["kind"] == "file":
+                    source["uri"] = canonical_uri(file_path(source["uri"]))
+                    located = self.projects.locate(source["uri"], source.get("projectId"), register=register,
+                                                   reference=value.get("reference", False))
+                    project, uri, name = located["project"], located["uri"], Path(located["path"]).name
+                    source = {"kind": "file", "uri": uri, "projectId": project["projectId"]}
+                    context = {"contextId": project["contextId"], "projectId": project["projectId"], "rootUri": project["rootUri"],
+                               "languageMaterials": []}
+                    read_only = bool(project.get("readOnly"))
+                else:
+                    module, _, provider = source["providerId"].partition(":")
+                    found = [item for item in self.developer.implementations("document_source")
+                             if item["moduleId"] == module and item["id"] == provider]
+                    if not found:
+                        raise ContractError("unavailable", t("Choose an available document source provider."))
+                    read_only = bool(found[0]["descriptor"].get("readOnly"))
             loaded = await self.source_read(source)
             existing = self.existing(source)
+            if native is not None:
+                record = native.document_admit(self, source, loaded, existing, register, uri, name, context,
+                                                read_only, source_identity, uuid4, Path, LANGUAGES,
+                                                copy.deepcopy, t, ContractError)
+                return self.commit(record, "opened", by)
             if not register and existing is None and not loaded.get("exists", True):
                 raise ContractError("not_found", t("This source does not exist and has no shared buffer."))
             if source["kind"] == "contribution":

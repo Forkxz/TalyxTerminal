@@ -495,3 +495,48 @@ async def test_multiline_edit_preserves_file_endings_and_unterminated_last_line(
                           "edits": [{"startLine": 2, "endLine": 3, "text": "new\nlast"}]}, None)
     await documents.save({"documentId": first["documentId"]})
     assert source.read_bytes() == ending.join([b"first", b"new", b"last"])
+
+
+@pytest.mark.anyio
+async def test_contributed_buffer_admission_preserves_opaque_target_and_provider_authority(tmp_path):
+    calls = []
+    state = {"readOnly": False, "exists": True, "name": "original.py", "version": "v1", "content": "base"}
+    async def read(value):
+        calls.append(value)
+        return {**state, "context": {"contextId": "ctx", "projectId": None, "rootUri": None,
+                                     "languageMaterials": [{"kind": "opaque", "value": [1, "文"]}]}}
+    developer = Developer(read=read)
+    documents = DocumentService(developer, ProjectService(tmp_path / "data"), tmp_path / "store")
+    def source(target):
+        return {"source": {"kind": "contribution", "providerId": "owner:source",
+                           "sourceKey": "fixture", "target": target}}
+    first_target = {"opaque": {"b": 2, "a": [1, "文"]}}
+    second_target = {"opaque": {"b": 3, "a": [1, "文"]}}
+    first = await documents.read_source(source(first_target), caller("a"))
+    second = await documents.read_source(source(second_target), caller("b"))
+    assert first["documentId"] != second["documentId"]
+    assert first["source"]["target"] == first_target and first["name"] == "original.py"
+    draft = await edit(documents, first, "unsaved contribution", "a")
+    state.update(name="changed.md", version="v2", content="external", readOnly=True)
+    reopened = await documents.read_source(source(first_target), caller("a"))
+    assert reopened["documentId"] == draft["documentId"] and reopened["version"] == draft["version"]
+    assert reopened["name"] == "original.py" and reopened["language"] == "python"  # original existing record metadata
+    assert reopened["content"] == "unsaved contribution" and reopened["conflict"] and reopened["readOnly"]
+    assert reopened["context"]["languageMaterials"] == [{"kind": "opaque", "value": [1, "文"]}]
+    assert developer.events[-1][1]["kind"] == "opened" and developer.events[-1][1]["origin"] == "a"
+
+    state["exists"] = False
+    event_count = len(developer.events)
+    with pytest.raises(ContractError) as error:
+        await documents.read_source(source({"unknown": "missing"}))
+    assert error.value.code == "not_found"
+    assert len(documents.records) == 2 and len(developer.events) == event_count
+    calls_before = len(calls)
+    developer.available = False
+    with pytest.raises(ContractError) as error:
+        await documents.read_source(source(first_target))
+    assert error.value.code == "unavailable" and len(calls) == calls_before
+    assert calls == [{"sourceKey": "fixture", "target": first_target},
+                     {"sourceKey": "fixture", "target": second_target},
+                     {"sourceKey": "fixture", "target": first_target},
+                     {"sourceKey": "fixture", "target": {"unknown": "missing"}}]

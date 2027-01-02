@@ -283,6 +283,11 @@ class ProjectService:
             self.history_warnings[project_id] = "File history could not be recorded. The source file is preserved; review history storage before relying on older versions."
 
     def _reference(self, file: Path):
+        native = native_storage()
+        if native is not None:
+            project_id, parent_identity = native.reference_key(file, identity, os.path.normcase, t, ContractError)
+            with self.lock:
+                return native.reference_enroll(self, file, project_id, parent_identity)
         if not file.is_file():
             raise ContractError("source_unavailable", t("This reference file is unavailable."))
         parent_identity = identity(file.parent)
@@ -292,13 +297,12 @@ class ProjectService:
         return self.summary(project)
 
     def locate(self, uri: str, project_id: str | None = None, *, register=False, reference=False):
-        parsed = urlparse(uri)
-        if parsed.scheme != "file" or parsed.netloc not in {"", "localhost"}:
-            raise ContractError("invalid_input", t("Choose a local file or a contributed source."))
-        # url2pathname decodes percent escapes itself. Decoding twice changes
-        # real names such as "%20folder" into another path.
-        uri_path = re.sub(r"^/([a-zA-Z])%3[Aa]/", r"/\1:/", parsed.path) if os.name == "nt" else parsed.path
-        file = Path(url2pathname(uri_path)).resolve()
+        # file_path/url2pathname decodes percent escapes exactly once.
+        file = file_path(uri).resolve()
+        native = native_storage()
+        if native is not None:
+            return native.project_locate(self, file, project_id, register, reference, Path,
+                                         os.path.normcase, canonical_uri, t, ContractError)
         if project_id and project_id.startswith("reference-") and project_id not in self.references:
             restored = self._reference(file)
             if restored["projectId"] != project_id:

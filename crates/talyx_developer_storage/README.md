@@ -136,6 +136,52 @@ Developer Worker started; no real user project or protected roots touched.
 Prior original/native storage CAS/immutable checkpoint, batch rollback/history,
 and actual source/project Worker comparisons re-passed on ABI4.
 
+## Project location/reference and original buffer admission (ABI5)
+
+Original portable file URI parse/normalization remains original Python
+file_path/url2pathname/canonical_uri adapter (one decode, original local
+scheme/localhost policy and platform drive behavior). Rust executes original
+registered project/reference choice, explicit and deepest stable selection,
+previousRoot mapping only for explicit selected project, original exact
+read-only reference match, subsequent original project.path authorization,
+the same explicit register-versus-read-only/no-register rules. The original
+selected reference identity is computed from original normalized file and
+parent identity, original file availability, same original hash. Enrollment
+and restore use the original ephemeral reference map under original RLock,
+never add a writable project or grant sibling access. Explicit stale reference
+identity fails as before. Original portable filesystem/URI helpers and index
+writer remain the same owner.
+
+Actual DocumentService under original asyncio lock uses Rust for source
+identity lookup over original records, original enabled contributed-provider
+descriptor selection, file source/context metadata, and post-await admission.
+Rust preserves original source identity hash callback, original deepcopy,
+selected current provider read-only descriptor and reply rules, new-source
+unregistered/missing refusal, existing-buffer reload (original reloaded
+callback), exact original candidate record including language/URI/source/
+last external state. Python still owns original async source_read/extension
+dispatch, original Host authorization and provider payload, sole recovery-file
+commit and event publishing. No second buffer registry/authority, provider
+invocation, external program or direct OS handles. Recovery/async coordination
+remains original Python. Source/target opaque metadata not reinterpreted.
+
+Actual direct same synthetic root original/native 12 locate outcomes exact:
+deepest versus explicit selection, prior root explicit remap, localhost and
+literal percent one-decode URI, nonlocal invalid URI refusal, unregistered
+refusal, selected reference enrollment and same ID after reopen of service,
+adjacent file refusal and actual replaced reference parent stale identity.
+Original/native targeted document/foundation 33 tests each: existing real
+document service synthetic provider fixture exact opaque target identities,
+dirty draft/reload conflict and original read-only/disabled-provider behavior,
+no event or new record on unregistered missing or rejected provider.
+Actual genuine original/native public Host Developer Worker each 16 actions:
+clean shared file reread, dirty deleted buffer and same document ID preserved
+through real Host restart, missing/unregistered refusal, original ephemeral
+reference ID restored after restart, read-only edit and sibling refusal,
+source/reference sentinels preserved. Only original Developer process.
+Prior ABI5 direct storage/batch/path and genuine original Workers also
+requalified, no real user/protected files or external provider process.
+
 ## Fixture-only explicit opt-in
 
 A trusted deployment test on a disposable source can select:
@@ -149,13 +195,13 @@ TALYX_DEVELOPER_STORAGE_DISPOSABLE=yes
 The exact absolute artifact SHA and fixture gate are checked before a source
 or checkpoint write transaction. The original project registration metadata
 path is independent. No provider, document or public input can select a
-native extension. Native ABI 4 specified (obsolete ABI 1/2/3 rejected), wrong hash or missing disposable
+native extension. Native ABI 5 specified (obsolete ABI 1/2/3/4 rejected), wrong hash or missing disposable
 gate fails closed. The expected current CPython extension ABI must match
 the original worker; this Linux CPython3.12 verification is not shipped
 Python3.13, macOS or Windows packaging qualification.
 
 Built with locked offline Rust1.101 / PyO3 0.24.2, actual fixture library
-SHA-256 `e2a1a570570d15ebb9e8cc93b4344ac27288f98c438493a8cb353a73638dee69`.
+SHA-256 `67fce30e8afa988c26051ea6c3d02bd0e4b2a44c019c447d6b4bebfbd8744431`.
 
 ```sh
 PYO3_PYTHON=/path/to/original/python cargo build --locked
@@ -171,6 +217,8 @@ PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_batch_worke
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_project_worker.py /absolute/path/to/libtalyx_developer_storage.so
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/path_read_store.py /absolute/path/to/libtalyx_developer_storage.so
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_path_worker.py /absolute/path/to/libtalyx_developer_storage.so
+PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/locate_store.py /absolute/path/to/libtalyx_developer_storage.so
+PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_admission_worker.py /absolute/path/to/libtalyx_developer_storage.so
 ```
 
 Actual original/native ProjectService results and source bytes matched
