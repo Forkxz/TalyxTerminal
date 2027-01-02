@@ -339,4 +339,4 @@ mod tests {
 }
 
 #[cfg(target_os = "linux")]
-mod socket;
+pub(super) mod socket;

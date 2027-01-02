@@ -6,8 +6,8 @@ from live_events import event_sub,event_item
 from tests.platform.harness import write_contract
 from kernel.native_registry import RegistryUnavailable,UNKNOWN
 from talyx_sdk.errors import ContractError
-async def integrated(coordinated=False,unified=False,promotion=False):
-    f,base=fixture(True,registry=True,coordinated=coordinated,unified=unified,promotion=promotion)
+async def integrated(coordinated=False,unified=False,promotion=False,owned=False):
+    f,base=fixture(True,registry=True,coordinated=coordinated,unified=unified,promotion=promotion,owned=owned)
     entry=base/"entry.py";entry.write_text(entry.read_text()+STREAM_EXTRA);write_contract(f.official/"echo")
     try:
         async with actual(f,True) as p:
@@ -15,7 +15,12 @@ async def integrated(coordinated=False,unified=False,promotion=False):
             assert reg is f._registry and all(x.registry is reg for x in (r.native_waiting,r.native_calls,r.native_streams,r.native_events))
             old=p.process("echo");ep=old.endpoint;codec=ep.framing
             key=reg.key(ep)
-            assert codec.registry_key==key==codec.lib.talyx_socket_generation(codec.handle)
+            assert codec.registry_key==key
+            if owned:
+                assert codec.runtime is f._runtime and f._runtime.sockets[key] is codec
+                assert f._runtime.socket_count()==2
+                assert codec._counts()[0]>=0
+            else:assert key==codec.lib.talyx_socket_generation(codec.handle)
             assert reg.admit(ep,provider=True)==key
             assert reg.key(p.host.internal)!=reg.key(p.host.platform)
             async with await authenticated(p) as a,await authenticated(p) as b:
@@ -105,8 +110,8 @@ async def integrated(coordinated=False,unified=False,promotion=False):
             await until(lambda:not reg.known(eb))
         assert reg.handle is None
     finally:f.close()
-async def readiness_fault(coordinated=False,unified=False,promotion=False):
-    f,base=fixture(True,registry=True,coordinated=coordinated,unified=unified,promotion=promotion)
+async def readiness_fault(coordinated=False,unified=False,promotion=False,owned=False):
+    f,base=fixture(True,registry=True,coordinated=coordinated,unified=unified,promotion=promotion,owned=owned)
     try:
         async with actual(f,True) as p:
             r=p.host.router;reg=r.native_registry

@@ -292,7 +292,7 @@ class NativeWorkerFixture:
     No CLI/environment/remote option, generic executable or arguments,
     or production Market/Chart/provider worker path.
     """
-    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False, native_socket=False, registry=False, coordinated=False, unified=False, promotion=False):
+    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False, native_socket=False, registry=False, coordinated=False, unified=False, promotion=False, owned_sockets=False):
         self._binary=_verified_binary(binary,digest)
         if (waiting_binary is None)!=(waiting_digest is None):raise NativeWorkerUnavailable()
         self._waiting_raw=_verified_binary(waiting_binary,waiting_digest) if waiting_binary is not None else None
@@ -315,6 +315,8 @@ class NativeWorkerFixture:
         if type(coordinated) is not bool or (coordinated and not registry):raise NativeWorkerUnavailable()
         if type(unified) is not bool or (unified and not coordinated):raise NativeWorkerUnavailable()
         if type(promotion) is not bool or (promotion and not unified):raise NativeWorkerUnavailable()
+        if type(owned_sockets) is not bool or (owned_sockets and not promotion):raise NativeWorkerUnavailable()
+        self._owned_sockets=owned_sockets
         self._promotion_enabled=promotion
         self._unified_enabled=unified
         self._runtime=None
@@ -417,7 +419,7 @@ class NativeWorkerFixture:
                 or not gate.admits(process,pid)):
             raise NativeWorkerUnavailable()
         from kernel.native_socket import NativeSocket
-        gate.framing=NativeSocket(self._waiting.lib,sock)
+        gate.framing=NativeSocket(self._waiting.lib,sock,runtime=self._runtime if self._owned_sockets else None)
         self._framing_generations.add(gate.generation)
         return gate.framing
 

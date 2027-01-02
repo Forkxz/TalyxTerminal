@@ -4,8 +4,8 @@ from unittest.mock import patch
 from live_framing import (fixture,benchmark,actual,authenticated,ownership,identity,gone,recv,send,ack,repeated,item,end,no_frame,until,wire,ContractError)
 from kernel.native_socket import NativeSocket,_QUEUE
 
-async def real_socket():
-    f,base=fixture(False,native_socket=True)
+async def real_socket(owned=False):
+    f,base=fixture(False,native_socket=True,owned=owned)
     seen={};adopted={}
     original_read=NativeSocket.read_frame
     original_create=f.create_socket
@@ -17,7 +17,10 @@ async def real_socket():
         n=struct.unpack("I",fcntl.ioctl(sock,0x541B,struct.pack("I",0)))[0] # Linux FIONREAD; no payload read
         inode=os.fstat(sock.fileno()).st_ino
         result=original_create(process,gate,pid,sock)
-        assert sock.fileno()==-1 and os.fstat(result.fd).st_ino==inode
+        if owned:
+            assert sock.fileno()==result.fd and result.handle is None and result.raw is sock
+            assert result not in f._runtime.sockets.values()
+        else:assert sock.fileno()==-1 and os.fstat(result.fd).st_ino==inode
         adopted[result]=(n,inode)
         return result
     f.create_socket=create
@@ -28,6 +31,14 @@ async def real_socket():
                 assert isinstance(conn,NativeSocket) and conn is ep.writer is ep.framing
                 assert g.receipt.worker==ep.pid and seen[conn]==("event","echo.pinged") and adopted[conn][0]>0
                 assert conn.read_registered and conn.fd in conn.loop._selector.get_map()
+                if owned:
+                    assert conn.raw is None and os.fstat(conn.fd).st_ino==adopted[conn][1]
+                    assert conn.handle==f._runtime.handle and f._runtime.sockets[conn.registry_key] is conn
+                    assert f._runtime.socket_count()==2
+                    # Wrong/unregistered generation lookup does not touch either
+                    # existing independently authenticated worker.
+                    assert conn.lib.talyx_runtime_socket_recv(f._runtime.handle,65536)==-1
+                    print("PASS actual runtime-owned socket deferred until registered pending generation, same inode, exact owner inventory 2; foreign key refused",flush=True)
                 before=len(f._framing_generations)
                 r,w=await asyncio.open_connection("127.0.0.1",p.host.supervisor.port)
                 w.write(wire.frame({"t":"hello","module":"echo","pid":os.getpid(),"token":"fixture-invalid"})+
@@ -81,14 +92,20 @@ async def real_socket():
                     print("PASS actual slow original SDK native queue",queued,"max allocated",conn.metrics["max_allocated"],"bytes, drain waited, 24x1MiB replies exact",round(time.monotonic()-started,3),"s",flush=True)
                     for fault,reason in (("oversize-body","oversize"),("oversize-head","oversize"),("bad-json","invalid-envelope"),("truncated","truncated"),("clean-eof","clean-eof")):
                         process=p.process("echo");old=process.process;g=process.native_launch;c=g.framing
-                        owned=[identity(x) for x in ownership(p,"echo",True)]
+                        owned_processes=[identity(x) for x in ownership(p,"echo",True)]
                         try:await asyncio.wait_for(p.call("echo.native_frame_fault",{"kind":fault}),6)
                         except ContractError as e:assert e.code=="provider_restarted" and e.execution=="unknown",(fault,e.to_dict())
                         else:raise AssertionError("fault admitted")
                         await until(lambda:c.handle is None)
                         assert c.reason==reason and not c.read_registered and not c.write_registered,(fault,c.reason)
-                        await until(lambda:p.process("echo").process is not old and p.process("echo").state=="ready",15);await gone(owned)
+                        await until(lambda:p.process("echo").process is not old and p.process("echo").state=="ready",15);await gone(owned_processes)
                         fresh=p.process("echo").native_launch
+                        if owned:
+                            assert c.registry_key not in f._runtime.sockets
+                            assert f._runtime.socket_count()==2
+                            assert fresh.framing.registry_key!=c.registry_key
+                            assert c.lib.talyx_runtime_socket_recv(f._runtime.handle,c.registry_key)==-1
+                            assert c.lib.talyx_runtime_socket_free(f._runtime.handle,c.registry_key)==-1
                         assert fresh.framing is not c and fresh.generation!=g.generation
                         assert (await p.call("echo.whoami"))["pid"]==fresh.receipt.worker
                         print("PASS actual native socket",fault,"old readiness unregistered/dropped, pending unknown, fresh exact generation",flush=True)
@@ -99,11 +116,12 @@ async def real_socket():
                 listener=p.host.supervisor.server
             assert all(c.handle is None and not c.read_registered and not c.write_registered for c in current)
             assert listener.closed and listener.sock.fileno()==-1 and not listener.tasks
+            if owned:assert not f._runtime.sockets and not f._runtime.handle
             print("PASS actual original Host.close native sockets/selector/accept and all accepted tasks retired",flush=True)
     finally:f.close()
 
-async def overflow():
-    f,base=fixture(False,native_socket=True)
+async def overflow(owned=False):
+    f,base=fixture(False,native_socket=True,owned=owned)
     try:
         async with actual(f,True) as p:
             echo=p.process("echo");old=echo.process;g=echo.native_launch;c=g.framing
@@ -121,8 +139,8 @@ async def overflow():
             assert p.process("echo").native_launch.framing is not c
             print("PASS actual native queue overflow failclosed",c.metrics["max_allocated"],"of",_QUEUE,"allocated bytes; terminal errors",len(errors),"unknown",sum(x.execution=="unknown" for x in errors),"old fd unregistered, peer alive, fresh generation no replay",flush=True)
     finally:f.close()
-async def cancelled_close():
-    f,_=fixture(False,native_socket=True,bench=True)
+async def cancelled_close(owned=False):
+    f,_=fixture(False,native_socket=True,bench=True,owned=owned)
     try:
         async with actual(f,True) as p:
             conns=[p.process(m).native_launch.framing for m in ("echo","consumer")]
@@ -143,12 +161,18 @@ async def cancelled_close():
                 else:raise AssertionError("cancelled shutdown reported success")
                 assert all(c.handle is None and not c.read_registered and not c.write_registered for c in conns)
                 assert listener.closed and listener.sock.fileno()==-1 and not listener.tasks
+                if owned:assert f._runtime.socket_count()==0
             print("PASS actual cancelled original stop_all waits owned socket/reader/writer/accept task retirement before cancellation returned",flush=True)
     finally:f.close()
 
 async def main():
     assert ctypes.CDLL(None).prctl(36,1,0,0,0)==0
-    await real_socket();await overflow();await cancelled_close()
+    owned="--owned" in sys.argv
+    await real_socket(owned);await overflow(owned);await cancelled_close(owned)
+    if owned:
+        for mode in (False,True,True,False):
+            await benchmark(False,native_socket=True,owned=mode,unified_socket=True)
+        return
     for framing,socket in ((False,False),(True,False),(False,True),(False,True),(True,False),(False,False)):
         await benchmark(framing,native_socket=socket)
 if __name__=="__main__":asyncio.run(main())

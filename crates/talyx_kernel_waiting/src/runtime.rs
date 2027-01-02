@@ -27,6 +27,7 @@ pub(super) struct Runtime {
     pub(super) plan: *mut c_void,
     plan_id: u64,
     plan_mask: u32,
+    pub(super) sockets: std::collections::BTreeMap<u64, Box<super::framing::socket::Socket>>,
     pub(super) promotion: Option<super::promotion::Promotion>,
 }
 impl Runtime {

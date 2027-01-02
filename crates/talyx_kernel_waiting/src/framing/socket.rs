@@ -12,7 +12,7 @@ const FRAMES: usize = 4096;
 const EOF: i32 = -4;
 const IO: i32 = -5;
 const FULL: i32 = -6;
-struct Socket {
+pub(crate) struct Socket {
     tcp: TcpStream,
     decoder: Decoder,
     queue: VecDeque<Vec<u8>>,
@@ -114,28 +114,34 @@ pub extern "C" fn talyx_socket_abi() -> u32 {
 /// Takes ownership unconditionally of one valid detached fd, even on refusal.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn talyx_socket_adopt(fd: i32) -> *mut c_void {
-    if fd < 0 {
-        return std::ptr::null_mut();
-    }
-    let tcp = unsafe { TcpStream::from_raw_fd(fd) };
-    if tcp.set_nonblocking(true).is_err()
-        || tcp.local_addr().map_or(true, |a| !a.ip().is_loopback())
-        || tcp.peer_addr().map_or(true, |a| !a.ip().is_loopback())
-    {
-        return std::ptr::null_mut();
-    }
-    Box::into_raw(Box::new(Socket {
-        tcp,
-        decoder: Decoder::default(),
-        queue: VecDeque::new(),
-        offset: 0,
-        allocated: 0,
-        pending: 0,
-        poison: 0,
-        generation: 0,
-    }))
-    .cast()
+    unsafe { Socket::adopt(fd) }.map_or(std::ptr::null_mut(), |s| Box::into_raw(Box::new(s)).cast())
 }
+impl Socket {
+    /// Consumes exactly one detached fd, including on refusal.
+    pub(crate) unsafe fn adopt(fd: i32) -> Option<Self> {
+        if fd < 0 {
+            return None;
+        }
+        let tcp = unsafe { TcpStream::from_raw_fd(fd) };
+        if tcp.set_nonblocking(true).is_err()
+            || tcp.local_addr().map_or(true, |a| !a.ip().is_loopback())
+            || tcp.peer_addr().map_or(true, |a| !a.ip().is_loopback())
+        {
+            return None;
+        }
+        Some(Self {
+            tcp,
+            decoder: Decoder::default(),
+            queue: VecDeque::new(),
+            offset: 0,
+            allocated: 0,
+            pending: 0,
+            poison: 0,
+            generation: 0,
+        })
+    }
+}
+
 macro_rules! sock {
     ($h:ident,$s:ident,$e:expr) => {{
         if $h.is_null() {

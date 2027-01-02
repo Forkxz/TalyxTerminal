@@ -429,3 +429,51 @@ works. Reuse prior actual original registry/call/stream/event fixtures
 under promotion mode. Locked native tests prove FIFO, exact
 generation/cancel/expiry, capacity/duplicate, full active version
 comparison and one-shot/unused plan semantics.
+
+### Stage 77: selected runtime-owned module sockets
+
+Explicit disposable Linux fixture `owned_sockets=True` requires the existing
+unified runtime and `promotion=True`. Default asyncio/SDK protocol and all
+older explicit selections retain their existing paths. The exact raw loopback
+hello reader and original one-time receipt, token and SDK PID authorization are
+unchanged. In the new mode the accepted socket stays with the raw Python
+holder until the original authenticated pending ModuleEndpoint is registered.
+Only then does the owned fd detach once into the Rust runtime; no duplicate fd,
+second reader, post-hello Python socket IO or exposed per-socket pointer.
+The original pre-auth reader does not prefetch the next bytes.
+
+The same existing Rust TcpStream/framing/FIFO object is now contained in the
+runtime's map under that exact monotonic registered module key; the registry
+allows a pending non-window, current logical-slot generation one adoption only,
+even after its socket is removed. This adds one flag to the *live* registry row,
+not another retired-generation table or wider identity ceiling. Send, receive,
+peek, take, enqueue, pump and counts are typed owner+generation methods with
+active registry membership; retired generations can only free their own object,
+never mutate a replacement. The Python adapter independently matches the exact
+object/key and original owner thread. Original selector readers/writers are
+unregistered before removal/drop and callbacks wake only the old holder; the
+Python owner refuses destruction while socket or ledger claims remain. The same
+32 MiB/4,096-frame FIFO, 256 KiB pump limit, decoder bounds, opaque bytes,
+original callback/authorization/dispatch logic, drain/error behavior and
+no replay remain. This is not a native permission engine, transport encryption,
+cross-process isolation, generic TCP API, or new production activation.
+
+Actual `tests/live_socket.py --owned` exercises original authenticated workers,
+same accepted socket inode, coalesced early bytes still in kernel, fragmented
+opaque frames, exact request/cursor/result, slow-reads and bounded overflow,
+each of five EOF/invalid/oversize conditions and fresh generation, normal and
+cancelled original shutdown. `tests/live_socket_receipt.py --owned` measures
+actual post-registration adoption, rather than raw holder creation, in the
+original receipt, PID, stale/reload and cancellation gate suite.
+`tests/live_promotion.py --owned` reuses the existing genuine promotion oracle
+with the new socket owner. Rust direct tests cover foreign owner/key, one-shot
+adopt, fd consumption on rejection, retirement preventing former I/O and exact
+retired free. Matched benchmark is a synthetic original SDK two-hop workload,
+not a production speed or latency claim.
+
+Registry lifetime cap 65,536, existing bounded metadata retention and ABA
+semantics remain unchanged. Long-running retired-metadata/RSS qualification
+and potential fenced reclaim are distinct future work. Native atomic active
+send/queue admission (distinguishing unsent admission from uncertain partial
+delivery) is not yet included; actual socket enqueue remains original dispatch
+after active ledger admission. Market/providers and Chart are unchanged.

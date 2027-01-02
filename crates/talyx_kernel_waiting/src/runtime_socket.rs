@@ -1,0 +1,146 @@
+//! Exact owner + registered module generation; existing Socket core is reused.
+use super::{framing::socket::*, runtime::Runtime};
+use std::ffi::c_void;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn talyx_runtime_socket_abi() -> u32 {
+    1
+}
+
+/// Consumes fd even on rejection. Pending registered module only, once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_socket_adopt(h: *mut c_void, key: u64, fd: i32) -> i32 {
+    let Some(s) = (unsafe { Socket::adopt(fd) }) else {
+        return -1;
+    };
+    if h.is_null() {
+        return -1;
+    }
+    let r = unsafe { &mut *h.cast::<Runtime>() };
+    if r.sockets.contains_key(&key) || !r.registry.claim_socket(key) {
+        return -1;
+    }
+    let mut s = Box::new(s);
+    if unsafe { talyx_socket_bind_generation((&mut *s as *mut Socket).cast(), key) } != 0 {
+        return -1;
+    }
+    r.sockets.insert(key, s);
+    0
+}
+
+/// Owner-only current generation I/O; retiring generations can only free.
+unsafe fn current(h: *mut c_void, key: u64) -> *mut c_void {
+    if h.is_null() {
+        return std::ptr::null_mut();
+    }
+    let r = unsafe { &mut *h.cast::<Runtime>() };
+    if !r.registry.active_exact(key) {
+        return std::ptr::null_mut();
+    }
+    r.sockets
+        .get_mut(&key)
+        .map_or(std::ptr::null_mut(), |s| (&mut **s as *mut Socket).cast())
+}
+macro_rules! forward {
+    ($new:ident,$old:ident $(,$arg:ident:$ty:ty)*) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $new(h:*mut c_void,key:u64 $(,$arg:$ty)*) -> i32 {
+            unsafe {$old(current(h,key) $(,$arg)*)}
+        }
+    }
+}
+forward!(talyx_runtime_socket_recv, talyx_socket_recv);
+forward!(talyx_runtime_socket_peek,talyx_socket_peek,out:*mut u32);
+forward!(talyx_runtime_socket_take,talyx_socket_take,out:*mut u8,n:usize);
+forward!(talyx_runtime_socket_enqueue,talyx_socket_enqueue,head:*const u8,a:usize,body:*const u8,b:usize);
+forward!(talyx_runtime_socket_pump, talyx_socket_pump);
+forward!(talyx_runtime_socket_counts,talyx_socket_counts,out:*mut u32);
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_socket_count(h: *mut c_void) -> i32 {
+    if h.is_null() {
+        return -1;
+    }
+    unsafe { (&*h.cast::<Runtime>()).sockets.len() as i32 }
+}
+/// Lookup does not depend on registry activity: original selector is already
+/// unregistered; exact retired owner can drop only its own socket.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_socket_free(h: *mut c_void, key: u64) -> i32 {
+    if h.is_null() {
+        return -1;
+    }
+    let r = unsafe { &mut *h.cast::<Runtime>() };
+    if r.sockets.remove(&key).is_none() {
+        return -1;
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{talyx_runtime_free, talyx_runtime_new, talyx_runtime_registry_apply};
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        os::fd::IntoRawFd,
+        time::Duration,
+    };
+    fn pair() -> (i32, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        p.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        (l.accept().unwrap().0.into_raw_fd(), p)
+    }
+    #[test]
+    fn exact_ownership_single_adoption_retirement_and_fresh_generation() {
+        unsafe {
+            let a = talyx_runtime_new();
+            let b = talyx_runtime_new();
+            let slot = talyx_runtime_registry_apply(a, 1, 0, 0) as u64;
+            let old = talyx_runtime_registry_apply(a, 2, slot, 1) as u64;
+            let (fd, mut peer) = pair();
+            assert_eq!(talyx_runtime_socket_adopt(a, old, fd), 0);
+            assert_eq!(talyx_runtime_socket_count(a), 1);
+            assert_eq!(talyx_runtime_socket_recv(b, old), -1);
+            let (fd, mut wrong) = pair();
+            assert_eq!(talyx_runtime_socket_adopt(b, old, fd), -1);
+            assert_eq!(wrong.read(&mut [0]).unwrap(), 0);
+            let (fd, mut duplicate) = pair();
+            assert_eq!(talyx_runtime_socket_adopt(a, old, fd), -1);
+            assert_eq!(duplicate.read(&mut [0]).unwrap(), 0);
+            assert_eq!(talyx_runtime_registry_apply(a, 3, old, slot), 0);
+            peer.write_all(&[2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}'])
+                .unwrap();
+            let mut received = false;
+            for _ in 0..100 {
+                if talyx_runtime_socket_recv(a, old) > 0 {
+                    received = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(received);
+            let mut lengths = [0; 2];
+            assert_eq!(talyx_runtime_socket_peek(a, old, lengths.as_mut_ptr()), 1);
+            assert_eq!(lengths, [2, 0]);
+            assert_eq!(talyx_runtime_socket_free(a, old), 0);
+            assert_eq!(talyx_runtime_socket_free(a, old), -1);
+            let (fd, mut duplicate) = pair();
+            assert_eq!(talyx_runtime_socket_adopt(a, old, fd), -1);
+            assert_eq!(duplicate.read(&mut [0]).unwrap(), 0);
+            assert_eq!(talyx_runtime_registry_apply(a, 5, old, slot), 0);
+            let fresh = talyx_runtime_registry_apply(a, 2, slot, 1) as u64;
+            let (fd, mut fresh_peer) = pair();
+            assert_eq!(talyx_runtime_socket_adopt(a, fresh, fd), 0);
+            assert_eq!(talyx_runtime_socket_recv(a, old), -1);
+            assert_eq!(talyx_runtime_registry_apply(a, 5, fresh, slot), 0);
+            assert_eq!(talyx_runtime_socket_recv(a, fresh), -1);
+            assert_eq!(talyx_runtime_socket_free(a, fresh), 0);
+            assert_eq!(fresh_peer.read(&mut [0]).unwrap(), 0);
+            assert_eq!(talyx_runtime_socket_count(a), 0);
+            talyx_runtime_free(a);
+            talyx_runtime_free(b);
+        }
+    }
+}

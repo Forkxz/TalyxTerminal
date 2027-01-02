@@ -12,6 +12,7 @@ const BAD: i64 = -1;
 struct Endpoint {
     slot: u64,
     ready: bool,
+    socket_taken: bool,
 }
 #[derive(Default)]
 pub(super) struct Registry {
@@ -22,6 +23,20 @@ pub(super) struct Registry {
     retired: BTreeMap<u64, u64>,
 }
 impl Registry {
+    pub(super) fn claim_socket(&mut self, key: u64) -> bool {
+        let Some(row) = self.endpoints.get_mut(&key) else {
+            return false;
+        };
+        if row.slot == 0
+            || row.ready
+            || row.socket_taken
+            || self.current.get(&row.slot) != Some(&key)
+        {
+            return false;
+        }
+        row.socket_taken = true;
+        true
+    }
     pub(super) fn active_exact(&self, key: u64) -> bool {
         self.endpoints.contains_key(&key)
     }
@@ -76,6 +91,7 @@ impl Registry {
                     Endpoint {
                         slot: a,
                         ready: b == 2,
+                        socket_taken: false,
                     },
                 );
                 if a != 0 {

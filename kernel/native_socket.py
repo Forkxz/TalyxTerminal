@@ -62,7 +62,7 @@ class RawListener:
 
 class NativeSocket:
     """Own one fd via Rust. No Python socket reads, writes or duplicate after detach."""
-    def __init__(self,lib,sock):
+    def __init__(self,lib,sock,*,runtime=None):
         self.lib=lib
         self.loop=asyncio.get_running_loop()
         lib.talyx_socket_abi.argtypes=[];lib.talyx_socket_abi.restype=ctypes.c_uint32
@@ -75,13 +75,40 @@ class NativeSocket:
         lib.talyx_socket_take.argtypes=[ctypes.c_void_p,ctypes.c_void_p,ctypes.c_size_t];lib.talyx_socket_take.restype=ctypes.c_int32
         lib.talyx_socket_enqueue.argtypes=[ctypes.c_void_p,ctypes.c_void_p,ctypes.c_size_t,ctypes.c_void_p,ctypes.c_size_t];lib.talyx_socket_enqueue.restype=ctypes.c_int32
         lib.talyx_socket_free.argtypes=[ctypes.c_void_p];lib.talyx_socket_free.restype=None
-        self.fd=sock.detach()
-        self.handle=lib.talyx_socket_adopt(self.fd) # consumes detached fd even on refusal
-        if not self.handle:raise FrameUnavailable("socket-adopt")
+        self.runtime=runtime;self.raw=None
+        self.fd=sock.fileno();self.handle=None
+        if runtime is None:
+            self.fd=sock.detach()
+            self.handle=lib.talyx_socket_adopt(self.fd) # consumes even on refusal
+            if not self.handle:raise FrameUnavailable("socket-adopt")
+        else:
+            # Original authenticated pending endpoint is registered before the
+            # single detach. No post-hello Python reads/writes.
+            runtime._owner()
+            self.raw=sock
+            for name in ("recv","peek","take","enqueue","pump","counts"):
+                old=getattr(lib,"talyx_socket_"+name);typed=getattr(lib,"talyx_runtime_socket_"+name)
+                typed.argtypes=[ctypes.c_void_p,ctypes.c_uint64,*old.argtypes[1:]];typed.restype=old.restype
         self.reason=None;self.reading=False;self.read_ready=asyncio.Event();self.drained=asyncio.Event();self.drained.set()
         self.read_registered=False;self.write_registered=False
         self.metrics={k:0 for k in ("chunks","read_bytes","frames","partial_reads","coalesced_frames","max_pending","encoded_frames","encoded_bytes","max_queued","max_allocated","read_waits","write_waits")}
+    @property
+    def can_bind(self):return bool(self.handle or self.raw is not None)
+    def _native(self,name,*args):
+        if self.runtime is None:return getattr(self.lib,"talyx_socket_"+name)(self.handle,*args)
+        self.runtime._owner()
+        if self.registry_key not in self.runtime.sockets or self.runtime.sockets[self.registry_key] is not self:
+            self._fail("runtime-socket-owner")
+        return getattr(self.lib,"talyx_runtime_socket_"+name)(self.runtime.handle,self.registry_key,*args)
     def bind_registry_key(self,key):
+        if self.runtime is not None:
+            if not self.can_bind or self.raw is None or hasattr(self,"registry_key") or asyncio.get_running_loop() is not self.loop:
+                self._fail("registry-rebind")
+            self.registry_key=key
+            raw=self.raw;self.raw=None
+            self.runtime.adopt_socket(key,self,raw.detach())
+            self.handle=self.runtime.handle # owner, not a socket pointer
+            return
         self._check()
         if hasattr(self,"registry_key"):self._fail("registry-rebind")
         self.lib.talyx_socket_bind_generation.argtypes=[ctypes.c_void_p,ctypes.c_uint64]
@@ -103,7 +130,7 @@ class NativeSocket:
     def _counts(self):
         self._check()
         values=(ctypes.c_uint32*3)()
-        self._status(self.lib.talyx_socket_counts(self.handle,values))
+        self._status(self._native("counts",values))
         a,b,c=values
         if a>_BUFFER or not 0<=b<=c<=_QUEUE:self._fail("native-count")
         self.metrics["max_pending"]=max(self.metrics["max_pending"],a)
@@ -123,12 +150,12 @@ class NativeSocket:
             while True:
                 self._check()
                 lengths=(ctypes.c_uint32*2)()
-                status=self.lib.talyx_socket_peek(self.handle,lengths)
+                status=self._native("peek",lengths)
                 if status==1:
                     h,b=lengths;before=self._counts()[0]
                     if not 0<h<=_HEAD or not 0<=b<=_BODY or before<8+h+b:self._fail("native-length")
                     raw=bytearray(h+b);out=(ctypes.c_ubyte*len(raw)).from_buffer(raw)
-                    self._status(self.lib.talyx_socket_take(self.handle,out,len(raw)))
+                    self._status(self._native("take",out,len(raw)))
                     after=self._counts()[0]
                     if before-after!=8+h+b:self._fail("native-consume")
                     if after:self.metrics["coalesced_frames"]+=1
@@ -140,7 +167,7 @@ class NativeSocket:
                     return env,bytes(memoryview(raw)[h:])
                 self._status(status)
                 if self._counts()[0]:self.metrics["partial_reads"]+=1
-                n=self.lib.talyx_socket_recv(self.handle)
+                n=self._native("recv")
                 if n<0:self._status(n)
                 if n:
                     if n>_CHUNK:self._fail("native-read")
@@ -155,7 +182,7 @@ class NativeSocket:
     def _pump(self):
         if not self.handle:return
         try:
-            self._status(self.lib.talyx_socket_pump(self.handle))
+            self._status(self._native("pump"))
             pending=self._counts()[1]
             if pending:
                 self.drained.clear()
@@ -177,7 +204,7 @@ class NativeSocket:
         if type(body) is not bytes:body=bytes(body)
         try:
             self._check()
-            self._status(self.lib.talyx_socket_enqueue(self.handle,NativeConnection._ptr(head),len(head),NativeConnection._ptr(body),len(body)))
+            self._status(self._native("enqueue",NativeConnection._ptr(head),len(head),NativeConnection._ptr(body),len(body)))
             self.metrics["encoded_frames"]+=1;self.metrics["encoded_bytes"]+=8+len(head)+len(body)
             self._counts();self._pump();self._check()
         except FrameUnavailable:
@@ -185,6 +212,9 @@ class NativeSocket:
     async def drain(self):
         self._check();await self.drained.wait();self._check()
     def close(self):
+        if self.raw is not None:
+            if asyncio.get_running_loop() is not self.loop:raise FrameUnavailable("loop")
+            self.raw.close();self.raw=None
         if not self.handle:return
         if asyncio.get_running_loop() is not self.loop:raise FrameUnavailable("loop")
         # Remove selector registrations *before* native socket drop, avoiding
@@ -192,6 +222,7 @@ class NativeSocket:
         if self.read_registered:self.loop.remove_reader(self.fd);self.read_registered=False
         if self.write_registered:self.loop.remove_writer(self.fd);self.write_registered=False
         handle=self.handle;self.handle=None
-        self.lib.talyx_socket_free(handle)
+        if self.runtime is None:self.lib.talyx_socket_free(handle)
+        else:self.runtime.free_socket(self.registry_key,self)
         if self.reason is None:self.reason="closed"
         self.read_ready.set();self.drained.set()

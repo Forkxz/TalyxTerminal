@@ -1,5 +1,5 @@
 """Actual original authenticated SDK/window atomic waiting promotion fixture."""
-import asyncio,ctypes,os,time
+import asyncio,ctypes,os,time,sys
 from live_calls import fixture,actual,authenticated,hold,reply,until,send,recv,no_frame
 from live_streams import EXTRA as STREAM_EXTRA,repeated,ack,end
 from tests.platform.harness import write_contract
@@ -25,7 +25,7 @@ async def native_park_stream(params:Empty,call:Call)->AsyncIterator[dict[str,int
     yield {"n":0}
 """
 def setup_fixture():
-    f,base=fixture(True,registry=True,coordinated=True,unified=True,promotion=True)
+    f,base=fixture(True,registry=True,coordinated=True,unified=True,promotion=True,owned="--owned" in sys.argv)
     echo=base/"entry.py";echo.write_text(echo.read_text()+STREAM_EXTRA+PARK);write_contract(f.official/"echo")
     late=f.official/"late/backend/entry.py";late.write_text(late.read_text()+LATE_STREAM);write_contract(f.official/"late")
     return f,base,late.parent
@@ -242,8 +242,14 @@ async def main():
     from live_calls import actual_cases as calls
     from live_streams import actual_cases as streams
     from live_events import actual_cases as events
-    await integrated(True,True,True);await readiness_fault(True,True,True)
-    await calls(True,registry=True,coordinated=True,unified=True,promotion=True)
-    await streams(True,registry=True,coordinated=True,unified=True,promotion=True)
-    await events(True,registry=True,coordinated=True,unified=True,promotion=True)
+    owned="--owned" in sys.argv
+    await integrated(True,True,True,owned=owned);await readiness_fault(True,True,True,owned=owned)
+    if owned:
+        from live_retirement import reentrant,failure
+        await reentrant(True,True,owned=True)
+        await failure(False,True,True,owned=True)
+        await failure(True,True,True,owned=True)
+    await calls(True,registry=True,coordinated=True,unified=True,promotion=True,owned=owned)
+    await streams(True,registry=True,coordinated=True,unified=True,promotion=True,owned=owned)
+    await events(True,registry=True,coordinated=True,unified=True,promotion=True,owned=owned)
 if __name__=="__main__":asyncio.run(main())

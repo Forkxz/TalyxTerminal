@@ -407,7 +407,7 @@ class ModuleProcess:
             from kernel.native_registry import RegistryUnavailable
             try:
                 if (self.native_launch is None or framing is None or framing is not self.native_launch.framing
-                        or not self.native_launch.admits(self,pid) or not framing.handle):
+                        or not self.native_launch.admits(self,pid) or not framing.can_bind):
                     raise RegistryUnavailable()
                 framing.bind_registry_key(registry.register(endpoint,self.module_id))
             except (RegistryUnavailable,ConnectionError):

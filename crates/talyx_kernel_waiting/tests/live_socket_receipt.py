@@ -6,15 +6,26 @@ from tests.platform.harness import prepare
 from tests.platform.test_window import Window
 async def main():
     assert ctypes.CDLL(None).prctl(36,1,0,0,0)==0
-    f,_=fixture(False,native_socket=True,bench=True)
+    owned="--owned" in sys.argv
+    f,_=fixture(False,native_socket=True,bench=True,owned=owned)
     prepare(f.official,("late",))
     # Reuse original receipt oracle with the same selected waiting ledger,
     # other three optional ledgers off.
-    f._inflight_enabled=f._streams_enabled=f._events_enabled=False
+    if not owned:f._inflight_enabled=f._streams_enabled=f._events_enabled=False
     sentinel=subprocess.Popen([sys.executable,"-c","import time; time.sleep(120)"],start_new_session=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     adopted=[];original=f.create_socket
     def create(process,gate,pid,sock):
-        c=original(process,gate,pid,sock);adopted.append(gate.generation);return c
+        c=original(process,gate,pid,sock)
+        if owned:
+            bind=c.bind_registry_key
+            def observed(key):
+                assert c.raw is sock and c.handle is None
+                bind(key)
+                assert sock.fileno()==-1 and f._runtime.sockets[key] is c
+                adopted.append(gate.generation)
+            c.bind_registry_key=observed
+        else:adopted.append(gate.generation)
+        return c
     f.create_socket=create
     try:
         async with actual(f,True) as p:

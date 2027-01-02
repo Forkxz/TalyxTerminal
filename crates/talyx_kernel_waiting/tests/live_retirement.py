@@ -7,13 +7,13 @@ from tests.platform.harness import write_contract
 from kernel.native_retirement import Output
 from kernel.native_registry import RegistryUnavailable
 
-def setup_fixture(unified=False,promotion=False):
-    f,base=fixture(True,registry=True,coordinated=True,unified=unified,promotion=promotion)
+def setup_fixture(unified=False,promotion=False,owned=False):
+    f,base=fixture(True,registry=True,coordinated=True,unified=unified,promotion=promotion,owned=owned)
     entry=base/"entry.py";entry.write_text(entry.read_text()+STREAM_EXTRA);write_contract(f.official/"echo")
     return f,base
 
-async def reentrant(unified=False,promotion=False):
-    f,base=setup_fixture(unified=unified,promotion=promotion)
+async def reentrant(unified=False,promotion=False,owned=False):
+    f,base=setup_fixture(unified=unified,promotion=promotion,owned=owned)
     try:
         async with actual(f,True) as p:
             r=p.host.router;tx=r.native_retirement;reg=r.native_registry
@@ -83,8 +83,8 @@ async def reentrant(unified=False,promotion=False):
                 print("PASS actual original stopped-module queued callback sees exact queue already removed, reentrant same-slot call refused not_started, no SDK effect and slot fence released",flush=True)
     finally:f.close()
 
-async def failure(postcommit,unified=False,promotion=False):
-    f,base=setup_fixture(unified=unified,promotion=promotion)
+async def failure(postcommit,unified=False,promotion=False,owned=False):
+    f,base=setup_fixture(unified=unified,promotion=promotion,owned=owned)
     try:
         async with actual(f,True) as p:
             r=p.host.router;tx=r.native_retirement;reg=r.native_registry

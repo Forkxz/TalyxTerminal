@@ -20,7 +20,14 @@ class NativeRuntime:
         lib.talyx_runtime_inventory.restype=ctypes.c_int32
         self.handle=lib.talyx_runtime_new()
         if not self.handle:raise RuntimeUnavailable()
-        self.claims=set();self.used=set()
+        self.claims=set();self.used=set();self.sockets={}
+        lib.talyx_runtime_socket_abi.argtypes=[];lib.talyx_runtime_socket_abi.restype=ctypes.c_uint32
+        if lib.talyx_runtime_socket_abi()!=1:raise RuntimeUnavailable()
+        lib.talyx_runtime_socket_adopt.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_int]
+        lib.talyx_runtime_socket_adopt.restype=ctypes.c_int32
+        lib.talyx_runtime_socket_free.argtypes=[ctypes.c_void_p,ctypes.c_uint64]
+        lib.talyx_runtime_socket_free.restype=ctypes.c_int32
+        lib.talyx_runtime_socket_count.argtypes=[ctypes.c_void_p];lib.talyx_runtime_socket_count.restype=ctypes.c_int32
     def _owner(self):
         if threading.get_ident()!=self.thread or not self.handle:raise RuntimeUnavailable()
     def claim(self,domain):
@@ -40,9 +47,29 @@ class NativeRuntime:
         out=(ctypes.c_uint64*4)()
         if self.lib.talyx_runtime_inventory(self.handle,out)!=0:raise RuntimeUnavailable()
         return tuple(out)
+    def adopt_socket(self,key,conn,fd):
+        import os
+        from .native_framing import FrameUnavailable
+        try:
+            self._owner()
+            if key in self.sockets:raise RuntimeUnavailable()
+        except RuntimeUnavailable:
+            os.close(fd);raise FrameUnavailable("runtime-adopt") from None
+        if self.lib.talyx_runtime_socket_adopt(self.handle,key,fd)!=0:raise FrameUnavailable("runtime-adopt")
+        self.sockets[key]=conn
+    def free_socket(self,key,conn):
+        self._owner()
+        if self.sockets.get(key) is not conn or self.lib.talyx_runtime_socket_free(self.handle,key)!=0:
+            raise RuntimeUnavailable()
+        del self.sockets[key]
+    def socket_count(self):
+        self._owner()
+        count=self.lib.talyx_runtime_socket_count(self.handle)
+        if count!=len(self.sockets):raise RuntimeUnavailable()
+        return count
     def close(self):
         if not self.handle:return
         self._owner()
         # Never free while an adapter still borrows this owner.
-        if self.claims:raise RuntimeUnavailable()
+        if self.claims or self.sockets or self.socket_count():raise RuntimeUnavailable()
         self.lib.talyx_runtime_free(self.handle);self.handle=None
