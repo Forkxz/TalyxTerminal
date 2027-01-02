@@ -190,3 +190,14 @@ checkpoint serializer/copy transport. Original file/undo/schedule authority
 unchanged. `tests/history_differential.py <extension-directory>` uses real
 disposable AsyncSqliteSaver, inert messages, scoped dirty rewind/fork/rewrite
 without undo, no model/provider/tools/real data.
+
+Bot runtime native ownership: selected BotRuntime owns the original exact
+workspace runner/signal pair, subscription/signature, consolidator, backoff,
+coalesce timers and listener handles. Original asyncio/Host owns creation and
+cancellation, workspace authorization, event stream and schedule/approval/
+provider/notification effects. No extra timer/dispatch or second runtime.
+Run `tests/bot_runtime_differential.py <extension-directory>` with the original
+disposable guard to exercise actual BotWorker start/run/listener reconnect,
+workspace close/reopen and exact old task/subscription/timer retirement using
+inert local streams and refusing turn/notice fixtures. No provider, tool or
+network action runs.

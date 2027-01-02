@@ -88,14 +88,20 @@ child/provider qualification. Native Bot wake receipt bookkeeping now owns the
 original scoped pending/busy reads, admitted durable turn link, terminal result
 projection and exact transaction-bound wake receipt; the original async worker
 loops, admission/budget/pause/approval, events, notifications and group authority
-remain Python. The local differential uses inert turn/notice adapters only.
+remain Python. Native BotRuntime now also owns the original workspace task and
+signal pair, scoped subscription/signature, consolidator, retry/coalesce
+resources and three original listener handles. Exact current-task/timer identity
+prevents a stale resource from retiring a replacement. Python still creates,
+cancels and awaits original asyncio tasks, Host subscriptions and timers;
+original workspace authorization and event/approval/dispatch semantics are
+unchanged. The actual original start/run/reconnect/close/reopen differential
+uses inert local streams and a refusing turn/notice adapter only.
 History now selects the original scoped boundary, ordered card snapshots,
 dirty checkpoint/interrupt refusal, trim clamp, branch insert and fork
 reference/child-detail copies in native data code. The actual original
 LangGraph AsyncSqliteSaver remains the sole graph/checkpoint serialization
 and async ancestry authority; file and undo operations, original user and
-scheduler authority are unchanged. Continue the checkpoint adapter and Bot
-asynchronous lifecycle ownership with the same
+scheduler authority are unchanged. Continue the checkpoint/provider transport boundary with the same
 durable/Host lifecycle. For every domain boundary, preserve cancellation,
 current generation, original usage attribution, original authorization
 scope, one-time consumptions, pause/expiry/restart and explicit failure

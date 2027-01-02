@@ -6,7 +6,9 @@ use pyo3::{
 };
 mod bot;
 mod bot_receipts;
+mod bot_runtime;
 use bot_receipts::*;
+use bot_runtime::*;
 mod child;
 mod child_execution;
 use child_execution::*;
@@ -749,6 +751,8 @@ fn delete(s: &O<'_>, id: &O<'_>) -> PyResult<()> {
 fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ExecutionCoordinator>()?;
     m.add_class::<ChildExecution>()?;
+    m.add_class::<ScopedBotMap>()?;
+    m.add_class::<BotRuntime>()?;
     m.add_class::<GraphAttempt>()?;
     m.add_class::<GraphStream>()?;
     m.add_class::<ModelProjection>()?;

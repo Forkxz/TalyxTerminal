@@ -279,16 +279,26 @@ def format_observed_events(cause: dict) -> str:
 class BotWorker:
     def __init__(self, bots):
         self.bots, self.agent, self.db, self.store = bots, bots.agent, bots.db, bots.store
-        self.tasks, self.signals, self.subs, self.consolidators = {}, {}, {}, {}
-        self.sub_retry = {}
+        self.runtime = self.store._native_core.BotRuntime() if self.store._native_core is not None else None
+        if self.runtime is None:
+            self.tasks, self.signals, self.subs, self.consolidators = {}, {}, {}, {}
+            self.sub_retry = {}
+            self.event_coalesce_until, self.coalesce_timers = {}, {}
+        else:
+            self.tasks, self.signals = self.runtime.tasks, self.runtime.signals
+            self.subs, self.consolidators = self.runtime.subs, self.runtime.consolidators
+            self.sub_retry = self.runtime.sub_retry
+            self.event_coalesce_until, self.coalesce_timers = self.runtime.event_coalesce_until, self.runtime.coalesce_timers
         self.backoff_initial = BACKOFF_INITIAL_SECONDS
         self.backoff_max = BACKOFF_MAX_SECONDS
         self.sub_ready_delay = SUBSCRIPTION_READY_DELAY_SECONDS
         self.event_coalesce_seconds = EVENT_COALESCE_SECONDS
-        self.event_coalesce_until: dict[tuple[str, str], float] = {}
-        self.coalesce_timers: dict[tuple[str, str], asyncio.TimerHandle] = {}
         self.open = set()
-        self.listeners = []
+        self._listeners = [] if self.runtime is None else None
+
+    @property
+    def listeners(self):
+        return self._listeners if self.runtime is None else self.runtime.listeners()
 
     async def start(self):
         ctx = self.agent.ctx
@@ -299,7 +309,7 @@ class BotWorker:
         await self.catalog()
         for ws in self.open:
             self.ensure(ws)
-        self.listeners = [
+        listeners = [
             asyncio.create_task(
                 self._run_listener(
                     "platform.workspace.changes",
@@ -325,6 +335,16 @@ class BotWorker:
                 )
             ),
         ]
+        if self.runtime is None:
+            self._listeners = listeners
+        else:
+            try:
+                self.runtime.attach_listeners(listeners)
+            except BaseException:
+                for task in listeners:
+                    task.cancel()
+                await asyncio.gather(*listeners, return_exceptions=True)
+                raise
 
     async def _resync_workspaces(self):
         try:
@@ -527,9 +547,19 @@ class BotWorker:
             self.signal(ws)
             return
         if self.needed(ws):
-            self.signals[ws] = asyncio.Event()
+            signal = asyncio.Event()
+            if self.runtime is None:
+                self.signals[ws] = signal
             activity = self.agent.ctx.activity(ws, t("Agent routines and bots"), origin="ai")
-            self.tasks[ws] = activity.add_task(asyncio.create_task(self.run(ws)))
+            task = activity.add_task(asyncio.create_task(self.run(ws)))
+            if self.runtime is None:
+                self.tasks[ws] = task
+            else:
+                try:
+                    self.runtime.admit_workspace(ws, task, signal)
+                except BaseException:
+                    task.cancel()
+                    raise
 
     def needed(self, ws):
         """A bot that wakes by itself, a chat routine, or any pending/running wake to finish."""
@@ -586,29 +616,37 @@ class BotWorker:
                 except TimeoutError:
                     continue
         finally:
-            consolidator = self.consolidators.pop(ws, None)
-            children = [
-                task for (workspace, _), (_, task) in list(self.subs.items()) if workspace == ws
-            ]
-            if consolidator is not None:
-                children.append(consolidator)
-            for task in children:
-                task.cancel()
-            await asyncio.gather(*children, return_exceptions=True)
-            for key in list(self.subs):
-                if key[0] == ws:
-                    del self.subs[key]
-            for key in list(self.sub_retry):
-                if key[0] == ws:
-                    del self.sub_retry[key]
-            for key in list(self.coalesce_timers):
-                if key[0] == ws:
-                    self.coalesce_timers.pop(key).cancel()
-            for key in list(self.event_coalesce_until):
-                if key[0] == ws:
-                    del self.event_coalesce_until[key]
+            current = asyncio.current_task()
+            if self.runtime is None or self.runtime.current_workspace(ws, current):
+                await self._cleanup_workspace(ws, current)
+
+    async def _cleanup_workspace(self, ws, current):
+        consolidator = self.consolidators.pop(ws, None)
+        children = [
+            task for (workspace, _), (_, task) in list(self.subs.items()) if workspace == ws
+        ]
+        if consolidator is not None:
+            children.append(consolidator)
+        for task in children:
+            task.cancel()
+        await asyncio.gather(*children, return_exceptions=True)
+        for key in list(self.subs):
+            if key[0] == ws:
+                del self.subs[key]
+        for key in list(self.sub_retry):
+            if key[0] == ws:
+                del self.sub_retry[key]
+        for key in list(self.coalesce_timers):
+            if key[0] == ws:
+                self.coalesce_timers.pop(key).cancel()
+        for key in list(self.event_coalesce_until):
+            if key[0] == ws:
+                del self.event_coalesce_until[key]
+        if self.runtime is None:
             self.tasks.pop(ws, None)
             self.signals.pop(ws, None)
+        else:
+            self.runtime.retire_workspace(ws, current)
 
     def _schedule_event_coalesce(self, ws: str, routine_id: str) -> None:
         if self.event_coalesce_seconds <= 0:
@@ -626,10 +664,14 @@ class BotWorker:
         loop = asyncio.get_running_loop()
 
         def _fire() -> None:
-            self.coalesce_timers.pop(key, None)
+            if self.runtime is None:
+                self.coalesce_timers.pop(key, None)
+            elif not self.runtime.retire_timer(key, timer):
+                return
             self.signal(ws)
 
-        self.coalesce_timers[key] = loop.call_later(self.event_coalesce_seconds, _fire)
+        timer = loop.call_later(self.event_coalesce_seconds, _fire)
+        self.coalesce_timers[key] = timer
 
     def _clear_event_coalesce(self, ws: str, routine_id: str) -> None:
         key = (ws, routine_id)
@@ -924,7 +966,10 @@ class BotWorker:
             if task.done() or not routine or signature != self._routine_signature(routine):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-                self.subs.pop(key, None)
+                if self.runtime is None:
+                    self.subs.pop(key, None)
+                else:
+                    self.runtime.retire_subscription(key, task)
         now = time.time()
         for key, routine in eligible.items():
             signature = self._routine_signature(routine)
