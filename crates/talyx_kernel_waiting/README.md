@@ -721,3 +721,57 @@ unmodified 30-second waiting expiry, paused late SDK 56×1MiB admission/refusal
 and actual SDK SIGKILL after accepted partial FIFO transfer verify exact once
 terminal and no replay. Unit real loopback verifies old triple ABI refuses
 recorded plan and only existing recorded commit may enqueue.
+
+### Selected module-origin READ and ordinary stream (Stage82)
+
+Separate explicit disposable `module_read_send=True` requires existing
+promotion/direct/unified owned-socket transport. Original Host.authorize
+and Host.resolve remain authoritative, including original requires,
+action callers, event/extension resolution and original caller stamping.
+Select only distinct ready ModuleEndpoint origins, ordinary namespace
+target module, exact action effects ('read',), or original non-event ordinary
+stream (empty route.effects). Original extension implementation routes,
+platform/self, AI/code, write/delete and original not-ready origins are
+untouched. Original module CallLog records write/delete only; ordinary
+subscriptions have no CallLog. No new read semantics inferred from body,
+no mutation bypass: original effect/permission declarations select the
+scope. Synthetic test markers merely observe whether SDK handlers ran.
+
+Python captures exact originally authorized scalar caller, original route
+object/owner/effects, capability, request/subscription and original opaque
+cursor. Pending scope is captured before asynchronous wait. Current exact
+origin and provider generation, original process/endpoint and actual
+both owned socket identities are checked before and after native mutation;
+stale selected route/caller refuses rather than falling back to legacy send.
+The native read ABI adds only ready-distinct-module owned origin guard
+to the same existing direct admission/encoder/FIFO transaction; direct
+selected read independently verifies actual versioned FIFO state. Pending
+read uses the same existing three-state waiting/active/FIFO selector and
+prepared versioned plan with exact new mode; legacy pair/window/recorded
+commit cannot consume it. No new ledger, business parser, duplicate
+callback, or record executor. Original authority, bodies, SDK routes,
+callbacks/cursor delivery and actual dispatch semantics remain Python.
+
+Exact capacity/expiry/cancel before actual queue is not_started, no
+fallback; attempted ambiguous or accepted partial FIFO is unknown and
+exact old socket is closed before any further pump. Original SDK itself
+may issue a **new** subscription after provider_restarted using its last
+received cursor (new original ID/generation); this is distinct from native
+retry/replay and is exercised against the real original worker. Native
+avoids replaying any old accepted or refused send.
+
+`tests/live_module_read.py` covers original actual consumer SDK calls and
+subscriptions direct/pending, actual caller/cursor/repeated items and
+unsubscribe, original denied caller before or after readiness, original
+SDK cancel propagation call+stream before/after readiness, true provider
+SIGKILL and original SDK cursor reopening, original stale authorization
+scope, forged-before/lost-after native FIFO ACK for both kinds/modes,
+foreign origin and reentrant cancellation of exact unused pending plan,
+56×1MiB actual paused direct/late SDK queue admission/refusals, actual
+accepted partial SIGKILL and actual original 30-second pending expiry.
+Native unit loopback verifies pending/nonmodule/stale/self origin rejection,
+actual owned ready module direct, and old mode refusal on read plan.
+Linux disposable selected tests only, per-socket and lifetime caps
+unchanged; aggregate queue/RSS and retained resource-lifetime qualification
+remain separate before any production adoption. No Market/source/provider,
+Chart, user data, Mac/Windows, production activation or performance claim.

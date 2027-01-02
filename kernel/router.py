@@ -389,10 +389,17 @@ class Router:
                 on_end(None, exc.to_dict())
             return
 
+        read_scope=(self.native_send.read_scope(origin,caller,route,envelope,1)
+                    if original_resolution and self.native_send is not None else None)
         recorded_wait_scope=(self.native_recorded.waiting_scope(origin,caller,route)
                              if original_resolution and self.native_recorded is not None else None)
         def send(endpoint: Endpoint,promotion=None) -> None:
             call=_Call(origin,origin_id,endpoint,capability,caller,route.effects,on_end)
+            if read_scope is not None:
+                forwarded={"t":"call","id":host_id,"cap":capability,"from":caller}
+                if promotion is None:self.native_send.dispatch(self.native_calls,host_id,call,forwarded,body,route,read_scope=read_scope)
+                else:self.native_promotion.admit(self.native_calls,host_id,call,promotion,forward=(forwarded,body,route),read_scope=read_scope)
+                return
             if promotion is not None and recorded_wait_scope is not None:
                 # Selected original authorization is immutable for this pending
                 # write; losing it cannot silently switch to pair-only send.
@@ -561,6 +568,7 @@ class Router:
                 origin.deliver({"t":"result","id":envelope.get("id",origin_id)},b"null")
             return
 
+        read_scope=self.native_send.read_scope(origin,caller,route,envelope,2) if self.native_send is not None else None
         def send(endpoint: Endpoint,promotion=None) -> None:
             if origin_id is None:
                 return
@@ -568,6 +576,10 @@ class Router:
             forwarded = {"t": "sub", "sub": host_id, "cap": capability, "from": caller}
             if "cursor" in envelope:
                 forwarded["cursor"] = envelope["cursor"]
+            if read_scope is not None:
+                if promotion is None:self.native_send.dispatch(self.native_streams,host_id,subscription,forwarded,body,route,read_scope=read_scope)
+                else:self.native_promotion.admit(self.native_streams,host_id,subscription,promotion,forward=(forwarded,body,route),read_scope=read_scope)
+                return
             if (self.native_send is not None and promotion is None
                     and self.native_send.selected(origin,endpoint,caller,route)):
                 self.native_send.dispatch(self.native_streams,host_id,subscription,forwarded,body,route)

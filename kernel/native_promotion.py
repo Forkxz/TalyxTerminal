@@ -34,6 +34,13 @@ class NativePromotion:
             lib.talyx_runtime_promote_send_prepare.restype=ctypes.c_uint64
             lib.talyx_runtime_promote_send_commit.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64,ctypes.POINTER(ctypes.c_uint64)]
             lib.talyx_runtime_promote_send_commit.restype=ctypes.c_int32
+        self.module_read_enabled=getattr(self.registry,"module_read_send",False)
+        if self.module_read_enabled:
+            lib.talyx_runtime_promote_read_prepare.argtypes=lib.talyx_runtime_promote_send_prepare.argtypes
+            lib.talyx_runtime_promote_read_prepare.restype=ctypes.c_uint64
+            lib.talyx_runtime_promote_read_commit.argtypes=lib.talyx_runtime_promote_send_commit.argtypes
+            lib.talyx_runtime_promote_read_commit.restype=ctypes.c_int32
+        self.module_read_commits=0
         self.recorded_enabled=getattr(self.registry,"recorded_waiting",False)
         if self.recorded_enabled:
             lib.talyx_runtime_promote_recorded_prepare.argtypes=lib.talyx_runtime_promote_send_prepare.argtypes
@@ -106,7 +113,7 @@ class NativePromotion:
     @staticmethod
     def _same(rows,before):
         return len(rows)==len(before) and all(a is b for a,b in zip(rows,before))
-    def admit(self,ledger,host_id,value,row,*,forward=None,recorded=None):
+    def admit(self,ledger,host_id,value,row,*,forward=None,recorded=None,read_scope=None):
         q=self.queue;reg=self.registry;kind=row.kind
         if q.records.get(row.ticket) is not row:return False
         if not (value.origin is row.item.origin and value.origin_id==row.item.origin_id
@@ -120,10 +127,10 @@ class NativePromotion:
             if recorded is not None:
                 return (self.recorded_enabled and recorded.waiting is row and recorded.row.call is value
                         and self.router.native_recorded.pending is recorded and self.router.native_recorded._current(recorded))
-            return gate._current(value,conn,route,waiting=True)
+            return gate._current(value,conn,route,waiting=True,read_scope=read_scope)
         if gate is not None:
             envelope,body,route=forward
-            if not self.send_enabled or not current():
+            if not self.send_enabled or not current() or not gate._read_frame(read_scope,envelope):
                 self.send_refusals+=1;self._refuse(row,self._error(kind));return False
             try:head,body=conn.prepare_frame(envelope,body)
             except Exception:
@@ -185,7 +192,7 @@ class NativePromotion:
                 size=8+len(head)+len(body)
                 if expected==1 and (beforefifo[1]+size>_QUEUE or beforefifo[2]>=LIMIT):expected=5
                 output=(ctypes.c_uint64*6)()
-                plan=(self.lib.talyx_runtime_promote_recorded_prepare if recorded is not None else self.lib.talyx_runtime_promote_send_prepare)(*args,NativeConnection._ptr(head),len(head),NativeConnection._ptr(body),len(body),output)
+                plan=(self.lib.talyx_runtime_promote_recorded_prepare if recorded is not None else self.lib.talyx_runtime_promote_read_prepare if read_scope is not None else self.lib.talyx_runtime_promote_send_prepare)(*args,NativeConnection._ptr(head),len(head),NativeConnection._ptr(body),len(body),output)
             expect=[expected,row.ticket,candidate.ticket if expected==1 else 0,kind,candidate.provider]
             if gate is not None:expect.append(beforefifo[9])
             if not plan or list(output)!=expect:
@@ -228,7 +235,7 @@ class NativePromotion:
                 if recorded is not None:
                     recorded.plan=plan
                     ack=self.lib.talyx_runtime_promote_recorded_commit(self.runtime.handle,plan,commit_now,out)
-                else:ack=self.lib.talyx_runtime_promote_send_commit(self.runtime.handle,plan,commit_now,out)
+                else:ack=(self.lib.talyx_runtime_promote_read_commit if read_scope is not None else self.lib.talyx_runtime_promote_send_commit)(self.runtime.handle,plan,commit_now,out)
             if ack!=expected:
                 self.ambiguous+=1;ambiguous=True;raise ValueError("ambiguous native promotion commit")
             committed=True;self.commits+=1
@@ -301,6 +308,7 @@ class NativePromotion:
                     return True # Only the Stage80 original record callback may enqueue.
                 if kind==2:value.sent=True
                 self.send_commits+=1
+                if read_scope is not None:self.module_read_commits+=1
                 conn.pump_accepted_frame(size)
                 if kind==2 and self.router.subscriptions.get(host_id) is value:self.router._native_stream_ack(value)
             except BaseException as exc:

@@ -29,6 +29,47 @@ pub unsafe extern "C" fn talyx_runtime_send(
     b: usize,
     out: *mut u64,
 ) -> i32 {
+    unsafe {
+        send(
+            h, kind, ticket, origin, provider, request, head, a, body, b, out, false,
+        )
+    }
+}
+/// Exact selected ready module origin, using identical admission/encode/FIFO.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_read_send(
+    h: *mut c_void,
+    kind: u64,
+    ticket: u64,
+    origin: u64,
+    provider: u64,
+    request: u64,
+    head: *const u8,
+    a: usize,
+    body: *const u8,
+    b: usize,
+    out: *mut u64,
+) -> i32 {
+    unsafe {
+        send(
+            h, kind, ticket, origin, provider, request, head, a, body, b, out, true,
+        )
+    }
+}
+unsafe fn send(
+    h: *mut c_void,
+    kind: u64,
+    ticket: u64,
+    origin: u64,
+    provider: u64,
+    request: u64,
+    head: *const u8,
+    a: usize,
+    body: *const u8,
+    b: usize,
+    out: *mut u64,
+    module_read: bool,
+) -> i32 {
     if h.is_null()
         || out.is_null()
         || head.is_null()
@@ -42,6 +83,13 @@ pub unsafe extern "C" fn talyx_runtime_send(
     }
     let r = unsafe { &mut *h.cast::<Runtime>() };
     if !r.registry.active_exact(origin) || !r.registry.ready_module_exact(provider) {
+        return -1;
+    }
+    if module_read
+        && (origin == provider
+            || !r.registry.ready_module_exact(origin)
+            || !r.sockets.contains_key(&origin))
+    {
         return -1;
     }
     let Some(socket) = r.sockets.get_mut(&provider) else {
@@ -237,6 +285,108 @@ mod tests {
             assert_eq!(&ledger[..2], &[1, 2]);
             assert_eq!(talyx_runtime_registry_apply(h, 5, p, slot), 0);
             assert_eq!(send(1, 3, o, 3, body, &mut ack), -1);
+            assert_eq!(talyx_runtime_socket_free(h, p), 0);
+            talyx_runtime_free(h);
+        }
+    }
+    #[test]
+    fn read_origin_requires_exact_ready_owned_module_and_distinct_mode() {
+        use crate::{promotion::*, runtime::talyx_runtime_waiting_apply};
+        unsafe {
+            let h = talyx_runtime_new();
+            let ps = talyx_runtime_registry_apply(h, 1, 0, 0) as u64;
+            let os = talyx_runtime_registry_apply(h, 1, 0, 0) as u64;
+            let p = talyx_runtime_registry_apply(h, 2, ps, 1) as u64;
+            let o = talyx_runtime_registry_apply(h, 2, os, 1) as u64;
+            let window = talyx_runtime_registry_apply(h, 2, 0, 2) as u64;
+            let adopt = |key| {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                let peer = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+                assert_eq!(
+                    talyx_runtime_socket_adopt(h, key, l.accept().unwrap().0.into_raw_fd()),
+                    0
+                );
+                peer
+            };
+            let mut peer = adopt(p);
+            assert_eq!(talyx_runtime_registry_apply(h, 3, p, ps), 0);
+            let bytes = b"opaque";
+            let mut ack = [0; 9];
+            let mut snap = [0; 10];
+            let send = |origin, provider, ticket, out: &mut [u64; 9]| {
+                talyx_runtime_read_send(
+                    h,
+                    1,
+                    ticket,
+                    origin,
+                    provider,
+                    ticket,
+                    b"{}".as_ptr(),
+                    2,
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    out.as_mut_ptr(),
+                )
+            };
+            assert_eq!(send(o, p, 1, &mut ack), -1); // pending origin
+            assert_eq!(send(window, p, 1, &mut ack), -1);
+            let _origin = adopt(o);
+            assert_eq!(send(o, p, 1, &mut ack), -1); // adopted but not ready
+            assert_eq!(talyx_runtime_registry_apply(h, 3, o, os), 0);
+            assert_eq!(send(o, o, 1, &mut ack), -1); // self
+            assert_eq!(send(o, p, 1, &mut ack), 1);
+            assert_eq!(ack, [16, 16, 1, 1, 1, o, p, 1, 16]);
+            assert_eq!(talyx_runtime_socket_pump(h, p), 0);
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut raw = [0; 16];
+            peer.read_exact(&mut raw).unwrap();
+            assert_eq!(&raw[8..], b"{}opaque");
+            let mut ws = [0; 1000];
+            let mut po = [0; 6];
+            assert_eq!(
+                talyx_runtime_waiting_apply(h, 1, 1, ps, o, 1, 2, 20, ws.as_mut_ptr(), 1000),
+                0
+            );
+            let plan = talyx_runtime_promote_read_prepare(
+                h,
+                1,
+                ps,
+                o,
+                1,
+                2,
+                20,
+                p,
+                2,
+                2,
+                10,
+                b"{}".as_ptr(),
+                2,
+                bytes.as_ptr(),
+                bytes.len(),
+                po.as_mut_ptr(),
+            );
+            assert_ne!(plan, 0);
+            assert_eq!(po, [1, 1, 2, 2, p, 2]);
+            assert_eq!(
+                talyx_runtime_promote_send_commit(h, plan, 11, snap.as_mut_ptr()),
+                -1
+            );
+            assert_eq!(
+                talyx_runtime_promote_recorded_commit(h, plan, 11, snap.as_mut_ptr()),
+                -1
+            );
+            assert_eq!(
+                talyx_runtime_promote_read_commit(h, plan, 11, snap.as_mut_ptr()),
+                1
+            );
+            assert_eq!(snap, [16, 16, 1, 2, 2, o, p, 2, 16, 3]);
+            assert_eq!(talyx_runtime_promote_free(h, plan), 0);
+            assert_eq!(talyx_runtime_socket_pump(h, p), 0);
+            peer.read_exact(&mut raw).unwrap();
+            assert_eq!(&raw[8..], b"{}opaque");
+            assert_eq!(talyx_runtime_registry_apply(h, 5, o, os), 0);
+            assert_eq!(send(o, p, 3, &mut ack), -1);
+            assert_eq!(talyx_runtime_socket_free(h, o), 0);
             assert_eq!(talyx_runtime_socket_free(h, p), 0);
             talyx_runtime_free(h);
         }

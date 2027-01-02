@@ -37,6 +37,7 @@ pub(super) struct Promotion {
     target: Target,
     send: Option<SendPlan>,
     recorded: bool,
+    module_read: bool,
     active_ticket: u64,
     active_request: u64,
     pub(super) used: bool,
@@ -113,6 +114,7 @@ pub unsafe extern "C" fn talyx_runtime_promote_prepare(
             out,
             None,
             false,
+            false,
         )
     }
 }
@@ -137,22 +139,8 @@ pub unsafe extern "C" fn talyx_runtime_promote_send_prepare(
     b: usize,
     out: *mut u64,
 ) -> u64 {
-    if head.is_null()
-        || a == 0
-        || a > 1024 * 1024
-        || b > 16 * 1024 * 1024
-        || (b > 0 && body.is_null())
-    {
-        return 0;
-    }
-    let head = unsafe { slice::from_raw_parts(head, a) };
-    let body = if b == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(body, b) }
-    };
     unsafe {
-        prepare(
+        frame_prepare(
             h,
             ticket,
             slot,
@@ -164,8 +152,12 @@ pub unsafe extern "C" fn talyx_runtime_promote_send_prepare(
             active_ticket,
             active_request,
             now,
+            head,
+            a,
+            body,
+            b,
             out,
-            Some((head, body)),
+            false,
             false,
         )
     }
@@ -188,6 +180,91 @@ pub unsafe extern "C" fn talyx_runtime_promote_recorded_prepare(
     body: *const u8,
     b: usize,
     out: *mut u64,
+) -> u64 {
+    unsafe {
+        frame_prepare(
+            h,
+            ticket,
+            slot,
+            origin,
+            request,
+            kind,
+            deadline,
+            provider,
+            active_ticket,
+            active_request,
+            now,
+            head,
+            a,
+            body,
+            b,
+            out,
+            true,
+            false,
+        )
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_promote_read_prepare(
+    h: *mut c_void,
+    ticket: u64,
+    slot: u64,
+    origin: u64,
+    request: u64,
+    kind: u64,
+    deadline: u64,
+    provider: u64,
+    active_ticket: u64,
+    active_request: u64,
+    now: u64,
+    head: *const u8,
+    a: usize,
+    body: *const u8,
+    b: usize,
+    out: *mut u64,
+) -> u64 {
+    unsafe {
+        frame_prepare(
+            h,
+            ticket,
+            slot,
+            origin,
+            request,
+            kind,
+            deadline,
+            provider,
+            active_ticket,
+            active_request,
+            now,
+            head,
+            a,
+            body,
+            b,
+            out,
+            false,
+            true,
+        )
+    }
+}
+unsafe fn frame_prepare(
+    h: *mut c_void,
+    ticket: u64,
+    slot: u64,
+    origin: u64,
+    request: u64,
+    kind: u64,
+    deadline: u64,
+    provider: u64,
+    active_ticket: u64,
+    active_request: u64,
+    now: u64,
+    head: *const u8,
+    a: usize,
+    body: *const u8,
+    b: usize,
+    out: *mut u64,
+    recorded: bool,
+    module_read: bool,
 ) -> u64 {
     if head.is_null()
         || a == 0
@@ -218,7 +295,8 @@ pub unsafe extern "C" fn talyx_runtime_promote_recorded_prepare(
             now,
             out,
             Some((head, body)),
-            true,
+            recorded,
+            module_read,
         )
     }
 }
@@ -237,6 +315,7 @@ unsafe fn prepare(
     out: *mut u64,
     frame: Option<(&[u8], &[u8])>,
     recorded: bool,
+    module_read: bool,
 ) -> u64 {
     if h.is_null()
         || out.is_null()
@@ -262,6 +341,14 @@ unsafe fn prepare(
             && (kind != 1
                 || origin == provider
                 || r.recorded.is_some()
+                || !r.registry.ready_module_exact(origin)
+                || !r.sockets.contains_key(&origin))
+        {
+            return 0;
+        }
+        if module_read
+            && (recorded
+                || origin == provider
                 || !r.registry.ready_module_exact(origin)
                 || !r.sockets.contains_key(&origin))
         {
@@ -390,6 +477,7 @@ unsafe fn prepare(
             target,
             send,
             recorded,
+            module_read,
             active_ticket,
             active_request,
             used: false,
@@ -402,7 +490,7 @@ unsafe fn prepare(
 /// monotonic deadline check before any swap. Status ACK as above.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn talyx_runtime_promote_commit(h: *mut c_void, id: u64, now: u64) -> i32 {
-    unsafe { commit(h, id, now, std::ptr::null_mut(), false) }
+    unsafe { commit(h, id, now, std::ptr::null_mut(), false, false) }
 }
 /// Commit versioned FIFO plan once, exact original waiting/active and
 /// outbound FIFO version+state. Output exact post FIFO snapshot, no pump.
@@ -416,7 +504,7 @@ pub unsafe extern "C" fn talyx_runtime_promote_send_commit(
     if out.is_null() {
         return -1;
     }
-    unsafe { commit(h, id, now, out, false) }
+    unsafe { commit(h, id, now, out, false, false) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn talyx_runtime_promote_recorded_commit(
@@ -428,9 +516,28 @@ pub unsafe extern "C" fn talyx_runtime_promote_recorded_commit(
     if out.is_null() {
         return -1;
     }
-    unsafe { commit(h, id, now, out, true) }
+    unsafe { commit(h, id, now, out, true, false) }
 }
-unsafe fn commit(h: *mut c_void, id: u64, now: u64, out: *mut u64, recorded: bool) -> i32 {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_promote_read_commit(
+    h: *mut c_void,
+    id: u64,
+    now: u64,
+    out: *mut u64,
+) -> i32 {
+    if out.is_null() {
+        return -1;
+    }
+    unsafe { commit(h, id, now, out, false, true) }
+}
+unsafe fn commit(
+    h: *mut c_void,
+    id: u64,
+    now: u64,
+    out: *mut u64,
+    recorded: bool,
+    module_read: bool,
+) -> i32 {
     if h.is_null() || now == 0 {
         return -1;
     }
@@ -439,7 +546,12 @@ unsafe fn commit(h: *mut c_void, id: u64, now: u64, out: *mut u64, recorded: boo
         let Some(p) = r.promotion.as_mut() else {
             return -1;
         };
-        if p.id != id || p.used || p.recorded != recorded || p.send.is_some() != !out.is_null() {
+        if p.id != id
+            || p.used
+            || p.recorded != recorded
+            || p.module_read != module_read
+            || p.send.is_some() != !out.is_null()
+        {
             return -1;
         }
         p.used = true;
@@ -452,6 +564,13 @@ unsafe fn commit(h: *mut c_void, id: u64, now: u64, out: *mut u64, recorded: boo
         }
         if recorded
             && (r.recorded.is_some()
+                || !r.registry.ready_module_exact(p.row.origin)
+                || !r.sockets.contains_key(&p.row.origin))
+        {
+            return -1;
+        }
+        if module_read
+            && (p.row.origin == p.provider
                 || !r.registry.ready_module_exact(p.row.origin)
                 || !r.sockets.contains_key(&p.row.origin))
         {

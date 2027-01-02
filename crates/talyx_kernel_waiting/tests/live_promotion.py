@@ -24,8 +24,8 @@ async def native_park_stream(params:Empty,call:Call)->AsyncIterator[dict[str,int
     await asyncio.Event().wait()
     yield {"n":0}
 """
-def setup_fixture(*,triple=False,recorded_waiting=False):
-    f,base=fixture(True,registry=True,coordinated=True,unified=True,promotion=True,owned=triple or "--owned" in sys.argv,direct=triple,triple=triple,recorded=recorded_waiting,recorded_waiting=recorded_waiting)
+def setup_fixture(*,triple=False,recorded_waiting=False,module_read=False):
+    f,base=fixture(True,registry=True,coordinated=True,unified=True,promotion=True,owned=triple or "--owned" in sys.argv,direct=triple,triple=triple,recorded=recorded_waiting,recorded_waiting=recorded_waiting,module_read=module_read)
     echo=base/"entry.py";echo.write_text(echo.read_text()+STREAM_EXTRA+PARK);write_contract(f.official/"echo")
     late=f.official/"late/backend/entry.py";late.write_text(late.read_text()+LATE_STREAM);write_contract(f.official/"late")
     return f,base,late.parent

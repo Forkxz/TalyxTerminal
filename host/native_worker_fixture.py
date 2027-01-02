@@ -292,7 +292,7 @@ class NativeWorkerFixture:
     No CLI/environment/remote option, generic executable or arguments,
     or production Market/Chart/provider worker path.
     """
-    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False, native_socket=False, registry=False, coordinated=False, unified=False, promotion=False, owned_sockets=False, direct_send=False, promotion_send=False, recorded_send=False, recorded_waiting=False):
+    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False, native_socket=False, registry=False, coordinated=False, unified=False, promotion=False, owned_sockets=False, direct_send=False, promotion_send=False, recorded_send=False, recorded_waiting=False, module_read_send=False):
         self._binary=_verified_binary(binary,digest)
         if (waiting_binary is None)!=(waiting_digest is None):raise NativeWorkerUnavailable()
         self._waiting_raw=_verified_binary(waiting_binary,waiting_digest) if waiting_binary is not None else None
@@ -320,6 +320,8 @@ class NativeWorkerFixture:
         if type(promotion_send) is not bool or (promotion_send and not direct_send):raise NativeWorkerUnavailable()
         if type(recorded_send) is not bool or (recorded_send and not promotion_send):raise NativeWorkerUnavailable()
         if type(recorded_waiting) is not bool or (recorded_waiting and not recorded_send):raise NativeWorkerUnavailable()
+        if type(module_read_send) is not bool or (module_read_send and not promotion_send):raise NativeWorkerUnavailable()
+        self._module_read_send=module_read_send
         self._recorded_waiting=recorded_waiting
         self._recorded_send=recorded_send
         self._promotion_send=promotion_send
@@ -443,6 +445,7 @@ class NativeWorkerFixture:
         self._registry.promotion_send=self._promotion_send
         self._registry.recorded_send=self._recorded_send
         self._registry.recorded_waiting=self._recorded_waiting
+        self._registry.module_read_send=self._module_read_send
         return self._registry
 
     def close_waiting(self):
