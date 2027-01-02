@@ -185,3 +185,15 @@ routine pause/receipt data use the same selected native core, with original
 SDK safe path/SQLite copy/transaction, secret/budget, schedule and knowledge
 remap authority unchanged. No new capability, autostart, external action,
 parallel directory scan or performance optimization.
+
+ABI 4 local workflow data: deterministic Bot lesson mutation/eligibility,
+standing state and snapshot consolidation application; original mode,
+permission, explicit approval and rollback, provider call, scheduler and
+folder/lock/atomic write remain authority. Native event routine fields and
+resume receipt retain original validated source schema and subscription
+version, no autonomous dispatch. Scoped observed panel/source references
+use original safe-source gate and URL quoting; native compaction and memory
+card journal retain original conversation scope and actual model compaction.
+Config budget/secret/path cleanup remains original SDK/host authority, as
+do external graph/provider/search/checkpoint codecs and actual filesystem/
+tool effects. No duplicate generalized executor or unsupported provider claim.

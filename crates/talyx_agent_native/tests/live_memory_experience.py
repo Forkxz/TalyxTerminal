@@ -21,7 +21,7 @@ def fixture_init(self,*args,**kwargs):
     native=self.store._native_core
     assert self.memory._native is native and self.bots.experience.exp_store._native is native
     if native is not None:
-        assert native.BUNDLE_ABI==3
+        assert native.BUNDLE_ABI==4
         with Path(os.environ["TALYX_AGENT_NATIVE_AUDIT"]).open("a") as f:f.write(f"native_memory_experience {os.getpid()}\\n")
 AgentService.__init__=fixture_init
 '''

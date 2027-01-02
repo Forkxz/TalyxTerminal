@@ -302,3 +302,16 @@ count/split estimate, pruned skeleton/transient metadata, stale local model
 test IDs and import pause/cursor/wake reset. Original recurrence callback
 and knowledge-folder grant/remap remain. No native filesystem resolver,
 actual tool/provider/action, or external execution is added.
+
+ABI 4 moves deterministic Bot local lesson upsert/eligibility, standing record
+updates and snapshot-guarded consolidation application into the same selected
+native module. Original mode and user approval decide any promotion, the
+original scope/lock/atomic file writer and original model response/SDK remain
+authoritative. Native never creates a model request or initiates a promotion.
+Validated event routine metadata/version and resume reset use native data
+receipts after original source/schema/permission checks; the original
+scheduler/Host subscription/dispatch still owns effects. Observed reference
+candidate projection, original safe-source binding and reference rows,
+compaction queue/consume and memory-card receipts are native local data.
+No network fetch, tool/model action, approval bypass, new scheduling
+capability or generic capability dispatch is added.

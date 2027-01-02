@@ -28,6 +28,7 @@ from wcmatch import glob as wcglob
 from ..providers.errors import PROVIDER_ERRORS
 from ..store import encode
 from ..usage import UsageContext
+from . import experience_md
 from .experience_md import (
     CONSOLIDATION_SYSTEM_PROMPT,
     PROMOTE_MIN_OCCURRENCES,
@@ -396,11 +397,26 @@ class BotExperience:
         def update_file():
             exp_dir.mkdir(parents=True, exist_ok=True)
             lessons = self._load_lessons(exp_dir)
-            outcome = upsert_lesson(
-                lessons, bot_id=bot["id"], text=text, when=when, task_id=task_id, run_id=run_id,
-                source=source, state=state, lesson_id=lesson_id, note=note, supersedes_id=supersedes_id,
-                ts=ts, auto_promote=auto_promote,
-            )
+            native = self.exp_store._native
+            if native is not None:
+                entry, times, tasks, standing, candidate = native.experience_upsert_data(
+                    lessons, {"bot_id": bot["id"], "text": text, "when": when, "task_id": task_id,
+                              "run_id": run_id, "source": source, "state": state, "lesson_id": lesson_id,
+                              "note": note, "supersedes_id": supersedes_id, "ts": ts}, experience_md)
+                # This remains the original mode/permission decision. Native
+                # cannot grant or initiate a promotion or external action.
+                promoted = bool(candidate and auto_promote)
+                if promoted:
+                    entry["loaded"], standing = True, standing + 1
+                    if entry["state"] == "pending":
+                        entry["state"] = "verified"
+                outcome = entry, times, tasks, standing, candidate, promoted
+            else:
+                outcome = upsert_lesson(
+                    lessons, bot_id=bot["id"], text=text, when=when, task_id=task_id, run_id=run_id,
+                    source=source, state=state, lesson_id=lesson_id, note=note, supersedes_id=supersedes_id,
+                    ts=ts, auto_promote=auto_promote,
+                )
             self._save_lessons(exp_dir, lessons, ts)
             self._mark_updated(exp_dir, ts, count_record=True)
             return outcome
@@ -456,6 +472,17 @@ class BotExperience:
 
         def apply():
             lessons = self._load_lessons(exp_dir)
+            native = self.exp_store._native
+            if native is not None:
+                status, target, standing, previous_loaded, previous_state = native.experience_standing_apply(
+                    lessons, lesson_id, loaded, restore_state, STANDING_LIMIT)
+                if status == "not_found":
+                    raise ContractError("not_found", t("This lesson is unavailable"))
+                if status == "conflict":
+                    raise ContractError("conflict", t("At most {limit} lessons can be always loaded", limit=STANDING_LIMIT))
+                self._save_lessons(exp_dir, lessons, ts)
+                self._mark_updated(exp_dir, ts)
+                return target, standing, previous_loaded, previous_state
             if (target := next((i for i in lessons if i["id"] == lesson_id), None)) is None:
                 raise ContractError("not_found", t("This lesson is unavailable"))
             if loaded and sum(1 for i in lessons if i.get("loaded") and i["id"] != lesson_id) >= STANDING_LIMIT:
@@ -656,7 +683,11 @@ class BotExperience:
             lessons_before, ledger_before = self._read_text(lessons_path), self._read_text(ledger_path)
             before_sigs = [(i["id"], lesson_signature(i)) for i in lessons]
             working = copy.deepcopy(lessons)
-            merged_items, merged_count, stale, superseded = apply_consolidation_items(working, plan, snap_sigs, ts)
+            native = self.exp_store._native
+            if native is not None:
+                merged_items, merged_count, stale, superseded = native.experience_apply_consolidation(working, plan, snap_sigs, ts, experience_md)
+            else:
+                merged_items, merged_count, stale, superseded = apply_consolidation_items(working, plan, snap_sigs, ts)
             after_sigs = [(i["id"], lesson_signature(i)) for i in merged_items]
             standing = sum(1 for i in merged_items if i.get("loaded"))
             state = self._read_json(self.exp_store.state_path(exp_dir))

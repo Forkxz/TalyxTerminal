@@ -18,13 +18,17 @@ ADDRESS = r"talyx://[a-zA-Z0-9_%:./@~+-]*[a-zA-Z0-9_%:/@~+-]"
 class References:
     def __init__(self, store):
         self.store = store
+        self._native = store._native_core
 
     async def answer(self, turn, text, sources):
         read = self.read_sources(turn["conversationId"], sources)
         bound = self.bind(self.observed_panels(turn["conversationId"]), turn["workspaceId"], text, read)
         with self.store.transaction():
-            self.store.db.executemany("INSERT INTO references_data VALUES (?,?,?,?)",
-                ((ref["id"], turn["conversationId"], turn["id"], json.dumps(ref)) for ref in bound["references"]))
+            if self._native is not None:
+                self._native.references_store(self.store, turn, bound["references"])
+            else:
+                self.store.db.executemany("INSERT INTO references_data VALUES (?,?,?,?)",
+                    ((ref["id"], turn["conversationId"], turn["id"], json.dumps(ref)) for ref in bound["references"]))
         return bound
 
     def bind(self, panels, workspace, text, read_sources):
@@ -35,6 +39,11 @@ class References:
 
         def link(match):
             label, href = match[1], match[2] or match[3] or match[4]
+            if self._native is not None:
+                rendered, reference = self._native.reference_link(label, href, match[0], panels, workspace, read_sources, safe_source, uuid4)
+                if reference is not None:
+                    references.append(reference)
+                return rendered
             if href.startswith(("http://", "https://")):
                 if href not in read_sources or not safe_source(href) or len(label) > 200:
                     return label
@@ -60,6 +69,8 @@ class References:
         return "talyx://" + "/".join(quote(target[key], safe="") for key in ("module", "panelType", "objectId"))
 
     def observed_panels(self, conversation):
+        if self._native is not None:
+            return self._native.reference_observed_panels(self.store, conversation, self.panel_url)
         panels = {}
         for target, title in self.panel_targets(conversation):
             panels[self.panel_url(target)] = ("object", target, title)
@@ -86,6 +97,9 @@ class References:
         return panels
 
     def panel_targets(self, conversation):
+        if self._native is not None:
+            yield from self._native.reference_panel_targets(self.store, conversation)
+            return
         for row in self.store.db.execute("SELECT value FROM cards WHERE conversation=? AND json_extract(value,'$.type') "
                                          "IN ('summary','changes','task','result','answer')", (conversation,)):
             card = json.loads(row[0])
@@ -104,11 +118,16 @@ class References:
     def save(self, turn, kind, target, label):
         value = {"id": uuid4().hex, "kind": kind, "workspaceId": turn["workspaceId"], "target": target, "label": label}
         with self.store.transaction():
-            self.store.db.execute("INSERT INTO references_data VALUES (?,?,?,?)",
-                (value["id"], turn["conversationId"], turn["id"], json.dumps(value)))
+            if self._native is not None:
+                self._native.references_store(self.store, turn, [value])
+            else:
+                self.store.db.execute("INSERT INTO references_data VALUES (?,?,?,?)",
+                    (value["id"], turn["conversationId"], turn["id"], json.dumps(value)))
         return value
 
     def read_sources(self, conversation, sources):
+        if self._native is not None:
+            return self._native.reference_read_sources(self.store, conversation, sources)
         urls = {item["url"] for item in sources}
         for row in self.store.db.execute("SELECT value FROM calls WHERE conversation=? AND json_extract(value,'$.action')="
                                          "'agent.search_web' AND json_extract(value,'$.state')='completed'", (conversation,)):

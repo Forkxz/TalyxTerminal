@@ -19,7 +19,7 @@ def fixture_init(self,*args,**kwargs):
     core=self.store._native_core
     assert self.changes._native is core
     if core is not None:
-        assert core.BUNDLE_ABI==3 and callable(core.attachment_chunk_prepare) and callable(core.config_prune)
+        assert core.BUNDLE_ABI==4 and callable(core.attachment_chunk_prepare) and callable(core.config_prune)
         with Path(os.environ["TALYX_AGENT_NATIVE_AUDIT"]).open("a") as f:f.write(f"native_attachment_change_config {os.getpid()}\\n")
 AgentService.__init__=fixture_init
 '''

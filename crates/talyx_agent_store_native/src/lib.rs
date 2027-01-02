@@ -24,6 +24,10 @@ use history::*;
 mod attachment;
 mod change_journal;
 mod config_data;
+mod experience_workflow;
+mod workflow_data;
+use experience_workflow::*;
+use workflow_data::*;
 mod experience;
 mod memory;
 use attachment::*;
@@ -763,7 +767,7 @@ fn delete(s: &O<'_>, id: &O<'_>) -> PyResult<()> {
 }
 #[pymodule]
 fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("BUNDLE_ABI", 3)?;
+    m.add("BUNDLE_ABI", 4)?;
     m.add(
         "BUNDLE_SOURCE_SHA256",
         option_env!("TALYX_AGENT_BUNDLE_SOURCE_SHA256"),
@@ -929,7 +933,22 @@ fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         config_history_bytes,
         config_prune,
         config_stale_models,
-        config_pause_routines
+        config_pause_routines,
+        experience_upsert_data,
+        experience_standing_apply,
+        experience_apply_consolidation,
+        routine_event_fields,
+        routine_resume_event,
+        reference_panel_targets,
+        reference_observed_panels,
+        reference_read_sources,
+        reference_link,
+        references_store,
+        compact_queue,
+        compact_pending,
+        compact_consume,
+        compact_release,
+        memory_card_receipt
     );
     Ok(())
 }

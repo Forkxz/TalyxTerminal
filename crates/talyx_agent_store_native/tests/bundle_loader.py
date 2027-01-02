@@ -26,7 +26,7 @@ elif case=="valid":
     from agent.backend.usage.ledger import UsageLedger
     core=native_core();s=ConversationStore(root);c=ProviderCatalog(root/"models.sqlite");u=UsageLedger(root/"usage.sqlite")
     assert s._native_core is c._native_core is u._native_core is core is native_core()
-    assert core.BUNDLE_ABI==3 and Path(core.__file__).parent==Path(sys.argv[1])/"agent"/"native"/"store"
+    assert core.BUNDLE_ABI==4 and Path(core.__file__).parent==Path(sys.argv[1])/"agent"/"native"/"store"
     s.close();c.close();u.close()
 else:
     try: ConversationStore(root)

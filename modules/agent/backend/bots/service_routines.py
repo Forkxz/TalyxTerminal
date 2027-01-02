@@ -132,6 +132,10 @@ def _apply_routine_trigger(bots, original, value, rule, bot, now):
         )
         if errors:
             raise ContractError("invalid_input", errors[0].message)
+        native = bots.store._native_core
+        if native is not None:
+            rule.update(native.routine_event_fields(original, value["source"], params))
+            return
         changed_source = (
             original.get("source") != value["source"] or original.get("params") != params
         )
@@ -277,6 +281,8 @@ async def test_routine(bots, ws, key, *, run=None):
 def resume_routine(bots, ws, routine):
     now = time.time()
     if routine["kind"] == "event":
+        if bots.store._native_core is not None:
+            return bots.store._native_core.routine_resume_event(routine)
         cleaned = {
             k: v
             for k, v in routine.items()
