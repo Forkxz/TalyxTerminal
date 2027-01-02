@@ -1844,3 +1844,23 @@ No claim is made for complete user-script editing/source file operations,
 live provider capability selection, external signal setup, persisted panel
 favorites, generalized multi-chart indicator changes, or all platform input
 and accessibility behavior.
+
+Acceptance of this feature: locked release compile-check of tests and
+formatting passed; the targeted functional test build was **unoptimized**
+with debug info disabled, using the exact locked dependencies. Four new
+native tests pass. In the actual disposable original Host/Chart Worker, 55
+definitions were returned; a reviewed built-in SMA was added at revision
+2 and original Pine rows appeared; the input period and original plot
+override were committed at revision 3, observed in reverse response
+order, and recomputed original Pine rows appeared. The original SQLite
+document, peer Chart and saved fields plus Host snapshot comparison showed
+no unrelated changes. A first run correctly reported Unknown after an
+actual HTTP 200 because the expected drawing group normalization was
+wrong. A fresh isolated diagnostic and the original commands source
+confirmed that empty groups are removed; the corrected final original
+workflow passed. No automatic repeat or relaxed revision/receipt check.
+Optional native Xvfb display showed the actual SMA and new Indicators
+window, but the physical OCR driver did not complete the settings click.
+That optional visual capture is not proof of full physical UI acceptance.
+Linux fixture only; no full optimized execution benchmark or platform
+release claim.
