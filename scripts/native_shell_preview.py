@@ -55,7 +55,7 @@ def child_environment(profile: Path) -> dict[str, str]:
     return env
 
 
-def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None = None) -> int:
+def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None = None, native_runtime=False) -> int:
     """Internal child entry, accepts only parent's private profile and bound fd."""
     from host.app import Host, HostConfig
     from host.instance import HostInstance
@@ -83,9 +83,15 @@ def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None
             else:
                 official = ROOT / "modules"
                 only = set()
+            fixture=runtime_proof=None
+            if native_runtime:
+                if mode!="native-plugins":raise RuntimeError("Rust runtime requires exact disposable product")
+                from native_product_runtime import create,Proof
+                fixture=create(profile)
             host = Host(HostConfig(data_dir=data, user_dir=data, port=port, ui_url=origin,
                                    official_root=official, only=only, desktop=False, desktop_token=None,
-                                   secrets_store=MemorySecrets(), signal_port=-1))
+                                   secrets_store=MemorySecrets(), signal_port=-1,native_worker_fixture=fixture))
+            if fixture is not None:runtime_proof=Proof(host,fixture,profile)
             def write_identity(extra=None):
                 with os.fdopen(identity_fd, "wb") as identity:
                     payload={"pid":os.getpid(),"instance":host.instance,"port":port}
@@ -107,8 +113,22 @@ def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None
                 class DemoServer(HostServer):
                     seeded=False
                     async def main_loop(self):
+                        import asyncio
+                        watcher=None
+                        async def watch_runtime():
+                            while True:
+                                try:runtime_proof.sample()
+                                except Exception as exc:
+                                    runtime_proof.error=type(exc).__name__
+                                    self.should_exit=True
+                                    return
+                                await asyncio.sleep(.2)
                         try:
                             result=await seed(host,profile,data,mode)
+                            if runtime_proof is not None:
+                                runtime_proof.sample()
+                                if not runtime_proof.generations:raise RuntimeError("Actual native runtime worker ownership missing")
+                                watcher=asyncio.create_task(watch_runtime())
                             if layout_authority is not None:
                                 saved=await host.workspaces.load(result["snapshot"])
                                 layout_authority["scope"]={"snapshot":result["snapshot"],"revision":result["revision"],
@@ -125,7 +145,10 @@ def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None
                             # bounded local log; never put route secrets on pipe.
                             print(f"Disposable demo setup failed: {type(exc).__name__}: {str(exc)[:500]}",flush=True)
                             self.should_exit=True
-                        await super().main_loop()
+                        try:await super().main_loop()
+                        finally:
+                            if watcher is not None:
+                                watcher.cancel();await asyncio.gather(watcher,return_exceptions=True)
                 server=DemoServer(app,port,origin)
             else:
                 server=HostServer(create_app(host),port,origin)
@@ -139,6 +162,10 @@ def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None
             if not mode:
                 write_identity()
             server.run(sockets=[reserved])
+            if runtime_proof is not None:
+                runtime_proof.write(True)
+                if runtime_proof.error or fixture._runtime.handle is not None or fixture._runtime.sockets or fixture._runtime.claims:
+                    raise RuntimeError("Original Host native runtime retirement incomplete")
             return 0 if server.started and (not mode or server.seeded) else 1
         finally:
             instance.close()
@@ -332,6 +359,9 @@ def run_preview(args, report: dict) -> int:
                 binary=frozen
             report["profile"] = str(profile)
             env = child_environment(profile)
+            if args.native_runtime:
+                from native_product_runtime import freeze
+                report["nativeRuntimeArtifacts"]=freeze(ROOT,profile)
             if args.test_layout_rollback:
                 env["TALYX_NATIVE_LAYOUT_ROLLBACK_TEST"]="yes"
             if args.test_product_rollback:
@@ -344,7 +374,7 @@ def run_preview(args, report: dict) -> int:
             try:
                 with (profile / "host.log").open("wb") as log:
                     inner=[sys.executable,str(SCRIPT)]
-                    inner.extend(["--internal-demo",args.demo] if args.demo else ["--internal-host"])
+                    inner.extend(["--internal-demo-runtime" if args.native_runtime else "--internal-demo",args.demo] if args.demo else ["--internal-host"])
                     inner.extend([str(profile),str(reserved.fileno()),str(write_fd)])
                     host = subprocess.Popen(inner,
                                             cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=log,
@@ -408,6 +438,13 @@ def run_preview(args, report: dict) -> int:
                     report["ownedWorkerCleanup"]=workers.finish()
                     if not report["ownedWorkerCleanup"]["allExited"]:
                         raise RuntimeError("An owned disposable worker did not exit")
+                if args.native_runtime:
+                    proof=profile/"native-runtime-proof.json"
+                    if proof.exists():report["nativeRuntime"]=json.loads(proof.read_text())
+                    if (report.get("ready") and (not report.get("nativeRuntime",{}).get("runtimeClosed")
+                        or report["nativeRuntime"].get("error") or report["nativeRuntime"]["remainingSocketOwners"]
+                        or report["nativeRuntime"]["remainingTypedDomains"] or not report["nativeRuntime"]["restartActorClosed"])):
+                        raise RuntimeError("Actual native runtime ownership/cleanup not verified")
                 if args.demo:
                     rollback_probe=profile/"layout-rollback-probe.txt"
                     if args.test_layout_rollback and rollback_probe.exists():
@@ -427,16 +464,20 @@ def main() -> int:
         return host_child(Path(sys.argv[2]),int(sys.argv[3]),int(sys.argv[4]))
     if len(sys.argv)==6 and sys.argv[1]=="--internal-demo" and sys.argv[2] in MODES:
         return host_child(Path(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5]),sys.argv[2])
+    if len(sys.argv)==6 and sys.argv[1]=="--internal-demo-runtime" and sys.argv[2]=="native-plugins":
+        return host_child(Path(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5]),sys.argv[2],native_runtime=True)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--confirm-disposable", action="store_true", required=True)
     parser.add_argument("--port", type=int, default=0, help="Loopback port; default kernel-selected")
     parser.add_argument("--startup-timeout",type=float,default=None)
     parser.add_argument("--demo",choices=tuple(MODES),help="Explicit synthetic read-only module demo; default is catalog only")
+    parser.add_argument("--native-runtime",action="store_true",help="Select existing Rust worker supervisor and unified SDK Runtime for the fresh five-worker product only")
     parser.add_argument("--check-only", action="store_true", help="Read-only native catalog probe, then stop")
     parser.add_argument("--test-layout-rollback", action="store_true",help=argparse.SUPPRESS)
     parser.add_argument("--test-product-rollback", action="store_true",help=argparse.SUPPRESS)
     parser.add_argument("--report", type=Path, help="Optional new JSON evidence file (refuses overwrite)")
     args = parser.parse_args()
+    if args.native_runtime and args.demo!="native-plugins":parser.error("Native runtime requires the explicit fresh native-plugins demo")
     if args.test_layout_rollback and (args.demo!="workspace" or args.check_only or os.environ.get("TALYX_NATIVE_DISPOSABLE_LAUNCHER_TEST")!="yes"):
         parser.error("Layout rollback probe requires explicit isolated acceptance test")
     if args.test_product_rollback and (args.demo!="native-plugins" or args.check_only or os.environ.get("TALYX_NATIVE_DISPOSABLE_LAUNCHER_TEST")!="yes"):

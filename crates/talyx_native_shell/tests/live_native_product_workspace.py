@@ -67,7 +67,7 @@ def click_visible(conn,win,word,box, *,after=0.4):
 def main():
     out=Path(sys.argv[1]);out.mkdir(parents=True,exist_ok=False)
     report=out/"native-plugins.json"
-    conn=display.Display();proc=demo.launch("native-plugins",report)
+    conn=display.Display();proc=demo.launch("native-plugins",report,*(("--native-runtime",) if os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes" else ()))
     win=None
     try:
         win=demo.wait(lambda:demo.actual_window(conn),180)
@@ -88,7 +88,7 @@ def main():
         agent=(947,585,1325,970);developer=(1330,585,1710,975)
         for word,box in (("120",chart),("BTC",market),("Momentum",quant),("Research",agent),("second.txt",developer)):
             demo.locator(win,word,box)
-        demo.locator(win,"confirms",(0,110,1000,185))
+        demo.locator(win,"confirms",(0,100,1100,220))
         demo.shot(win).save(out/"five-native-panes.png")
         assert original_state(profile)[0]==original
         if os.environ.get("TALYX_PRODUCT_PROBE")=="yes":
@@ -122,11 +122,21 @@ def main():
             click_visible(conn,win,"Leave",(550,450,1180,680))
             result=demo.finished(proc,report,0)
             assert result["shellExit"]==0 and result["hostExit"]==0
+            if os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes":
+                runtime=result["nativeRuntime"]
+                assert runtime["runtimeClosed"] and runtime["restartActorClosed"] and not runtime["remainingSocketOwners"] and not runtime["remainingTypedDomains"]
+                initial,restarted=runtime["generations"]
+                assert initial["socketCount"]==restarted["socketCount"]==5
+                assert initial["workers"]["quant"]["sdk"]==old and restarted["workers"]["quant"]["sdk"]==fresh["pid"]
+                assert initial["workers"]["quant"]["registryKey"]!=restarted["workers"]["quant"]["registryKey"]
+                assert all(initial["workers"][m]==restarted["workers"][m] for m in initial["workers"] if m!="quant")
+                assert all({v["sdk"],v["guardian"],v["wrapper"]}<=set(result["ownedWorkerCleanup"]["trackedPids"]) for gen in runtime["generations"] for v in gen["workers"].values())
             print("PASS actual original Quant worker SIGKILL/restart, old native mount retired, exact original snapshot/data unchanged and owned cleanup",flush=True)
             return
         # Agent exact real conversation rename through its pinned UI.
         aid=saved_panel(original,"agent")["conversationId"]
-        type_field(conn,win,1250,731,"native agent demo")
+        name_field=demo.locator(win,"Demo",(1190,725,1315,770))
+        type_field(conn,win,name_field["x"]+name_field["w"]/2,name_field["y"]+name_field["h"]/2,"native agent demo")
         click_visible(conn,win,"Rename",agent)
         def agent_renamed():
             latest=find_record(original_state(profile)[2]["agent"],"id",aid)
@@ -138,11 +148,21 @@ def main():
         qid=saved_panel(original,"quant")["objectId"]
         qbefore=find_record(assets["quant"],"objectId",qid)
         assert qbefore and qbefore["name"]=="Demo Momentum v2"
-        type_field(conn,win,1530,429,"native quant demo")
-        wheel(conn,win,1620,530,6)
+        name_field=demo.locator(win,"Demo",(1380,440,1660,490))
+        type_field(conn,win,name_field["x"]+name_field["w"]/2,name_field["y"]+name_field["h"]/2,"native quant demo")
+        # Scroll only until the exact Save edits button is visible, not
+        # the "save or discard" warning or clipped previous row.
+        button=None
+        for _ in range(9):
+            image=demo.shot(win)
+            words=demo.words(image,(1330,395,1710,590))
+            button=next((v for v in words if v["text"].lower()=="edits"),None)
+            if button:break
+            wheel(conn,win,1620,530,1)
+        assert button,"Exact native Quant Save edits button not visible"
         demo.shot(win).save(out/"quant-scrolled.png")
         assert find_record(original_state(profile)[2]["quant"],"objectId",qid)==qbefore
-        click_visible(conn,win,"Save",(1330,365,1425,397))
+        click_xy(conn,win,button["x"]+button["w"]/2,button["y"]+button["h"]/2)
         def quant_renamed():
             row=find_record(original_state(profile)[2]["quant"],"objectId",qid)
             return row if row and row.get("name")=="native quant demo" and row.get("version")==qbefore["version"]+1 else None
@@ -161,7 +181,7 @@ def main():
         type_field(conn,win,editor["x"]+editor["w"]/2,editor["y"]+editor["h"]/2,"native developer fixture")
         assert file.read_bytes()==old
         wheel(conn,win,1650,850,-12)
-        click_visible(conn,win,"Save",(1330,695,1400,728))
+        click_visible(conn,win,"Save",(1330,685,1400,749))
         demo.wait(lambda:file.read_text().strip()=="native developer fixture",30)
         demo.shot(win).save(out/"developer-saved.png")
         print("DEVELOPER original scoped file changed only after physical Save",flush=True)
@@ -176,6 +196,9 @@ def main():
         click_visible(conn,win,"Leave",(550,450,1180,680))
         result=demo.finished(proc,report,0)
         assert result["shellExit"]==0 and result["hostExit"]==0
+        if os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes":
+            runtime=result["nativeRuntime"]
+            assert runtime["runtimeClosed"] and runtime["restartActorClosed"] and not runtime["remainingSocketOwners"] and not runtime["remainingTypedDomains"] and len(runtime["generations"])==1
         print("PASS actual native four domain presenters + original Market, genuine original window inventory, 3 authoritative original plugin writes, outer snapshot unchanged and explicit departure",flush=True)
     except BaseException:
         if win is not None:

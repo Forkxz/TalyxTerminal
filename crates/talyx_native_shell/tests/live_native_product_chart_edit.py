@@ -30,6 +30,7 @@ def main():
     rollback=os.environ.get("TALYX_PRODUCT_SAVE_ROLLBACK")=="yes"
     conn=display.Display()
     args=("--test-product-rollback",) if rollback else ()
+    if os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes":args+=("--native-runtime",)
     proc=demo.launch("native-plugins",out/"native-plugins.json",*args,
                      env=dict(os.environ,TALYX_NATIVE_DISPOSABLE_LAUNCHER_TEST="yes"))
     win=None
@@ -131,10 +132,14 @@ def main():
         from live_native_integrated_workspace import click_xy
         click_xy(conn,win,b["x"]+b["w"]/2,b["y"]+b["h"]/2)
         def remounted():
+            stage=profile/"native-product-discard-proof.json"
+            if stage.exists():
+                value=json.loads(stage.read_text())["stage"]
+                if ":" in value:raise RuntimeError("Actual original discard failed: "+value)
             try:
                 current=actual_inventory(profile,ws)
                 return current if current["sessionIdSha256"]!=initial["sessionIdSha256"] else None
-            except (AssertionError,TimeoutError,TypeError):return None
+            except (AssertionError,TimeoutError,TypeError,StopIteration):return None
         fresh=demo.wait(remounted,50)
         demo.locator(win,"120",(0,195,940,970))
         demo.locator(win,"confirms",(0,100,1200,250))
@@ -162,8 +167,20 @@ def main():
         click_visible(conn,win,"Leave",(550,450,1180,680))
         finished=demo.finished(proc,out/"native-plugins.json",0)
         assert finished["shellExit"]==0 and finished["hostExit"]==0
+        if os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes":
+            proof=finished["nativeRuntime"]
+            assert proof["runtimeClosed"] and proof["restartActorClosed"] and not proof["remainingSocketOwners"] and not proof["remainingTypedDomains"]
+            assert len(proof["generations"])==1 and proof["generations"][0]["socketCount"]==5
+            assert all(v["sdk"]!=v["wrapper"] and v["sdk"]!=v["guardian"] for v in proof["generations"][0]["workers"].values())
         print("PASS actual five mounted participant UI prepare/save"+(" / genuine original Chart onSaved failure + exact rollback" if rollback else " / actual callbacks")+", original checkpoint and fresh original native reopen; source effects truthful",result,flush=True)
     except BaseException:
+        try:
+            for name in ("native-product-discard-proof.json","native-runtime-proof.json"):
+                p=profile/name
+                if p.exists():(out/name).write_bytes(p.read_bytes())
+            r=rows(profile,ws)
+            (out/"failure-rows.json").write_text(json.dumps([[x[2],hashlib.sha256(x[3].encode()).hexdigest(),x[4],hashlib.sha256(x[5].encode()).hexdigest()] for x in r]))
+        except Exception:pass
         if win is not None:
             try:demo.shot(win).save(out/"failure.png")
             except Exception:pass

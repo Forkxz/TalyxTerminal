@@ -620,8 +620,15 @@ impl Worker {
                                 .ok();
                         }
                         Ok(Command::Save { finish, body }) => {
+                            let discard = finish && body["discard"] == true;
                             let result = wire.save_lifecycle(finish, body);
                             let _ = events.send(Event::SaveReceipt { finish, result });
+                            // Explicit original workspace close removes
+                            // our old window. Retire this exact connection
+                            // before any subsequent command can be sent.
+                            if discard {
+                                break;
+                            }
                         }
                         Ok(Command::Invoke(request)) => {
                             wire.bridge

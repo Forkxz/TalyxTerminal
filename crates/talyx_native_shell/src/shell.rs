@@ -3161,6 +3161,8 @@ impl eframe::App for Shell {
                 {
                     product.prepare(endpoint, &workspace, &self.catalog);
                 }
+            } else if product.discarding() {
+                product.poll_discard();
             } else if product.started() && !product.departed() {
                 product.retire();
             }

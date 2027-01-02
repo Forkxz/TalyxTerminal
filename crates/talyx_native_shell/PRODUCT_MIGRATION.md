@@ -419,3 +419,82 @@ under the isolated authenticated Xvfb display; set
 `TALYX_PRODUCT_SAVE_ROLLBACK=yes` only for the explicit owned synthetic
 failure test. The final native binary SHA256 is
 `774c6197afb1ebde29e0230f6fdd5381032cb603392dfc2424232d77b6ade5f7`.
+
+## Product Gate 5 — existing Rust Runtime deployed in the actual product
+
+Select the existing real product route, now with its actual private Rust
+worker supervisor and one owning Rust Kernel Runtime:
+
+```sh
+python scripts/native_shell_preview.py --confirm-disposable --demo native-plugins --native-runtime
+```
+
+The default command without `--native-runtime` still uses the original
+Python Host/SDK worker launch and routing. The selected mode is strictly a
+new Linux owner-private disposable profile with the same five copied
+official workers and synthetic local Market source as Gate 4. Not a
+generic production launch mode. Original Python Host still authorizes
+caller identity, scope, capability, routing, dispatch, private HTTP,
+payloads, subscriptions, original SDK validation and business effects.
+No external provider, live profile, credential escalation, new public
+endpoint, new Chart algorithm or changed Market/provider source.
+
+The launcher builds the existing locked supervisor and Kernel crates
+offline, copies exactly the resulting three artifacts to its private
+profile, verifies SHA256/lock digests in the original child and uses the
+existing sealed-artifact paths. The original authorized SDK launch command
+is unchanged; each actual Rust wrapper and guardian is independently
+bound to its actual SDK child by its original one-time hello/receipt.
+One existing Runtime owns calls, streams, waiting tickets, events,
+endpoint generations and the five actual module TCP socket owners.
+A local bounded diagnostic records only authenticated generation,
+wrapper/guardian/SDK PID, socket ownership and typed domains, never
+secret/session/route/body values. Startup must establish all exact five
+owners and teardown must release every owner, original worker/guardian,
+restart actor and private profile; no fallback is silently activated.
+No aggregate resource caps or performance tuning changed.
+
+The native product's UI mount had a real race when explicitly discarding
+a dirty Chart after original rollback under the new Runtime: original
+workspace close/open restored exact saved rows but the replacement
+window raced the previous authenticated session's departure. The older
+attempts failed closed. The corrected old window sends one explicit
+discard, waits for the actual original Host close/open and independently
+verified exact saved rows and a fresh one-time ticket, then closes its
+own original Wire. The next actual window may wait briefly only for that
+exact old session to retire, never an ordinary competing window.
+No new mounted operations can dispatch during the actual close. The
+normal original save/rollback semantics and partial-effect limits in
+Gate 4 remain; no fabricated cross-store atomicity.
+
+This product gate qualifies real original SDK workers using the existing
+native Runtime; it does not yet compose the independently migrated
+Agent/Quant/Developer *backend bundle artifacts*. That next gate will
+pin their exact worker source and Linux artifacts, verify each actual
+worker's observed backend mode, and keep Market source/provider and
+original fallback untouched. No production default or macOS/Windows
+package acceptance is claimed.
+
+Actual selected runtime acceptance (same revised Shell binary SHA256
+`6eb84016bab793cf9d86de1fe74598cfc3fbd85e446daba1e110999d62ef6263`):
+original dirty Chart review/save and full five-participant fresh mount
+PASS; genuine original 409 after snapshot replacement, before saved
+columns, exact dirty preimage preserved, explicit original discard
+receipt followed by **fresh new actual session**, full original saved
+rows/layout restored PASS; genuinely kill only the owned Quant SDK
+child, original Rust restart controller admits fresh actual wrapper,
+guardian, SDK child and registry generation, other four exact owners
+unchanged, five owned sockets restored, old actual product UI scope
+retired and all original business rows/snapshot unchanged PASS.
+Original launcher exits cleanly and independent ownership evidence
+records zero remaining Rust sockets or typed domain borrows, native
+restart actor closed and all tracked owned descendants exited.
+Rust supervisor SHA `ff1889db3dfbfec613e9192dc1ea210b679adc624cb931cded3f1234d97a97cc`,
+restart SHA `3678971eb3f1987178580469f9fc7cfe5d9d8f216b10227eeef1b25292f39f7a`,
+Kernel SHA `baedbd099ae046dd4264af6d806f3183df01019c79f4e61c4d92b4481f39bcd3`.
+
+Additional real product acceptance under the same selected Runtime:
+physical original Agent same-conversation rename, Quant original object
+version increment through reviewed Save edits, and Developer scoped file
+save; other source, Chart/Market rows and original outer snapshot
+unchanged; actual explicit departure and all owners/processes retired.

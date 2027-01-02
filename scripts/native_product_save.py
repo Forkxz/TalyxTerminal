@@ -7,7 +7,7 @@ operations, and not undone when the outer snapshot rolls back. Other modules
 are original capture-only.
 """
 from __future__ import annotations
-import copy,json,os,re,secrets,hashlib
+import asyncio,copy,hmac,json,os,re,secrets,hashlib
 import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse
@@ -219,10 +219,57 @@ class ProductSave:
         except (ValueError,KeyError,TypeError):return JSONResponse({"error":invalid("Invalid product capture").to_dict()},status_code=400)
         except Exception:self.guard.ended=True;return JSONResponse({"error":unknown().to_dict()},status_code=500)
 
+    async def discard(self,session,body):
+        """Explicit old window lifecycle before any fresh mount can start."""
+        g=self.guard
+        stage=g.profile/"native-product-discard-proof.json"
+        def mark(label):
+            stage.write_text(json.dumps({"stage":label}))
+        mark("requested")
+        old=self.exact(session)
+        pending=g.discard_on_reopen
+        if (pending is None or self.active is not None or self.pending_post is not None or self.finishing
+            or set(body)!={"discard","ticket","revision"} or body["discard"] is not True
+            or type(body["ticket"]) is not str or not g.ticket or not hmac.compare_digest(body["ticket"],g.ticket)
+            or body["revision"]!=old["revision"]):raise invalid("No exact original rollback discard authority")
+        ws=old["workspaceId"]
+        async with self.host.workspaces.lock:
+            if self.exact(session)!=old or read_rows(g.profile/"host-data",ws)!=pending["dirty"] or hashlib.sha256(self.host.workspaces._snapshot_path(old["snapshotId"]).read_bytes()).hexdigest()!=pending["raw"]:
+                raise invalid("Dirty rollback preimage changed; no discard")
+            caller=self.host.sessions[session].caller({"ws":ws})
+            if caller!={"origin":"user","module":None,"workspaceId":ws,"session":session}:raise invalid("Original discard caller mismatch")
+            g.ticket="";g.discard_on_reopen=None;self.finishing=True
+            mark("authorized")
+            try:
+                # Original Host close marks closing before its first await;
+                # worker receives real original close event and reverts.
+                await self.host.close_workspace(ws)
+                mark("original_closed")
+                async with asyncio.timeout(10):
+                    while read_rows(g.profile/"host-data",ws)!=pending["saved"]:
+                        await asyncio.sleep(.05)
+                mark("verified_saved_rows")
+                if self.host.workspaces.is_open(ws) or session not in self.host.sessions:raise unknown()
+                await self.host.open_workspace(caller,{"snapshotId":old["snapshotId"]},show=False)
+                actual=self.host.workspaces.open_record(ws)
+                if (actual["hasWindow"] or actual["snapshotId"]!=old["snapshotId"] or read_rows(g.profile/"host-data",ws)!=pending["saved"]
+                    or hashlib.sha256(self.host.workspaces._snapshot_path(old["snapshotId"]).read_bytes()).hexdigest()!=pending["raw"]):raise unknown()
+                for module in MODULES:g._verify_module(module)
+                g.ticket=secrets.token_hex(32);g.reopen_wait_old=True
+                mark("original_reopened_verified")
+                return {"status":"discarded","workspaceId":ws,"snapshotId":old["snapshotId"],"revision":old["revision"],"reopenTicket":g.ticket}
+            except BaseException as exc:
+                previous=json.loads(stage.read_text())["stage"]
+                mark(previous+":"+type(exc).__name__)
+                g.ended=True;raise
+            finally:self.finishing=False
+
     async def finish(self,request:Request):
         g=self.guard;owned=False
         try:
             sessions=request.headers.getlist("x-talyx-session");body=await body_of(request,4096)
+            if body.get("discard") is True and len(sessions)==1:
+                return await self.discard(sessions[0],body)
             pending=self.pending_post
             if len(sessions)!=1 or pending is None or self.finishing or set(body)!={"submission","revision","accepted"} or type(body["accepted"]) is not bool:raise invalid("No exact pending post-save lifecycle")
             session=sessions[0];receipt=pending["receipt"]

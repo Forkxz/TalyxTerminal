@@ -199,7 +199,7 @@ async def seed(host, profile: Path, data: Path, mode: str):
     loaded=await host.workspaces.load(saved["snapshotId"])
     if loaded["workspaceId"]!=ws or loaded["revision"]!=saved["revision"] or loaded["workspace"]!=layout:
         raise RuntimeError("Synthetic saved snapshot did not round-trip")
-    workers={m:host.supervisor.processes[m].process.pid for m in modules}
+    workers={m:host.supervisor.processes[m].endpoint.pid for m in modules}
     audit=(profile/"worker-audit.log").read_text().splitlines()
     if any(f"ready {pid}" not in audit for pid in workers.values()) or any(line.startswith("blocked ") for line in audit):
         raise RuntimeError("Disposable worker audit admission failed")

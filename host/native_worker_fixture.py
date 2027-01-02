@@ -19,6 +19,7 @@ from talyx_sdk.jobs import spawn
 from .secrets import MemorySecrets
 
 _ALLOWED = frozenset({"echo","consumer","late","sample_ext"})
+_PRODUCT = frozenset({"chart","market","quant","agent","developer"})
 _MAX_BINARY = 32 * 1024 * 1024
 _RECEIPT = struct.Struct(">4sB3x16sIIIIQQQQ")
 _RECEIPT_SECONDS = 5.0
@@ -288,11 +289,13 @@ def _sealed_binary(raw,label):
 class NativeWorkerFixture:
     """Own a fresh private temp root; no existing profile can be selected.
 
-    Only the in-process disposable test constructor accepts this object.
-    No CLI/environment/remote option, generic executable or arguments,
-    or production Market/Chart/provider worker path.
+    The prior in-process synthetic harness owns its separate temp root.
+    The explicit disposable native product launcher may instead supply its
+    newly-created private profile and exact five copied official workers.
+    No arbitrary installed/production module, profile, executable argument
+    or remote activation path is accepted.
     """
-    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False, native_socket=False, registry=False, coordinated=False, unified=False, promotion=False, owned_sockets=False, direct_send=False, promotion_send=False, recorded_send=False, recorded_waiting=False, module_read_send=False, outbound_budget=None, batched_read_status=False, receive_budget=None, waiting_budget=None, bulk_receive=False, compact_retention=False, retirement_receipt=False, retirement_lifecycle=False):
+    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False, native_socket=False, registry=False, coordinated=False, unified=False, promotion=False, owned_sockets=False, direct_send=False, promotion_send=False, recorded_send=False, recorded_waiting=False, module_read_send=False, outbound_budget=None, batched_read_status=False, receive_budget=None, waiting_budget=None, bulk_receive=False, compact_retention=False, retirement_receipt=False, retirement_lifecycle=False, _product_profile=None):
         self._binary=_verified_binary(binary,digest)
         if (waiting_binary is None)!=(waiting_digest is None):raise NativeWorkerUnavailable()
         self._waiting_raw=_verified_binary(waiting_binary,waiting_digest) if waiting_binary is not None else None
@@ -369,16 +372,31 @@ class NativeWorkerFixture:
         if restart_binary is not None:
             from .native_restart_fixture import NativeRestartController
             self.restart_actor=NativeRestartController(restart_binary,restart_digest)
-        self._temp=tempfile.TemporaryDirectory(prefix="talyx-worker-fixture-")
-        self.root=Path(self._temp.name).resolve()
+        self._product = _product_profile is not None
+        if self._product:
+            # The explicit source launcher owns this already-created fresh
+            # private profile; never accept an installed/user module root.
+            self.root=Path(_product_profile)
+            self._temp=None
+            if (not self.root.is_absolute() or not self.root.name.startswith("talyx-native-market-preview-")
+                    or not self._root_valid()
+                    or not (self.root/"host-data").is_dir() or not (self.root/"official").is_dir()
+                    or (self.root/"host-data/platform").exists()
+                    or set(p.name for p in (self.root/"official").iterdir() if p.is_dir())!=_PRODUCT):
+                raise NativeWorkerUnavailable()
+        else:
+            self._temp=tempfile.TemporaryDirectory(prefix="talyx-worker-fixture-")
+            self.root=Path(self._temp.name).resolve()
+        self._allowed=_PRODUCT if self._product else _ALLOWED
         self._bound=False
         self._closed=False
         self._launches=set()
-        self.data=self.root/"data"
-        self.user=self.root/"user"
-        self.official=self.root/"modules"
-        for p in (self.data,self.user,self.official):
-            p.mkdir(mode=0o700)
+        self.data=self.root/("host-data" if self._product else "data")
+        self.user=self.data if self._product else self.root/"user"
+        self.official=self.root/("official" if self._product else "modules")
+        if not self._product:
+            for p in (self.data,self.user,self.official):
+                p.mkdir(mode=0o700)
 
     def _root_valid(self):
         try:
@@ -394,7 +412,8 @@ class NativeWorkerFixture:
                 or any(p.resolve()!=p for p in (self.data,self.user,self.official))
                 or config.platform_root!=Path(__file__).resolve().parents[1]
                 or config.desktop or config.desktop_token is not None or type(config.secrets_store) is not MemorySecrets
-                or not config.only or not set(config.only)<=_ALLOWED
+                or not config.only or not set(config.only)<=self._allowed
+                or (self._product and set(config.only)!=_PRODUCT)
                 or config.ui_url!=f"http://127.0.0.1:{config.port}/" or config.signal_port not in (0,-1)):
             raise NativeWorkerUnavailable()
         self._bound=True
@@ -498,14 +517,14 @@ class NativeWorkerFixture:
         if (not self._bound or self._closed or not self._root_valid()
                 or process.supervisor.native_worker_fixture is not self
                 or gate is None or gate is not process.native_launch or gate.revoked.is_set()
-                or process.module_id not in _ALLOWED or process.package!=process.module_id
+                or process.module_id not in self._allowed or process.package!=process.module_id
                 or process.entry!="backend.entry" or Path(process.python).absolute()!=Path(sys.executable).absolute()
                 or not process.wanted or process.state!="starting" or not process.token
                 or process.supervisor.tokens.get(process.token) is not process):
             raise NativeWorkerUnavailable()
         directory=Path(process.directory)
         target=self.data/"modules"/process.module_id
-        if (directory not in (self.official/process.module_id,self.user/"installed-modules"/process.module_id)
+        if (directory not in ((self.official/process.module_id,) if self._product else (self.official/process.module_id,self.user/"installed-modules"/process.module_id))
                 or directory.resolve()!=directory or not directory.is_dir()
                 or process.supervisor.module_data!=self.data/"modules" or target.resolve()!=target):
             raise NativeWorkerUnavailable()
@@ -558,4 +577,4 @@ class NativeWorkerFixture:
         # Caller owns original Host lifecycle; close after it has stopped.
         self._closed=True
         self.close_waiting()
-        self._temp.cleanup()
+        if self._temp is not None:self._temp.cleanup()

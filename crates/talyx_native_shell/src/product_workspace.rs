@@ -53,6 +53,9 @@ struct Mount {
     save_flow: Option<SaveFlow>,
     save_terminal: Option<SaveTerminal>,
     reopen_requested: bool,
+    discard_requested: bool,
+    discard_sent: bool,
+    discard_complete: bool,
     market_state: Value,
     market_data: Value,
     market: Option<MarketReady>,
@@ -200,6 +203,9 @@ impl Mount {
             save_flow: None,
             save_terminal: None,
             reopen_requested: false,
+            discard_requested: false,
+            discard_sent: false,
+            discard_complete: false,
             market_state: mstate,
             market_data: json!({}),
             market: None,
@@ -578,14 +584,68 @@ impl Mount {
                     name,
                     value,
                 } if self.ready => self.notice(module, &name, value),
+                Event::SaveReceipt { finish, result } if finish && self.discard_sent => {
+                    self.discard_receipt(result)
+                }
                 Event::SaveReceipt { finish, result } => self.save_receipt(finish, result),
                 Event::Retired(error) => self.retire_scope(error),
                 _ => {}
             }
         }
     }
+    fn advance_discard(&mut self) {
+        if !self.discard_requested
+            || self.discard_sent
+            || self.discard_complete
+            || !self.pending.is_empty()
+            || self.agent.busy()
+        {
+            return;
+        }
+        let Some(t) = self.save_terminal.as_ref() else {
+            return;
+        };
+        let payload = json!({"discard":true,"ticket":t.ticket,"revision":t.revision});
+        if self.worker.as_ref().is_some_and(|w| w.save(true, payload)) {
+            self.discard_sent = true;
+        } else {
+            self.discard_receipt(Err(unavailable("Original discard request not sent")));
+        }
+    }
+    fn discard_receipt(&mut self, result: Result<Value, Value>) {
+        self.discard_sent = false;
+        self.discard_requested = false;
+        let Some(t) = self.save_terminal.as_mut() else {
+            return;
+        };
+        let verified = result.ok().filter(|v| {
+            v["status"] == "discarded"
+                && v["workspaceId"] == self.binding.info.workspace_id
+                && v["snapshotId"] == self.binding.info.snapshot_id
+                && v["revision"].as_str() == t.revision.as_deref()
+        });
+        let ticket = verified
+            .as_ref()
+            .and_then(|v| v["reopenTicket"].as_str())
+            .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()));
+        t.ticket = ticket.map(str::to_owned);
+        if t.ticket.is_some() {
+            t.message="Original discarded Chart edit and restored exact saved rows; opening fresh workspace.".into();
+            self.discard_complete = true;
+            self.reopen_requested = true;
+        } else {
+            t.message =
+                "Original discard outcome unavailable. Inspect saved workspace before any retry."
+                    .into();
+        }
+    }
     fn retire_scope(&mut self, error: String) {
         self.ready = false;
+        if self.discard_requested || self.discard_sent {
+            self.discard_receipt(Err(unavailable(
+                "Original discard window retired; inspect original state",
+            )));
+        }
         if self.save_flow.is_some() {
             self.save_terminal=Some(SaveTerminal{message:"Workspace save receipt unavailable; inspect original persisted state and module effects; no retry".into(),revision:None,ticket:None});
             self.save_flow = None;
@@ -1003,7 +1063,7 @@ impl Mount {
                 .is_some_and(|m| m.state != self.market_state)
     }
     fn can_depart(&self) -> bool {
-        if self.save_flow.is_some() {
+        if self.save_flow.is_some() || self.discard_requested || self.discard_sent {
             return false;
         }
         if self.save_terminal.is_some() {
@@ -1052,6 +1112,9 @@ impl ProductWorkspace {
                     "Original native product worker generation changed · reopen workspace".into(),
                 );
             }
+            if m.discard_complete {
+                self.leaving = true;
+            }
             if self.leaving && m.pending.is_empty() && !m.agent.busy() {
                 m.worker = None;
                 m.chart = None;
@@ -1082,7 +1145,10 @@ impl ProductWorkspace {
             ui.label("The old mount is frozen. Reopen from the original saved snapshot or explicitly leave.");
             if ui
                 .add_enabled(
-                    terminal.ticket.is_some() && !self.leaving,
+                    terminal.ticket.is_some()
+                        && !self.leaving
+                        && !m.discard_requested
+                        && !m.discard_sent,
                     egui::Button::new(if terminal.message.contains("Dirty Chart edit retained") {
                         "Discard Chart edit and reopen saved workspace"
                     } else {
@@ -1091,12 +1157,21 @@ impl ProductWorkspace {
                 )
                 .clicked()
             {
-                m.reopen_requested = true;
-                self.leaving = true;
+                if terminal.message.contains("Dirty Chart edit retained") {
+                    m.discard_requested = true;
+                } else {
+                    m.reopen_requested = true;
+                    self.leaving = true;
+                }
                 m.agent.leave();
                 m.requests();
             }
-            if self.leaving {
+            if m.discard_requested || m.discard_sent {
+                ui.spinner();
+                ui.label(
+                    "Waiting for original explicit close and saved rows; no new window admission",
+                );
+            } else if self.leaving {
                 ui.spinner();
                 ui.label("Retiring original native window before fresh mount");
             }
@@ -1147,6 +1222,28 @@ impl ProductWorkspace {
             });
         }
         m.save_flow.is_some() || m.save_terminal.is_some()
+    }
+    pub fn discarding(&self) -> bool {
+        self.mount.as_ref().is_some_and(|m| m.discard_sent)
+    }
+    pub fn poll_discard(&mut self) {
+        if let Some(m) = &mut self.mount {
+            if m.discard_sent {
+                if let Some(w) = &m.worker {
+                    w.presented();
+                }
+                m.drain();
+                if m.discard_complete {
+                    self.leaving = true;
+                    m.worker = None;
+                    m.chart = None;
+                    self.retired = true;
+                } else if m.worker.is_none() {
+                    m.discard_receipt(Err(unavailable("Original window retired during discard")));
+                    self.retired = true;
+                }
+            }
+        }
     }
     pub fn holds_save(&self) -> bool {
         self.mount
@@ -1217,6 +1314,7 @@ impl ProductWorkspace {
                 m.requests();
             }
             m.advance_save();
+            m.advance_discard();
             return;
         }
         if self.leaving {
