@@ -55,7 +55,7 @@ fn live(f: &Feed) -> Option<(&Document, u64, &str)> {
     ))
 }
 fn ordinary(kind: &str) -> bool {
-    TYPES.iter().any(|(name, _)| *name == kind)
+    crate::wire::ordinary_chart_type(kind)
 }
 fn normalized_drawings(value: &Value) -> Option<Value> {
     let mut groups = value.as_object()?.clone();

@@ -196,6 +196,37 @@ impl Document {
             && self.chart_type == other.chart_type
             && self.projection == other.projection
     }
+    // Original flows.series_spec groups these ordinary chart types into one
+    // standard canonical feed. A type-only Document change therefore need not
+    // emit another Bars replacement. Retain rows only for the exact unchanged
+    // chart, instrument, series and projection, never a projected generation.
+    // same_series remains the stricter visual/indicator ownership boundary.
+    pub fn same_canonical_rows(&self, other: &Self) -> bool {
+        self.same_series(other)
+            || (self.id == other.id
+                && self.instrument == other.instrument
+                && self.series == other.series
+                && self.projection == other.projection
+                && ordinary_chart_type(&self.chart_type)
+                && ordinary_chart_type(&other.chart_type))
+    }
+}
+
+pub(crate) fn ordinary_chart_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "candles"
+            | "bars"
+            | "hollow_candles"
+            | "columns"
+            | "line"
+            | "line_markers"
+            | "step_line"
+            | "area"
+            | "hlc_area"
+            | "baseline"
+            | "high_low"
+    )
 }
 
 fn same_identity(a: &Value, b: &Value, key: &str) -> bool {

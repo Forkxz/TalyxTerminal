@@ -1,4 +1,4 @@
-use egui_charts::{ChartType, model::SeriesScale, scales::PriceScaleMode, widget::SeriesId};
+use egui_charts::{model::SeriesScale, scales::PriceScaleMode, widget::SeriesId};
 use serde_json::{Value, json};
 use talyx_chart_native::{
     chart_configuration::{Change, Editor, Outcome, Review, Sent, display_precision},
@@ -165,4 +165,45 @@ fn owner_retirement_keeps_ambiguous_configuration_blocker() {
     assert_eq!(e.retire_owner(), OwnerRetirement::DispatchedUnknown);
     e.inherit_retirement(OwnerRetirement::Clean);
     assert!(e.capture_blocked());
+}
+
+#[test]
+fn ordinary_type_keeps_exact_original_standard_rows_but_projection_and_interval_retire() {
+    let f = fixture();
+    let retained = f.closed().to_vec();
+    assert!(!retained.is_empty());
+    let mut scene = ChartScene::new();
+    let mut ordinary = f.clone();
+    let mut next = doc_value(&f);
+    next["chartType"] = json!("line");
+    let r = Review::new(&f, Change::ChartType("line".into())).unwrap();
+    let mut sent = Sent::new(r.clone());
+    sent.acknowledge(&reply(&f, &r, next.clone()));
+    update(&mut ordinary, &mut scene, next.clone());
+    assert!(ordinary.loaded && ordinary.presentation_current() && ordinary.complete_window());
+    assert_eq!(ordinary.closed(), retained);
+    assert!(
+        !f.document
+            .as_ref()
+            .unwrap()
+            .same_series(ordinary.document.as_ref().unwrap())
+    );
+    assert_eq!(sent.observe(&ordinary), Outcome::Confirmed);
+    assert_eq!(scene.chart.chart_type(), egui_charts::ChartType::Line);
+    assert!(scene.main_series_matches_feed(&ordinary));
+    let mut projection = next.clone();
+    projection["chartType"] = json!("heikin_ashi");
+    let mut projected = ordinary.clone();
+    update(&mut projected, &mut scene, projection);
+    assert!(!projected.loaded && projected.closed().is_empty());
+    let mut interval = next.clone();
+    interval["series"]["timeframe"] = json!("5m");
+    interval["series"]["seriesId"] = json!("new-backend-series");
+    let mut changed = ordinary.clone();
+    update(&mut changed, &mut scene, interval);
+    assert!(!changed.loaded && changed.closed().is_empty());
+    next["chartType"] = json!("bars");
+    next["instrument"]["opaqueIdentityMetadata"] = json!("changed");
+    update(&mut ordinary, &mut scene, next);
+    assert!(!ordinary.loaded && ordinary.closed().is_empty());
 }

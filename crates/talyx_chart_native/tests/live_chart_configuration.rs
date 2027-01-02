@@ -31,6 +31,17 @@ fn read_until(w: &Worker, f: &mut Feed, s: &mut ChartScene, ready: impl Fn(&Feed
                     let mut batch = FeedBatch::new(f);
                     batch.apply(f, frame).unwrap();
                     s.sync_batch(f, batch);
+                    eprintln!(
+                        "fixture frame: revision={:?} loaded={} presentation={} rows={} expected={} partial={} status={:?} problem={:?}",
+                        f.revision,
+                        f.loaded,
+                        f.presentation_current(),
+                        f.closed().len(),
+                        f.expected_rows,
+                        f.partial,
+                        f.status,
+                        f.problem
+                    );
                     if !f.loaded {
                         assert!(
                             s.main_series_matches_feed(f),
@@ -46,6 +57,33 @@ fn read_until(w: &Worker, f: &mut Feed, s: &mut ChartScene, ready: impl Fn(&Feed
             _ => {}
         }
     }
+}
+fn original_volume(w: &Worker, f: &mut Feed, s: &mut ChartScene) {
+    read_until(w, f, s, |f| {
+        f.problem.is_some()
+            || f.indicator_errors.contains_key("volume")
+            || (f.status.as_deref() == Some("live")
+                && f.indicators.get("volume").is_some_and(|d| {
+                    !d.meta.is_empty()
+                        && d.rows.plots.values().any(|rows| {
+                            f.closed().iter().all(|bar| {
+                                rows.get(&bar.time).copied().flatten() == bar.volume
+                            })
+                        })
+                }))
+    });
+    assert!(
+        f.problem.is_none() && !f.indicator_errors.contains_key("volume"),
+        "original Pine Volume unavailable: {:?} {:?}",
+        f.problem,
+        f.indicator_errors
+    );
+    assert_eq!(f.status.as_deref(), Some("live"));
+    println!(
+        "Original Pine Volume aligns with {} canonical rows at {}",
+        f.closed().len(),
+        f.document.as_ref().unwrap().timeframe()
+    );
 }
 fn reply(c: &mut Controls) -> Response {
     let until = Instant::now() + Duration::from_secs(65);
@@ -66,6 +104,7 @@ fn commit(
     stream_first: bool,
 ) {
     let rev = f.revision.unwrap() + 1;
+    eprintln!("fixture command {change:?}, expected revision {rev}");
     let review = Review::new(f, change).unwrap();
     assert!(review.current(f));
     let mut sent = Sent::new(review.clone());
@@ -97,6 +136,7 @@ fn original_persisted_toolbar_type_timeframe_and_scales() {
     let workspace = get("TALYX_NATIVE_TEST_WORKSPACE");
     let chart = get("TALYX_NATIVE_TEST_CHART");
     let session = get("TALYX_WINDOW_SESSION");
+    eprintln!("fixture initial original stream");
     let w = spawn(Source::Live(
         chart_url(&origin, &workspace, &chart, &session).unwrap(),
     ));
@@ -105,6 +145,7 @@ fn original_persisted_toolbar_type_timeframe_and_scales() {
     read_until(&w, &mut f, &mut s, |f| {
         f.revision == Some(1) && f.presentation_current() && f.complete_window()
     });
+    original_volume(&w, &mut f, &mut s);
     assert_eq!(s.chart.chart_type(), ChartType::Candles);
     assert_eq!(f.document.as_ref().unwrap().timeframe(), "1m");
     let old = f.document.as_ref().unwrap().series["seriesId"].clone();
@@ -126,6 +167,7 @@ fn original_persisted_toolbar_type_timeframe_and_scales() {
         Change::Timeframe("5m".into()),
         true,
     );
+    original_volume(&w, &mut f, &mut s);
     let doc = f.document.as_ref().unwrap();
     assert_eq!(doc.timeframe(), "5m");
     assert_ne!(doc.series["seriesId"], old);
@@ -180,6 +222,7 @@ fn original_persisted_toolbar_type_timeframe_and_scales() {
     );
     commit(&w, &mut c, &mut f, &mut s, Change::Precision(Some(3)), true);
     assert_eq!(display_precision(f.document.as_ref().unwrap()), Some(3));
+    assert!(f.problem.is_none() && !f.indicator_errors.contains_key("volume"));
     println!(
         "PASS exact original revision {} type, new backend series and canonical bars, log/invert/side/precision",
         f.revision.unwrap()

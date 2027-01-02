@@ -165,7 +165,7 @@ impl Feed {
                 if self
                     .document
                     .as_ref()
-                    .is_some_and(|old| !old.same_series(&document))
+                    .is_some_and(|old| !old.same_canonical_rows(&document))
                 {
                     self.reset_series();
                 }
