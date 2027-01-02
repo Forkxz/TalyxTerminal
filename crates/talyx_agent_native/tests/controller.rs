@@ -648,3 +648,217 @@ fn malformed_upload_receipt_never_creates_attachment_and_only_cleans_known_id() 
     assert!(c.current_attachments().is_empty() && !c.raw_attachment_pending());
     assert!(c.take_requests().is_empty());
 }
+
+fn exp_bot(key: &str, mode: &str, folder: &str) -> Value {
+    json!({"id":key,"name":key,"duty":"","model":"","experienceMode":mode,"experienceFolder":folder,"routines":[]})
+}
+fn exp_bots(mode: &str, folder: &str) -> Value {
+    json!({"bots":[exp_bot("bot",mode,folder),exp_bot("other","ask","/workspace")],"groups":[],"sections":[]})
+}
+fn exp_doc(folder: &str, mode: &str, lessons: &str, ledger: &str) -> Value {
+    json!({"folder":folder,"mode":mode,"displayPath":format!("{folder}/experience"),
+        "physicalPath":"/private/path/should/not/be/retained","lessonsMarkdown":lessons,"ledgerMarkdown":ledger,
+        "lessonsCount":1,"standingCount":0,"ledgerCount":1,"backups":[{"backupId":"known-1","createdAt":1,"at":"2027-01-01","botId":"bot"}]})
+}
+fn exp_start() -> AgentController {
+    let state =
+        serde_json::from_value(json!({"mode":"bots","botLineId":"bot","opaque":7})).unwrap();
+    let mut c = AgentController::new(scope(), state).unwrap();
+    let r = c.take_requests();
+    feed(&mut c,&find(&r,"read"),json!({"models":[{"id":"configured","model":"Synthetic","tools":true},{"id":"summary","model":"Summary","tools":false}]})).unwrap();
+    feed(&mut c, &find(&r, "list"), exp_bots("ask", "/workspace")).unwrap();
+    let r = find(&c.take_requests(), "read");
+    feed(&mut c, &r, json!({"id":"bot","blocks":[],"running":false})).unwrap();
+    c
+}
+#[test]
+fn bot_experience_scoped_settings_save_refusal_and_rollback_receipts() {
+    let mut c = exp_start();
+    assert!(!c.set_bot_model("foreign"));
+    assert!(!c.set_bot_model("summary"));
+    assert!(c.set_bot_model("configured"));
+    let req = find(&c.take_requests(), "patch");
+    assert_eq!(
+        req.value,
+        json!({"id":"bot","changes":{"model":"configured"}})
+    );
+    feed(&mut c, &req, Value::Null).unwrap();
+    let refresh = find(&c.take_requests(), "list");
+    feed(&mut c, &refresh, exp_bots("ask", "/workspace")).unwrap();
+    let r = find(&c.take_requests(), "read");
+    feed(&mut c, &r, json!({"id":"bot","blocks":[],"running":false})).unwrap();
+    assert!(!c.set_experience_folder("/knowledge/forged"));
+    assert!(!c.set_experience_folder("/etc"));
+    assert!(c.load_experience_folders());
+    let library = find(&c.take_requests(), "library");
+    feed(&mut c,&library,json!({"writableFolders":[{"id":"/workspace","leaf":"Workspace","parent":"this workspace","path":"/workspace/experience","physical":"private"},{"id":"/knowledge/known","leaf":"Bound","parent":"local","path":"/knowledge/known/experience","physical":"private"}]})).unwrap();
+    assert_eq!(c.experience_folders().len(), 2);
+    assert!(
+        !serde_json::to_string(c.experience_folders())
+            .unwrap()
+            .contains("physical")
+    );
+    assert!(c.open_experience(ExperienceFile::Lessons));
+    let response = find(&c.take_requests(), "experience_read");
+    assert_eq!(response.value, json!({"id":"bot"}));
+    let mut foreign = response.scope.clone();
+    foreign.generation += 1;
+    assert!(
+        c.accept(Response {
+            id: response.id,
+            scope: foreign,
+            result: Ok(exp_doc("/workspace", "ask", "old", "ledger"))
+        })
+        .is_err()
+    );
+    feed(
+        &mut c,
+        &response,
+        exp_doc("/workspace", "ask", "old", "ledger"),
+    )
+    .unwrap();
+    assert!(
+        !serde_json::to_string(c.experience_session().unwrap())
+            .unwrap()
+            .contains("physicalPath")
+    );
+    assert!(c.begin_experience_edit());
+    assert!(c.edit_experience_draft("New\r\ntext"));
+    assert!(c.unsaved_experience());
+    assert!(!c.select_bot("other"));
+    assert!(!c.create_bot("Blocked while editing", ""));
+    assert!(!c.create_group(&["bot".into(), "other".into()]));
+    c.set_mode(Mode::Chats);
+    assert_eq!(c.mode(), Mode::Bots);
+    assert!(!c.close_experience());
+    assert!(!c.rollback_experience("known-1"));
+    assert!(c.save_experience());
+    let save = find(&c.take_requests(), "experience_save_file");
+    assert_eq!(
+        save.value,
+        json!({"id":"bot","file":"lessons","content":"New\ntext"})
+    );
+    assert!(!format!("{save:?}").contains("New"));
+    assert!(!c.save_experience());
+    assert!(
+        c.accept(Response {
+            id: save.id,
+            scope: save.scope.clone(),
+            result: Err(json!({"code":"conflict","message":"Original refusal"}))
+        })
+        .is_err()
+    );
+    assert_eq!(
+        c.experience_session().unwrap().draft.as_deref(),
+        Some("New\ntext")
+    );
+    assert_eq!(
+        c.experience_session()
+            .unwrap()
+            .document
+            .as_ref()
+            .unwrap()
+            .lessons_markdown,
+        "old"
+    );
+    assert!(c.save_experience());
+    let save = find(&c.take_requests(), "experience_save_file");
+    feed(
+        &mut c,
+        &save,
+        exp_doc("/workspace", "ask", "New\ntext", "ledger"),
+    )
+    .unwrap();
+    assert!(!c.unsaved_experience());
+    assert!(c.experience_session().unwrap().draft.is_none());
+    let refresh = find(&c.take_requests(), "list");
+    feed(&mut c, &refresh, exp_bots("ask", "/workspace")).unwrap();
+    let r = find(&c.take_requests(), "read");
+    feed(&mut c, &r, json!({"id":"bot","blocks":[],"running":false})).unwrap();
+    assert!(!c.rollback_experience("forged-backup"));
+    assert!(c.rollback_experience("known-1"));
+    let roll = find(&c.take_requests(), "experience_rollback");
+    assert_eq!(roll.value, json!({"id":"bot","backupId":"known-1"}));
+    feed(
+        &mut c,
+        &roll,
+        json!({"rolledBackTo":"known-1","lessonsCount":1,"standingCount":0}),
+    )
+    .unwrap();
+    let requests = c.take_requests();
+    let read = find(&requests, "experience_read");
+    feed(&mut c, &read, exp_doc("/workspace", "ask", "old", "ledger")).unwrap();
+    assert_eq!(
+        c.experience_session()
+            .unwrap()
+            .document
+            .as_ref()
+            .unwrap()
+            .lessons_markdown,
+        "old"
+    );
+    assert!(c.close_experience());
+    assert!(c.experience_session().is_none());
+    assert_eq!(c.capture_state().extra["opaque"], 7);
+}
+#[test]
+fn bot_experience_late_receipts_mode_change_and_dirty_draft_never_cross_scope() {
+    let mut c = exp_start();
+    assert!(c.open_experience(ExperienceFile::Lessons));
+    let old = find(&c.take_requests(), "experience_read");
+    assert!(c.select_bot("other"));
+    let new = find(&c.take_requests(), "read");
+    feed(
+        &mut c,
+        &new,
+        json!({"id":"other","blocks":[],"running":false}),
+    )
+    .unwrap();
+    assert!(c.open_experience(ExperienceFile::Ledger));
+    let read = find(&c.take_requests(), "experience_read");
+    // A late receipt from previous bot is inert, even though both share folder.
+    feed(
+        &mut c,
+        &old,
+        exp_doc("/workspace", "ask", "old foreign", "foreign"),
+    )
+    .unwrap();
+    assert!(c.experience_session().unwrap().document.is_none());
+    assert!(
+        feed(
+            &mut c,
+            &read,
+            exp_doc("/knowledge/forged", "ask", "foreign", "foreign")
+        )
+        .is_err()
+    );
+    assert!(c.experience_session().unwrap().document.is_none());
+    assert!(c.open_experience(ExperienceFile::Ledger));
+    let read = find(&c.take_requests(), "experience_read");
+    feed(
+        &mut c,
+        &read,
+        exp_doc("/workspace", "ask", "safe", "ledger"),
+    )
+    .unwrap();
+    assert!(!c.rollback_experience("known-1"));
+    assert!(c.begin_experience_edit());
+    assert!(c.edit_experience_draft("private local draft"));
+    c.notify(
+        &scope(),
+        Event::BotsChanged {
+            workspace_id: "workspace".into(),
+        },
+    );
+    let list = find(&c.take_requests(), "list");
+    feed(&mut c,&list,json!({"bots":[exp_bot("bot","ask","/workspace"),exp_bot("other","off","/workspace")],"groups":[],"sections":[]})).unwrap();
+    assert!(c.experience_session().unwrap().stale);
+    assert_eq!(
+        c.experience_session().unwrap().draft.as_deref(),
+        Some("private local draft")
+    );
+    assert!(!c.save_experience());
+    assert!(c.cancel_experience_edit());
+    assert!(c.close_experience());
+    assert!(c.experience_session().is_none());
+}

@@ -1,6 +1,10 @@
 use crate::attachment::{
     AttachmentPickerIntent, CHUNK_BYTES, PickedAttachment, PickedAttachmentInfo, RawUpload, base64,
 };
+use crate::bot_experience::{
+    ExperienceDocument, ExperienceFile, ExperienceFolderChoice, ExperienceMode, ExperienceSession,
+    folder_from_entry, parse_folders, valid_folder,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -151,6 +155,8 @@ impl std::fmt::Debug for Request {
             .field("operation", &self.operation);
         if self.operation == "upload_chunk" {
             b.field("value", &"<attachment bytes omitted>");
+        } else if self.operation == "experience_save_file" {
+            b.field("value", &"<private experience content omitted>");
         } else {
             b.field("value", &self.value);
         }
@@ -216,6 +222,23 @@ enum Pending {
     },
     BotDecision {
         line: String,
+    },
+    BotLibrary {
+        line: String,
+        epoch: u64,
+    },
+    ExperienceRead {
+        line: String,
+        epoch: u64,
+    },
+    ExperienceSave {
+        line: String,
+        epoch: u64,
+    },
+    ExperienceRollback {
+        line: String,
+        epoch: u64,
+        backup: String,
     },
     Create,
     Update {
@@ -451,6 +474,9 @@ pub struct AgentController {
     pub settings: Option<Value>,
     pub bots: Option<Value>,
     pub bot_thread: Option<Value>,
+    experience_epoch: u64,
+    experience: Option<ExperienceSession>,
+    experience_folders: Vec<ExperienceFolderChoice>,
     pub error: Option<String>,
     sent_text: Option<(String, String)>,
     sent_bot_text: Option<(String, String)>,
@@ -498,6 +524,9 @@ impl AgentController {
             settings: None,
             bots: None,
             bot_thread: None,
+            experience_epoch: 1,
+            experience: None,
+            experience_folders: vec![],
             error: None,
             sent_text: None,
             sent_bot_text: None,
@@ -610,6 +639,8 @@ impl AgentController {
     /// Call before replacing/removing this panel, then dispatch these old-scope
     /// presence messages using the still-authorized old owner, never the new scope.
     pub fn leave(&mut self) {
+        // Shell can query unsaved_experience before retiring a mount.
+        self.retire_experience();
         self.retire_attachment_selection();
         self.close_child();
         self.navigation.clear();
@@ -619,6 +650,10 @@ impl AgentController {
         if self.mode() == mode {
             return;
         }
+        if !self.can_switch_experience() {
+            return;
+        }
+        self.retire_experience();
         self.retire_attachment_selection();
         if let Some(chat) = self.selected.take() {
             self.presence_for(chat, false, false);
@@ -692,6 +727,9 @@ impl AgentController {
         bot_line: Option<String>,
     ) {
         self.set_mode(mode);
+        if self.mode() != mode {
+            return;
+        }
         if mode == Mode::Chats {
             if let Some(chat) = conversation_id.filter(|s| !s.is_empty()) {
                 self.state.conversation_id = Some(chat.clone());
@@ -699,6 +737,9 @@ impl AgentController {
                 self.restore_chat(chat);
             }
         } else if let Some(line) = bot_line.filter(|s| !s.is_empty()) {
+            if self.selected_bot.as_deref() != Some(&line) && !self.can_switch_experience() {
+                return;
+            }
             self.state.bot_line_id = Some(line.clone());
             if !self.select_bot(&line) {
                 self.refresh_bots();
@@ -855,6 +896,10 @@ impl AgentController {
         }
         let changed = self.selected_bot.as_deref() != Some(line);
         if changed {
+            if !self.can_switch_experience() {
+                return false;
+            }
+            self.retire_experience();
             self.bot_thread = None;
             self.selected_bot = Some(line.into());
             self.state.mode = Some(Mode::Bots);
@@ -882,6 +927,8 @@ impl AgentController {
                     | Pending::BotStop { .. }
                     | Pending::BotRoutine { .. }
                     | Pending::BotDecision { .. }
+                    | Pending::ExperienceSave { .. }
+                    | Pending::ExperienceRollback { .. }
             )
         })
     }
@@ -912,7 +959,11 @@ impl AgentController {
         Some(line)
     }
     pub fn create_bot(&mut self, name: &str, duty: &str) -> bool {
-        if self.mode() != Mode::Bots || self.bot_writing() || name.trim().is_empty() {
+        if self.mode() != Mode::Bots
+            || self.bot_writing()
+            || name.trim().is_empty()
+            || !self.can_switch_experience()
+        {
             return false;
         }
         self.request(
@@ -924,7 +975,11 @@ impl AgentController {
         true
     }
     pub fn create_group(&mut self, members: &[String]) -> bool {
-        if self.mode() != Mode::Bots || self.bot_writing() || members.len() < 2 {
+        if self.mode() != Mode::Bots
+            || self.bot_writing()
+            || members.len() < 2
+            || !self.can_switch_experience()
+        {
             return false;
         }
         let mut seen = BTreeSet::new();
@@ -951,6 +1006,273 @@ impl AgentController {
         );
         true
     }
+    /// Original configured model catalog only; no provider discovery/invoke
+    /// or permission change is introduced by this choice.
+    pub fn set_bot_model(&mut self, model: &str) -> bool {
+        if !self
+            .selected_bot
+            .as_deref()
+            .is_some_and(|line| self.is_bot(line))
+        {
+            return false;
+        }
+        if model.is_empty()
+            || !self
+                .settings
+                .as_ref()
+                .and_then(|v| v.get("models"))
+                .and_then(Value::as_array)
+                .is_some_and(|rows| {
+                    rows.iter().any(|m| {
+                        id(m) == Some(model)
+                            && m.get("tools").and_then(Value::as_bool) != Some(false)
+                    })
+                })
+        {
+            return false;
+        }
+        self.patch_bot(json!({"model":model}))
+    }
+    pub fn set_experience_mode(&mut self, mode: ExperienceMode) -> bool {
+        if self.bot_writing()
+            || !self
+                .selected_bot
+                .as_deref()
+                .is_some_and(|line| self.is_bot(line))
+            || !self.can_switch_experience()
+        {
+            return false;
+        }
+        self.retire_document();
+        self.patch_bot(json!({"experienceMode":mode.key()}))
+    }
+    pub fn set_experience_folder(&mut self, folder: &str) -> bool {
+        if self.bot_writing()
+            || !self
+                .selected_bot
+                .as_deref()
+                .is_some_and(|line| self.is_bot(line))
+            || !valid_folder(folder)
+            || !self.can_switch_experience()
+        {
+            return false;
+        }
+        if folder != "/workspace" && !self.experience_folders.iter().any(|f| f.id == folder) {
+            return false;
+        }
+        self.retire_document();
+        self.patch_bot(json!({"experienceFolder":folder}))
+    }
+    pub fn load_experience_folders(&mut self) -> bool {
+        if self.mode() != Mode::Bots || self.bot_writing() {
+            return false;
+        }
+        let Some(line) = self.selected_bot.clone().filter(|l| self.is_bot(l)) else {
+            return false;
+        };
+        if self.any(|p|matches!(p,Pending::BotLibrary{line:l,epoch} if l==&line&&*epoch==self.experience_epoch)){return false;}
+        self.request(
+            Pending::BotLibrary {
+                line,
+                epoch: self.experience_epoch,
+            },
+            Route::Bots,
+            "library",
+            json!({}),
+        );
+        true
+    }
+    pub fn experience_folders(&self) -> &[ExperienceFolderChoice] {
+        &self.experience_folders
+    }
+    pub fn experience_session(&self) -> Option<&ExperienceSession> {
+        self.experience.as_ref()
+    }
+    pub fn unsaved_experience(&self) -> bool {
+        self.experience
+            .as_ref()
+            .is_some_and(ExperienceSession::dirty)
+    }
+    pub fn experience_busy(&self) -> bool {
+        self.any(|p|matches!(p,Pending::ExperienceRead{line,epoch}|Pending::ExperienceSave{line,epoch}|Pending::ExperienceRollback{line,epoch,..}
+            if self.experience.as_ref().is_some_and(|v|&v.bot_id==line&&v.epoch==*epoch)))
+    }
+    fn can_switch_experience(&mut self) -> bool {
+        if self.unsaved_experience()
+            || self.any(|p| {
+                matches!(
+                    p,
+                    Pending::ExperienceSave { .. } | Pending::ExperienceRollback { .. }
+                )
+            })
+        {
+            self.error = Some("Save or cancel the experience draft before switching.".into());
+            return false;
+        }
+        true
+    }
+    fn retire_document(&mut self) {
+        self.experience = None;
+        self.experience_epoch = self.experience_epoch.checked_add(1).unwrap_or(u64::MAX);
+    }
+    fn retire_experience(&mut self) {
+        self.retire_document();
+        self.experience_folders.clear();
+    }
+    pub fn open_experience(&mut self, file: ExperienceFile) -> bool {
+        if self.mode() != Mode::Bots || self.bot_writing() || !self.can_switch_experience() {
+            return false;
+        }
+        let Some(line) = self.selected_bot.clone().filter(|l| self.is_bot(l)) else {
+            return false;
+        };
+        let Some(entry) = self.bot_entry(&line) else {
+            return false;
+        };
+        let Some(mode) = ExperienceMode::from_entry(entry).filter(|m| *m != ExperienceMode::Off)
+        else {
+            return false;
+        };
+        let Some(folder) = folder_from_entry(entry) else {
+            return false;
+        };
+        self.retire_document();
+        if self.experience_epoch == u64::MAX {
+            return false;
+        }
+        let epoch = self.experience_epoch;
+        self.experience = Some(ExperienceSession {
+            bot_id: line.clone(),
+            epoch,
+            file,
+            folder,
+            mode,
+            document: None,
+            draft: None,
+            stale: false,
+        });
+        self.request(
+            Pending::ExperienceRead {
+                line: line.clone(),
+                epoch,
+            },
+            Route::Bots,
+            "experience_read",
+            json!({"id":line}),
+        );
+        true
+    }
+    pub fn close_experience(&mut self) -> bool {
+        if !self.can_switch_experience() {
+            return false;
+        }
+        self.retire_document();
+        true
+    }
+    pub fn begin_experience_edit(&mut self) -> bool {
+        if self.experience_busy() {
+            return false;
+        }
+        let Some(s) = self.experience.as_mut() else {
+            return false;
+        };
+        if s.stale || s.draft.is_some() {
+            return false;
+        }
+        let Some(document) = s.document.as_ref() else {
+            return false;
+        };
+        s.draft = Some(document.markdown(s.file).to_owned());
+        true
+    }
+    pub fn edit_experience_draft(&mut self, text: &str) -> bool {
+        if self.experience_busy() {
+            return false;
+        }
+        let Some(s) = self.experience.as_mut() else {
+            return false;
+        };
+        if s.draft.is_none() {
+            return false;
+        }
+        // Textarea newline semantics: never normalize other text/metadata.
+        s.draft = Some(text.replace("\r\n", "\n").replace('\r', "\n"));
+        true
+    }
+    pub fn cancel_experience_edit(&mut self) -> bool {
+        if self.experience_busy() {
+            return false;
+        }
+        let Some(s) = self.experience.as_mut() else {
+            return false;
+        };
+        s.draft.take().is_some()
+    }
+    pub fn save_experience(&mut self) -> bool {
+        if self.bot_writing() || self.experience_busy() {
+            return false;
+        }
+        let Some(s) = self.experience.as_ref() else {
+            return false;
+        };
+        if s.stale
+            || self.selected_bot.as_deref() != Some(&s.bot_id)
+            || !self.bot_entry(&s.bot_id).is_some_and(|b| s.eligible(b))
+        {
+            return false;
+        }
+        let Some(draft) = s.draft.clone() else {
+            return false;
+        };
+        let line = s.bot_id.clone();
+        let epoch = s.epoch;
+        let file = s.file.key();
+        self.request(
+            Pending::ExperienceSave {
+                line: line.clone(),
+                epoch,
+            },
+            Route::Bots,
+            "experience_save_file",
+            json!({"id":line,"file":file,"content":draft}),
+        );
+        true
+    }
+    /// Only the exact backup observed in this bot's current lessons document.
+    /// Confirmation is an explicit Pane user action; no optimistic rollback.
+    pub fn rollback_experience(&mut self, backup: &str) -> bool {
+        if self.bot_writing() || self.experience_busy() {
+            return false;
+        }
+        let Some(s) = self.experience.as_ref() else {
+            return false;
+        };
+        if s.stale
+            || s.draft.is_some()
+            || s.file != ExperienceFile::Lessons
+            || self.selected_bot.as_deref() != Some(&s.bot_id)
+            || !self.bot_entry(&s.bot_id).is_some_and(|b| s.eligible(b))
+            || !s
+                .document
+                .as_ref()
+                .is_some_and(|d| d.backups.iter().any(|b| b.backup_id == backup))
+        {
+            return false;
+        }
+        let line = s.bot_id.clone();
+        let epoch = s.epoch;
+        self.request(
+            Pending::ExperienceRollback {
+                line: line.clone(),
+                epoch,
+                backup: backup.into(),
+            },
+            Route::Bots,
+            "experience_rollback",
+            json!({"id":line,"backupId":backup}),
+        );
+        true
+    }
     pub fn rename_bot(&mut self, name: &str) -> bool {
         if name.trim().is_empty() {
             return false;
@@ -974,6 +1296,9 @@ impl AgentController {
         self.patch_bot(json!({"hidden":hidden}))
     }
     pub fn delete_bot_entry(&mut self) -> bool {
+        if !self.can_switch_experience() {
+            return false;
+        }
         let Some(line) = self.bot_target() else {
             return false;
         };
@@ -2074,6 +2399,28 @@ impl AgentController {
                 return Ok(());
             }
         }
+        if let Pending::BotLibrary { line, epoch } = &p {
+            if self.mode() != Mode::Bots
+                || self.selected_bot.as_deref() != Some(line)
+                || self.experience_epoch != *epoch
+            {
+                return Ok(());
+            }
+        }
+        if let Pending::ExperienceRead { line, epoch }
+        | Pending::ExperienceSave { line, epoch }
+        | Pending::ExperienceRollback { line, epoch, .. } = &p
+        {
+            if self.mode() != Mode::Bots
+                || self.selected_bot.as_deref() != Some(line)
+                || !self
+                    .experience
+                    .as_ref()
+                    .is_some_and(|s| &s.bot_id == line && s.epoch == *epoch)
+            {
+                return Ok(());
+            }
+        }
         let value = match r.result {
             Ok(v) => v,
             Err(e) => {
@@ -2314,12 +2661,28 @@ impl AgentController {
                     return Err("Invalid bot identities".into());
                 }
                 self.bots = Some(value);
+                if let Some(s) = self.experience.as_ref() {
+                    let stale = !self
+                        .bot_entry(&s.bot_id)
+                        .is_some_and(|entry| s.eligible(entry));
+                    if stale {
+                        if let Some(s) = self.experience.as_mut() {
+                            s.stale = true;
+                        }
+                    }
+                }
                 if self.mode() == Mode::Bots
                     && let Some(line) = self.state.bot_line_id.clone()
                 {
                     if !self.select_bot(&line) {
-                        self.selected_bot = None;
-                        self.bot_thread = None;
+                        // An external bot deletion/folder change must not make
+                        // an unsaved local draft disappear. Keep the stale editor
+                        // reachable for copying/cancelling; never dispatch save.
+                        if !self.unsaved_experience() {
+                            self.retire_experience();
+                            self.selected_bot = None;
+                            self.bot_thread = None;
+                        }
                     }
                 }
                 if self.bot_dirty && !self.any(|p| matches!(p, Pending::BotThread { .. })) {
@@ -2350,6 +2713,57 @@ impl AgentController {
                     self.refresh_bots();
                 }
             }
+            Pending::BotLibrary { .. } => {
+                self.experience_folders = parse_folders(&value)?;
+            }
+            pending @ (Pending::ExperienceRead { .. } | Pending::ExperienceSave { .. }) => {
+                let save = matches!(pending, Pending::ExperienceSave { .. });
+                let Some(session) = self.experience.as_mut() else {
+                    return Ok(());
+                };
+                if session.stale {
+                    return Err("Experience folder/mode changed; reopen the view".into());
+                }
+                let document = ExperienceDocument::parse(value, &session.folder, session.mode)?;
+                if save {
+                    if !session
+                        .draft
+                        .as_ref()
+                        .is_some_and(|d| d == document.markdown(session.file))
+                    {
+                        return Err("Original experience save receipt did not match draft".into());
+                    }
+                    session.draft = None;
+                }
+                session.document = Some(document);
+                if save {
+                    self.refresh_bots();
+                }
+            }
+            Pending::ExperienceRollback {
+                line,
+                epoch,
+                backup,
+            } => {
+                if value.get("rolledBackTo").and_then(Value::as_str) != Some(&backup)
+                    || value.get("lessonsCount").and_then(Value::as_u64).is_none()
+                {
+                    return Err("Invalid original experience rollback receipt".into());
+                }
+                if let Some(session) = self.experience.as_mut() {
+                    session.document = None;
+                }
+                self.request(
+                    Pending::ExperienceRead {
+                        line: line.clone(),
+                        epoch,
+                    },
+                    Route::Bots,
+                    "experience_read",
+                    json!({"id":line}),
+                );
+                self.refresh_bots();
+            }
             Pending::BotCreate => {
                 let key = id(&value)
                     .ok_or("Missing new bot or group identity")?
@@ -2361,6 +2775,7 @@ impl AgentController {
             }
             Pending::BotDelete { line } => {
                 if self.selected_bot.as_deref() == Some(&line) {
+                    self.retire_experience();
                     self.issue_bot_presence(None);
                     self.selected_bot = None;
                     self.bot_thread = None;

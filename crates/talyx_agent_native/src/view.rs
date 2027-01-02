@@ -1,4 +1,4 @@
-use crate::{AgentController, Mode, ScheduledRoutine};
+use crate::{AgentController, ExperienceFile, ExperienceMode, Mode, ScheduledRoutine};
 use egui::{Color32, RichText, ScrollArea, TextEdit, Ui};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -34,6 +34,8 @@ pub struct AgentPane {
     bot_edit_duty: String,
     bot_editor: Option<String>,
     bot_delete_confirm: Option<String>,
+    experience_rollback_confirm: Option<(String, u64, String)>,
+    experience_auto_confirm: Option<String>,
     routine_name: String,
     routine_instruction: String,
     routine_when: String,
@@ -904,6 +906,296 @@ impl AgentPane {
             ui.add_space(8.0);
         });
     }
+    fn experience_settings(
+        &mut self,
+        ui: &mut Ui,
+        c: &mut AgentController,
+        entry: &Value,
+        line: &str,
+    ) {
+        let models = c
+            .settings
+            .as_ref()
+            .and_then(|x| x.get("models"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let current = text(entry, "model");
+        ui.label("Configured model");
+        let mut selected = current.clone();
+        let label = models
+            .iter()
+            .find(|m| text(m, "id") == current)
+            .map(|m| text(m, "model"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if current.is_empty() {
+                    "No model selected".into()
+                } else {
+                    "Unavailable model".into()
+                }
+            });
+        ui.add_enabled_ui(!c.bot_writing(), |ui| {
+            egui::ComboBox::from_id_salt(("bot-experience-model", line))
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    for model in models
+                        .iter()
+                        .filter(|m| m.get("tools").and_then(Value::as_bool) != Some(false))
+                    {
+                        let id = text(model, "id");
+                        if !id.is_empty() {
+                            ui.selectable_value(&mut selected, id, text(model, "model"));
+                        }
+                    }
+                    if models.is_empty() {
+                        ui.weak("Configure a model in Agent settings first.");
+                    }
+                });
+        });
+        if selected != current {
+            c.set_bot_model(&selected);
+        }
+        ui.separator();
+        heading(ui, "Experience");
+        ui.small("Experimental • lessons and ledger in an originally authorized writable folder. Ask first requires the original approval; at most 12 standing lessons.");
+        let mode = ExperienceMode::from_entry(entry).unwrap_or(ExperienceMode::Off);
+        ui.horizontal_wrapped(|ui| {
+            for (choice, label) in [
+                (ExperienceMode::Off, "Off"),
+                (ExperienceMode::Ask, "Ask first"),
+                (ExperienceMode::Auto, "Auto"),
+            ] {
+                if ui
+                    .add_enabled(
+                        !c.bot_writing(),
+                        egui::Button::selectable(mode == choice, label),
+                    )
+                    .clicked()
+                    && mode != choice
+                {
+                    if choice == ExperienceMode::Auto {
+                        self.experience_auto_confirm = Some(line.into());
+                    } else {
+                        self.experience_auto_confirm = None;
+                        c.set_experience_mode(choice);
+                    }
+                }
+            }
+        });
+        if self.experience_auto_confirm.as_deref() == Some(line) {
+            ui.colored_label(
+                Color32::YELLOW,
+                "Enable the original automatic experience mode for this bot?",
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Confirm Auto").clicked()
+                    && c.set_experience_mode(ExperienceMode::Auto)
+                {
+                    self.experience_auto_confirm = None;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.experience_auto_confirm = None;
+                }
+            });
+        }
+        if mode == ExperienceMode::Off {
+            return;
+        }
+        let folder = crate::bot_experience::folder_from_entry(entry).unwrap_or_default();
+        let folders = c.experience_folders().to_vec();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Write to: {folder}"));
+            if ui
+                .add_enabled(!c.bot_writing(), egui::Button::new("Writable folders…"))
+                .clicked()
+            {
+                c.load_experience_folders();
+            }
+        });
+        if !folders.is_empty() {
+            let mut chosen = folder.clone();
+            ui.add_enabled_ui(!c.bot_writing(), |ui| {
+                egui::ComboBox::from_id_salt(("bot-experience-folder", line))
+                    .selected_text(&folder)
+                    .show_ui(ui, |ui| {
+                        for f in &folders {
+                            ui.selectable_value(&mut chosen, f.id.clone(), &f.label);
+                        }
+                    });
+            });
+            if chosen != folder {
+                c.set_experience_folder(&chosen);
+            }
+        }
+        let summary = entry.get("experience").unwrap_or(&Value::Null);
+        let count = |k: &str| summary.get(k).and_then(Value::as_u64).unwrap_or(0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !c.bot_writing(),
+                    egui::Button::new(format!(
+                        "Lessons {} ({} standing)",
+                        count("lessonsCount"),
+                        count("standingCount")
+                    )),
+                )
+                .clicked()
+            {
+                self.experience_rollback_confirm = None;
+                c.open_experience(ExperienceFile::Lessons);
+            }
+            if ui
+                .add_enabled(
+                    !c.bot_writing(),
+                    egui::Button::new(format!("Ledger {}", count("ledgerCount"))),
+                )
+                .clicked()
+            {
+                self.experience_rollback_confirm = None;
+                c.open_experience(ExperienceFile::Ledger);
+            }
+        });
+    }
+    fn experience_editor(&mut self, ui: &mut Ui, c: &mut AgentController) {
+        let Some(session) = c.experience_session().cloned() else {
+            return;
+        };
+        let busy = c.experience_busy();
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new("← Back")).clicked() && c.close_experience()
+            {
+                self.experience_rollback_confirm = None;
+            }
+            heading(
+                ui,
+                &format!("{}/experience/{}.md", session.folder, session.file.key()),
+            );
+            if busy {
+                ui.spinner();
+            }
+        });
+        if c.experience_session().is_none() {
+            return;
+        }
+        if session.stale {
+            ui.colored_label(Color32::YELLOW,"The selected bot's folder or mode changed. This draft cannot be saved here; copy or cancel it, then reopen.");
+        }
+        if let Some(mut draft) = session.draft.clone() {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!busy && !session.stale, egui::Button::new("Save"))
+                    .clicked()
+                {
+                    c.save_experience();
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Cancel edit"))
+                    .clicked()
+                {
+                    c.cancel_experience_edit();
+                }
+                if ui.button("Copy draft").clicked() {
+                    ui.ctx().copy_text(draft.clone());
+                }
+            });
+            ScrollArea::vertical()
+                .id_salt(("experience-editor", session.epoch))
+                .show(ui, |ui| {
+                    let response = ui.add_enabled(
+                        !busy,
+                        TextEdit::multiline(&mut draft)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(18)
+                            .code_editor(),
+                    );
+                    if response.changed() {
+                        c.edit_experience_draft(&draft);
+                    }
+                });
+            return;
+        }
+        let Some(doc) = session.document.as_ref() else {
+            ui.weak("Awaiting original experience files.");
+            if ui
+                .add_enabled(!busy && !session.stale, egui::Button::new("Reload"))
+                .clicked()
+            {
+                c.open_experience(session.file);
+            }
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!busy && !session.stale, egui::Button::new("Edit"))
+                .clicked()
+            {
+                c.begin_experience_edit();
+            }
+            if ui
+                .add_enabled(!busy && !session.stale, egui::Button::new("Reload"))
+                .clicked()
+            {
+                c.open_experience(session.file);
+            }
+        });
+        if session.file == ExperienceFile::Lessons && !doc.backups.is_empty() {
+            ui.collapsing("Rollback to backup", |ui| {
+                for backup in &doc.backups {
+                    if ui
+                        .add_enabled(!busy && !session.stale, egui::Button::new(&backup.at))
+                        .clicked()
+                    {
+                        self.experience_rollback_confirm = Some((
+                            session.bot_id.clone(),
+                            session.epoch,
+                            backup.backup_id.clone(),
+                        ));
+                    }
+                }
+            });
+        }
+        if let Some((bot, epoch, backup)) = self.experience_rollback_confirm.clone() {
+            if bot == session.bot_id && epoch == session.epoch {
+                ui.colored_label(Color32::YELLOW,"Restore the selected lessons backup? Original Worker preserves the current lessons when needed.");
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !busy && !session.stale,
+                            egui::Button::new("Confirm rollback"),
+                        )
+                        .clicked()
+                        && c.rollback_experience(&backup)
+                    {
+                        self.experience_rollback_confirm = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.experience_rollback_confirm = None;
+                    }
+                });
+            } else {
+                self.experience_rollback_confirm = None;
+            }
+        }
+        let markdown = doc.markdown(session.file);
+        ScrollArea::vertical()
+            .id_salt(("experience-document", session.epoch))
+            .show(ui, |ui| {
+                if markdown.trim().is_empty() {
+                    ui.weak(if session.file == ExperienceFile::Lessons {
+                        "No lessons recorded yet"
+                    } else {
+                        "No ledger entries yet"
+                    });
+                } else {
+                    // Original experience preview hides internal Markdown comments;
+                    // raw editor still retains them byte-for-byte. No links open.
+                    let re = regex::Regex::new(r"(?s)<!--.*?-->\s*").expect("constant regex");
+                    let visible = re.replace_all(markdown, "");
+                    crate::markdown::render(ui, &visible, &Value::Null, c);
+                }
+            });
+    }
     fn bots(&mut self, ui: &mut Ui, c: &mut AgentController) {
         if let Some((line, sent)) = c.take_sent_bot_text() {
             if c.selected_bot() == Some(&line) && self.bot_draft == sent {
@@ -1000,6 +1292,10 @@ impl AgentPane {
                     ui.weak("Select a bot or group.");
                     return;
                 };
+                if c.experience_session().is_some() {
+                    self.experience_editor(ui, c);
+                    return;
+                }
                 let Some(entry) = c.bot_entry(&line).cloned() else {
                     ui.weak("Awaiting bot list");
                     return;
@@ -1010,6 +1306,8 @@ impl AgentPane {
                     self.bot_edit_duty = text(&entry, "duty");
                     self.bot_draft.clear();
                     self.bot_delete_confirm = None;
+                    self.experience_rollback_confirm = None;
+                    self.experience_auto_confirm = None;
                     self.confirm = None;
                     self.routine_delete_confirm = None;
                     self.routine_editor = None;
@@ -1088,6 +1386,11 @@ impl AgentPane {
                         self.bot_delete_confirm = Some(line.clone());
                     }
                 });
+                if entry.get("duty").is_some() {
+                    ui.collapsing("Model and experience", |ui| {
+                        self.experience_settings(ui, c, &entry, &line)
+                    });
+                }
                 if entry.get("routines").is_some() {
                     ui.collapsing("Routines", |ui| self.routines(ui, c, &entry));
                 }

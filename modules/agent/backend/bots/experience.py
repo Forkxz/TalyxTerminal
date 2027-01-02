@@ -736,7 +736,13 @@ class BotExperience:
         return result
 
     def rollback_sync(self, ws: str, bot: dict, ws_path: Path, backup_id: str | None = None) -> dict:
+        # Synchronous original callers retain the same authorization check.
         exp_dir, _ = self.resolve_folder_sync(ws, self.folder_virtual(bot), ws_path)
+        return self._rollback_resolved_sync(exp_dir, bot["id"], backup_id)
+
+    def _rollback_resolved_sync(self, exp_dir: Path, bot_id: str, backup_id: str | None = None) -> dict:
+        # Filesystem-only operation. The original event-loop SQLite owner has
+        # already resolved the authorized folder while holding its async lock.
         with self._locked(exp_dir):
             if not (backups := self.list_backups(exp_dir)):
                 raise ContractError("not_found", t("No consolidation backup is available"))
@@ -753,7 +759,7 @@ class BotExperience:
             pre_backup_id = None
             if current_lessons and current_lessons.encode("utf-8") != restored:
                 pre_backup_id = self.exp_store.create_backup(
-                    exp_dir, bot["id"], ts, current_lessons, self._read_text(exp_dir / "ledger.md"),
+                    exp_dir, bot_id, ts, current_lessons, self._read_text(exp_dir / "ledger.md"),
                 )
             exp_dir.mkdir(parents=True, exist_ok=True)
             write_atomic(exp_dir / "lessons.md", restored)
@@ -780,6 +786,11 @@ class BotExperience:
         ws_path = Path(await self.agent.ctx.platform.workspace_folder(ws))
         exp_dir, _ = self.resolve_folder_sync(ws, self.folder_virtual(bot), ws_path)
         async with self.exp_store.async_lock(exp_dir):
-            result = await asyncio.to_thread(self.rollback_sync, ws, bot, ws_path, backup_id)
+            # Recheck the original folder grant on the SQLite-owning event
+            # loop after waiting. A changed target cannot use the old lock.
+            current, _ = self.resolve_folder_sync(ws, self.folder_virtual(bot), ws_path)
+            if current != exp_dir:
+                raise ContractError("invalid_target", t("The writable experience folder changed; reopen it"))
+            result = await asyncio.to_thread(self._rollback_resolved_sync, exp_dir, bot["id"], backup_id)
         self.bots.changed(ws)
         return result

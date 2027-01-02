@@ -171,3 +171,20 @@ view. It does not run a model or child task. See `tests/live_child_thread.py`.
   for Shell to stop waiting with original transport; no guarantee that a
   dispatched provider request stopped. Shell actual cancellation integration
   remains separate.
+
+Bot configuration and local experience editor now use the original private
+module routes. A selected Bot can choose an existing tool-capable configured
+model, explicit Off/Ask first/Auto mode (Auto confirms), and only the
+original library's writable virtual folder choices. No external provider
+invoke or arbitrary physical path is possible from this controller. The
+lessons/ledger editor has scoped read, Markdown preview with noninteractive
+links, draft/cancel/save and confirmed exact known backup rollback. Receipts
+must match selected bot, request, epoch, virtual folder and mode; stale
+responses are inert, failed save preserves the local draft, original file
+content remains authoritative and rollback rereads. No guessed backup or
+native filesystem access. Dirty local draft blocks panel-internal mode/bot
+switch, and new `unsaved_experience()` is an additive Shell pre-leave check
+for its actual workspace retirement/unsaved confirmation. Saved PanelState
+remains unchanged; drafts are not persisted. Actual OS Show-in-folder and
+OS picker/authorization remain Shell/original platform-owned; the module
+does not choose a physical path or invoke provider consolidation.

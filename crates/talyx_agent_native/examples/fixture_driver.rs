@@ -95,6 +95,30 @@ fn main() {
                         &serde_json::from_value::<Vec<String>>(v["members"].clone()).unwrap()
                     ))
                 }
+                "botModel" => accepted = json!(c.set_bot_model(v["model"].as_str().unwrap())),
+                "experienceMode" => {
+                    accepted = json!(
+                        c.set_experience_mode(serde_json::from_value(v["mode"].clone()).unwrap())
+                    )
+                }
+                "experienceFolders" => accepted = json!(c.load_experience_folders()),
+                "experienceFolder" => {
+                    accepted = json!(c.set_experience_folder(v["folder"].as_str().unwrap()))
+                }
+                "experienceOpen" => {
+                    accepted =
+                        json!(c.open_experience(serde_json::from_value(v["file"].clone()).unwrap()))
+                }
+                "experienceClose" => accepted = json!(c.close_experience()),
+                "experienceBegin" => accepted = json!(c.begin_experience_edit()),
+                "experienceDraft" => {
+                    accepted = json!(c.edit_experience_draft(v["text"].as_str().unwrap()))
+                }
+                "experienceCancel" => accepted = json!(c.cancel_experience_edit()),
+                "experienceSave" => accepted = json!(c.save_experience()),
+                "experienceRollback" => {
+                    accepted = json!(c.rollback_experience(v["backupId"].as_str().unwrap()))
+                }
                 "botRename" => accepted = json!(c.rename_bot(v["name"].as_str().unwrap())),
                 "botDuty" => accepted = json!(c.change_bot_duty(v["duty"].as_str().unwrap())),
                 "botPin" => accepted = json!(c.set_bot_pinned(v["value"].as_bool().unwrap())),
@@ -188,7 +212,7 @@ fn main() {
         let c = controller.as_mut().unwrap();
         let output = json!({"requests":c.take_requests(),"navigation":c.take_navigation(),"accepted":accepted,"error":error,"shapes":shapes,
             "state":c.capture_state(),"selected":c.selected(),"selectedBot":c.selected_bot(),"selectedChild":c.selected_child(),"childThread":c.child_thread,
-            "conversations":c.conversations,"snapshot":c.snapshot,"bots":c.bots,"botThread":c.bot_thread,"busy":c.busy(),"files":c.files,"attachments":c.current_attachments(),"rules":c.permission_rules,"search":c.search_matches,"lastExport":c.last_export});
+            "conversations":c.conversations,"snapshot":c.snapshot,"bots":c.bots,"botThread":c.bot_thread,"busy":c.busy(),"files":c.files,"attachments":c.current_attachments(),"rules":c.permission_rules,"search":c.search_matches,"lastExport":c.last_export,"experience":c.experience_session(),"experienceFolders":c.experience_folders(),"unsavedExperience":c.unsaved_experience()});
         writeln!(out, "{output}").unwrap();
         out.flush().unwrap();
     }
