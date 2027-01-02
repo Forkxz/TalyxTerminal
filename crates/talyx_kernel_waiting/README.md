@@ -477,3 +477,69 @@ and potential fenced reclaim are distinct future work. Native atomic active
 send/queue admission (distinguishing unsent admission from uncertain partial
 delivery) is not yet included; actual socket enqueue remains original dispatch
 after active ledger admission. Market/providers and Chart are unchanged.
+
+### Stage 78: selected direct original window-to-module send barrier
+
+Explicit fixture-only `direct_send=True` requires all earlier unified/promotion/
+owned-socket gates. Only an original authenticated `WindowEndpoint` with the
+original caller origin=user and a directly resolved current `ModuleEndpoint`
+is selected. Original authorization and resolved exact module/endpoint must
+agree; current session, process endpoint, registry and runtime socket ownership
+are independently checked. There is no generic native route or alternative
+authorization, no use for explicit Host-to-window calls, internal/platform,
+AI/code/module CallLog origins, events, or waiting-to-active promotion. All
+those and default/unselected behavior retain original paths.
+
+The existing opaque call/stream ledger selector runs on a private candidate
+and the same bounded Socket encoder prepares/reserves an actual FIFO frame.
+One owner-thread Rust invocation publishes **both** the exact active ticket and
+the already encoded frame tagged with kind/ticket/origin/provider/request.
+Boxed ledger addresses stay stable for existing prior CAS plans. The runtime
+does not pump or invoke callbacks. The tag lives only with actual queued bytes
+and is retired when the complete frame leaves the FIFO. No new retained-key
+table, capacity or lifetime increase. Socket preflight is logically unchanged
+on refusal (allocation reservation may change capacity, not queue contents).
+The old enqueue still poisons on overflow as before; this newly selected
+atomic direct path refuses a full FIFO before admission and retains earlier
+accepted bytes. A full ledger, duplicate stream and verified native prequeue
+refusal similarly leave both states unchanged and fail only the new request
+as not_started/none. The queue retains the same 32 MiB logical encoded bytes,
+4,096 frames and 256 KiB per-pump budget.
+
+Python builds exact original opaque envelope/body, verifies ordered native
+ledger against independent original objects and the exact FIFO counters/tail
+tag before/after, and checks exact ACK before installing the original mirror.
+Only after this verification does the existing socket pump run, **not** a
+second original deliver/enqueue. No await or user callback exists between
+native commit and mirror verification. Actual cancellation, authoritative
+reply/item/end and original lifecycle still own their prior terminal semantics.
+A malformed, absent or contradictory acknowledgement after attempted native
+commit is classified unknown conservatively, even if no marker occurred:
+close that exact old socket/remove readiness before callbacks, retire the
+implicated ledger once, no replay; already accepted/partially pumped work
+is unknown on actual loss. The other domain on other/current sockets is not
+silently poisoned, but real provider disconnect naturally ends its old scope.
+No native change to original credentials, contracts, business bodies, dispatch
+authority, broader CallLog paths or production activation.
+
+`tests/live_send.py` exercises real original authenticated user windows and SDK
+marker actions/streams, exact tags and active mirror before pump, duplicate,
+wrong generation and unauthorized original caller rejection, original
+cancellation/foreign response and explicit reload, actual retained original
+module write CallLog and pending-provider promotion in the same selected Host,
+actual queue/ledger commit
+with forged before/after ACK, synthetic 56×1 MiB genuine paused SDK reader
+and exact accepted FIFO/refused markers, actual SIGKILL with partially accepted
+outbound prefix. Rust unit test uses genuine loopback socket and checks no
+pre-pump bytes, exact FIFO content, pending provider, stale/replay/duplicate
+and full queue with earlier bytes/active state retained. All fixture actions
+are synthetic, isolated, not user data or market data. No claim full native
+router, production performance, or platform qualification.
+
+Next integration: waiting promotion still commits existing waiting+active
+states before separate original delivery; safely combining all three states
+requires exact waiting deadline, original pending FIFO, target generation and
+actual queue reservation in one native owner transaction, independently
+verified before pump. Do not enable that by routing existing promotion through
+this direct-user branch or replaying an unknown accepted frame. Retired
+metadata/RSS resource-lifetime qualification remains separate.

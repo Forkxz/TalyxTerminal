@@ -11,11 +11,18 @@ const QUEUE: usize = 32 * 1024 * 1024;
 const FRAMES: usize = 4096;
 const EOF: i32 = -4;
 const IO: i32 = -5;
-const FULL: i32 = -6;
+pub(crate) const FULL: i32 = -6;
+/// Opaque admission metadata retained only with its actual queued bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SendFact(pub(crate) [u64; 5]);
+pub(crate) struct QueuedFrame {
+    raw: Vec<u8>,
+    fact: Option<SendFact>,
+}
 pub(crate) struct Socket {
     tcp: TcpStream,
     decoder: Decoder,
-    queue: VecDeque<Vec<u8>>,
+    queue: VecDeque<QueuedFrame>,
     offset: usize,
     allocated: usize,
     pending: usize,
@@ -54,27 +61,62 @@ impl Socket {
             Err(_) => self.fail(IO),
         }
     }
-    fn enqueue(&mut self, h: &[u8], b: &[u8]) -> i32 {
+    /// Nonmutating logical preflight: capacity reservation and exact encode
+    /// before changing either active ledger or the FIFO.
+    pub(crate) fn prepare_frame(
+        &mut self,
+        h: &[u8],
+        b: &[u8],
+        fact: Option<SendFact>,
+    ) -> Result<QueuedFrame, i32> {
         if self.poison != 0 {
-            return self.poison;
+            return Err(self.poison);
         }
         let n = HEADER + h.len() + b.len();
         if self.allocated + n > QUEUE || self.queue.len() >= FRAMES {
-            return self.fail(FULL);
+            return Err(FULL);
         }
         let mut raw = Vec::new();
-        if raw.try_reserve_exact(n).is_err() {
-            return self.fail(BAD);
+        if raw.try_reserve_exact(n).is_err() || self.queue.try_reserve(1).is_err() {
+            return Err(BAD);
         }
         raw.resize(n, 0);
         let x = encode(h, b, &mut raw);
         if x != 0 {
-            return self.fail(x);
+            return Err(x);
         }
-        self.pending += n;
-        self.allocated += n;
-        self.queue.push_back(raw);
-        0
+        Ok(QueuedFrame { raw, fact })
+    }
+    /// Reserved, no fallible allocation, no pump/callback.
+    pub(crate) fn commit_frame(&mut self, frame: QueuedFrame) {
+        self.pending += frame.raw.len();
+        self.allocated += frame.raw.len();
+        self.queue.push_back(frame);
+    }
+    pub(crate) fn send_snapshot(&self) -> Option<[u64; 9]> {
+        if self.poison != 0 {
+            return None;
+        }
+        let mut out = [0; 9];
+        out[0] = self.pending as u64;
+        out[1] = self.allocated as u64;
+        out[2] = self.queue.len() as u64;
+        if let Some(row) = self.queue.back() {
+            if let Some(fact) = row.fact {
+                out[3..8].copy_from_slice(&fact.0);
+            }
+            out[8] = row.raw.len() as u64;
+        }
+        Some(out)
+    }
+    fn enqueue(&mut self, h: &[u8], b: &[u8]) -> i32 {
+        match self.prepare_frame(h, b, None) {
+            Ok(frame) => {
+                self.commit_frame(frame);
+                0
+            }
+            Err(x) => self.fail(x),
+        }
     }
     fn pump(&mut self) -> i32 {
         if self.poison != 0 {
@@ -85,15 +127,15 @@ impl Socket {
             let Some(front) = self.queue.front() else {
                 return 0;
             };
-            let end = (self.offset + budget).min(front.len());
-            match self.tcp.write(&front[self.offset..end]) {
+            let end = (self.offset + budget).min(front.raw.len());
+            match self.tcp.write(&front.raw[self.offset..end]) {
                 Ok(0) => return self.fail(IO),
                 Ok(n) => {
                     budget -= n;
                     self.offset += n;
                     self.pending -= n;
-                    if self.offset == front.len() {
-                        self.allocated -= front.len();
+                    if self.offset == front.raw.len() {
+                        self.allocated -= front.raw.len();
                         self.queue.pop_front();
                         self.offset = 0;
                     }

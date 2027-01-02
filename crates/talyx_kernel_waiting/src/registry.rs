@@ -40,6 +40,14 @@ impl Registry {
     pub(super) fn active_exact(&self, key: u64) -> bool {
         self.endpoints.contains_key(&key)
     }
+    pub(super) fn ready_module_exact(&self, key: u64) -> bool {
+        self.endpoints.get(&key).is_some_and(|row| {
+            row.slot != 0
+                && row.ready
+                && row.socket_taken
+                && self.current.get(&row.slot) == Some(&key)
+        })
+    }
     pub(super) fn ready_exact(&self, slot: u64, key: u64) -> bool {
         self.current.get(&slot) == Some(&key)
             && self

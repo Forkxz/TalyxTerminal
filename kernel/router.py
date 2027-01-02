@@ -115,6 +115,7 @@ class Router:
         self.native_registry=native_registry
         self.native_retirement=None
         self.native_promotion=None
+        self.native_send=None
         if native_registry is not None:
             if any(ledger is None for ledger in (native_waiting,native_calls,native_streams,native_events)):
                 raise ValueError("Selected shared registry requires all four ledgers")
@@ -125,6 +126,9 @@ class Router:
             if getattr(native_registry,'promotion',False):
                 from .native_promotion import NativePromotion
                 self.native_promotion=NativePromotion(self)
+            if getattr(native_registry,"direct_send",False):
+                from .native_send import NativeSend
+                self.native_send=NativeSend(self)
 
     def next_id(self) -> str:
         return f"{self.instance}-{next(self.ids)}"
@@ -350,6 +354,7 @@ class Router:
              route: Route | None = None, host_id: str | None = None) -> None:
         """Pass a call on; ``route`` (the Host's own calls into a window) skips resolving."""
         origin_id = envelope["id"]
+        original_resolution=route is None
         host_id = host_id or self.next_id()
         try:
             caller = origin.caller(envelope)
@@ -365,6 +370,10 @@ class Router:
 
         def send(endpoint: Endpoint,promotion=None) -> None:
             call=_Call(origin,origin_id,endpoint,capability,caller,route.effects,on_end)
+            if (self.native_send is not None and original_resolution and promotion is None
+                    and self.native_send.selected(origin,endpoint,caller,route)):
+                self.native_send.dispatch(self.native_calls,host_id,call,{"t":"call","id":host_id,"cap":capability,"from":caller},body,route)
+                return
             if self.native_calls is not None:
                 if promotion is not None:
                     if not self.native_promotion.admit(self.native_calls,host_id,call,promotion):return
@@ -516,6 +525,10 @@ class Router:
             forwarded = {"t": "sub", "sub": host_id, "cap": capability, "from": caller}
             if "cursor" in envelope:
                 forwarded["cursor"] = envelope["cursor"]
+            if (self.native_send is not None and promotion is None
+                    and self.native_send.selected(origin,endpoint,caller,route)):
+                self.native_send.dispatch(self.native_streams,host_id,subscription,forwarded,body,route)
+                return
             if self.native_streams is not None:
                 from .native_streams import StreamUnavailable
                 if promotion is not None:

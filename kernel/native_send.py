@@ -1,0 +1,133 @@
+"""Selected direct authenticated window→module native send admission.
+Original authorization, fresh route, endpoint identity, envelope and callback
+stay Python. Native sole owned socket/ledger transaction never pumps.
+"""
+import ctypes
+from .native_calls import CallUnavailable
+from .native_streams import StreamUnavailable
+from .native_framing import NativeConnection
+from .native_socket import NativeSocket,_QUEUE
+
+_LIMIT=4096
+
+class NativeSend:
+    def __init__(self,router):
+        self.router=router;self.registry=router.native_registry
+        self.runtime=self.registry.runtime;self.lib=self.runtime.lib
+        if any(x.runtime is not self.runtime for x in (router.native_calls,router.native_streams)):
+            raise ValueError("mixed send owners")
+        lib=self.lib
+        lib.talyx_runtime_send_abi.argtypes=[];lib.talyx_runtime_send_abi.restype=ctypes.c_uint32
+        if lib.talyx_runtime_send_abi()!=1:raise ValueError("send ABI")
+        lib.talyx_runtime_send.argtypes=[ctypes.c_void_p]+[ctypes.c_uint64]*5+[ctypes.c_void_p,ctypes.c_size_t,ctypes.c_void_p,ctypes.c_size_t,ctypes.POINTER(ctypes.c_uint64)]
+        lib.talyx_runtime_send.restype=ctypes.c_int32
+        lib.talyx_runtime_send_snapshot.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.POINTER(ctypes.c_uint64)]
+        lib.talyx_runtime_send_snapshot.restype=ctypes.c_int32
+        self.commits=0;self.refusals=0;self.ambiguous=0
+
+    @staticmethod
+    def selected(origin,endpoint,caller,route):
+        # Narrow original direct route only. Module/AI/code CallLog, Host
+        # internal/window target, event, waiting promotion remain unchanged.
+        from host.server import WindowEndpoint
+        from host.supervisor import ModuleEndpoint
+        return (type(origin) is WindowEndpoint and caller["origin"]=="user"
+                and route.endpoint is endpoint and isinstance(endpoint,ModuleEndpoint))
+
+    def _current(self,value,conn,route):
+        origin=value.origin;provider=value.provider;reg=self.registry
+        return (route.endpoint is provider and route.module==provider.module
+                and origin.host.sessions.get(origin.session) is origin
+                and provider.process.endpoint is provider
+                and self.router.ready.get(provider.module) is provider
+                and provider.framing is conn and provider.writer is conn
+                and isinstance(conn,NativeSocket) and conn.runtime is self.runtime
+                and conn.handle==self.runtime.handle and not conn.is_closing()
+                and reg.known(origin) and reg.known(provider)
+                and self.runtime.sockets.get(reg.key(provider)) is conn
+                and conn.registry_key==reg.key(provider))
+
+    def _snapshot(self,key):
+        self.runtime._owner()
+        out=(ctypes.c_uint64*9)()
+        if self.lib.talyx_runtime_send_snapshot(self.runtime.handle,key,out)!=0:raise ValueError("socket snapshot")
+        row=list(out);pending,allocated,count=row[:3]
+        if not 0<=pending<=allocated<=_QUEUE or not 0<=count<=_LIMIT:raise ValueError("queue range")
+        if (not count and any(row)) or (count and not 0<row[8]<=allocated):raise ValueError("queue tail")
+        if row[3] not in (0,1,2) or (row[3]==0 and any(row[4:8])) or (row[3] and not all(row[4:8])):raise ValueError("queue fact")
+        return row
+
+    def _failure(self,kind,host_id,value,unknown):
+        if kind==1:self.router._native_failure(host_id,value,CallUnavailable(unknown))
+        else:
+            if unknown:value.sent=True
+            self.router._native_stream_failure(host_id,value,StreamUnavailable(unknown))
+
+    def dispatch(self,ledger,host_id,value,envelope,body,route):
+        kind=1 if ledger is self.router.native_calls else 2
+        conn=value.provider.framing
+        candidate=None;attempted=False;ledger_verified=False;queue_check=False
+        # Known prequeue rejection: no original deliver or fallback.
+        try:
+            if not self._current(value,conn,route):
+                self.refusals+=1;self._failure(kind,host_id,value,False);return
+            candidate=ledger.candidate(host_id,value)
+            if candidate is None:
+                self.refusals+=1;self._failure(kind,host_id,value,False);return
+            before=list(ledger.records.values())
+            ledger._snapshot(x.ticket for x in before);ledger_verified=True
+            head,body=conn.prepare_frame(envelope,body)
+            queue_check=True
+            beforeq=self._snapshot(candidate.provider);queue_check=False
+            size=8+len(head)+len(body)
+            fact=[kind,candidate.ticket,candidate.origin,candidate.provider,
+                  candidate.request if kind==1 else candidate.subscription]
+            expected=3 if kind==2 and ledger.duplicate(candidate) else 2 if len(before)>=_LIMIT else 4 if beforeq[1]+size>_QUEUE or beforeq[2]>=_LIMIT else 1
+            out=(ctypes.c_uint64*9)()
+            attempted=True
+            status=self.lib.talyx_runtime_send(self.runtime.handle,*fact,NativeConnection._ptr(head),len(head),NativeConnection._ptr(body),len(body),out)
+            ledger._snapshot([*(x.ticket for x in before),*([candidate.ticket] if status==1 else [])])
+            afterq=self._snapshot(candidate.provider)
+            if (not self._current(value,conn,route) or len(ledger.records)!=len(before)
+                    or any(a is not b for a,b in zip(ledger.records.values(),before))):
+                raise ValueError("send mirror changed")
+            ledger._validate()
+            if status==expected and status in (2,3,4):
+                if afterq!=beforeq or any(out):raise ValueError("refusal changed queue")
+                self.refusals+=1;self._failure(kind,host_id,value,False);return
+            if status==-1 and afterq==beforeq and not any(out):
+                # Actual native prequeue rejection independently verified
+                # unchanged ordered ledger AND exact FIFO state.
+                self.refusals+=1;self._failure(kind,host_id,value,False);return
+            expectq=[beforeq[0]+size,beforeq[1]+size,beforeq[2]+1,*fact,size]
+            if status!=1 or expected!=1 or list(out)!=expectq or afterq!=expectq:
+                raise ValueError("send acknowledgement/queue mismatch")
+            ledger.install(candidate)
+            if kind==2:value.sent=True
+            self.commits+=1
+            # Actual existing native readiness/pump, not original deliver:
+            # bytes are already in FIFO. No yield or callback before install.
+            conn.pump_accepted_frame(size)
+            if kind==2 and self.router.subscriptions.get(host_id) is value:self.router._native_stream_ack(value)
+        except Exception:
+            if attempted:
+                self.ambiguous+=1
+                # Native may have accepted bytes or pump partially wrote.
+                # Remove exact socket/selectors BEFORE terminal callbacks;
+                # never replay or emit a second enqueue. Close only old owner.
+                try:conn.close()
+                except Exception:pass
+                if kind==2:value.sent=True
+                # Includes current only if original mirror was installed.
+                ledger.poison()
+                self._failure(kind,host_id,value,True)
+            else:
+                # No attempted queue mutation; prior ledger corruption can
+                # have made other admitted operations uncertain.
+                # Original frame validation failure alone isn't ledger fault.
+                self.refusals+=1
+                if not ledger_verified:ledger.poison()
+                if queue_check:
+                    try:conn.close()
+                    except Exception:pass
+                self._failure(kind,host_id,value,False)

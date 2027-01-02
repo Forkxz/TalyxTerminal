@@ -195,13 +195,21 @@ class NativeSocket:
             # A selector callback cannot report to the original sender; waking
             # the read loop retires that exact original endpoint and pending calls.
             pass
-    def deliver_frame(self,envelope,body=b""):
+    def prepare_frame(self,envelope,body=b""):
         head=orjson.dumps(envelope)
         if len(body)>wire.MAX_BODY:
             raise ContractError("too_large",platform_t("A frame carries at most {MAX_BODY} bytes; this one has {value}. Page the result or hand over a file reference",MAX_BODY=wire.MAX_BODY,value=len(body)),{"bytes":len(body)},execution="failed")
         if len(head)>_HEAD:raise ContractError("too_large","Selected native frame envelope exceeds 1 MiB",{"bytes":len(head)},execution="failed")
         if not isinstance(body,(bytes,bytearray,memoryview)):raise TypeError("body must be bytes-like")
         if type(body) is not bytes:body=bytes(body)
+        return head,body
+    def pump_accepted_frame(self,size):
+        """Only after verified original runtime send barrier, no second enqueue."""
+        self._check()
+        self.metrics["encoded_frames"]+=1;self.metrics["encoded_bytes"]+=size
+        self._counts();self._pump();self._check()
+    def deliver_frame(self,envelope,body=b""):
+        head,body=self.prepare_frame(envelope,body)
         try:
             self._check()
             self._status(self._native("enqueue",NativeConnection._ptr(head),len(head),NativeConnection._ptr(body),len(body)))
