@@ -163,3 +163,12 @@ knowledge data domains. Remaining Python
 execution, provider engines and original Host/SDK are intentionally retained and
 no performance improvement or whole Agent rewrite is claimed. macOS and
 Windows packaging/runtime qualification remains to be done.
+
+Child execution ownership: selected native ChildExecution replaces only the original
+ChildDisplay/ChildRuns active-task and stop membership ledgers with exact scoped
+parent and task generation/terminal receipt checks. Original asyncio cancellation,
+DeepAgents handler, CHILD context, provider lease and approval remain original.
+Run `tests/child_execution_differential.py <extension-directory>` with the same
+disposable guard: original/native middleware completion, Command, interrupt/resume,
+error, explicit scoped stop, parent cancellation and raw SQLite/event equivalence
+using inert local handlers. This is not live child/provider/tool qualification.

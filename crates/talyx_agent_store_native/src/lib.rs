@@ -6,6 +6,8 @@ use pyo3::{
 };
 mod bot;
 mod child;
+mod child_execution;
+use child_execution::*;
 mod execution;
 mod graph;
 use graph::*;
@@ -742,6 +744,7 @@ fn delete(s: &O<'_>, id: &O<'_>) -> PyResult<()> {
 #[pymodule]
 fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ExecutionCoordinator>()?;
+    m.add_class::<ChildExecution>()?;
     m.add_class::<GraphAttempt>()?;
     m.add_class::<GraphStream>()?;
     m.add_class::<ModelProjection>()?;

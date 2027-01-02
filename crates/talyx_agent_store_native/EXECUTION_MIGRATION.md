@@ -76,9 +76,16 @@ transport result is ambiguous.
 The ordinary chat runner/pass lifecycle and accepted-business completion
 domain now have a genuine selected native coordinator. The within-graph streamed values/todo/result/interrupt control, original review
 mapping/receipt projection, model callback projection and known prior receipt
-selection are now selected native domains too. Continue the original
-checkpoint/graph state adapter and independent child execution and Bot
-asynchronous wake coordination with the same
+selection are now selected native domains too. ChildExecution now owns the
+original ChildDisplay active asyncio task identity and generation, scoped stop
+membership and complete/interrupted/cancelled receipts. The original handler,
+CHILD context, provider lease, parent graph/approval authority, and single
+transactional ChildRuns.save remain unchanged. Original errors propagate, no
+ambiguous receipt is replayed and an old task cannot retire a newer generation.
+The direct oracle exercises the original middleware with inert local handlers;
+the actual original Host/SDK graph fixture is a separate regression, not a live
+child/provider qualification. Continue the original checkpoint/graph state
+adapter and Bot asynchronous wake coordination with the same
 durable/Host lifecycle. For every domain boundary, preserve cancellation,
 current generation, original usage attribution, original authorization
 scope, one-time consumptions, pause/expiry/restart and explicit failure

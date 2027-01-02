@@ -38,34 +38,70 @@ class ChildDisplay(AgentMiddleware):
             "createdAt":time.time(), "finishedAt":None}
         if record.get("state") == "cancelled":
             return ToolMessage(content="This subagent was stopped.",tool_call_id=call["id"])
-        runs.save({**record, "state":"running"})
+        execution = runs.execution
+        generation = execution.reserve(record, self.turn) if execution is not None else None
+        try:
+            runs.save({**record, "state":"running"})
+        except BaseException:
+            if execution is not None:
+                execution.abandon(identity, generation)
+            raise
         token = CHILD.set({**self.turn, "childRunId":identity, "modelId":record["modelId"], "thinking":record["thinking"]})
+        task = None
+        def settle(kind, state, value, **updates):
+            if execution is not None:
+                state = execution.prepare(identity, generation, task, kind)
+            receipt = runs.save({**value, "state":state, **updates})
+            if execution is not None:
+                execution.acknowledge(identity, generation, receipt)
+            return receipt
         try:
             task = asyncio.create_task(handler(request))
-            runs.active[identity] = task
+            if execution is not None:
+                execution.attach(identity, generation, task)
+            else:
+                runs.active[identity] = task
             result = await task
             messages = result.update["messages"] if isinstance(result, Command) else [result]
             text = next((m.text for m in messages if isinstance(m, ToolMessage)), "")
-            runs.save({**runs.read(identity), "state":"completed","result":text,"finishedAt":time.time()})
+            settle("complete", "completed", runs.read(identity), result=text, finishedAt=time.time())
             return result
         except GraphInterrupt:
-            runs.save({**runs.read(identity),"state":"waiting_approval"})
+            settle("interrupt", "waiting_approval", runs.read(identity))
             raise
         except asyncio.CancelledError:
-            runs.save({**runs.read(identity),"state":"cancelled","finishedAt":time.time()})
+            settle("cancel", "cancelled", runs.read(identity), finishedAt=time.time())
             if identity in runs.stopping:
                 return ToolMessage(content="The user stopped this subagent.",tool_call_id=call["id"])
             raise
         finally:
             CHILD.reset(token)
-            runs.active.pop(identity,None)
-            runs.stopping.discard(identity)
+            if execution is None:
+                runs.active.pop(identity,None)
+                runs.stopping.discard(identity)
+            elif task is None:
+                execution.abandon(identity, generation)
+            else:
+                execution.retire(identity, generation, task)
+
+
+class NativeStopView:
+    """Membership-only compatibility for original tool cancellation checks."""
+    def __init__(self, execution):
+        self.execution = execution
+
+    def __contains__(self, identity):
+        return self.execution.is_stopping(identity)
 
 
 class ChildRuns:
     def __init__(self, service):
         self.service, self.store = service, service.store
-        self.active, self.stopping = {}, set()
+        self.execution = self.store._native_core.ChildExecution() if self.store._native_core is not None else None
+        if self.execution is None:
+            self.active, self.stopping = {}, set()
+        else:
+            self.active, self.stopping = self.execution, NativeStopView(self.execution)
 
     def read(self, identity, workspace=None, conversation=None):
         if self.store._native_core is not None:
@@ -136,7 +172,10 @@ class ChildRuns:
         child = self.read(identity, workspace, conversation)
         if child["state"] in {"completed","cancelled","failed","interrupted"}:
             return child
-        self.stopping.add(identity)
+        if self.execution is None:
+            self.stopping.add(identity)
+        else:
+            self.execution.mark_stop(child, workspace, conversation)
         task = self.active.get(identity)
         if task is not None:
             task.cancel()
