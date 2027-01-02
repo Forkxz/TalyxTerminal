@@ -648,3 +648,78 @@ desktop production path remain Uvicorn. Remaining coherent product
 boundaries include original Host-owned persistent workspaces/settings
 and storage contracts, separate from Developer's own document/checkpoint
 storage, and gradual actual Rust services behind SDK/contract compatibility.
+
+## Gate 8: Host-owned native workspace physical repository
+
+Explicit composed product command as in Gate 7, with
+`--native-workspace-storage` added. It builds the existing-repository
+`crates/talyx_workspace_repository` locked release and stages the exact
+ABI1 library into the private disposable profile. Verified Linux binary
+SHA256 `18cc11c5102eb0cf5466aced28219e3bb14d86e7b1aaf8f7578e71c709ff5516`,
+lock SHA256 `08c7d4b0dd977ce7cbff6528ec00dc3229b797e920afd1b77b2bbc354a749e05`.
+Original Host creates the repository while holding its **existing**
+HostInstance flock. Rust checks exact inherited open-file-description,
+owned private product profile and directory fd, and owns operations on
+only `host-data/platform/workspaces.json` and `snapshots/*.json`:
+read/list, raw-byte preimage CAS create/replace, and exact snapshot
+unlink **after original authorized module cleanup**. No generic path
+ABI or mutation of plugin/business files. The original Python
+`SavedWorkspace` schema, orjson bytes/revision, name uniqueness,
+workspace/window/session authorization, asyncio locks/ordering,
+finish-before-cancel, folder operations, module callbacks and
+rollback history remain authoritative and unchanged. Original Python
+physical storage remains the production/default mode.
+
+The selected Rust path uses a strict owner regular-file/single-link
+admission, fixed filename rules, bounded 8MiB index/snapshot/inventory
+transport (original 4MiB workspace state limit remains), unique
+exclusive sibling temp file, atomic no-replace first create, atomic
+existing replace, and file/directory sync. This CAS is under the
+existing authorized Host lock; it is not a general atomic compare-and-swap
+against uncooperative external filesystem writers, not a power-loss
+qualification and not a multi-file/cross-store transaction. Original
+schema-corrupt records remain reported individually; selected physical
+restrictions can refuse unsupported filesystem entries. Only the owned
+disposable fixture is selectable, not a real user profile.
+
+Actual verification of original platform store across real processes:
+the module-free synthetic original Host accepted its authenticated
+user actions, first-save rollback removed exactly its unfinished
+snapshot, rename/stale revision refusal, then actual acknowledged
+save and index commit followed by real Host SIGKILL. A fresh **default
+Python** original Host read the exact existing bytes/revision/open
+workspace identity without migration; a third selected Rust original
+Host read the same, refused stale delete and accepted the original
+authorized cleanup/delete. Original lock denied a competing Host.
+Separate exact raw wrong-preimage replacement and removal refused
+under that same original lock before the real Host started. No
+temporary files survived. This demonstrates process recovery after an
+acknowledged commit, not crash recovery inside an in-progress multi-store
+operation.
+
+Actual composed full product normal save/reopen, original early Chart
+revision conflict/byte-exact rollback and explicit original dirty-Chart
+discard/fresh session re-open, original late Developer conflict after
+Chart saved revision 3/partial rollback, each PASS; five real native
+panes with exact pinned original/independent backends unchanged from
+Gate 7. Earlier selected early discard restored both raw Host snapshot
+and original Chart saved rows and admitted a fresh session, but the
+frontend retired the scope before showing it. Preserved failure and
+matched original-storage control; fixed the existing remount race
+rather than weakening retirement: while exact new loaded workspace
+reply is pending no product mount may start, and a catalog response
+that was already in flight before that loaded reply is discarded
+before any admission. Only a newly initiated complete catalog can
+authorize the exact product mount, original claim and retirement guards
+untouched. All three actual final GUI cases passed with same revised
+Shell binary SHA256
+`b0bb6d668a1aaf90916fcf81194c280e49e365e3f65de8b84caae8f8ef45e66a`.
+Observed native repository physical snapshot writes: normal 2 (seed,
+save); early and late failures 3 (seed, save candidate, original
+rollback); exact typed old/new bytes independently checked by original
+GUI harness. All Rust repository, transport, original SDK Runtime and
+tracked worker owners retired and temporary product profiles removed.
+21 focused original Python and 24 optimized Shell boundary tests,
+locked default/combined compilation and formatting passed. No Market,
+Chart core, plugin source, live provider, user data, Mac/Windows or
+production default change. No performance claim.

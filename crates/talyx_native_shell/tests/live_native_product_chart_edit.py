@@ -37,6 +37,7 @@ def main():
     if composed:args+=("--composed-native-modules",composed)
     native_transport=os.environ.get("TALYX_PRODUCT_NATIVE_HOST_TRANSPORT")
     if native_transport:args+=("--native-host-transport",native_transport)
+    if os.environ.get("TALYX_PRODUCT_NATIVE_WORKSPACE_STORAGE")=="yes":args+=("--native-workspace-storage",)
     proc=demo.launch("native-plugins",out/"native-plugins.json",*args,
                      env=dict(os.environ,TALYX_NATIVE_DISPOSABLE_LAUNCHER_TEST="yes"))
     win=None

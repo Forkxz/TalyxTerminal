@@ -55,7 +55,7 @@ def child_environment(profile: Path) -> dict[str, str]:
     return env
 
 
-def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None = None, native_runtime=False, composed=False, native_transport=False) -> int:
+def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None = None, native_runtime=False, composed=False, native_transport=False, native_workspace_storage=False) -> int:
     """Internal child entry, accepts only parent's private profile and bound fd."""
     from host.app import Host, HostConfig
     from host.instance import HostInstance
@@ -75,6 +75,7 @@ def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None
         # No desktop token is obtained or issued. Existing browser-Origin
         # handshake and Host-assigned bridge session are unchanged.
         instance.acquire({"port": port, "uiUrl": origin})
+        repository=None
         try:
             if mode:
                 from native_shell_demo import prepare, seed
@@ -88,9 +89,13 @@ def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None
                 if mode!="native-plugins":raise RuntimeError("Rust runtime requires exact disposable product")
                 from native_product_runtime import create,Proof
                 fixture=create(profile)
+            if native_workspace_storage:
+                from host.native_workspace_repository import Repository
+                repository=Repository(profile,instance)
             host = Host(HostConfig(data_dir=data, user_dir=data, port=port, ui_url=origin,
                                    official_root=official, only=only, desktop=False, desktop_token=None,
-                                   secrets_store=MemorySecrets(), signal_port=-1,native_worker_fixture=fixture))
+                                   secrets_store=MemorySecrets(), signal_port=-1,native_worker_fixture=fixture,
+                                   native_workspace_repository=repository))
             if fixture is not None:runtime_proof=Proof(host,fixture,profile,composed=composed)
             def write_identity(extra=None):
                 with os.fdopen(identity_fd, "wb") as identity:
@@ -178,7 +183,9 @@ def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None
                     raise RuntimeError("Original Host native runtime retirement incomplete")
             return 0 if server.started and (not mode or server.seeded) else 1
         finally:
-            instance.close()
+            try:
+                if repository is not None:repository.close()
+            finally:instance.close()
 
 
 def stop(child: subprocess.Popen | None) -> int | None:
@@ -372,6 +379,9 @@ def run_preview(args, report: dict) -> int:
             if args.native_runtime:
                 from native_product_runtime import freeze
                 report["nativeRuntimeArtifacts"]=freeze(ROOT,profile)
+            if args.native_workspace_storage:
+                from host.native_workspace_repository import freeze as freeze_repository
+                report["nativeWorkspaceRepository"]=freeze_repository(ROOT,profile)
             if args.native_host_transport is not None:
                 from native_host_transport import freeze as freeze_transport
                 report["nativeHostTransport"]=freeze_transport(profile,args.native_host_transport.resolve())
@@ -392,7 +402,7 @@ def run_preview(args, report: dict) -> int:
             try:
                 with (profile / "host.log").open("wb") as log:
                     inner=[sys.executable,str(SCRIPT)]
-                    inner.extend(["--internal-demo-native-host" if args.native_host_transport is not None else "--internal-demo-composed" if args.composed_native_modules is not None else "--internal-demo-runtime" if args.native_runtime else "--internal-demo",args.demo] if args.demo else ["--internal-host"])
+                    inner.extend(["--internal-demo-native-storage" if args.native_workspace_storage else "--internal-demo-native-host" if args.native_host_transport is not None else "--internal-demo-composed" if args.composed_native_modules is not None else "--internal-demo-runtime" if args.native_runtime else "--internal-demo",args.demo] if args.demo else ["--internal-host"])
                     inner.extend([str(profile),str(reserved.fileno()),str(write_fd)])
                     host = subprocess.Popen(inner,
                                             cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=log,
@@ -456,6 +466,12 @@ def run_preview(args, report: dict) -> int:
                     report["ownedWorkerCleanup"]=workers.finish()
                     if not report["ownedWorkerCleanup"]["allExited"]:
                         raise RuntimeError("An owned disposable worker did not exit")
+                if args.native_workspace_storage:
+                    proof=profile/"native-workspace-repository-proof.json"
+                    if proof.exists():report["nativeWorkspaceRepositoryProof"]=json.loads(proof.read_text())
+                    observed=report.get("nativeWorkspaceRepositoryProof",{})
+                    if report.get("ready") and (not observed.get("closed") or not observed.get("exactHostLockAndRoot") or observed.get("binarySha256")!=report["nativeWorkspaceRepository"]["binarySha256"]):
+                        raise RuntimeError("Native workspace repository retirement unverified")
                 if args.native_host_transport is not None:
                     proof=profile/"native-host-transport-proof.json"
                     if proof.exists():report["nativeHostTransportProof"]=json.loads(proof.read_text())
@@ -493,12 +509,15 @@ def main() -> int:
         return host_child(Path(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5]),sys.argv[2],native_runtime=True,composed=True)
     if len(sys.argv)==6 and sys.argv[1]=="--internal-demo-native-host" and sys.argv[2]=="native-plugins":
         return host_child(Path(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5]),sys.argv[2],native_runtime=True,composed=True,native_transport=True)
+    if len(sys.argv)==6 and sys.argv[1]=="--internal-demo-native-storage" and sys.argv[2]=="native-plugins":
+        return host_child(Path(sys.argv[3]),int(sys.argv[4]),int(sys.argv[5]),sys.argv[2],native_runtime=True,composed=True,native_transport=True,native_workspace_storage=True)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--confirm-disposable", action="store_true", required=True)
     parser.add_argument("--port", type=int, default=0, help="Loopback port; default kernel-selected")
     parser.add_argument("--startup-timeout",type=float,default=None)
     parser.add_argument("--demo",choices=tuple(MODES),help="Explicit synthetic read-only module demo; default is catalog only")
     parser.add_argument("--native-runtime",action="store_true",help="Select existing Rust worker supervisor and unified SDK Runtime for the fresh five-worker product only")
+    parser.add_argument("--native-workspace-storage",action="store_true",help="Select Rust Host workspace repository in exact native transport product")
     parser.add_argument("--native-host-transport",type=Path,help="Exact pinned local Rust ASGI wheel; only composed native product")
     parser.add_argument("--composed-native-modules",type=Path,help="Exact three independently verified local release archives; only with native-runtime native-plugins")
     parser.add_argument("--check-only", action="store_true", help="Read-only native catalog probe, then stop")
@@ -507,6 +526,7 @@ def main() -> int:
     parser.add_argument("--test-product-late-failure",action="store_true",help=argparse.SUPPRESS)
     parser.add_argument("--report", type=Path, help="Optional new JSON evidence file (refuses overwrite)")
     args = parser.parse_args()
+    if args.native_workspace_storage and args.native_host_transport is None:parser.error("Native workspace storage requires explicit native Host transport")
     if args.native_host_transport is not None and args.composed_native_modules is None:parser.error("Native Host transport requires exact composed product")
     if args.composed_native_modules is not None and not args.native_runtime:parser.error("Composed native modules require explicit native runtime")
     if args.native_runtime and args.demo!="native-plugins":parser.error("Native runtime requires the explicit fresh native-plugins demo")

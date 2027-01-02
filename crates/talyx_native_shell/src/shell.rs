@@ -103,6 +103,8 @@ pub struct Shell {
     background_fetch: bool,
     refresh_pending: bool,
     catalog_valid: bool,
+    #[cfg(feature = "fixture-native-plugins")]
+    product_catalog_before_load: bool,
     catalog_error: Option<String>,
     last_catalog_attempt: Option<Instant>,
     loading_workspace: bool,
@@ -486,6 +488,8 @@ impl Shell {
             background_fetch: false,
             refresh_pending: false,
             catalog_valid: false,
+            #[cfg(feature = "fixture-native-plugins")]
+            product_catalog_before_load: false,
             catalog_error: None,
             last_catalog_attempt: None,
             loading_workspace: false,
@@ -794,6 +798,16 @@ impl Shell {
             match reply {
                 Reply::Catalog(result) => {
                     self.fetching = false;
+                    #[cfg(feature = "fixture-native-plugins")]
+                    if std::mem::take(&mut self.product_catalog_before_load) {
+                        // This response began before the exact loaded reply.
+                        // Do not let a stale open/closed snapshot or old
+                        // inventory admit or retire a fresh product mount.
+                        self.catalog_valid = false;
+                        self.refresh_pending = false;
+                        self.refresh_catalog(false);
+                        continue;
+                    }
                     let previous = self.active_preview_state();
                     self.background_fetch = false;
                     match result {
@@ -861,6 +875,10 @@ impl Shell {
                             self.notice = Some("Host workspace and saved layout verified.".into());
                             // The loaded reply can be newer than an in-flight catalog.
                             // Require a fresh catalog before mounting its live modules.
+                            #[cfg(feature = "fixture-native-plugins")]
+                            if self.product_preview.is_some() && self.fetching {
+                                self.product_catalog_before_load = true;
+                            }
                             self.catalog_valid = false;
                             self.refresh();
                         }
@@ -3127,6 +3145,7 @@ impl eframe::App for Shell {
                 .is_some_and(|p| p.holds_save());
             let started = self.product_preview.as_ref().is_some_and(|p| p.started());
             let claim = if self.screen == Screen::Workspace
+                && !self.loading_workspace
                 && self.catalog_valid
                 && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false))
             {
@@ -3301,6 +3320,7 @@ impl eframe::App for Shell {
                 self.product_preview.as_mut().unwrap().presented(grid);
             }
             if self.catalog_valid
+                && !self.loading_workspace
                 && let Some((info, ticket)) = self
                     .product_preview
                     .as_mut()

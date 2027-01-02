@@ -85,10 +85,11 @@ class NativeChartModuleOwner:
 
 
 class Workspaces:
-    def __init__(self, root: Path, folders_root: Path, private_roots: tuple[Path, ...]):
+    def __init__(self, root: Path, folders_root: Path, private_roots: tuple[Path, ...], *, storage=None):
         self.folders_root, self.private_roots = folders_root, private_roots
         self.path = root / "workspaces.json"
         self.snapshots = root / "snapshots"
+        self.storage=storage.bind(root) if storage is not None else None
         self.opened: dict[str, dict] = {}
         self.folders: dict[str, str] = {}
         self.copy_names: dict[str, str] = {}
@@ -106,15 +107,19 @@ class Workspaces:
         self._rollback_history: dict[str, tuple[str, dict | None, str, str | None]] = {}
         self.lock = asyncio.Lock()
         self.persisting = asyncio.Lock()
-        if self.path.exists():
-            state = orjson.loads(self.path.read_bytes())
+        raw=self.storage.index() if self.storage is not None else self.path.read_bytes() if self.path.exists() else None
+        if raw is not None:
+            state = orjson.loads(raw)
             self.opened, self.folders = state["opened"], state["folders"]
 
     async def persist(self) -> None:
         """The index as it is now, written off the event loop; a later write always lands after an earlier one."""
         data = orjson.dumps({"opened": self.opened, "folders": self.folders})
         async with self.persisting:
-            await finish_before_cancel(asyncio.to_thread(write_atomic, self.path, data))
+            if self.storage is not None:
+                await finish_before_cancel(asyncio.to_thread(self.storage.replace_index,data))
+            else:
+                await finish_before_cancel(asyncio.to_thread(write_atomic, self.path, data))
 
     def require(self, workspace_id: str) -> dict:
         if workspace_id not in self.opened or workspace_id in self.closing:
@@ -538,7 +543,7 @@ class Workspaces:
 
     def _read(self, path: Path) -> dict:
         try:
-            record = orjson.loads(path.read_bytes())
+            record = orjson.loads(self._snapshot_bytes(path))
             SavedWorkspace.model_validate(record, strict=True)
             if record["snapshotId"] != path.stem:
                 raise ValueError("snapshot ID does not match its file")
@@ -548,11 +553,18 @@ class Workspaces:
         except (OSError, ValueError) as exc:
             raise ContractError("workspace_corrupt", t("The saved workspace {stem} cannot be read: {exc}", stem=path.stem, exc=exc)) from exc
 
+    def _snapshot_bytes(self,path):
+        return self.storage.snapshot(path) if self.storage is not None else path.read_bytes()
+
     def _all(self, unreadable: list[str] | None = None) -> list[dict]:
-        if not self.snapshots.exists():
+        if self.storage is not None:
+            paths=[self.snapshots/name for name in self.storage.names()]
+        elif not self.snapshots.exists():
             return []
+        else:
+            paths=sorted(self.snapshots.glob("*.json"))
         records = []
-        for path in sorted(self.snapshots.glob("*.json")):
+        for path in paths:
             try:
                 records.append(self._read(path))
             except ContractError as exc:
@@ -620,20 +632,21 @@ class Workspaces:
                 {key: record[key] for key in ("name", "summary", "workspace")}, option=orjson.OPT_SORT_KEYS)).hexdigest()
             previous_open_name = self.opened[workspace_id]["name"] if workspace_id in self.opened else None
             if scoped is None:
-                await finish_before_cancel(self._write_snapshot(record))
+                await finish_before_cancel(self._write_snapshot(record,expected=previous))
             else:
                 # The selected bounded layout-only guard has already checked
                 # ordinary ownership. Atomic file replacement has no await
                 # between that guard and the actual filesystem linearization.
                 path = self._snapshot_path(record["snapshotId"])
-                old_bytes = path.read_bytes()
+                old_bytes = self._snapshot_bytes(path)
                 if orjson.loads(old_bytes) != previous:
                     raise ContractError("conflict", "Exact original layout changed before replacement")
                 new_bytes = orjson.dumps(record)
                 self.revoke_native_chart_preview(workspace_id, "Saved layout revision changed")
                 try:
-                    write_json(path, record)
-                    if path.read_bytes() != new_bytes:
+                    if self.storage is not None:self.storage.replace_snapshot(path,old_bytes,new_bytes)
+                    else:write_json(path, record)
+                    if self._snapshot_bytes(path) != new_bytes:
                         raise RuntimeError("Exact saved layout replacement mismatch")
                     if layout_verify is not None:
                         layout_verify(record)
@@ -642,13 +655,14 @@ class Workspaces:
                     # lock, compensate only our exact replacement: no await
                     # or ordinary Host callback can interleave here. Never
                     # overwrite bytes that match neither exact image.
-                    observed = path.read_bytes()
+                    observed = self._snapshot_bytes(path)
                     restored = observed == new_bytes
                     if restored:
-                        write_atomic(path, old_bytes)
+                        if self.storage is not None:self.storage.replace_snapshot(path,new_bytes,old_bytes)
+                        else:write_atomic(path, old_bytes)
                     elif observed != old_bytes:
                         raise RuntimeError("Unknown saved layout image; no rollback") from error
-                    if path.read_bytes() != old_bytes:
+                    if self._snapshot_bytes(path) != old_bytes:
                         raise RuntimeError("Layout rollback not verified") from error
                     if restored:
                         raise ContractError("layout_rolled_back", "Layout save rolled back; original bytes restored") from error
@@ -703,7 +717,7 @@ class Workspaces:
                 {key: record[key] for key in ("name", "summary", "workspace")}, option=orjson.OPT_SORT_KEYS
             )).hexdigest()
             was_open = target_ws in self.opened
-            await finish_before_cancel(self._write_snapshot(record))
+            await finish_before_cancel(self._write_snapshot(record,expected=current))
             if not was_open:
                 self.publish({
                     "kind": "saved",
@@ -750,7 +764,7 @@ class Workspaces:
             self._rollback_history.pop(snapshot_id, None)
             _, previous, workspace_id, previous_open_name = entry
             if previous is not None:
-                await finish_before_cancel(self._write_snapshot(previous))
+                await finish_before_cancel(self._write_snapshot(previous,expected=current))
                 return {
                     "snapshotId": previous["snapshotId"],
                     "revision": previous["revision"],
@@ -758,7 +772,10 @@ class Workspaces:
                     "name": previous["name"],
                 }
             self.revoke_native_chart_preview(workspace_id, "Saved workspace rolled back")
-            await finish_before_cancel(asyncio.to_thread(path.unlink, True))
+            if self.storage is not None:
+                await finish_before_cancel(asyncio.to_thread(self.storage.remove,path,self._expected_bytes(path,current)))
+            else:
+                await finish_before_cancel(asyncio.to_thread(path.unlink, True))
             if workspace_id in self.opened:
                 self.opened[workspace_id]["snapshotId"] = None
                 self.opened[workspace_id]["name"] = previous_open_name
@@ -785,9 +802,23 @@ class Workspaces:
                 "name": previous_open_name,
             }
 
-    async def _write_snapshot(self, record: dict) -> None:
+    def _expected_bytes(self,path,expected):
+        try:raw=self._snapshot_bytes(path)
+        except FileNotFoundError:
+            if expected is None:return None
+            raise ContractError("conflict",t("The saved workspace changed since it was read"))
+        if expected is None or orjson.loads(raw)!=expected:
+            raise ContractError("conflict",t("The saved workspace changed since it was read"))
+        return raw
+
+    async def _write_snapshot(self, record: dict, *, expected=None) -> None:
         self.revoke_native_chart_preview(record["workspaceId"], "Saved workspace revision changed")
-        await asyncio.to_thread(write_json, self._snapshot_path(record["snapshotId"]), record)
+        path=self._snapshot_path(record["snapshotId"])
+        if self.storage is not None:
+            raw=self._expected_bytes(path,expected)
+            await asyncio.to_thread(self.storage.replace_snapshot,path,raw,orjson.dumps(record))
+        else:
+            await asyncio.to_thread(write_json,path,record)
         await self.publish_saved_snapshot_metadata(record)
 
     async def publish_saved_snapshot_metadata(self, record: dict) -> None:
@@ -844,12 +875,14 @@ class Workspaces:
             workspace_id = current["workspaceId"]
             if workspace_id in self.closing:
                 raise ContractError("unavailable", t("The workspace is closing"))
+            old_raw=self._expected_bytes(path,current) if self.storage is not None else None
             self.closing.add(workspace_id)
             self.revoke_native_chart_preview(workspace_id, "Saved workspace is closing")
         try:
             await cleanup(workspace_id)
             await self.discard_folder(workspace_id)
-            await asyncio.to_thread(path.unlink)
+            if self.storage is not None:await asyncio.to_thread(self.storage.remove,path,old_raw)
+            else:await asyncio.to_thread(path.unlink)
             self._rollback_history.pop(snapshot_id, None)
             await self.closed(workspace_id)
         finally:
