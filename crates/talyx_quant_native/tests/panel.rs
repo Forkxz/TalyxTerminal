@@ -979,3 +979,84 @@ fn allocation_snapshot_pool_requires_inspected_version_and_preserves_existing_ro
         }
     );
 }
+
+#[test]
+fn notebook_extract_requires_exact_static_preview_and_cas() {
+    let mut p = loaded_notebook();
+    let revision = p.feed().detail.as_ref().unwrap().revision().unwrap();
+    let validate = |cells| Command::ValidateNotebookExtract {
+        object_id: "note".into(),
+        revision: revision.clone(),
+        target_kind: Kind::Signal,
+        cells,
+    };
+    let digest = "a".repeat(64);
+    let create = |cells| Command::CreateNotebookExtract {
+        object_id: "note".into(),
+        revision: revision.clone(),
+        target_kind: Kind::Signal,
+        cells,
+        preview_digest: digest.clone(),
+        name: "Extracted".into(),
+    };
+    assert!(p.submit(validate(Some(vec!["md".into()]))).is_err());
+    assert!(
+        p.submit(validate(Some(vec!["c1".into(), "c1".into()])))
+            .is_err()
+    );
+    assert!(p.submit(create(None)).is_err());
+    p.submit(validate(None)).unwrap();
+    let req = get(&mut p, |c| {
+        matches!(c, Command::ValidateNotebookExtract { .. })
+    });
+    assert_eq!(
+        req.command.wire(),
+        Wire::Action {
+            name: "quant.validate_object".into(),
+            input: json!({"objectId":"note","mode":"notebook_extract","targetKind":"signal"})
+        }
+    );
+    let result = json!({"mode":"notebook_extract","kind":"signal","targetKind":"signal",
+        "expectedVersion":revision.version,"expectedProjectDigest":revision.project_digest,
+        "cellCount":1,"previewDigest":digest,"valid":true,"notTaken":[],"conflicts":[],
+        "createPayload":{"kind":"signal","code":"pass","mode":"code"}});
+    let mut stale = result.clone();
+    stale["expectedVersion"] = json!(revision.version + 1);
+    assert!(ok(&mut p, &req, stale));
+    assert!(p.feed().notebook_extract.is_none());
+    assert!(p.submit(create(None)).is_err());
+    p.submit(validate(None)).unwrap();
+    let req = get(&mut p, |c| {
+        matches!(c, Command::ValidateNotebookExtract { .. })
+    });
+    assert!(ok(&mut p, &req, result));
+    assert!(p.submit(create(Some(vec!["c1".into()]))).is_err());
+    p.set_draft_dirty(true);
+    assert!(p.submit(create(None)).is_err());
+    p.set_draft_dirty(false);
+    p.submit(create(None)).unwrap();
+    let req = get(&mut p, Command::is_write);
+    assert_eq!(
+        req.command.wire(),
+        Wire::Action {
+            name: "quant.create_object".into(),
+            input: json!({"kind":"signal","name":"Extracted","fromNotebook":{"objectId":"note",
+            "expectedVersion":revision.version,"expectedProjectDigest":revision.project_digest,"previewDigest":digest}})
+        }
+    );
+    let mut receipt = object("created", 1);
+    receipt["kind"] = json!("signal");
+    receipt["notTaken"] = json!(["reference"]);
+    assert!(ok(&mut p, &req, receipt));
+    assert_eq!(
+        p.target(),
+        &Target::Object {
+            object_id: "created".into()
+        }
+    );
+    assert_eq!(
+        p.feed().notebook_extract_created.as_ref().unwrap()["notTaken"],
+        json!(["reference"])
+    );
+    assert!(p.feed().notebook_extract.is_none());
+}

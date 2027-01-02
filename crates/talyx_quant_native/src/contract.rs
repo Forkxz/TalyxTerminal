@@ -593,6 +593,20 @@ pub enum Command {
         cursor: Option<String>,
         query: String,
     },
+    ValidateNotebookExtract {
+        object_id: String,
+        revision: Revision,
+        target_kind: Kind,
+        cells: Option<Vec<String>>,
+    },
+    CreateNotebookExtract {
+        object_id: String,
+        revision: Revision,
+        target_kind: Kind,
+        cells: Option<Vec<String>>,
+        preview_digest: String,
+        name: String,
+    },
     CreateObject {
         kind: Kind,
         name: Option<String>,
@@ -756,6 +770,7 @@ impl Command {
             self,
             Self::Adopt { .. }
                 | Self::CreateObject { .. }
+                | Self::CreateNotebookExtract { .. }
                 | Self::UpdateObject { .. }
                 | Self::AllocationPoolEdit { .. }
                 | Self::MoveObject { .. }
@@ -998,6 +1013,32 @@ impl Command {
                     (!query.trim().is_empty()).then(|| json!(query.trim())),
                 );
                 action("read_library", v)
+            }
+            ValidateNotebookExtract {
+                object_id,
+                target_kind,
+                cells,
+                ..
+            } => {
+                let mut v = json!({"objectId":object_id,"mode":"notebook_extract","targetKind":target_kind});
+                optional(&mut v, "cells", cells.as_ref().map(|x| json!(x)));
+                action("validate_object", v)
+            }
+            CreateNotebookExtract {
+                object_id,
+                revision,
+                target_kind,
+                cells,
+                preview_digest,
+                name,
+            } => {
+                let mut source = rev(object_id, revision);
+                source["previewDigest"] = json!(preview_digest);
+                optional(&mut source, "cells", cells.as_ref().map(|x| json!(x)));
+                action(
+                    "create_object",
+                    json!({"kind":target_kind,"name":name,"fromNotebook":source}),
+                )
             }
             CreateObject {
                 kind,

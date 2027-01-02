@@ -1062,3 +1062,72 @@ def test_quant_native_allocation_snapshot_pool_and_library_details(tmp_path: Pat
             finally:
                 native.close()
     run(scenario())
+
+
+@pytest.mark.skipif(not SESSION, reason="build native Quant session example first")
+def test_quant_native_saved_notebook_extract_three_research_kinds(tmp_path: Path):
+    """Original worker static source extraction, not kernel execution."""
+    async def scenario():
+        async with real_modules(tmp_path, "quant") as platform:
+            ws = await platform.workspace("Native notebook extraction fixture")
+            native = Native(ws, "native-notebook-extract")
+            try:
+                await native.op(platform, "mount", scope=native.scope, state={})
+                out = await native.op(platform, "submit", command=dict(type="create_object", kind="notebook",
+                    name="Saved extraction", folder=None, preset=None, copy_of=None))
+                oid = out["feed"]["detail"]["objectId"]
+                sources = [
+                    "WINDOW = 20\n",
+                    "import talyx_quant as q\ndata = q.data(['US:AAPL','US:MSFT'], '1d', '2023-01-01', '2024-06-14')\n",
+                    "def compute(data):\n    return data.close.pct_change(WINDOW)",
+                    "def weights(returns, prev): return prev * WINDOW",
+                    "class Strategy:\n    def on_bar(self, ctx, bar): print(WINDOW)",
+                ]
+                ids = []
+                for source in sources:
+                    out = await native.op(platform, "submit", command=dict(type="add_cell", object_id=oid,
+                        revision=revision(out["feed"]["detail"]), cell_type="code", source=source))
+                    ids.append(next(c["cellId"] for c in out["feed"]["object_part"]["cells"] if c.get("source")==source))
+                baseline = revision(out["feed"]["detail"])
+                original = await platform.call("quant.read_object",{"objectId":oid,"part":"notebook"},workspace=ws)
+                # Actual original invalid preview: omitted WINDOW dependency.
+                bad = await native.op(platform,"submit",command=dict(type="validate_notebook_extract",object_id=oid,
+                    revision=baseline,target_kind="signal",cells=[ids[1],ids[2]]))
+                p = bad["feed"]["notebook_extract"]["result"]
+                assert p["valid"] is False and any("WINDOW" in x for x in p["notTaken"]), p
+                denied = native.exchange("submit",command=dict(type="create_notebook_extract",object_id=oid,revision=baseline,
+                    target_kind="signal",cells=[ids[1],ids[2]],preview_digest=p["previewDigest"],name="invalid"))
+                assert not denied["ok"] and not denied["requests"]
+                created = []
+                for kind, entry in zip(("signal","allocation","strategy"),ids[2:]):
+                    cells = [ids[0],ids[1],entry]
+                    out = await native.op(platform,"submit",command=dict(type="validate_notebook_extract",object_id=oid,
+                        revision=baseline,target_kind=kind,cells=cells))
+                    p = out["feed"]["notebook_extract"]["result"]
+                    assert p["valid"], p
+                    native.frame()
+                    cmd = dict(type="create_notebook_extract",object_id=oid,revision=baseline,
+                        target_kind=kind,cells=cells,preview_digest=p["previewDigest"],name=f"Extracted {kind}")
+                    bad_digest = native.exchange("submit",command={**cmd,"preview_digest":"0"*64})
+                    assert not bad_digest["ok"] and not bad_digest["requests"]
+                    bad_selection = native.exchange("submit",command={**cmd,"cells":cells[::-1]})
+                    assert not bad_selection["ok"] and not bad_selection["requests"]
+                    out = await native.op(platform,"submit",command=cmd)
+                    obj = out["feed"]["detail"]
+                    assert obj["kind"] == kind and obj["objectId"] != oid, obj
+                    assert obj["settings"]["data"]["symbols"] == ["US:AAPL","US:MSFT"]
+                    assert out["feed"]["notebook_extract_created"]["notTaken"] == p["notTaken"]
+                    code = await platform.call("quant.read_object",{"objectId":obj["objectId"],"part":"code"},workspace=ws)
+                    assert "WINDOW = 20" in str(code["files"]) and "q.data(" not in str(code["files"])
+                    created.append(obj["objectId"])
+                    out = await native.op(platform,"navigate",target="object:"+oid)
+                    assert revision(out["feed"]["detail"]) == baseline
+                    assert out["feed"]["notebook_extract"] is None
+                assert len(set(created))==3
+                assert not native.task_refs
+                after = await platform.call("quant.read_object",{"objectId":oid,"part":"notebook"},workspace=ws)
+                assert original == after
+                print("QUANT_NOTEBOOK_EXTRACT",json.dumps({"kinds":3,"sourceUnchanged":True,"calls":native.counts,"frameShapes":native.frames,"taskCount":len(native.task_refs)},sort_keys=True))
+            finally:
+                native.close()
+    run(scenario())

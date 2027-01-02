@@ -73,6 +73,7 @@ enum Slot {
     LibraryDetail,
     Packages,
     Validation,
+    NotebookExtract,
     Task,
     TaskCancel,
     Mutation,
@@ -109,6 +110,7 @@ impl Slot {
             ReadLibraryDetail { .. } => Self::LibraryDetail,
             ReadLibraryValues { .. } => Self::LibraryValues,
             ValidateObject { .. } | ValidateSweep { .. } | ValidateWalk { .. } => Self::Validation,
+            ValidateNotebookExtract { .. } => Self::NotebookExtract,
             ReadTask { .. } => Self::Task,
             CancelTask { .. } => Self::TaskCancel,
             _ => Self::Mutation,
@@ -177,6 +179,14 @@ impl SourceRead {
         Ok(())
     }
 }
+#[derive(Debug, Clone, Serialize)]
+pub struct NotebookExtractPreview {
+    pub object_id: String,
+    pub revision: Revision,
+    pub target_kind: Kind,
+    pub cells: Option<Vec<String>>,
+    pub result: Value,
+}
 #[derive(Default, Debug, Clone, Serialize)]
 pub struct Feed {
     pub home: Option<Value>,
@@ -198,6 +208,8 @@ pub struct Feed {
     pub object_part_cursor: Option<String>,
     pub kernel: Option<Value>,
     pub last_cell_result: Option<Value>,
+    pub notebook_extract: Option<NotebookExtractPreview>,
+    pub notebook_extract_created: Option<Value>,
     pub runs: Vec<Value>,
     pub runs_next: Option<String>,
     pub run: Option<Value>,
@@ -260,6 +272,10 @@ pub(crate) struct UiState {
     pub edit_folder: String,
     pub cell_id: Option<String>,
     pub cell_source: String,
+    pub extract_cells: Vec<String>,
+    pub extract_all: bool,
+    pub extract_kind: Option<Kind>,
+    pub extract_name: String,
     pub run_note: String,
     pub confirm: Option<Command>,
     pub section: Option<ObjectPart>,
@@ -520,6 +536,10 @@ impl QuantPanel {
         self.ui.confirm = None;
         self.ui.section = None;
         self.ui.cell_id = None;
+        self.ui.extract_cells.clear();
+        self.ui.extract_name.clear();
+        self.ui.extract_all = false;
+        self.ui.extract_kind = None;
         self.ui.publish_name.clear();
         self.ui.publish_note.clear();
         self.ui.library_start.clear();
@@ -655,6 +675,11 @@ impl QuantPanel {
             }
             Target::Object { object_id } => {
                 self.feed.object_part = None;
+                self.feed.notebook_extract = None;
+                self.pending
+                    .retain(|_, c| !matches!(c, Command::ValidateNotebookExtract { .. }));
+                self.queue.retain(|q| self.pending.contains_key(&q.id));
+                self.ui.extract_cells.clear();
                 self.feed.runs.clear();
                 self.feed.runs_next = None;
                 self.enqueue(Command::ReadObject {
@@ -1012,6 +1037,49 @@ impl QuantPanel {
             Command::StartSweep { .. } | Command::ValidateSweep { .. }
         );
         match &mut command {
+            Command::ValidateNotebookExtract {
+                object_id,
+                revision,
+                target_kind,
+                cells,
+            }
+            | Command::CreateNotebookExtract {
+                object_id,
+                revision,
+                target_kind,
+                cells,
+                ..
+            } => {
+                if self.draft_dirty
+                    || self.active_task.is_some()
+                    || *target_kind == Kind::Notebook
+                    || !exact_revision(object_id, revision)
+                    || !current.is_some_and(|o| {
+                        o.kind == Kind::Notebook && o.workspace_id == self.scope.workspace_id
+                    })
+                    || !self.feed.object_part.as_ref().is_some_and(|part| {
+                        field(part, "part") == "notebook"
+                            && field(part, "objectId") == object_id
+                            && part["version"].as_u64() == Some(revision.version)
+                            && field(part, "projectDigest") == revision.project_digest
+                            && cells.as_ref().is_none_or(|ids| {
+                                !ids.is_empty()
+                                    && ids.iter().collect::<std::collections::BTreeSet<_>>().len()
+                                        == ids.len()
+                                    && part["cells"].as_array().is_some_and(|rows| {
+                                        ids.iter().all(|id| {
+                                            rows.iter().any(|r| {
+                                                field(r, "cellId") == id
+                                                    && field(r, "cellType") == "code"
+                                            })
+                                        })
+                                    })
+                            })
+                    })
+                {
+                    return Err("Select saved code cells on the current notebook page, or all saved code cells, at the exact revision".into());
+                }
+            }
             Command::CreateObject {
                 copy_of,
                 kind,
@@ -1589,6 +1657,37 @@ impl QuantPanel {
                 return Err("Load the exact complete cell before editing.".into());
             }
         }
+        if let Command::CreateNotebookExtract {
+            object_id,
+            revision,
+            target_kind,
+            cells,
+            preview_digest,
+            name,
+        } = &command
+        {
+            if name.trim().is_empty()
+                || !self.feed.notebook_extract.as_ref().is_some_and(|p| {
+                    p.object_id == *object_id
+                        && p.revision == *revision
+                        && p.target_kind == *target_kind
+                        && p.cells == *cells
+                        && p.result["valid"] == true
+                        && field(&p.result, "previewDigest") == preview_digest
+                })
+                || self
+                    .pending
+                    .values()
+                    .any(|c| matches!(c, Command::ValidateNotebookExtract { .. }))
+            {
+                return Err(
+                    "Review a valid exact original notebook extraction preview first".into(),
+                );
+            }
+        }
+        if matches!(command, Command::ValidateNotebookExtract { .. }) {
+            self.feed.notebook_extract = None;
+        }
         self.error = None;
         self.enqueue(command)
     }
@@ -1864,8 +1963,11 @@ impl QuantPanel {
                         .map(|n| n.to_string())
                 });
                 // Show each exact authoritative page. Don't concatenate chunks or edit code based on a partial file.
-                if cursor.is_none() && *part == ObjectPart::Notebook {
-                    self.ui.cell_id = None;
+                if *part == ObjectPart::Notebook {
+                    self.ui.extract_cells.clear();
+                    if cursor.is_none() {
+                        self.ui.cell_id = None;
+                    }
                 }
                 self.feed.object_part = Some(v);
             }
@@ -2120,6 +2222,73 @@ impl QuantPanel {
                     return Err("Invalid validation response".into());
                 }
                 self.feed.validation = Some(v);
+            }
+            ValidateNotebookExtract {
+                object_id,
+                revision,
+                target_kind,
+                cells,
+            } => {
+                if !self.feed.detail.as_ref().is_some_and(|row| {
+                    row.object_id == *object_id
+                        && row.kind == Kind::Notebook
+                        && row.workspace_id == self.scope.workspace_id
+                        && row.revision().as_ref() == Some(revision)
+                }) || field(&v, "mode") != "notebook_extract"
+                    || v["targetKind"] != json!(target_kind)
+                    || v["kind"] != json!(target_kind)
+                    || v["expectedVersion"].as_u64() != Some(revision.version)
+                    || field(&v, "expectedProjectDigest") != revision.project_digest
+                    || v["valid"].as_bool().is_none()
+                    || v["cellCount"].as_u64().is_none()
+                    || !v["previewDigest"].as_str().is_some_and(|s| {
+                        s.len() == 64 && s.bytes().all(|ch| ch.is_ascii_hexdigit())
+                    })
+                    || !v["notTaken"].is_array()
+                    || !v["conflicts"].is_array()
+                    || !v["createPayload"].is_object()
+                    || v["createPayload"]["kind"] != json!(target_kind)
+                    || (v["valid"] == true
+                        && (v["cellCount"] == 0
+                            || cells.as_ref().is_some_and(|ids| {
+                                v["cellCount"].as_u64() != Some(ids.len() as u64)
+                            })))
+                {
+                    return Err("Stale or malformed original notebook extraction preview".into());
+                }
+                self.feed.notebook_extract = Some(NotebookExtractPreview {
+                    object_id: object_id.clone(),
+                    revision: revision.clone(),
+                    target_kind: *target_kind,
+                    cells: cells.clone(),
+                    result: v,
+                });
+            }
+            CreateNotebookExtract {
+                object_id,
+                target_kind,
+                ..
+            } => {
+                let row: ObjectRow =
+                    serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+                if !row.valid()
+                    || row.kind != *target_kind
+                    || row.object_id == *object_id
+                    || row.workspace_id != self.scope.workspace_id
+                    || !v["notTaken"].is_array()
+                {
+                    return Err(
+                        "Notebook extraction creation receipt identity mismatch; reconcile".into(),
+                    );
+                }
+                self.cancel_reads();
+                self.set_target(Target::Object {
+                    object_id: row.object_id.clone(),
+                });
+                self.feed.notebook_extract_created = Some(
+                    json!({"sourceNotebookId":object_id,"objectId":row.object_id,"notTaken":v["notTaken"]}),
+                );
+                self.refresh()?;
             }
             CreateObject { kind, .. } => {
                 let row: ObjectRow = serde_json::from_value(v).map_err(|e| e.to_string())?;

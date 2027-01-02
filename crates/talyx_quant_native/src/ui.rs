@@ -157,6 +157,7 @@ impl QuantPanel {
                     ui.strong("Review action");ui.label(match &command {
                         Command::DeleteObject{..}=>"Delete this research object and its project, using original Quant’s undo backup.",
                         Command::DeleteCell{..}=>"Delete this notebook cell.",
+                        Command::CreateNotebookExtract{..}=>"Create a separate saved research object from the reviewed Notebook extraction. Original Quant revalidates the exact source revision and preview; no code executes and the notebook is unchanged.",
                         Command::UpdateObject{patch,..} if patch.write_as_code==Some(true)=>"Convert this saved signal formula to equivalent original generated code. The original Quant worker preserves its prior mode configuration.",
                         Command::UpdateObject{patch,..} if patch.mode.is_some()=> "Switch only the saved research mode. Original Quant retains inactive parameter settings and supplies the new mode defaults.",
                         Command::UpdateObject{patch,..} if patch.library_inputs.is_some()=> "Change this exact saved code-Signal input reference. Original Quant checks immutable snapshot existence, kind and references.",
@@ -401,6 +402,10 @@ impl QuantPanel {
             return;
         }
         ui.heading(&row.name);
+        if let Some(receipt) = self.feed().notebook_extract_created.as_ref() {
+            ui.label("Created from saved Notebook cells. Original Notebook unchanged.");
+            json_display(ui, "Original extraction receipt / cells not taken", receipt);
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(row.kind.label());
             ui.label(format!("Revision {}", row.version));
@@ -856,6 +861,22 @@ impl QuantPanel {
                 }
                 ui.group(|ui| {
                     ui.strong(format!("{ct} · {cid}"));
+                    if ct == "code" {
+                        let mut selected = self.ui.extract_cells.contains(&cid);
+                        if ui
+                            .add_enabled(
+                                !self.ui.extract_all && !self.busy() && !self.draft_dirty(),
+                                egui::Checkbox::new(&mut selected, "Include in extraction"),
+                            )
+                            .changed()
+                        {
+                            if selected {
+                                self.ui.extract_cells.push(cid.clone());
+                            } else {
+                                self.ui.extract_cells.retain(|x| x != &cid);
+                            }
+                        }
+                    }
                     let source = c.get("source").and_then(Value::as_str);
                     if let Some(source) = source {
                         ui.monospace(source);
@@ -906,6 +927,94 @@ impl QuantPanel {
                 });
             }
         }
+        ui.separator();
+        ui.group(|ui| {
+            ui.strong("Extract saved cells into research");
+            ui.label(
+                "This is a static preview from the original saved Notebook. No kernel execution.",
+            );
+            ui.checkbox(&mut self.ui.extract_all, "All saved code cells");
+            if !self.ui.extract_all {
+                ui.label(format!(
+                    "{} selected on this page",
+                    self.ui.extract_cells.len()
+                ));
+            }
+            let mut kind = self.ui.extract_kind.unwrap_or(Kind::Signal);
+            egui::ComboBox::from_id_salt("quant_extract_kind")
+                .selected_text(kind.label())
+                .show_ui(ui, |ui| {
+                    for k in [Kind::Signal, Kind::Allocation, Kind::Strategy] {
+                        ui.selectable_value(&mut kind, k, k.label());
+                    }
+                });
+            self.ui.extract_kind = Some(kind);
+            ui.text_edit_singleline(&mut self.ui.extract_name);
+            let cells = (!self.ui.extract_all).then(|| self.ui.extract_cells.clone());
+            let enabled = !self.busy()
+                && !self.draft_dirty()
+                && rv.is_some()
+                && cells.as_ref().is_none_or(|c| !c.is_empty());
+            if ui
+                .add_enabled(enabled, egui::Button::new("Preview saved extraction"))
+                .clicked()
+            {
+                let res = self.submit(Command::ValidateNotebookExtract {
+                    object_id: id.into(),
+                    revision: rv.clone().unwrap(),
+                    target_kind: kind,
+                    cells: cells.clone(),
+                });
+                self.report(res);
+            }
+            if let Some(p) = self.feed().notebook_extract.clone() {
+                let same = p.object_id == id
+                    && Some(&p.revision) == rv.as_ref()
+                    && p.target_kind == kind
+                    && p.cells == cells;
+                if !same {
+                    ui.label("Selection changed; preview again.");
+                } else {
+                    let valid = p.result["valid"] == true;
+                    ui.label(format!(
+                        "Original preview: {} code cells · {}",
+                        p.result["cellCount"],
+                        if valid { "valid" } else { "conflicts" }
+                    ));
+                    for (label, key) in [
+                        ("Generated code", "code"),
+                        ("Data and universe", "data"),
+                        ("Parameters", "parameters"),
+                        ("Library sources", "libraryInputs"),
+                        ("Pool / settings", "params"),
+                        ("Conflicts", "conflicts"),
+                        ("Not taken", "notTaken"),
+                        ("Unresolved Library inputs", "unresolvedLibraryInputs"),
+                        ("Runs", "runs"),
+                    ] {
+                        if let Some(value) = p.result.get(key) {
+                            json_display(ui, label, value);
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            enabled && valid && !self.ui.extract_name.trim().is_empty(),
+                            egui::Button::new("Review creation…"),
+                        )
+                        .clicked()
+                    {
+                        self.ui.confirm = Some(Command::CreateNotebookExtract {
+                            object_id: id.into(),
+                            revision: p.revision,
+                            target_kind: kind,
+                            cells: cells.clone(),
+                            preview_digest: string(&p.result, "previewDigest"),
+                            name: self.ui.extract_name.clone(),
+                        });
+                    }
+                }
+            }
+        });
         if let Some(cid) = self.ui.cell_id.clone() {
             ui.label(format!("Editing {cid}"));
             if ui
