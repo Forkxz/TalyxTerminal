@@ -273,7 +273,13 @@ fn original_drawings(feed: &Feed, doc: &Document) -> Result<(String, Value), &'s
         .as_object()
         .ok_or("Invalid original drawings")?
         .clone();
-    expected.entry(group.clone()).or_insert_with(|| json!([]));
+    // Original commands._apply briefly creates the active drawing group,
+    // then deletes every empty group before model validation. The actual
+    // original receipt retains no invented empty group even on indicator.add.
+    if expected.values().any(|items| !items.is_array()) {
+        return Err("Invalid original drawing group");
+    }
+    expected.retain(|_, items| items.as_array().is_some_and(|rows| !rows.is_empty()));
     Ok((group, Value::Object(expected)))
 }
 fn panes_coherent(doc: &Document) -> bool {

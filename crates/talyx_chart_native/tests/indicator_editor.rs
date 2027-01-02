@@ -138,3 +138,32 @@ fn settings_preserve_other_records_and_reject_stale_invalid_params() {
     assert!(!r.current(&f));
     assert!(Review::settings(&f, &cat.entries[0], &draft).is_err());
 }
+
+#[test]
+fn exact_original_empty_drawing_groups_are_removed_not_created() {
+    let mut f = feed();
+    f.document.as_mut().unwrap().drawings = json!({"fixture-drawings":[]});
+    let r = Review::add(&f, &catalog().entries[0]).unwrap();
+    let mut expected = doc_json(&f);
+    expected["drawings"] = json!({});
+    expected["indicators"]
+        .as_array_mut()
+        .unwrap()
+        .push(r.request()["commands"][0]["value"].clone());
+    let original = response(&r, &f, expected.clone(), Some(200));
+    let mut sent = Sent::new(r.clone());
+    sent.acknowledge(&original);
+    let mut next = f.clone();
+    observe_doc(&mut next, expected.clone());
+    assert_eq!(sent.observe(&next), Outcome::Confirmed);
+    // Actual nonempty records must not silently disappear.
+    let mut bad = original.result.unwrap();
+    bad["document"]["drawings"] = json!({"fixture-drawings":[{"id":"unexpected"}]});
+    let mut sent = Sent::new(r.clone());
+    sent.acknowledge(&Response {
+        action: Action::CommitIndicator(r),
+        http_status: Some(200),
+        result: Ok(bad),
+    });
+    assert_eq!(sent.observe(&next), Outcome::Unknown);
+}

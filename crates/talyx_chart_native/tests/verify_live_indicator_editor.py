@@ -87,11 +87,8 @@ async def main(capture=None):
                     added=new["indicators"].pop()
                     assert added["definition"]=={"source":"builtin","id":"sma"}
                     assert any(v.get("lineWidth")==2 and v.get("color")=="#FF8800FF" for v in added["styles"].values())
-                    # Original command application materializes empty active drawing group.
-                    if old["drawings"] != new["drawings"]:
-                        extra=set(new["drawings"])-set(old["drawings"])
-                        assert len(extra)==1 and new["drawings"][next(iter(extra))]==[]
-                        old["drawings"][next(iter(extra))]=[]
+                    # Original _apply removes empty drawing groups after every command.
+                    old["drawings"]={k:v for k,v in old["drawings"].items() if v}
                     assert old==new, "Unexpected original Chart state change"
                     print("PASS actual original Chart add/settings; peer/saved bytes/Host snapshot unchanged.")
                     if capture:
