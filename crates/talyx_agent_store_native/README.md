@@ -286,3 +286,19 @@ Run tests/memory_experience_differential.py with the ABI 2 extension directory
 for original/native SQLite+FTS rows and actual temporary Markdown/metadata
 bytes, invalid scope and stale revision, cache/manual-edit and backup
 retention. Artifact ABI 1 cannot satisfy ABI 2; build a new verified bundle.
+
+ABI 3 adds local attachment upload/immutable journal state, content-addressed
+file/change records and the Agent-specific archive data projections. The
+original authenticated conversation, file-name/MIME/UTF-8/base64 bounds,
+physical upload/scan/replay/delete and Developer history path remain
+authoritative. Selected Rust owns attachment scope/offset/receipt rows,
+existing immutable sent-card refusal, content dedup/index, changed-path
+diff, card coalescing and existing replay-row selection/committed marks.
+The permission-sensitive `Changes.created` query remains original.
+Config archive SDK still owns safe backup/copy/path validation, transaction
+and original secret/budget/remap/cleanup mechanisms. Native data receives
+only the original already-open archive DB and fixed metadata operations:
+count/split estimate, pruned skeleton/transient metadata, stale local model
+test IDs and import pause/cursor/wake reset. Original recurrence callback
+and knowledge-folder grant/remap remain. No native filesystem resolver,
+actual tool/provider/action, or external execution is added.

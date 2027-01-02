@@ -15,7 +15,7 @@ import sysconfig
 from functools import lru_cache
 from pathlib import Path
 
-ABI = 2
+ABI = 3
 MODULE = "talyx_agent_store_native"
 # Every migrated domain must be available together. No partial activation.
 REQUIRED = (
@@ -49,6 +49,12 @@ REQUIRED = (
     "memory_undo_prepare", "memory_undo_apply", "memory_common", "memory_forget_bot",
     "experience_parse", "experience_merge_metadata", "experience_render", "experience_ledger_count",
     "experience_summary_cache", "experience_cached_summary", "experience_backup_order",
+    "attachment_read", "attachment_upload_read", "attachment_write", "attachment_chunk_prepare",
+    "attachment_chunk_validate", "attachment_chunk_commit", "attachment_finish_prepare",
+    "attachment_remove_prepare", "attachment_remove", "change_keep", "change_add",
+    "change_record_file", "change_scan_known", "change_scan_commit", "change_forget_images",
+    "change_scan_diff", "change_card", "change_image", "change_revert_rows", "change_revert_mark",
+    "config_count", "config_history_bytes", "config_prune", "config_stale_models", "config_pause_routines",
 )
 
 def runtime_identity():

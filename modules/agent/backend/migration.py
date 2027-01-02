@@ -44,7 +44,7 @@ from talyx_sdk.migration import (
 )
 
 from .bots.schedules import next_due
-from .store import encode
+from .store import encode, native_core
 
 if TYPE_CHECKING:
     from .usage.ledger import UsageLedger
@@ -214,23 +214,30 @@ def migrate_v1_to_v2(data_dir: Path) -> None:
 
 def _count_agent_items(data_dir: Path) -> dict[str, int]:
     counts = {"models": 0, "bots": 0, "routines": 0, "memories": 0}
+    native = native_core()
     models_db = data_dir / "models.sqlite"
     if models_db.is_file() and not is_symlink_or_junction(models_db):
         with contextlib.closing(sqlite3.connect(str(models_db), timeout=10.0)) as conn:
-            if "models" in _existing_tables(conn):
+            tables = _existing_tables(conn)
+            if native is not None:
+                counts.update(native.config_count(conn, tables, True))
+            elif "models" in tables:
                 counts["models"] = int(conn.execute("SELECT COUNT(*) FROM models").fetchone()[0])
     conv_db = data_dir / "conversations.sqlite"
     if conv_db.is_file() and not is_symlink_or_junction(conv_db):
         with contextlib.closing(sqlite3.connect(str(conv_db), timeout=10.0)) as conn:
             tables = _existing_tables(conn)
-            if "bot_entries" in tables:
-                counts["bots"] = int(conn.execute("SELECT COUNT(*) FROM bot_entries WHERE kind='bot'").fetchone()[0])
-            if "bot_routines" in tables:
-                counts["routines"] = int(conn.execute("SELECT COUNT(*) FROM bot_routines").fetchone()[0])
-            if "agent_memories" in tables:
-                counts["memories"] = int(
-                    conn.execute("SELECT COUNT(*) FROM agent_memories WHERE status='active'").fetchone()[0]
-                )
+            if native is not None:
+                counts.update(native.config_count(conn, tables, False))
+            else:
+                if "bot_entries" in tables:
+                    counts["bots"] = int(conn.execute("SELECT COUNT(*) FROM bot_entries WHERE kind='bot'").fetchone()[0])
+                if "bot_routines" in tables:
+                    counts["routines"] = int(conn.execute("SELECT COUNT(*) FROM bot_routines").fetchone()[0])
+                if "agent_memories" in tables:
+                    counts["memories"] = int(
+                        conn.execute("SELECT COUNT(*) FROM agent_memories WHERE status='active'").fetchone()[0]
+                    )
     return counts
 
 
@@ -242,6 +249,9 @@ def _estimate_conversations_split(conv_db: Path) -> tuple[int, int]:
     history_payload = 0
     with contextlib.closing(sqlite3.connect(str(conv_db), timeout=10.0)) as conn:
         tables = _existing_tables(conn)
+        native = native_core()
+        if native is not None:
+            return native.config_history_bytes(conn, tables, _HISTORY_SIZE_SPECS, total)
         for table, expr in _HISTORY_SIZE_SPECS:
             if table in tables:
                 row = conn.execute(f"SELECT COALESCE(SUM({expr}), 0) FROM {table}").fetchone()
@@ -266,6 +276,9 @@ def _prune_conversations_sqlite(db_path: Path) -> None:
     settings, memories, knowledge folders, bots, groups, sections, routines, lines, and skeleton rows."""
 
     def _clean(conn: sqlite3.Connection, tables: set[str]) -> None:
+        native = native_core()
+        if native is not None:
+            return native.config_prune(conn, tables)
         preserved_conversations: set[str] = set()
         if "conversations" in tables:
             for row in conn.execute(
@@ -584,6 +597,13 @@ def _clear_local_model_tests(models_db: Path) -> None:
         tables = _existing_tables(conn)
         if not {"connections", "models", "tests"} <= tables:
             return
+        native = native_core()
+        if native is not None:
+            stale_models = native.config_stale_models(conn, set(), True)
+            if stale_models:
+                with conn:
+                    conn.executemany("DELETE FROM tests WHERE model_id=?", stale_models)
+            return
         local_conn_ids: set[str] = set()
         for cid, raw in conn.execute("SELECT id, config FROM connections").fetchall():
             with contextlib.suppress(ValueError):
@@ -676,35 +696,39 @@ def _pause_routines_and_fix_folders_in_db(
     remapped_kf_pairs: list[tuple[str, str]] = []
     now = time.time()
 
-    if "bot_routines" in tables:
-        for routine_id, ws, raw_value in db.execute("SELECT id, workspace, value FROM bot_routines").fetchall():
-            routine = json.loads(raw_value)
-            changed = False
-            if routine.get("active"):
-                routine["active"] = False
-                paused_routines.append((ws, routine_id, str(routine.get("kind") or "schedule")))
-                changed = True
-            if routine.get("kind") == "event":
-                if routine.get("cursor") is not None:
-                    routine["cursor"] = None
+    native = native_core()
+    if native is not None:
+        paused_routines = native.config_pause_routines(db, tables, now, next_due, ContractError)
+    else:
+        if "bot_routines" in tables:
+            for routine_id, ws, raw_value in db.execute("SELECT id, workspace, value FROM bot_routines").fetchall():
+                routine = json.loads(raw_value)
+                changed = False
+                if routine.get("active"):
+                    routine["active"] = False
+                    paused_routines.append((ws, routine_id, str(routine.get("kind") or "schedule")))
                     changed = True
-                for err_key in ("subscriptionError", "subscriptionErrorCode"):
-                    if err_key in routine:
-                        routine.pop(err_key, None)
+                if routine.get("kind") == "event":
+                    if routine.get("cursor") is not None:
+                        routine["cursor"] = None
                         changed = True
-            elif routine.get("kind") == "schedule":
-                due = routine.get("nextDue")
-                if due is not None and due <= now and routine.get("rrule") and routine.get("zone"):
-                    with contextlib.suppress(ContractError):
-                        routine["nextDue"] = next_due(
-                            routine["rrule"], routine["zone"], routine.get("start", now), now
-                        )
-                        changed = True
-            if changed:
-                db.execute("UPDATE bot_routines SET value=? WHERE id=?", (encode(routine), routine_id))
+                    for err_key in ("subscriptionError", "subscriptionErrorCode"):
+                        if err_key in routine:
+                            routine.pop(err_key, None)
+                            changed = True
+                elif routine.get("kind") == "schedule":
+                    due = routine.get("nextDue")
+                    if due is not None and due <= now and routine.get("rrule") and routine.get("zone"):
+                        with contextlib.suppress(ContractError):
+                            routine["nextDue"] = next_due(
+                                routine["rrule"], routine["zone"], routine.get("start", now), now
+                            )
+                            changed = True
+                if changed:
+                    db.execute("UPDATE bot_routines SET value=? WHERE id=?", (encode(routine), routine_id))
 
-    if "bot_wakes" in tables:
-        db.execute("UPDATE bot_wakes SET result='stopped' WHERE turn_id IS NULL AND result IS NULL")
+        if "bot_wakes" in tables:
+            db.execute("UPDATE bot_wakes SET result='stopped' WHERE turn_id IS NULL AND result IS NULL")
 
     if "knowledge_folders" in tables:
         ws_mappings = [
@@ -762,7 +786,8 @@ def _clear_connection_tests_on_disk(data_dir: Path, connection_ids: set[str]) ->
         tables = _existing_tables(conn)
         if not {"models", "tests"} <= tables:
             return
-        stale_models = [
+        native = native_core()
+        stale_models = native.config_stale_models(conn, connection_ids, False) if native is not None else [
             (row[0],)
             for row in conn.execute("SELECT id, config FROM models").fetchall()
             if json.loads(row[1]).get("connectionId") in connection_ids

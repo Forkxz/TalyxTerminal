@@ -898,6 +898,8 @@ class AgentService:
         return turn
 
     def attachment(self, attachment_id, conversation_id):
+        if self.store._native_core is not None:
+            return self.store._native_core.attachment_read(self.store, conversation_id, attachment_id)
         row = self.store.db.execute("SELECT conversation,value FROM attachments WHERE id=?", (attachment_id,)).fetchone()
         if row is None or row["conversation"] != conversation_id:
             raise ContractError("target_gone", t("This attachment is unavailable in the conversation"))
@@ -953,7 +955,10 @@ class AgentService:
         value = {"id": attachment_id, "name": name, "mime": canonical_mime,
                  "size": len(content), "digest": hashlib.sha256(content).hexdigest(), "state": "complete"}
         with self.store.transaction():
-            self.store.db.execute("INSERT OR REPLACE INTO attachments VALUES (?,?,?)", (attachment_id, conversation_id, encode(value)))
+            if self.store._native_core is not None:
+                self.store._native_core.attachment_write(self.store, conversation_id, attachment_id, value, True)
+            else:
+                self.store.db.execute("INSERT OR REPLACE INTO attachments VALUES (?,?,?)", (attachment_id, conversation_id, encode(value)))
         return value
 
     def upload_start(self, conversation_id, workspace, name, mime, size):
@@ -969,43 +974,62 @@ class AgentService:
         canonical_mime = normalize_attachment_mime(name, mime)
         value = {"id": attachment_id, "name": name, "mime": canonical_mime, "size": size, "state": "uploading", "received": 0}
         with self.store.transaction():
-            self.store.db.execute("INSERT INTO attachments VALUES (?,?,?)", (attachment_id, conversation_id, encode(value)))
+            if self.store._native_core is not None:
+                self.store._native_core.attachment_write(self.store, conversation_id, attachment_id, value, False)
+            else:
+                self.store.db.execute("INSERT INTO attachments VALUES (?,?,?)", (attachment_id, conversation_id, encode(value)))
         return value
 
     def upload_chunk(self, conversation_id, workspace, attachment_id, offset, data):
         self.store.conversation(conversation_id, workspace)
-        row = self.store.db.execute("SELECT conversation,value FROM attachments WHERE id=?", (attachment_id,)).fetchone()
-        if row is None or row["conversation"] != conversation_id:
-            raise ContractError("target_gone", t("This attachment upload is unavailable"))
-        value = json.loads(row["value"])
-        if value["state"] != "uploading" or value["received"] != offset:
-            raise ContractError("conflict", t("The attachment upload offset changed"))
+        native = self.store._native_core
+        if native is not None:
+            value = native.attachment_chunk_prepare(self.store, conversation_id, attachment_id, offset)
+        else:
+            row = self.store.db.execute("SELECT conversation,value FROM attachments WHERE id=?", (attachment_id,)).fetchone()
+            if row is None or row["conversation"] != conversation_id:
+                raise ContractError("target_gone", t("This attachment upload is unavailable"))
+            value = json.loads(row["value"])
+            if value["state"] != "uploading" or value["received"] != offset:
+                raise ContractError("conflict", t("The attachment upload offset changed"))
         try:
             content = base64.b64decode(data, validate=True)
         except ValueError as error:
             raise ContractError("invalid_input", t("Attachment chunks must be valid base64")) from error
-        if len(content) > 256 * 1024 or offset + len(content) > value["size"]:
+        if native is not None:
+            native.attachment_chunk_validate(value, offset, len(content))
+        elif len(content) > 256 * 1024 or offset + len(content) > value["size"]:
             raise ContractError("invalid_input", t("Upload at most 256 KiB per chunk within the declared file size"))
         with (self.root / "attachments" / attachment_id).open("r+b") as stream:
             stream.seek(0, 2)
             if stream.tell() != offset:
                 raise ContractError("conflict", t("The partial upload changed on disk; attach the file again"))
             stream.write(content)
-        value["received"] += len(content)
-        with self.store.transaction():
-            self.store.db.execute("UPDATE attachments SET value=? WHERE id=?", (encode(value), attachment_id))
+        if native is not None:
+            with self.store.transaction():
+                native.attachment_chunk_commit(self.store, attachment_id, value, len(content))
+        else:
+            value["received"] += len(content)
+            with self.store.transaction():
+                self.store.db.execute("UPDATE attachments SET value=? WHERE id=?", (encode(value), attachment_id))
         return value
 
     def upload_finish(self, conversation_id, workspace, attachment_id):
         self.store.conversation(conversation_id, workspace)
-        row = self.store.db.execute("SELECT conversation,value FROM attachments WHERE id=?", (attachment_id,)).fetchone()
-        if row is None or row["conversation"] != conversation_id:
-            raise ContractError("target_gone", t("This attachment upload is unavailable"))
-        value = json.loads(row["value"])
-        if value["state"] == "complete":
-            return value
-        if value["received"] != value["size"]:
-            raise ContractError("conflict", t("Upload all attachment bytes before finishing"))
+        native = self.store._native_core
+        if native is not None:
+            value = native.attachment_finish_prepare(self.store, conversation_id, attachment_id)
+            if value["state"] == "complete":
+                return value
+        else:
+            row = self.store.db.execute("SELECT conversation,value FROM attachments WHERE id=?", (attachment_id,)).fetchone()
+            if row is None or row["conversation"] != conversation_id:
+                raise ContractError("target_gone", t("This attachment upload is unavailable"))
+            value = json.loads(row["value"])
+            if value["state"] == "complete":
+                return value
+            if value["received"] != value["size"]:
+                raise ContractError("conflict", t("Upload all attachment bytes before finishing"))
         content = (self.root / "attachments" / attachment_id).read_bytes()
         if len(content) != value["size"]:
             raise ContractError("conflict", t("The partial upload changed on disk"))
@@ -1013,15 +1037,22 @@ class AgentService:
 
     def remove_attachment(self, conversation_id, workspace, attachment_id):
         self.store.conversation(conversation_id, workspace)
-        row = self.store.db.execute("SELECT conversation FROM attachments WHERE id=?", (attachment_id,)).fetchone()
-        if row is None or row[0] != conversation_id:
-            raise ContractError("target_gone", t("This attachment is unavailable"))
-        for row in self.store.db.execute("SELECT value FROM cards WHERE conversation=? AND json_extract(value,'$.type')='answer' AND json_extract(value,'$.role')='user'", (conversation_id,)):
-            if attachment_id in json.loads(row[0])["attachments"]:
-                raise ContractError("conflict", t("This immutable attachment belongs to a sent message"))
+        native = self.store._native_core
+        if native is not None:
+            native.attachment_remove_prepare(self.store, conversation_id, attachment_id)
+        else:
+            row = self.store.db.execute("SELECT conversation FROM attachments WHERE id=?", (attachment_id,)).fetchone()
+            if row is None or row[0] != conversation_id:
+                raise ContractError("target_gone", t("This attachment is unavailable"))
+            for row in self.store.db.execute("SELECT value FROM cards WHERE conversation=? AND json_extract(value,'$.type')='answer' AND json_extract(value,'$.role')='user'", (conversation_id,)):
+                if attachment_id in json.loads(row[0])["attachments"]:
+                    raise ContractError("conflict", t("This immutable attachment belongs to a sent message"))
         (self.root / "attachments" / attachment_id).unlink(missing_ok=True)
         with self.store.transaction():
-            self.store.db.execute("DELETE FROM attachments WHERE id=?", (attachment_id,))
+            if native is not None:
+                native.attachment_remove(self.store, attachment_id)
+            else:
+                self.store.db.execute("DELETE FROM attachments WHERE id=?", (attachment_id,))
 
     async def copy_workspace(self, source, copy):
         """A copied workspace gets its own copies of the workspace's conversations and memories."""

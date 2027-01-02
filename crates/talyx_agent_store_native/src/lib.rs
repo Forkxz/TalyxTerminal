@@ -21,8 +21,14 @@ use provider_runtime::*;
 mod history;
 use graph::*;
 use history::*;
+mod attachment;
+mod change_journal;
+mod config_data;
 mod experience;
 mod memory;
+use attachment::*;
+use change_journal::*;
+use config_data::*;
 mod settings_domain;
 use bot::*;
 use child::*;
@@ -757,7 +763,7 @@ fn delete(s: &O<'_>, id: &O<'_>) -> PyResult<()> {
 }
 #[pymodule]
 fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("BUNDLE_ABI", 2)?;
+    m.add("BUNDLE_ABI", 3)?;
     m.add(
         "BUNDLE_SOURCE_SHA256",
         option_env!("TALYX_AGENT_BUNDLE_SOURCE_SHA256"),
@@ -898,7 +904,32 @@ fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         experience_ledger_count,
         experience_summary_cache,
         experience_cached_summary,
-        experience_backup_order
+        experience_backup_order,
+        attachment_read,
+        attachment_upload_read,
+        attachment_write,
+        attachment_chunk_prepare,
+        attachment_chunk_validate,
+        attachment_chunk_commit,
+        attachment_finish_prepare,
+        attachment_remove_prepare,
+        attachment_remove,
+        change_keep,
+        change_add,
+        change_record_file,
+        change_scan_known,
+        change_scan_commit,
+        change_forget_images,
+        change_scan_diff,
+        change_card,
+        change_image,
+        change_revert_rows,
+        change_revert_mark,
+        config_count,
+        config_history_bytes,
+        config_prune,
+        config_stale_models,
+        config_pause_routines
     );
     Ok(())
 }

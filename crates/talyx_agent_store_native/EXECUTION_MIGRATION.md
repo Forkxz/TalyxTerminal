@@ -175,3 +175,13 @@ Remaining separate substantive internal domains: attachment/file/change
 journal and configuration import/export under original common SDK migration
 contracts, then external graph/runtime/SDK/Host adapters and cross-platform
 production acceptance.
+
+ABI 3 adds local attachment rows/offset/provisional and immutable receipts,
+content-addressed change journal, scan metadata/diff/card aggregation and
+original effect receipt rows. All actual filesystem access, original
+workspace/path/approval policy, Developer history and restore execution
+remain original. Agent-owned archive metadata, prune/skeleton and imported
+routine pause/receipt data use the same selected native core, with original
+SDK safe path/SQLite copy/transaction, secret/budget, schedule and knowledge
+remap authority unchanged. No new capability, autostart, external action,
+parallel directory scan or performance optimization.

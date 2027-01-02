@@ -74,6 +74,7 @@ class Changes:
         self.service = service
         self.store = service.store
         self.db = self.store.db
+        self._native = self.store._native_core
         self.recycler = recycle_directory
         self._run_locks: dict[str, asyncio.Lock] = {}
         self.db.executescript("""
@@ -119,6 +120,8 @@ class Changes:
         return row is not None and row[0] == "created"
 
     def add(self, turn, owner, item):
+        if self._native is not None:
+            return self._native.change_add(self, turn, owner, item, time.time())
         self.db.execute("INSERT INTO turn_changes(conversation,turn_id,call_id,owner,object_id,item,changed) VALUES(?,?,?,?,?,?,?)",
                         (turn["conversationId"], turn["id"], item["callId"], owner, item["objectId"], encode(item), time.time()))
 
@@ -141,6 +144,8 @@ class Changes:
 
     def keep(self, content):
         """A file's content, kept once by its digest."""
+        if self._native is not None:
+            return self._native.change_keep(self, content)
         if content is None or is_oversized_token(content):
             return content
         digest = hashlib.sha256(content).hexdigest()
@@ -154,6 +159,8 @@ class Changes:
     def _record_file(self, turn, call_id, virtual_path, path, before, after):
         """One file a call created, changed or deleted, by the digests of its content before and after."""
         call_id = uuid5(NAMESPACE_URL, turn["id"] + ":" + call_id).hex
+        if self._native is not None:
+            return self._native.change_record_file(self, turn, call_id, virtual_path, str(path), path.name, before, after, time.time())
         reversible = not (is_oversized_token(before) or is_oversized_token(after))
         if reversible:
             self.db.execute("INSERT INTO file_changes VALUES (?,?,?,?)", (call_id, str(path), before, after))
@@ -164,8 +171,9 @@ class Changes:
     async def scan(self, workspace, root):
         """The workspace folder's files now, by path. Files <= 10 MiB keep their content digest across unchanged scans
         for one-click undo; files > 10 MiB are tracked strictly by (size, mtime_ns) without reading contents."""
-        known = {row[0]: tuple(row[1:]) for row in self.db.execute(
-            "SELECT path,size,modified,digest FROM workspace_files WHERE workspace=?", (workspace,))}
+        known = (self._native.change_scan_known(self, workspace) if self._native is not None else
+                 {row[0]: tuple(row[1:]) for row in self.db.execute(
+                     "SELECT path,size,modified,digest FROM workspace_files WHERE workspace=?", (workspace,))})
 
         def walk():
             found, contents, unreadable = {}, [], set()
@@ -198,15 +206,21 @@ class Changes:
             return found, contents, unreadable
         found, contents, unreadable = await asyncio.to_thread(walk)
         with self.store.transaction():
-            for content in contents:
-                self.keep(content)
-            self.db.execute("DELETE FROM workspace_files WHERE workspace=?", (workspace,))
-            self.db.executemany("INSERT INTO workspace_files VALUES (?,?,?,?,?)",
-                                [(workspace, name, *entry) for name, entry in found.items()])
-        return ScanSnapshot({name: entry[2] for name, entry in found.items()}, unreadable=unreadable)
+            if self._native is not None:
+                snapshot = self._native.change_scan_commit(self, workspace, found, contents)
+            else:
+                for content in contents:
+                    self.keep(content)
+                self.db.execute("DELETE FROM workspace_files WHERE workspace=?", (workspace,))
+                self.db.executemany("INSERT INTO workspace_files VALUES (?,?,?,?,?)",
+                                    [(workspace, name, *entry) for name, entry in found.items()])
+                snapshot = {name: entry[2] for name, entry in found.items()}
+        return ScanSnapshot(snapshot, unreadable=unreadable)
 
     def forget_images(self):
         """Drop the contents that no change and no last scan of a workspace folder refers to."""
+        if self._native is not None:
+            return self._native.change_forget_images(self)
         self.db.execute("DELETE FROM file_images WHERE NOT EXISTS (SELECT 1 FROM file_changes WHERE before=digest OR after=digest) "
                         "AND NOT EXISTS (SELECT 1 FROM workspace_files w WHERE w.digest=file_images.digest)")
 
@@ -214,6 +228,10 @@ class Changes:
         """The files a code run created, changed or deleted in the workspace folder, one change each."""
         unreadable = getattr(before, "unreadable", set()) | getattr(after, "unreadable", set())
         with self.store.transaction():
+            if self._native is not None:
+                for name, old, new in self._native.change_scan_diff(before, after, unreadable):
+                    self._record_file(turn, call_id + ":" + name, "/workspace/" + name, root / name, old, new)
+                return
             for name in sorted(before.keys() | after.keys()):
                 if name in unreadable:
                     continue
@@ -230,6 +248,11 @@ class Changes:
 
     def card(self, turn):
         # A memory a bot remembered has its own "Remembered" line; only its run record lists it with the changes.
+        if self._native is not None:
+            card = self._native.change_card(self, turn)
+            if card is not None:
+                self.service.runtime_card(turn, card)
+            return
         rows = self.db.execute("SELECT owner,item,undone FROM turn_changes WHERE turn_id=? AND owner!='memory' ORDER BY rowid",
                                (turn["id"],)).fetchall()
         if rows:
@@ -250,6 +273,8 @@ class Changes:
                                              "undone": bool(reversible_keys) and all(undone_by_key.get(key, False) for key in reversible_keys)})
 
     def _image_bytes(self, value):
+        if self._native is not None:
+            return self._native.change_image(self, value)
         if isinstance(value, str):
             row = self.db.execute("SELECT content FROM file_images WHERE digest=?", (value,)).fetchone()
             return row[0] if row is not None else None
@@ -336,23 +361,26 @@ class Changes:
         if turn["conversationId"] != conversation or direction not in {"undo", "redo"}:
             raise ContractError("invalid_input", t("Choose changes from this conversation and undo or redo"))
         undo = direction == "undo"
-        irreversible_objects = {
-            (row[0], row[1])
-            for row in self.db.execute(
-                "SELECT DISTINCT owner, object_id FROM turn_changes WHERE turn_id=? AND object_id IS NOT NULL "
-                "AND json_extract(item,'$.reversible')=0",
-                (turn_id,),
-            ).fetchall()
-        }
-        rows = [
-            (row[0], row[1])
-            for row in self.db.execute(
-                "SELECT DISTINCT call_id, owner, object_id FROM turn_changes WHERE turn_id=? AND undone=? "
-                "AND changed>=? AND json_extract(item,'$.reversible')=1 ORDER BY rowid",
-                (turn_id, int(not undo), since),
-            ).fetchall()
-            if (row[1], row[2]) not in irreversible_objects
-        ]
+        if self._native is not None:
+            rows = self._native.change_revert_rows(self, turn_id, undo, since)
+        else:
+            irreversible_objects = {
+                (row[0], row[1])
+                for row in self.db.execute(
+                    "SELECT DISTINCT owner, object_id FROM turn_changes WHERE turn_id=? AND object_id IS NOT NULL "
+                    "AND json_extract(item,'$.reversible')=0",
+                    (turn_id,),
+                ).fetchall()
+            }
+            rows = [
+                (row[0], row[1])
+                for row in self.db.execute(
+                    "SELECT DISTINCT call_id, owner, object_id FROM turn_changes WHERE turn_id=? AND undone=? "
+                    "AND changed>=? AND json_extract(item,'$.reversible')=1 ORDER BY rowid",
+                    (turn_id, int(not undo), since),
+                ).fetchall()
+                if (row[1], row[2]) not in irreversible_objects
+            ]
         try:
             for call_id, owner in reversed(rows) if undo else rows:
                 if owner == "files":
@@ -392,6 +420,9 @@ class Changes:
                 else:
                     await self.service.ai_call(turn, "platform.changes.revert", {"callId": call_id, "direction": direction})
                 with self.store.transaction():
-                    self.db.execute("UPDATE turn_changes SET undone=? WHERE turn_id=? AND call_id=?", (undo, turn_id, call_id))
+                    if self._native is not None:
+                        self._native.change_revert_mark(self, turn_id, call_id, undo)
+                    else:
+                        self.db.execute("UPDATE turn_changes SET undone=? WHERE turn_id=? AND call_id=?", (undo, turn_id, call_id))
         finally:
             self.card(turn)
