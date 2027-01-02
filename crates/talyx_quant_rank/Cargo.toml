@@ -1,0 +1,22 @@
+[package]
+name = "talyx_quant_rank"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Native Quant cross-sectional ranking and correlation domain"
+build = "build.rs"
+
+[lib]
+name = "talyx_quant_rank"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = "0.24.2"
+numpy = "0.24.0"
+
+[build-dependencies]
+sha2 = "0.10.9"
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]

@@ -1,0 +1,6 @@
+# Independent Quant native rank extension, built locally for the current Python ABI.
+_talyx_quant_rank.so
+_talyx_quant_rank.*.so
+_talyx_quant_rank.pyd
+_talyx_quant_rank.*.pyd
+_talyx_quant_rank.dylib

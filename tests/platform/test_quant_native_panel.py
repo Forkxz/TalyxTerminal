@@ -362,6 +362,10 @@ def test_quant_native_cached_signal_and_original_report(tmp_path: Path):
                 assert out["feed"]["run_part"]["runId"] == run_id
                 original = await route(platform, "quant", "GET", f"/runs/{run_id}?part=results", ws)
                 assert out["feed"]["run_part"] == original
+                numeric_projection={"metrics":original["data"]["metrics"],"sections":{}}
+                for part in ("ic","returns","turnover"):
+                    numeric_projection["sections"][part]=original["data"]["sections"][part]
+                (tmp_path/"signal-numeric-projection.json").write_text(json.dumps(numeric_projection,sort_keys=True))
                 native.frame()
                 table = await native.op(platform, "run_table", table="daily")
                 assert table["feed"]["run_table"]
@@ -673,6 +677,64 @@ def test_quant_native_saved_notebook_original_kernel(tmp_path: Path):
                 native.frame()
                 print("QUANT_NOTEBOOK_WORKFLOW",json.dumps({"calls":native.counts,
                     "frames":native.frames,"outputs":outputs,"sessionRetained":True,"stopped":True},sort_keys=True))
+            finally:
+                native.close()
+    run(scenario())
+
+
+@pytest.mark.skipif(not SESSION, reason="build native Quant session example first")
+def test_quant_native_rank_backend_in_actual_signal_worker(tmp_path: Path):
+    """Actual original code-Signal child asserts its backend ABI/source before ranking."""
+    from modules.quant.native import metrics as metrics
+    if metrics.rank_backend()!="rust":
+        pytest.skip("build native Quant rank extension first")
+    expected=metrics._rank_core.source_hash()
+    root,symbols=synthetic_market_root(tmp_path)
+    async def scenario():
+        async with real_modules(tmp_path,"quant",root=root) as platform:
+            ws=await platform.workspace("Native rank provenance fixture")
+            for symbol in symbols:
+                cached=await platform.call("market.read_data",{"symbols":[symbol],"timeframe":"1d",
+                    "start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},workspace=ws)
+                assert len(cached["rows"])>100
+            # Test-only harmless research code. Original worker must import the
+            # same native module as its built-in formula/rank paths. No service,
+            # network, file writes, or altered execution isolation.
+            code=f"""import pandas as pd
+from quant.native import metrics as rank_metrics
+
+def compute(data):
+    assert rank_metrics.rank_backend() == "rust"
+    assert rank_metrics._rank_core.abi_version() == 1
+    assert rank_metrics._rank_core.source_hash() == {expected!r}
+    frame = data.close.pct_change(5)
+    ranked = rank_metrics.rank_rows(frame.to_numpy())
+    return pd.DataFrame(ranked, index=frame.index, columns=frame.columns)
+"""
+            obj=await platform.call("quant.create_object",{"kind":"signal","mode":"code",
+                "name":"Native rank child provenance", "code":code,
+                "data":{"symbols":symbols,"timeframe":"1d","start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},
+                "run":{"filters":{"halted":False,"excludeSt":False,"newListingDays":0,"illiquidPercentile":0.0},
+                    "includeFunding":False,"includeStampDuty":False,"enforcePriceLimits":False,"groups":3}},workspace=ws)
+            native=Native(ws,"native-rank-provenance")
+            try:
+                await native.op(platform,"mount",scope=native.scope,state={})
+                out=await native.op(platform,"navigate",target="object:"+obj["objectId"])
+                out=await native.op(platform,"submit",command=dict(type="start_run",object_id=obj["objectId"],cache_only=True))
+                task_id=native.task_refs[-1]
+                for _ in range(300):
+                    if out["activeTask"] is None: break
+                    await asyncio.sleep(0.1);out=await native.op(platform,"poll_task")
+                assert out["activeTask"] is None
+                task=await platform.call("platform.tasks.get",{"taskId":task_id},workspace=ws)
+                print("QUANT_RANK_WORKER_TASK",json.dumps({k:task.get(k) for k in ("taskId","state","error","progress")},sort_keys=True))
+                assert task["state"]=="completed",task
+                assert task["result"]["objectId"]==obj["objectId"]
+                run_id=task["result"]["runId"]
+                assert out["feed"]["run_part"]==await route(platform,"quant","GET",f"/runs/{run_id}?part=results",ws)
+                native.frame()
+                print("QUANT_RANK_WORKER_PROOF",json.dumps({"abi":1,"sourceHash":expected,
+                    "actualRunId":run_id,"frame":native.frames[-1],"metrics":task["result"]["metrics"]},sort_keys=True))
             finally:
                 native.close()
     run(scenario())

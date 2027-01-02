@@ -20,7 +20,7 @@ worker; do not create a second order matcher/backtest engine.
 | Immutable snapshot Library | Native browse exact item/version metadata, completed-run publication via original scoped task and immutable point-in-time values with explicit date/as-of and bound cursor; import/rerun, code/report/refs, compare and archive remain original |
 | Package settings | Native status; install/uninstall, original optional packages, environment ownership stay original |
 | Original strategy execution `talyx_quant_engine` | Existing Rust/PyO3 native engine retained and validated through actual cached strategy; Python adapter/immutable material planning, reporting and store compatibility remain |
-| Signal/math, allocation optimizer, notebook runtime, material storage, triggers, notifications | Original Python/NumPy/Pandas/CVXPY/other dependencies; migrate domain pieces while preserving original numerical/data semantics and Python strategy/notebook code compatibility |
+| Signal/math, allocation optimizer, notebook runtime, material storage, triggers, notifications | Actual backend rank/Spearman/Pearson reusable RankBasis domain now native Rust/PyO3 NumPy arrays when built, used by Signal/evaluator and batch research. Original Python reference/fallback and other Python/NumPy/Pandas/CVXPY domains remain; preserve original numerical/data and Python strategy/notebook compatibility |
 | Host/module ACL, cross-module Market instruments and Chart layers, Developer coordination | Not Quant-native ownership; original fixture/compatibility interface, no duplicated Shell, Chart or providers |
 
 This is a functional native research workbench, **not yet a full Quant replacement**.
@@ -197,3 +197,49 @@ date-aware stitched plot/window table. Allocation sweep setup is enabled
 through its original validation/run action; the full Allocation grid workflow
 still needs genuine parity qualification. Advanced verification-on-ticks,
 apply/restoration and multi-run comparisons remain original.
+
+
+### Actual backend migration: cross-sectional rank domain
+
+`crates/talyx_quant_rank` is an independent Rust backend domain exported by
+PyO3/NumPy, not a replacement for the existing strategy engine. The original
+`modules/quant/native/metrics.py` public functions and reusable RankBasis
+remain the sole Python interface; native implementation dispatch covers
+average ranks, finite-pair-by-original-NaN-mask correlation, Spearman rank
+correlation, stable tie runs and repeated masked ranks. Preserve numeric
+infinities as original rank inputs, missing NaN, average ties, constants,
+minimum count and dimensions. Pearson contiguous reductions retain NumPy's
+eight-lane pairwise summation order; broadcast/strided Pearson and unusual
+minimum arguments keep the original exact NumPy behavior. Built-in signal,
+portfolio and batch evaluation use the same interface, not a duplicate new
+reporting backend.
+
+Build the independent extension for the active Python ABI:
+```sh
+PYO3_PYTHON="$(command -v python)" cargo build --locked   --manifest-path crates/talyx_quant_rank/Cargo.toml --features extension-module
+cp crates/talyx_quant_rank/target/debug/libtalyx_quant_rank.so   modules/quant/native/_talyx_quant_rank.so
+```
+The platform packaging destination on Windows is
+`modules/quant/native/_talyx_quant_rank.pyd` (matching its Python ABI);
+on macOS use the built extension artifact with normal Python extension suffix.
+Binaries are ignored by git. Shared packaging is a future Shell integration
+gate. Unbuilt checkout uses original NumPy/Bottleneck/Pandas reference.
+An installed, stale or ABI-incompatible binary fails explicitly rather than
+silently selecting a different backend. Source hash currently covers the crate
+manifest, lock, build script and single source file. Both `native.metrics` and
+`quant.native.metrics` load the same module-local extension.
+
+Executed exact qualification:
+- Native Rust pure tests and original Python metric/research suites; independent
+  differential cases check 0-size arrays, mixed finite/NaN/inf, ties/signed
+  zero, odd sizes and multiple pairwise blocks, masks/RankBasis metadata and
+  original strided/broadcast compatibility.
+- Original Worker runs the same six-symbol synthetic Signal with NumPy fallback
+  and the compiled native backend. Complete numerical projection
+  (all metrics, IC/returns/turnover sections) is byte-identical, 72,677 bytes,
+  SHA-256 c05385bd451367359bd0cfce6d4f0b134d9280fdad8d52846ed7a1a4332356ba.
+- Separate actual original code-Signal worker executes a harmless fixture that
+  asserts Rust backend, ABI and source hash inside the isolated child before
+  directly ranking synthetic prices. Exact original report is produced and
+  shown by the native panel. No fake worker, permission bypass, live market
+  access, performance benchmark or change to original Strategy engine.

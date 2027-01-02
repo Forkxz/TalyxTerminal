@@ -11,6 +11,9 @@ import math
 
 import numpy as np
 
+from .rank_core import load as _load_rank_core
+_rank_core = _load_rank_core()
+
 try:
     import bottleneck as _bn
 except ImportError:  # pragma: no cover - depends on the environment
@@ -35,7 +38,7 @@ def finite(value):
     return number if math.isfinite(number) else None
 
 
-def rank_rows(values):
+def _python_rank_rows(values):
     """Average ranks (1 = lowest) along each row of a 2-D array; NaN stays NaN."""
     values = np.asarray(values, dtype=float)
     if _bn is not None:
@@ -44,7 +47,7 @@ def rank_rows(values):
     return pd.DataFrame(values).rank(axis=1, method="average").to_numpy()
 
 
-def row_correlation(left, right, minimum=3):
+def _python_row_correlation(left, right, minimum=3):
     """Pearson correlation of two 2-D arrays row by row over finite pairs; rows with fewer than ``minimum`` pairs are NaN."""
     left, right = np.asarray(left, dtype=float), np.asarray(right, dtype=float)
     both = ~np.isnan(left) & ~np.isnan(right)
@@ -60,14 +63,14 @@ def row_correlation(left, right, minimum=3):
     return out
 
 
-def rank_correlation(left, right, minimum=3):
+def _python_rank_correlation(left, right, minimum=3):
     """Spearman correlation row by row among the names where both rows are finite."""
     left, right = np.asarray(left, dtype=float), np.asarray(right, dtype=float)
     both = ~np.isnan(left) & ~np.isnan(right)
-    return row_correlation(rank_rows(np.where(both, left, np.nan)), rank_rows(np.where(both, right, np.nan)), minimum)
+    return _python_row_correlation(_python_rank_rows(np.where(both, left, np.nan)), _python_rank_rows(np.where(both, right, np.nan)), minimum)
 
 
-class RankBasis:
+class _NumpyRankBasis:
     """Pre-sorted row orders and tie runs for fast repeated subset ranking of a 2-D array."""
 
     def __init__(self, values):
@@ -99,6 +102,72 @@ class RankBasis:
         out = np.empty(member.size)
         out[self.order] = np.where(member, count, np.nan)
         return out.reshape(self.shape)
+
+
+def rank_backend():
+    """Diagnostic provenance; no report schema or numerical methodology change."""
+    return "rust" if _rank_core is not None else "numpy"
+
+
+def _rust_pair(left, right, minimum):
+    return (_rank_core is not None and left.ndim == right.ndim == 2
+            and left.shape == right.shape
+            and isinstance(minimum, (int, np.integer))
+            and -(2 ** 63) <= int(minimum) < 2 ** 63)
+
+
+def rank_rows(values):
+    """Original average row ranks, including ties and NaN handling."""
+    arr = np.asarray(values, dtype=float)
+    if _rank_core is not None and arr.ndim == 2:
+        return _rank_core.rank_rows(arr)
+    return _python_rank_rows(arr)
+
+
+def row_correlation(left, right, minimum=3):
+    """Original Pearson row correlations; retain NumPy broadcast/strided sum semantics."""
+    a, b = np.asarray(left, dtype=float), np.asarray(right, dtype=float)
+    if _rust_pair(a, b, minimum) and a.flags.c_contiguous and b.flags.c_contiguous:
+        return _rank_core.row_correlation(a, b, int(minimum))
+    return _python_row_correlation(a, b, minimum)
+
+
+def rank_correlation(left, right, minimum=3):
+    """Original Spearman ranks among jointly non-NaN names."""
+    a, b = np.asarray(left, dtype=float), np.asarray(right, dtype=float)
+    if _rust_pair(a, b, minimum):
+        return _rank_core.rank_correlation(a, b, int(minimum))
+    return _python_rank_correlation(a, b, minimum)
+
+
+class RankBasis:
+    """Original reusable subset-ranking API, on the native Rust domain when built."""
+    def __init__(self, values):
+        arr = np.asarray(values, dtype=float)
+        self._native = _rank_core is not None and arr.ndim == 2 and arr.size <= np.iinfo(np.int32).max
+        self._basis = _rank_core.RankBasis(arr) if self._native else _NumpyRankBasis(arr)
+        self.shape = self._basis.shape
+
+    @property
+    def order(self):
+        return self._basis.order
+
+    @property
+    def before(self):
+        return self._basis.before
+
+    @property
+    def end(self):
+        return self._basis.end
+
+    def ranks(self, mask):
+        if not self._native:
+            return self._basis.ranks(mask)
+        raw = np.asarray(mask, dtype=bool).ravel()
+        size = self.shape[0] * self.shape[1]
+        if raw.size < size:
+            raise IndexError("rank basis mask has too few entries")
+        return self._basis.ranks(raw[:size].reshape(self.shape))
 
 
 def rank_correlation_on(left, left_basis, right, right_basis, minimum=3):
