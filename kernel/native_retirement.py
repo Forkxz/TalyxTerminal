@@ -22,6 +22,7 @@ class NativeRetirement:
     def __init__(self,router):
         self.router=router;self.registry=router.native_registry;self.lib=self.registry.lib
         self.ledgers=(router.native_waiting,router.native_calls,router.native_streams,router.native_events)
+        self.runtime=self.registry.runtime
         lib=self.lib
         lib.talyx_retire_abi.argtypes=[];lib.talyx_retire_abi.restype=ctypes.c_uint32
         if lib.talyx_retire_abi()!=1:raise ValueError("native retirement ABI")
@@ -29,6 +30,17 @@ class NativeRetirement:
         lib.talyx_retire_prepare.restype=ctypes.c_void_p
         lib.talyx_retire_commit.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64,ctypes.c_uint32];lib.talyx_retire_commit.restype=ctypes.c_int32
         lib.talyx_retire_free.argtypes=[ctypes.c_void_p];lib.talyx_retire_free.restype=None
+        self.prepare_name="talyx_retire_prepare"
+        self.commit_name="talyx_retire_commit"
+        if self.runtime is not None:
+            if any(x.runtime is not self.runtime for x in self.ledgers):raise ValueError("mixed native runtimes")
+            self.prepare_name="talyx_runtime_retire_prepare"
+            self.commit_name="talyx_runtime_retire_commit"
+            lib.talyx_runtime_retire_prepare.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64,ctypes.c_uint32,ctypes.POINTER(Output)]
+            lib.talyx_runtime_retire_prepare.restype=ctypes.c_uint64
+            lib.talyx_runtime_retire_commit.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64,ctypes.c_uint64,ctypes.c_uint32]
+            lib.talyx_runtime_retire_commit.restype=ctypes.c_int32
+            lib.talyx_runtime_retire_free.argtypes=[ctypes.c_void_p,ctypes.c_uint64];lib.talyx_runtime_retire_free.restype=ctypes.c_int32
         self.completed=set()
         self.commits=0;self.prepares=0;self.preflight_faults=0;self.ambiguous=0;self.uncoordinated=0
     def _expected(self,i,ledger,endpoint,slot):
@@ -103,9 +115,13 @@ class NativeRetirement:
         if mask:
             try:
                 out=Output()
-                handles=[x.handle if mask&(1<<i) else None for i,x in enumerate(self.ledgers)]
                 self.prepares+=1
-                plan=self.lib.talyx_retire_prepare(reg.handle,key,slot,mask,*handles,ctypes.byref(out))
+                if self.runtime is not None:
+                    self.runtime._owner()
+                    plan=getattr(self.lib,self.prepare_name)(self.runtime.handle,key,slot,mask,ctypes.byref(out))
+                else:
+                    handles=[x.handle if mask&(1<<i) else None for i,x in enumerate(self.ledgers)]
+                    plan=getattr(self.lib,self.prepare_name)(reg.handle,key,slot,mask,*handles,ctypes.byref(out))
                 if not plan:raise ValueError("native preflight")
                 values=((out.waiting_origin,out.waiting_provider),(out.calls,),(out.streams,),(out.events,))
                 offsets=((0,1),(2,),(3,),(4,))
@@ -118,7 +134,8 @@ class NativeRetirement:
                 if selected:
                     # One attempt. A malformed result can mean committed.
                     try:
-                        ack=self.lib.talyx_retire_commit(plan,key,slot,selected)
+                        ack=(getattr(self.lib,self.commit_name)(self.runtime.handle,plan,key,slot,selected) if self.runtime is not None
+                             else getattr(self.lib,self.commit_name)(plan,key,slot,selected))
                         if ack!=selected:raise ValueError("ambiguous native commit")
                         committed=selected;self.commits+=1
                     except Exception:
@@ -128,7 +145,16 @@ class NativeRetirement:
             except Exception:
                 self.preflight_faults+=1;failed.update(expected)
             finally:
-                if plan:self.lib.talyx_retire_free(plan)
+                if plan:
+                    if self.runtime is not None:
+                        try:released=self.lib.talyx_runtime_retire_free(self.runtime.handle,plan)
+                        except Exception:released=-1
+                        if released!=0:
+                            # A mismatched plan cannot be retried or reused.
+                            # Exact owner still frees it on final shutdown.
+                            self.preflight_faults+=1
+                            failed.update(expected);committed=0
+                    else:self.lib.talyx_retire_free(plan)
         # Check all postconditions before removing any Python mirror.
         valid=[]
         for i,(rows,selection) in expected.items():

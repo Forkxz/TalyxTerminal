@@ -20,14 +20,14 @@ class QueueUnavailable(ContractError):
     def __init__(self):
         super().__init__("unavailable","Selected native waiting ledger unavailable; no Python fallback",execution="not_started")
 
-def load(raw,digest):
+def load_library(raw,digest):
     # Same process never adopts another library image under a reused
     # dlopen path. Handles are per Router, not global queue state.
     global _lib,_digest
     if sys.platform!="linux" or type(raw) is not bytes or hashlib.sha256(raw).hexdigest()!=digest:raise QueueUnavailable()
     if _lib is not None:
         if digest!=_digest:raise QueueUnavailable()
-        return NativeWaiting(_lib)
+        return _lib
     from host.native_worker_fixture import _sealed_binary
     try:
         with _sealed_binary(raw,"talyx-fixture-waiting") as fd:
@@ -56,7 +56,10 @@ def load(raw,digest):
             lib.talyx_waiting_free.argtypes=[ctypes.c_void_p];lib.talyx_waiting_free.restype=None
     except (OSError,ValueError,AttributeError) as exc:raise QueueUnavailable() from exc
     _lib,_digest=lib,digest
-    return NativeWaiting(lib)
+    return lib
+
+def load(raw,digest):
+    return NativeWaiting(load_library(raw,digest))
 
 @dataclass(frozen=True)
 class Record:
@@ -69,11 +72,13 @@ class Record:
     deadline: int
 
 class NativeWaiting:
-    def __init__(self,lib):
+    def __init__(self,lib,runtime=None):
         self.lib=lib
         self.owner_thread=threading.get_ident()
         self.registry=None
-        self.handle=lib.talyx_waiting_new()
+        self.runtime=runtime
+        self.apply_name='talyx_runtime_waiting_apply' if runtime is not None else 'talyx_waiting_apply'
+        self.handle=runtime.claim('waiting') if runtime is not None else lib.talyx_waiting_new()
         if not self.handle:raise QueueUnavailable()
         self.records={}
         self.tokens=itertools.count(1)
@@ -97,7 +102,7 @@ class NativeWaiting:
         out=(ctypes.c_uint64*_LIMIT)()
         values=(ticket,provider,origin,request,kind,deadline)
         if any(type(x) is not int or not 0<=x<2**64 for x in values):raise QueueUnavailable()
-        result=self.lib.talyx_waiting_apply(self.handle,op,*values,out,_LIMIT)
+        result=getattr(self.lib,self.apply_name)(self.handle,op,*values,out,_LIMIT)
         self.operations+=1
         if result==-2:return None
         if not 0<=result<=_LIMIT:raise QueueUnavailable()
@@ -218,4 +223,6 @@ class NativeWaiting:
         self._thread()
         self.poison()
         if self.handle:
-            self.lib.talyx_waiting_free(self.handle);self.handle=None
+            if self.runtime is not None:self.runtime.release('waiting')
+            else:self.lib.talyx_waiting_free(self.handle)
+            self.handle=None

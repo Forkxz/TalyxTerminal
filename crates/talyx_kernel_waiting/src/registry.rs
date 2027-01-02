@@ -22,6 +22,14 @@ pub(super) struct Registry {
     retired: BTreeMap<u64, u64>,
 }
 impl Registry {
+    pub(super) fn inventory(&self) -> [u64; 4] {
+        [
+            self.high,
+            self.slots.len() as u64,
+            self.endpoints.len() as u64,
+            self.retired.len() as u64,
+        ]
+    }
     pub(super) fn retired_exact(&self, key: u64, slot: u64) -> bool {
         self.retired
             .get(&key)

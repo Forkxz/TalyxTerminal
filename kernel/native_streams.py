@@ -25,7 +25,7 @@ class Entry:
     subscription:int
 
 class NativeStreams:
-    def __init__(self,lib):
+    def __init__(self,lib,runtime=None):
         self.lib=lib
         self.owner_thread=threading.get_ident()
         self.registry=None
@@ -35,7 +35,9 @@ class NativeStreams:
         lib.talyx_streams_apply.argtypes=[ctypes.c_void_p,ctypes.c_uint32]+[ctypes.c_uint64]*4+[ctypes.POINTER(ctypes.c_uint64),ctypes.c_uint32]
         lib.talyx_streams_apply.restype=ctypes.c_int32
         lib.talyx_streams_free.argtypes=[ctypes.c_void_p];lib.talyx_streams_free.restype=None
-        self.handle=lib.talyx_streams_new()
+        self.runtime=runtime
+        self.apply_name='talyx_runtime_streams_apply' if runtime is not None else 'talyx_streams_apply'
+        self.handle=runtime.claim('streams') if runtime is not None else lib.talyx_streams_new()
         if not self.handle:raise StreamUnavailable()
         self.records={}
         self.used_host_ids=set()
@@ -61,7 +63,7 @@ class NativeStreams:
         values=(ticket,provider,origin,subscription)
         if any(type(x) is not int or not 0<=x<2**64 for x in values):raise StreamUnavailable(True)
         out=(ctypes.c_uint64*_LIMIT)()
-        count=self.lib.talyx_streams_apply(self.handle,op,*values,out,_LIMIT)
+        count=getattr(self.lib,self.apply_name)(self.handle,op,*values,out,_LIMIT)
         self.operations+=1
         if count==-2:return "full"
         if count==-3:return "duplicate"
@@ -182,5 +184,7 @@ class NativeStreams:
     def close(self):
         self.poison()
         if self.handle:
-            self.lib.talyx_streams_free(self.handle);self.handle=None
+            if self.runtime is not None:self.runtime.release('streams')
+            else:self.lib.talyx_streams_free(self.handle)
+            self.handle=None
         self.used_host_ids.clear()

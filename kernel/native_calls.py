@@ -27,7 +27,7 @@ class Entry:
     request:int
 
 class NativeCalls:
-    def __init__(self,lib):
+    def __init__(self,lib,runtime=None):
         self.lib=lib
         self.owner_thread=threading.get_ident()
         self.registry=None
@@ -37,7 +37,9 @@ class NativeCalls:
         lib.talyx_calls_apply.argtypes=[ctypes.c_void_p,ctypes.c_uint32]+[ctypes.c_uint64]*4+[ctypes.POINTER(ctypes.c_uint64),ctypes.c_uint32]
         lib.talyx_calls_apply.restype=ctypes.c_int32
         lib.talyx_calls_free.argtypes=[ctypes.c_void_p];lib.talyx_calls_free.restype=None
-        self.handle=lib.talyx_calls_new()
+        self.runtime=runtime
+        self.apply_name='talyx_runtime_calls_apply' if runtime is not None else 'talyx_calls_apply'
+        self.handle=runtime.claim('calls') if runtime is not None else lib.talyx_calls_new()
         if not self.handle:raise CallUnavailable()
         self.records={}
         self.used_host_ids=set()
@@ -63,7 +65,7 @@ class NativeCalls:
         values=(ticket,provider,origin,request)
         if any(type(x) is not int or not 0<=x<2**64 for x in values):raise CallUnavailable(True)
         out=(ctypes.c_uint64*_LIMIT)()
-        count=self.lib.talyx_calls_apply(self.handle,op,*values,out,_LIMIT)
+        count=getattr(self.lib,self.apply_name)(self.handle,op,*values,out,_LIMIT)
         self.operations+=1
         if count==-2:return None
         if not 0<=count<=_LIMIT:raise CallUnavailable(True)
@@ -175,5 +177,7 @@ class NativeCalls:
     def close(self):
         self.poison()
         if self.handle:
-            self.lib.talyx_calls_free(self.handle);self.handle=None
+            if self.runtime is not None:self.runtime.release('calls')
+            else:self.lib.talyx_calls_free(self.handle)
+            self.handle=None
         self.used_host_ids.clear()

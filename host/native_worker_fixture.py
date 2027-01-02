@@ -292,7 +292,7 @@ class NativeWorkerFixture:
     No CLI/environment/remote option, generic executable or arguments,
     or production Market/Chart/provider worker path.
     """
-    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False, native_socket=False, registry=False, coordinated=False):
+    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False, native_socket=False, registry=False, coordinated=False, unified=False):
         self._binary=_verified_binary(binary,digest)
         if (waiting_binary is None)!=(waiting_digest is None):raise NativeWorkerUnavailable()
         self._waiting_raw=_verified_binary(waiting_binary,waiting_digest) if waiting_binary is not None else None
@@ -313,6 +313,9 @@ class NativeWorkerFixture:
         if type(registry) is not bool or (registry and not (native_socket and inflight and streams and events)):
             raise NativeWorkerUnavailable()
         if type(coordinated) is not bool or (coordinated and not registry):raise NativeWorkerUnavailable()
+        if type(unified) is not bool or (unified and not coordinated):raise NativeWorkerUnavailable()
+        self._unified_enabled=unified
+        self._runtime=None
         self._coordinated_enabled=coordinated
         self._registry_enabled=registry
         self._registry=None
@@ -361,29 +364,34 @@ class NativeWorkerFixture:
     def create_waiting(self):
         if self._waiting_raw is None:return None
         if not self._bound or self._closed or not self._root_valid() or self._waiting is not None:raise NativeWorkerUnavailable()
-        from kernel.native_waiting import load
-        self._waiting=load(self._waiting_raw,self._waiting_digest)
+        from kernel.native_waiting import load,load_library,NativeWaiting
+        if self._unified_enabled:
+            from kernel.native_runtime import NativeRuntime
+            lib=load_library(self._waiting_raw,self._waiting_digest)
+            self._runtime=NativeRuntime(lib)
+            self._waiting=NativeWaiting(lib,runtime=self._runtime)
+        else:self._waiting=load(self._waiting_raw,self._waiting_digest)
         return self._waiting
 
     def create_inflight(self):
         if not self._inflight_enabled:return None
         if not self._bound or self._closed or self._waiting is None or self._inflight is not None:raise NativeWorkerUnavailable()
         from kernel.native_calls import NativeCalls
-        self._inflight=NativeCalls(self._waiting.lib)
+        self._inflight=NativeCalls(self._waiting.lib,runtime=self._runtime)
         return self._inflight
 
     def create_streams(self):
         if not self._streams_enabled:return None
         if not self._bound or self._closed or self._waiting is None or self._streams is not None:raise NativeWorkerUnavailable()
         from kernel.native_streams import NativeStreams
-        self._streams=NativeStreams(self._waiting.lib)
+        self._streams=NativeStreams(self._waiting.lib,runtime=self._runtime)
         return self._streams
 
     def create_events(self):
         if not self._events_enabled:return None
         if not self._bound or self._closed or self._waiting is None or self._events is not None:raise NativeWorkerUnavailable()
         from kernel.native_events import NativeEvents
-        self._events=NativeEvents(self._waiting.lib)
+        self._events=NativeEvents(self._waiting.lib,runtime=self._runtime)
         return self._events
 
     def create_framing(self,process,gate,pid,reader,writer):
@@ -416,7 +424,7 @@ class NativeWorkerFixture:
         if not self._bound or self._closed or self._waiting is None or self._registry is not None:
             raise NativeWorkerUnavailable()
         from kernel.native_registry import NativeRegistry
-        self._registry=NativeRegistry(self._waiting.lib)
+        self._registry=NativeRegistry(self._waiting.lib,runtime=self._runtime)
         self._registry.coordinated=self._coordinated_enabled
         return self._registry
 
@@ -426,6 +434,7 @@ class NativeWorkerFixture:
         if self._streams is not None:self._streams.close()
         if self._events is not None:self._events.close()
         if self._registry is not None:self._registry.close()
+        if self._runtime is not None:self._runtime.close()
 
     async def start_restart_actor(self):
         if self.restart_actor is not None:

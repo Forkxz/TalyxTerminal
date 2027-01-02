@@ -7,13 +7,13 @@ from tests.platform.harness import write_contract
 from kernel.native_retirement import Output
 from kernel.native_registry import RegistryUnavailable
 
-def setup_fixture():
-    f,base=fixture(True,registry=True,coordinated=True)
+def setup_fixture(unified=False):
+    f,base=fixture(True,registry=True,coordinated=True,unified=unified)
     entry=base/"entry.py";entry.write_text(entry.read_text()+STREAM_EXTRA);write_contract(f.official/"echo")
     return f,base
 
-async def reentrant():
-    f,base=setup_fixture()
+async def reentrant(unified=False):
+    f,base=setup_fixture(unified=unified)
     try:
         async with actual(f,True) as p:
             r=p.host.router;tx=r.native_retirement;reg=r.native_registry
@@ -83,8 +83,8 @@ async def reentrant():
                 print("PASS actual original stopped-module queued callback sees exact queue already removed, reentrant same-slot call refused not_started, no SDK effect and slot fence released",flush=True)
     finally:f.close()
 
-async def failure(postcommit):
-    f,base=setup_fixture()
+async def failure(postcommit,unified=False):
+    f,base=setup_fixture(unified=unified)
     try:
         async with actual(f,True) as p:
             r=p.host.router;tx=r.native_retirement;reg=r.native_registry
@@ -103,27 +103,30 @@ async def failure(postcommit):
                     await until(lambda:late.endpoint is not None and late.state=="starting")
                     await send(a,{"t":"call","id":"waiting","cap":"late.ping"})
                     await until(lambda:any(x.item.origin_id=="waiting" for x in r.native_waiting.records.values()))
-                    real=tx.lib.talyx_retire_commit
+                    real=getattr(tx.lib,tx.commit_name)
                     observed=[]
-                    def corrupt(h,k,slot,mask):
-                        actual_result=real(h,k,slot,mask)
+                    def corrupt(*args):
+                        k,slot,mask=args[-3:]
+                        actual_result=real(*args)
                         if k==key:observed.append(actual_result);return -9
                         return actual_result
-                    tx.lib.talyx_retire_commit=corrupt
+                    setattr(tx.lib,tx.commit_name,corrupt)
                 else:
-                    real=tx.lib.talyx_retire_prepare
-                    observed=[];commit_real=tx.lib.talyx_retire_commit
-                    def corrupt(regptr,k,slot,mask,w,c,s,e,out):
-                        plan=real(regptr,k,slot,mask,w,c,s,e,out)
+                    real=getattr(tx.lib,tx.prepare_name)
+                    observed=[];commit_real=getattr(tx.lib,tx.commit_name)
+                    def corrupt(*args):
+                        k,slot,mask=args[1:4];out=args[-1]
+                        plan=real(*args)
                         if k==key and plan:
                             dest=ctypes.cast(out,ctypes.POINTER(Output)).contents
                             assert dest.counts[2]>0
                             dest.calls[0]^=2
                         return plan
-                    def commit(h,k,slot,mask):
+                    def commit(*args):
+                        k,slot,mask=args[-3:]
                         if k==key:observed.append(mask)
-                        return commit_real(h,k,slot,mask)
-                    tx.lib.talyx_retire_prepare=corrupt;tx.lib.talyx_retire_commit=commit
+                        return commit_real(*args)
+                    setattr(tx.lib,tx.prepare_name,corrupt);setattr(tx.lib,tx.commit_name,commit)
                 try:
                     os.kill(ep.pid,signal.SIGKILL)
                     if postcommit:await reply(a,"waiting","unavailable","not_started")
@@ -134,8 +137,8 @@ async def failure(postcommit):
                     else:await end(a,"active","provider_restarted")
                     await until(lambda:p.process("echo").process is not old and p.process("echo").state=="ready",15)
                 finally:
-                    if postcommit:tx.lib.talyx_retire_commit=real
-                    else:tx.lib.talyx_retire_prepare=real;tx.lib.talyx_retire_commit=commit_real
+                    if postcommit:setattr(tx.lib,tx.commit_name,real)
+                    else:setattr(tx.lib,tx.prepare_name,real);setattr(tx.lib,tx.commit_name,commit_real)
                 assert terminal==["unavailable"] and not reg.known(ep) and not (base/"done-62").exists()
                 await no_frame(a)
                 if postcommit:

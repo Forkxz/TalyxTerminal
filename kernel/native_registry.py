@@ -22,21 +22,23 @@ class Entry:
     active:bool=True
 
 class NativeRegistry:
-    def __init__(self,lib):
+    def __init__(self,lib,runtime=None):
         self.lib=lib;self.thread=threading.get_ident()
         lib.talyx_registry_abi.argtypes=[];lib.talyx_registry_abi.restype=ctypes.c_uint32
         if lib.talyx_registry_abi()!=1:raise RegistryUnavailable()
         lib.talyx_registry_new.argtypes=[];lib.talyx_registry_new.restype=ctypes.c_void_p
         lib.talyx_registry_apply.argtypes=[ctypes.c_void_p,ctypes.c_uint32,ctypes.c_uint64,ctypes.c_uint64];lib.talyx_registry_apply.restype=ctypes.c_int64
         lib.talyx_registry_free.argtypes=[ctypes.c_void_p];lib.talyx_registry_free.restype=None
-        self.handle=lib.talyx_registry_new()
+        self.runtime=runtime
+        self.apply_name='talyx_runtime_registry_apply' if runtime is not None else 'talyx_registry_apply'
+        self.handle=runtime.claim('registry') if runtime is not None else lib.talyx_registry_new()
         if not self.handle:raise RegistryUnavailable()
         self.entries=weakref.WeakKeyDictionary() # live objects retained by original Host/ledger ownership
         self.live={};self.slots={};self.current={};self.closing_slots=set();self.high=0;self.poisoned=False;self.operations=0
     def _invoke(self,op,a=0,b=0):
         if threading.get_ident()!=self.thread or self.poisoned or not self.handle:raise RegistryUnavailable()
         try:
-            result=self.lib.talyx_registry_apply(self.handle,op,a,b);self.operations+=1
+            result=getattr(self.lib,self.apply_name)(self.handle,op,a,b);self.operations+=1
             return result
         except Exception:
             self.poisoned=True;raise RegistryUnavailable() from None
@@ -100,6 +102,16 @@ class NativeRegistry:
                 if row.slot:self._expect(6,row.slot,0,0)
             except RegistryUnavailable:
                 self.poisoned=True
+    def inventory(self):
+        if self.runtime is None:raise RegistryUnavailable()
+        actual=self.runtime.inventory()
+        expected=(self.high,len(self.slots),len(self.live),self.high-len(self.slots)-len(self.live))
+        if actual!=expected:
+            self.poisoned=True;raise RegistryUnavailable()
+        return actual
     def close(self):
         self.poisoned=True;self.live.clear();self.current.clear()
-        if self.handle:self.lib.talyx_registry_free(self.handle);self.handle=None
+        if self.handle:
+            if self.runtime is not None:self.runtime.release('registry')
+            else:self.lib.talyx_registry_free(self.handle)
+            self.handle=None

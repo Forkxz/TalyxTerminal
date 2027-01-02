@@ -337,3 +337,42 @@ call/stream/event tests including independent domain fault isolation.
 Native tests include preflight nonmutation, exact provider role, subset
 commit, one-shot refusal and full-state ABA-style high-water change
 refusing without partial swap.
+
+### Stage 75: one owning native Kernel runtime and genuine lifetime pressure
+
+Explicit fixture-only `unified=True` requires Stage74 coordinated mode,
+shared registry and all four selected ledgers with native socket.
+One Rust KernelRuntime owns the five existing state values and at most
+one prepared retirement plan. Original distinct selectors and earlier
+independent modes remain. On this selected path there are no independent
+native ledger allocations or arbitrary cross-handle combinations passed
+from Python: five typed APIs use the same owning runtime handle. Native
+prepare derives its own exact field addresses, retains the plan internally
+and returns a process-monotonic non-reused plan number, not a plan pointer.
+Commit/free require the same owner and outstanding exact number; cross
+runtime plan number rejected even when local generation numbers coincide.
+Original pre-state equality, per-domain poison, exact callback mirrors
+and no-replay rules remain. Runtime drop frees an outstanding plan before
+its owned states; borrowed Python adapters must all release before owner
+free. Actual original Host socket lifecycle remains separate and is
+closed before the sole runtime. A failed plan release quarantines the
+affected participating state without retry; final owner still owns the
+outstanding plan. Original auth, caller/permission and payload/dispatch
+authority remain Python, Linux in-process fixture only.
+
+Native inventory returns only (lifetime high water, logical slot count,
+live endpoint count, retired count), independently checked against
+original Python identity inventory. Actual `tests/live_runtime.py
+--pressure` opens/closes genuine authenticated original local bridge
+WebSockets in bounded 64 concurrent batches, no synthetic seed or cap
+change. 65,528 genuine churned connections plus retained original
+allocations reach exactly 65,536 last successful key; next normal
+authorized bridge is closed 1013, prior admitted real SDK call still
+settles once. Native/Python counts matched each batch. Original Host
+teardown retires sockets/adapters, frees native owner; fresh independent
+Host restores its own capacity and real SDK call. Observed fixture
+168.48s, not a production throughput/latency or max-concurrency claim.
+At one new connection/minute lifetime is about 45.5 days; 10/minute about
+4.55 days; stable slots and module restarts also consume the bound.
+No production qualification or automatic restart policy. No Market,
+providers, Chart, user profile or non-Linux changes.

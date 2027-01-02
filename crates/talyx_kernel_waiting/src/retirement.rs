@@ -195,6 +195,40 @@ pub unsafe extern "C" fn talyx_retire_commit(
     }))
     .unwrap_or(BAD)
 }
+// Runtime owns all states. Renew pointer provenance against its exact
+// stable field addresses before the internal commit; no public pairing.
+pub(super) unsafe fn rebind_runtime(
+    h: *mut c_void,
+    registry: *mut Registry,
+    handles: [*mut c_void; 4],
+) -> bool {
+    if h.is_null() {
+        return false;
+    }
+    let p = unsafe { &mut *h.cast::<Plan>() };
+    if p.used || p.registry != registry {
+        return false;
+    }
+    macro_rules! rebind {
+        ($field:ident,$idx:expr,$typ:ty) => {
+            if let Some((ptr, _)) = p.$field.as_mut() {
+                let fresh = handles[$idx].cast::<$typ>();
+                if fresh != *ptr {
+                    return false;
+                }
+                *ptr = fresh;
+            } else if !handles[$idx].is_null() {
+                return false;
+            }
+        };
+    }
+    rebind!(waiting, 0, Waiting);
+    rebind!(calls, 1, Calls);
+    rebind!(streams, 2, Streams);
+    rebind!(events, 3, Events);
+    p.registry = registry;
+    true
+}
 /// # Safety
 /// Consume exact private plan once, whether committed or abandoned.
 #[unsafe(no_mangle)]

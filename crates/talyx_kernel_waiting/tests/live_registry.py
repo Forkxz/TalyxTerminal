@@ -6,8 +6,8 @@ from live_events import event_sub,event_item
 from tests.platform.harness import write_contract
 from kernel.native_registry import RegistryUnavailable,UNKNOWN
 from talyx_sdk.errors import ContractError
-async def integrated(coordinated=False):
-    f,base=fixture(True,registry=True,coordinated=coordinated)
+async def integrated(coordinated=False,unified=False):
+    f,base=fixture(True,registry=True,coordinated=coordinated,unified=unified)
     entry=base/"entry.py";entry.write_text(entry.read_text()+STREAM_EXTRA);write_contract(f.official/"echo")
     try:
         async with actual(f,True) as p:
@@ -88,15 +88,15 @@ async def integrated(coordinated=False):
                 # Registry becomes unavailable, not a domain-specific poison.
                 # Existing exact already-admitted call may finish, no new dispatch.
                 await hold(b,"before-fault",44);await until(lambda:(base/"begin-44").exists())
-                real=reg.lib.talyx_registry_apply
+                real=getattr(reg.lib,reg.apply_name)
                 def corrupt(h,op,a,x):
                     result=real(h,op,a,x)
                     return 1 if h==reg.handle and op==4 and a==kb and result==2 else result
-                reg.lib.talyx_registry_apply=corrupt
+                setattr(reg.lib,reg.apply_name,corrupt)
                 try:
                     await hold(b,"after-fault",45)
                     await reply(b,"after-fault","unavailable","not_started")
-                finally:reg.lib.talyx_registry_apply=real
+                finally:setattr(reg.lib,reg.apply_name,real)
                 assert reg.poisoned and not (base/"begin-45").exists()
                 assert not any(x.poisoned for x in (r.native_waiting,r.native_calls,r.native_streams,r.native_events))
                 (base/"release-44").touch();assert await reply(b,"before-fault")=={"n":44}
@@ -105,8 +105,8 @@ async def integrated(coordinated=False):
             await until(lambda:not reg.known(eb))
         assert reg.handle is None
     finally:f.close()
-async def readiness_fault(coordinated=False):
-    f,base=fixture(True,registry=True,coordinated=coordinated)
+async def readiness_fault(coordinated=False,unified=False):
+    f,base=fixture(True,registry=True,coordinated=coordinated,unified=unified)
     try:
         async with actual(f,True) as p:
             r=p.host.router;reg=r.native_registry
@@ -118,17 +118,17 @@ async def readiness_fault(coordinated=False):
                 owned=[identity(x) for x in ownership(p,"late",True)]
                 await send(a,{"t":"call","id":"queued","cap":"late.ping"})
                 await until(lambda:any(x.item.origin_id=="queued" for x in r.native_waiting.records.values()))
-                original=reg.lib.talyx_registry_apply
+                original=getattr(reg.lib,reg.apply_name)
                 def spoil(h,op,a,b):
                     result=original(h,op,a,b)
                     return -1 if h==reg.handle and op==3 and a==key else result
-                reg.lib.talyx_registry_apply=spoil
+                setattr(reg.lib,reg.apply_name,spoil)
                 try:
                     (f.official/"late/backend/admit").touch()
                     await reply(a,"queued","unavailable")
                     await until(lambda:late.endpoint is None and not late.wanted)
                     await gone(owned)
-                finally:reg.lib.talyx_registry_apply=original
+                finally:setattr(reg.lib,reg.apply_name,original)
                 assert reg.poisoned and not reg.known(ep) and conn.handle is None
                 assert "late" not in r.ready and not (f.official/"late/backend/began").exists()
                 assert all(not ledger.poisoned for ledger in (r.native_waiting,r.native_calls,r.native_streams,r.native_events))
