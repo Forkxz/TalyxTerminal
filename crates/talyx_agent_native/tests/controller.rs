@@ -248,3 +248,87 @@ fn chat_files_require_authoritative_choices_and_refusal_retains_draft_attachment
     feed(&mut c, &remove, Value::Null).unwrap();
     assert!(c.current_attachments().is_empty());
 }
+
+#[test]
+fn child_thread_only_accepts_current_owner_and_monotonic_pages() {
+    let mut c = start();
+    c.refresh_current();
+    let event = find(&c.take_requests(), "events");
+    let owner = json!({"id":"child-a","type":"child_run","workspaceId":"workspace","conversationId":"actual",
+        "state":"running","title":"Synthetic child","detailCursor":52});
+    let row = json!({"conversationId":"actual","workspaceId":"workspace","seq":8,"type":"card","turnId":"t","payload":owner,
+        "activity":{"running":true,"waitingApproval":false}});
+    feed(&mut c, &event, json!({"items":[row],"nextAfter":null})).unwrap();
+    assert!(!c.select_child("foreign"));
+    assert!(c.select_child("child-a"));
+    let first = find(&c.take_requests(), "child_read");
+    assert_eq!(
+        first.value,
+        json!({"conversationId":"actual","childRunId":"child-a","after":0})
+    );
+    let mut bad = owner.clone();
+    bad["workspaceId"] = json!("other");
+    assert!(
+        feed(
+            &mut c,
+            &first,
+            json!({"child":bad,"items":[],"nextAfter":null})
+        )
+        .is_err()
+    );
+    assert!(c.child_thread.is_none());
+    c.close_child();
+    assert!(c.select_child("child-a"));
+    let first = find(&c.take_requests(), "child_read");
+    let mut rows:Vec<Value>=(1..=50).map(|seq|json!({"seq":seq,"card":{"id":format!("c{seq}"),"type":"thinking","childRunId":"child-a","text":"Synthetic"}})).collect();
+    feed(
+        &mut c,
+        &first,
+        json!({"child":owner,"items":rows,"nextAfter":50}),
+    )
+    .unwrap();
+    assert_eq!(c.child_thread.as_ref().unwrap().cards.len(), 50);
+    let second = find(&c.take_requests(), "child_read");
+    assert_eq!(second.value["after"], 50);
+    let replacement = json!({"seq":51,"card":{"id":"c1","type":"thinking","childRunId":"child-a","text":"updated"}});
+    rows = vec![
+        replacement,
+        json!({"seq":52,"card":{"id":"c52","type":"answer","childRunId":"child-a","text":"final"}}),
+    ];
+    feed(
+        &mut c,
+        &second,
+        json!({"child":owner,"items":rows,"nextAfter":null}),
+    )
+    .unwrap();
+    assert_eq!(c.child_thread.as_ref().unwrap().cursor, 52);
+    assert_eq!(c.child_thread.as_ref().unwrap().cards.len(), 51);
+    assert_eq!(c.child_thread.as_ref().unwrap().cards[0]["text"], "updated");
+    assert!(c.stop_child("child-a"));
+    assert!(!c.stop_child("child-a"));
+    let stop = find(&c.take_requests(), "child_stop");
+    assert_eq!(
+        stop.value,
+        json!({"conversationId":"actual","childRunId":"child-a"})
+    );
+    // Switch away and back to same identity: stale old receipt cannot alter new epoch.
+    c.close_child();
+    assert!(c.select_child("child-a"));
+    let new_read = find(&c.take_requests(), "child_read");
+    let mut stopped = owner.clone();
+    stopped["state"] = json!("cancelled");
+    feed(&mut c, &stop, stopped).unwrap();
+    assert!(c.child_thread.is_none());
+    let bad_card = json!({"seq":1,"card":{"id":"bad","type":"thinking","childRunId":"foreign"}});
+    assert!(
+        feed(
+            &mut c,
+            &new_read,
+            json!({"child":owner,"items":[bad_card],"nextAfter":null})
+        )
+        .is_err()
+    );
+    assert!(c.child_thread.is_none());
+    assert!(c.select_conversation("other"));
+    assert!(c.selected_child().is_none());
+}

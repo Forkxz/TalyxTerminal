@@ -2,7 +2,7 @@
 
 This independent PyO3 extension implements the existing Agent conversation/turn/card
 and approval journal read and mutation operations, including call receipts and
-send-request idempotency, plus Bot/group durable directory, lines, messages, routines and queued-wake domain. It is not a model, provider, policy engine, MCP
+send-request idempotency, plus Bot/group durable directory, lines, messages, routines and queued-wake domain plus ChildRuns journal. It is not a model, provider, policy engine, MCP
 implementation or replacement Host.
 
 ## Ownership and compatibility
@@ -33,6 +33,12 @@ implementation or replacement Host.
   subscriptions, asynchronous model execution, notification and permission
   ownership are unchanged. Native code only computes/persists the selected
   record transitions. It never schedules a timer or starts a worker.
+* Native ChildRuns operations use existing parent-conversation workspace/owner
+  checks, exact sorted JSON store of child records and details, original stamp
+  formatter, child detail event sequence, step/business-running accounting,
+  pages of 50 and deletion through the original transaction. Original usage
+  and parent runtime-card projection remain the authority; ChildDisplay's
+  actual model execution, interrupt and task cancellation remain Python.
 * Rust neither issues a tool call nor replays/executes an approval. A returned
   decision is durable data interpreted only by the existing execution bridge;
   original service checks remain authoritative.
@@ -58,6 +64,8 @@ TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
 python crates/talyx_agent_store_native/tests/differential.py "$CARGO_TARGET_DIR/python"
 TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
 python crates/talyx_agent_store_native/tests/bot_differential.py "$CARGO_TARGET_DIR/python"
+TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
+python crates/talyx_agent_store_native/tests/child_differential.py "$CARGO_TARGET_DIR/python"
 ```
 
 The oracle drives isolated original and native databases with deterministic
@@ -70,6 +78,10 @@ original Bot methods + BotWorker.tick without ever starting/dispatching a
 worker. It compares original/native explicit scoped records and exact SQLite
 rows, calendar DST/pause/catch-up, round limits, group message unread, synthetic
 bounded event coalescing and skipped wakes. No queued row is assigned a turn.
+The ChildRuns oracle uses synthetic inactive records and actual original
+ChildRuns methods, proving identical sorted SQLite journals, exact parent and
+workspace refusal, detail cursor/step/business state, rollback and cleanup;
+original stop state only, no child middleware or provider executes.
 
 The existing native UI actual Host fixture can use the extension through the
 official worker in its temporary module root; the exact extension import and
@@ -88,7 +100,7 @@ state machines, and original private routes are exercised with all external
 network denied by the worker fixture audit. No provider credentials, actual
 tools or real user data are used.
 
-Actual migration status is journal and Bot durable-record/scheduling domain only. Remaining Python
+Actual migration status is conversation, Bot durable-record/scheduling, and child journal domains only. Remaining Python
 execution, provider engines and original Host/SDK are intentionally retained and
 no performance improvement or whole Agent rewrite is claimed. macOS and
 Windows packaging/runtime qualification remains to be done.

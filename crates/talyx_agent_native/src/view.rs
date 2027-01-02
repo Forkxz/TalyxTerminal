@@ -15,6 +15,7 @@ pub struct AgentPane {
     file_query: String,
     chat_delete_confirm: Option<String>,
     revert_confirm: Option<(String, bool)>,
+    child_stop_confirm: Option<String>,
     show_permissions: bool,
     show_archived: bool,
     rename: String,
@@ -339,6 +340,38 @@ impl AgentPane {
                 }
             });
         }
+        if c.selected_child().is_some() {
+            self.child_view(ui, c);
+            return;
+        }
+        if s.cards.iter().any(|card| text(card, "type") == "child_run") {
+            ui.collapsing("Subagents", |ui| {
+                let mut children = s
+                    .cards
+                    .iter()
+                    .filter(|card| text(card, "type") == "child_run")
+                    .collect::<Vec<_>>();
+                children.sort_by_key(|card| {
+                    !matches!(
+                        text(card, "state").as_str(),
+                        "running" | "waiting_business" | "waiting_approval" | "stopping"
+                    )
+                });
+                for child in children {
+                    let id = text(child, "id");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(text(child, "title")).clicked() {
+                            c.select_child(&id);
+                        }
+                        ui.small(format!(
+                            "{} · {}",
+                            text(child, "state"),
+                            text(child, "lastAction")
+                        ));
+                    });
+                }
+            });
+        }
         let scroll_h = (ui.available_height() - 112.0).max(100.0);
         ScrollArea::vertical()
             .id_salt(("native-thread", chat_id.as_str()))
@@ -416,6 +449,109 @@ impl AgentPane {
                 ui.weak("No configured model for this chat.");
             }
         });
+    }
+    fn child_view(&mut self, ui: &mut Ui, c: &mut AgentController) {
+        let child_id = c.selected_child().unwrap_or("").to_owned();
+        if ui.button("← Back to conversation").clicked() {
+            c.close_child();
+            self.child_stop_confirm = None;
+            return;
+        }
+        let Some(thread) = c.child_thread.clone() else {
+            ui.spinner();
+            ui.weak("Reading original child journal");
+            return;
+        };
+        heading(ui, &text(&thread.child, "title"));
+        ui.small(format!(
+            "Subagent · {} · {}",
+            text(&thread.child, "modelId"),
+            text(&thread.child, "state")
+        ));
+        let running = matches!(
+            text(&thread.child, "state").as_str(),
+            "running" | "waiting_business" | "waiting_approval" | "stopping"
+        );
+        if running {
+            ui.horizontal_wrapped(|ui| {
+                if self.child_stop_confirm.as_deref() == Some(&child_id) {
+                    ui.colored_label(Color32::YELLOW, "Stop this exact subagent?");
+                    if ui.button("Confirm stop").clicked() && c.stop_child(&child_id) {
+                        self.child_stop_confirm = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.child_stop_confirm = None;
+                    }
+                } else if ui.button("Stop subagent…").clicked() {
+                    self.child_stop_confirm = Some(child_id.clone());
+                }
+            });
+        }
+        ScrollArea::vertical()
+            .id_salt(("native-agent-child", &child_id))
+            .show(ui, |ui| {
+                for card in &thread.cards {
+                    ui.push_id(text(card, "id"), |ui| match text(card, "type").as_str() {
+                        "thinking" => {
+                            ui.collapsing("Reasoning", |ui| {
+                                ui.label(text(card, "text"));
+                            });
+                        }
+                        "process_group" => {
+                            ui.collapsing(text(card, "title"), |ui| {
+                                for step in card
+                                    .get("steps")
+                                    .and_then(Value::as_array)
+                                    .into_iter()
+                                    .flatten()
+                                {
+                                    ui.label(format!(
+                                        "{} · {}",
+                                        text(step, "title"),
+                                        text(step, "state")
+                                    ));
+                                    if let Some(details) = step.get("details") {
+                                        if let Some(note) =
+                                            details.get("text").and_then(Value::as_str)
+                                        {
+                                            ui.label(note);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        "answer" => {
+                            ui.label(text(card, "text"));
+                        }
+                        "approval" => {
+                            ui.colored_label(
+                                Color32::YELLOW,
+                                "Approval: review in parent conversation",
+                            );
+                            ui.small(text(card, "state"));
+                        }
+                        "error" => {
+                            ui.colored_label(Color32::LIGHT_RED, text(card, "message"));
+                        }
+                        "task" | "result" | "summary" => {
+                            heading(ui, &text(card, "title"));
+                            ui.label(text(card, "state"));
+                            ui.small(text(card, "subtitle"));
+                        }
+                        _ => {
+                            ui.weak(text(card, "type"));
+                        }
+                    });
+                }
+                if thread.cards.is_empty() {
+                    ui.weak("No child detail records yet.");
+                }
+                let result = text(&thread.child, "resultPreview");
+                if !result.is_empty() {
+                    ui.separator();
+                    ui.label(result);
+                }
+            });
     }
     fn card(&mut self, ui: &mut Ui, card: &Value, c: &mut AgentController) {
         let kind = text(card, "type");
@@ -542,7 +678,14 @@ impl AgentPane {
                         }
                     }
                 }
-                "task" | "result" | "summary" | "child_run" => {
+                "child_run" => {
+                    heading(ui, &format!("Subagent · {}", text(card, "title")));
+                    ui.label(text(card, "state"));
+                    if ui.button("Open child thread").clicked() {
+                        c.select_child(&id);
+                    }
+                }
+                "task" | "result" | "summary" => {
                     heading(ui, &format!("{} · {}", kind, text(card, "title")));
                     ui.label(text(card, "state"));
                     let sub = text(card, "subtitle");

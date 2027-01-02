@@ -39,6 +39,13 @@ Python executor, and not enabled by any production entry point yet.
 - `presence(active, visible)` and `leave()` use original scoped presence
   semantics. Drain old-scope leave requests before replacing/dropping
   the actual authorized participant. Do not route them under a new panel.
+- Native child threads retain their own non-reused selection epoch, exact
+  parent workspace/conversation/child identity, strictly increasing original
+  detail cursors and authoritative card projection. Closing, rewinding,
+  replacing or leaving a parent chat retires its child state. Child-stop is
+  an explicit confirmed action on the current running child only; no native
+  cancellation or optimistic state transition. The original worker decides
+  stop legality and execution.
 - The original Agent module remains the authority for execution, access
   permissions, tools, provider credentials, model selection validation,
   approval scope/version, bot jobs/routines, and persistence. A one-time
@@ -71,16 +78,20 @@ reads and refresh after each explicit mutation, no automatic mutation retry.
 | Chats list/filter/archive, create, restore, selection, pin, rename | Functional through original authenticated routes; 26-row real pagination and selected state migration |
 | Conversation snapshot, ordered cards, events, rewind, earlier history, activity | Native authoritative reducer; history and rewind tested in reducer; ordinary original event tested with real Host |
 | Text composer, stop, one-time allow/deny, plan accept/skip | Native typed user intents to original routes; approval version/refusal tests; no-model refusal in real worker; successful live provider/tool execution not tested |
-| Basic message/approval/tool/card rendering | Native egui view, explicit unsupported card fallback; not equivalent rich Markdown, citations/navigation, attachment previews, task/child detail rail |
+| Basic message/approval/tool/card rendering | Native egui view, explicit unsupported card fallback; not equivalent rich Markdown, citations/navigation, attachment previews or full task summary rail; native child thread now displays authoritative detail pages |
 | Bots and groups list/select/thread, create, rename, duty, pin/hide, group creation and deletion | Native original-route workflow; actual real worker create/patch/group/delete and bot thread tests |
 | Bot message, stop, approval, scheduled routines | Native explicit text send with original partial delivery receipt; version-checked one-time approval; scheduled recurrence create/edit/enable/pause/delete via original worker; tested real schedule lifecycle, no-model refusal; live provider execution, event-trigger editing, attachment/group replies, experience and notifications remain original workflows |
 | Settings and models | Separate native settings controller/view interiors for all ten declared views. Original real global/workspace defaults and reset, instructions, revision-bound memory editing, search settings, skills list, knowledge bind/access/unbind, usage and spending limit, model list/local setup and model config, existing connection credential replacement (untested with actual key). Official/relay creation, initial Tavily setup, provider discovery/test, advanced pricing/connection edit remain original. No actual provider/key used. |
-| Chat files, history and rules | Actual original workspace/knowledge virtual file lookup, add/remove attachment, search, Markdown export, chat deletion with pre-delete focus release, rule read/revoke, exact card fork/retry and turn revert/queue intents. Attachment-only compose and refusal preserve draft. File picker/raw binary upload, history rewrite/edit, reference navigation/preview, detailed child/task rail and successful provider actions still need migration/qualification. |
-| DeepAgents/LangGraph execution, MCP and provider, worker storage/migrations | Original implementation retained, no independent backend migration yet |
+| Chat files, history and rules | Actual original workspace/knowledge virtual file lookup, add/remove attachment, search, Markdown export, chat deletion with pre-delete focus release, rule read/revoke, exact card fork/retry and turn revert/queue intents. Attachment-only compose and refusal preserve draft. File picker/raw binary upload, history rewrite/edit, reference navigation/preview, full task/change summary rail and successful provider actions still need migration/qualification. |
+| Child-run details | Native original child-read pages with exact owner/cursor and replacement epoch; read-only detail view and explicit stop intent. Actual original worker completed-child fixture validates two pages, 52 deduplicated details, exact foreign workspace/parent refusal and native egui frame. Running child stop route/engine remains original and no live child execution is tested. |
+| DeepAgents/LangGraph execution, MCP and provider, worker storage/migrations | Original execution/middleware and migration remain. Independent `talyx_agent_store_native` crate now migrates durable conversation/turn/cards/events, approval/call/idempotency, Bot records/routine/wake, and child journal domains under its fixture-only opt-in and original sole SQLite transaction. |
 | Shell Dock/module mount, saved workspaces, real desktop app packaging | Integration not done in this branch; Shell owns this. No standalone production Electron replacement |
 
-This is an initial functional library increment, not complete Agent parity.
-Next coherent domain migration: Rust-backed original conversation/turn/card/event storage and approval state using the single existing SQLite transaction authority; provider/engine and original compatibility remain until migrated. Also finish remaining rich UI actions, actual Shell setting-view integration and OS-visible acceptance.
+This remains a functional native Agent library, not complete Agent parity.
+The original store compatible native domain migration is documented in
+`../talyx_agent_store_native/README.md`. Remaining original provider/engine,
+full rich UI actions, Shell integration and OS-visible acceptance remain separate
+migration gates.
 
 ## Reproduce
 
@@ -106,3 +117,8 @@ The worker audit denies non-loopback network; no external provider or tool
 runs. A no-model send is an intentional original refusal. The combined test also creates and edits/deletes synthetic bots and groups, creates an inactive annual routine, edits/enables/pauses/deletes it without a run, verifies no-model refusal, selects/attaches/removes an original workspace file, exports a real Markdown file, deletes a disposable chat after original focus release, and exercises the ten native settings views with actual global and workspace scope, instructions, original search setting mutation, knowledge bind/read-write/read-only/unbind, usage and spending limit. No real credentials or provider actions. The test proves
 this slice; OS-visible GUI, production integration, and real provider success
 remain unverified.
+
+The actual original child-thread test independently opens two original Host lifetimes,
+seeds completed synthetic child detail records only while the first worker is stopped,
+then opens the exact authorized original child-read pages and renders the native child
+view. It does not run a model or child task. See `tests/live_child_thread.py`.

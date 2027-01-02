@@ -179,6 +179,17 @@ enum Pending {
     ChatFork {
         chat: String,
     },
+    ChildRead {
+        chat: String,
+        child: String,
+        after: u64,
+        epoch: u64,
+    },
+    ChildStop {
+        chat: String,
+        child: String,
+        epoch: u64,
+    },
     ChatQueue {
         chat: String,
         text: Option<String>,
@@ -249,6 +260,13 @@ pub struct Snapshot {
     pub next_before: Option<f64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildThread {
+    pub child: Value,
+    pub cards: Vec<Value>,
+    pub cursor: u64,
+}
 fn id(value: &Value) -> Option<&str> {
     value.get("id")?.as_str().filter(|s| !s.is_empty())
 }
@@ -319,6 +337,10 @@ pub struct AgentController {
     bot_dirty: bool,
     pub conversations: Vec<Value>,
     pub snapshot: Option<Snapshot>,
+    pub child_thread: Option<ChildThread>,
+    selected_child: Option<String>,
+    child_epoch: u64,
+    child_dirty: bool,
     pub settings: Option<Value>,
     pub bots: Option<Value>,
     pub bot_thread: Option<Value>,
@@ -355,6 +377,10 @@ impl AgentController {
             bot_dirty: false,
             conversations: vec![],
             snapshot: None,
+            child_thread: None,
+            selected_child: None,
+            child_epoch: 0,
+            child_dirty: false,
             settings: None,
             bots: None,
             bot_thread: None,
@@ -464,6 +490,7 @@ impl AgentController {
     /// Call before replacing/removing this panel, then dispatch these old-scope
     /// presence messages using the still-authorized old owner, never the new scope.
     pub fn leave(&mut self) {
+        self.close_child();
         self.presence(false, false);
     }
     pub fn set_mode(&mut self, mode: Mode) {
@@ -476,6 +503,7 @@ impl AgentController {
         if self.mode() == Mode::Bots {
             self.issue_bot_presence(None);
         }
+        self.close_child();
         self.snapshot = None;
         self.selected_bot = None;
         self.bot_thread = None;
@@ -513,6 +541,7 @@ impl AgentController {
         self.file_query.clear();
         self.permission_rules.clear();
         self.last_export = None;
+        self.close_child();
         self.snapshot = None;
         self.sync_dirty = false;
         self.state.mode = Some(Mode::Chats);
@@ -556,6 +585,108 @@ impl AgentController {
             value["before"] = json!(n);
         }
         self.chat_req(Pending::Read { chat, before }, "read", value);
+    }
+    fn child_card(&self, child: &str) -> Option<&Value> {
+        let chat = self.selected.as_deref()?;
+        self.snapshot.as_ref()?.cards.iter().find(|card| {
+            id(card) == Some(child)
+                && str_at(card, "type") == Some("child_run")
+                && valid_owned(card, &self.scope, Some(child))
+                && str_at(card, "conversationId") == Some(chat)
+        })
+    }
+    pub fn selected_child(&self) -> Option<&str> {
+        self.selected_child.as_deref()
+    }
+    pub fn close_child(&mut self) {
+        self.selected_child = None;
+        self.child_thread = None;
+        self.child_dirty = false;
+        self.child_epoch = self.child_epoch.saturating_add(1);
+    }
+    pub fn select_child(&mut self, child: &str) -> bool {
+        if self.mode() != Mode::Chats
+            || self.child_card(child).is_none()
+            || self.child_epoch == u64::MAX
+        {
+            return false;
+        }
+        if self.selected_child.as_deref() == Some(child) {
+            return true;
+        }
+        self.close_child();
+        self.selected_child = Some(child.into());
+        self.read_child(0);
+        true
+    }
+    fn read_child(&mut self, after: u64) {
+        let (Some(chat), Some(child)) = (self.selected.clone(), self.selected_child.clone()) else {
+            return;
+        };
+        let epoch = self.child_epoch;
+        if self.any(|p| matches!(p,Pending::ChildRead{epoch:e,..} if *e==epoch)) {
+            self.child_dirty = true;
+            return;
+        }
+        self.chat_req(
+            Pending::ChildRead {
+                chat: chat.clone(),
+                child: child.clone(),
+                after,
+                epoch,
+            },
+            "child_read",
+            json!({"conversationId":chat,"childRunId":child,"after":after}),
+        );
+    }
+    fn sync_child(&mut self) {
+        let Some(child) = self.selected_child.clone() else {
+            return;
+        };
+        let Some(card) = self.child_card(&child).cloned() else {
+            self.close_child();
+            return;
+        };
+        let expected = card
+            .get("detailCursor")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if let Some(thread) = &self.child_thread {
+            let cursor = thread.cursor;
+            if expected > cursor
+                || (expected >= cursor && str_at(&thread.child, "state") != str_at(&card, "state"))
+            {
+                self.read_child(cursor);
+            }
+        } else {
+            self.read_child(0)
+        }
+    }
+    pub fn stop_child(&mut self, child: &str) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if self.selected_child.as_deref() != Some(child)
+            || !self.child_card(child).is_some_and(|c| {
+                matches!(
+                    str_at(c, "state"),
+                    Some("running" | "waiting_approval" | "waiting_business" | "stopping")
+                )
+            })
+            || self.any(|p| matches!(p, Pending::ChildStop { .. }))
+        {
+            return false;
+        }
+        self.chat_req(
+            Pending::ChildStop {
+                chat: chat.clone(),
+                child: child.into(),
+                epoch: self.child_epoch,
+            },
+            "child_stop",
+            json!({"conversationId":chat,"childRunId":child}),
+        );
+        true
     }
     pub fn load_earlier(&mut self) {
         if let Some(chat) = self.selected.clone()
@@ -1325,6 +1456,21 @@ impl AgentController {
         let Some(p) = self.pending.remove(&r.id) else {
             return Err("Unknown or duplicate Agent response".into());
         };
+        // A late child response from another selection epoch is not even
+        // eligible to surface an error in the replacement child thread.
+        if let Pending::ChildRead {
+            chat, child, epoch, ..
+        }
+        | Pending::ChildStop { chat, child, epoch } = &p
+        {
+            if self.mode() != Mode::Chats
+                || self.selected.as_deref() != Some(chat)
+                || self.selected_child.as_deref() != Some(child)
+                || self.child_epoch != *epoch
+            {
+                return Ok(());
+            }
+        }
         let value = match r.result {
             Ok(v) => v,
             Err(e) => {
@@ -1442,6 +1588,7 @@ impl AgentController {
                     self.sync_dirty = false;
                     self.refresh_current();
                 }
+                self.sync_child();
             }
             Pending::Events { chat, after } => {
                 if self.mode() != Mode::Chats || self.selected.as_deref() != Some(&chat) {
@@ -1508,6 +1655,7 @@ impl AgentController {
                     s.watermark = seq;
                 }
                 if rewind {
+                    self.close_child();
                     self.snapshot = None;
                     self.read_chat(chat, None);
                     return Ok(());
@@ -1517,6 +1665,7 @@ impl AgentController {
                     return Err("Invalid event cursor".into());
                 }
                 self.snapshot = Some(s);
+                self.sync_child();
                 if let Some(n) = next.as_u64() {
                     self.chat_req(
                         Pending::Events {
@@ -1726,6 +1875,7 @@ impl AgentController {
                     // The pre-delete presence ACK already released the old
                     // focus. Do not issue any further request to the gone id.
                     self.selected = None;
+                    self.close_child();
                     self.snapshot = None;
                     self.state.conversation_id = None;
                     self.state.object_id = None;
@@ -1751,6 +1901,110 @@ impl AgentController {
                 self.refresh_list();
                 if self.selected.as_deref() == Some(&chat) {
                     self.adopt_chat(id(&value).map(str::to_owned));
+                }
+            }
+            Pending::ChildRead {
+                chat,
+                child,
+                after,
+                epoch,
+            } => {
+                if self.mode() != Mode::Chats
+                    || self.selected.as_deref() != Some(&chat)
+                    || self.selected_child.as_deref() != Some(&child)
+                    || self.child_epoch != epoch
+                {
+                    return Ok(());
+                }
+                let owner = value
+                    .get("child")
+                    .filter(|v| {
+                        valid_owned(v, &self.scope, Some(&child))
+                            && str_at(v, "conversationId") == Some(&chat)
+                    })
+                    .ok_or("Foreign child details owner")?;
+                let rows = value
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .ok_or("Malformed child details")?;
+                if rows.len() > 50 {
+                    return Err("Child details page too large".into());
+                }
+                let current = self.child_thread.as_ref().map(|t| t.cursor).unwrap_or(0);
+                if current != after {
+                    return Ok(());
+                }
+                let mut staged = self.child_thread.clone().unwrap_or(ChildThread {
+                    child: owner.clone(),
+                    cards: vec![],
+                    cursor: 0,
+                });
+                let mut cursor = after;
+                for row in rows {
+                    let seq = row
+                        .get("seq")
+                        .and_then(Value::as_u64)
+                        .filter(|n| *n > cursor)
+                        .ok_or("Invalid child detail sequence")?;
+                    let card = row
+                        .get("card")
+                        .filter(|c| {
+                            id(c).is_some()
+                                && str_at(c, "type").is_some()
+                                && str_at(c, "childRunId") == Some(&child)
+                        })
+                        .ok_or("Foreign child detail card")?;
+                    upsert(&mut staged.cards, card.clone());
+                    cursor = seq;
+                }
+                let next = value
+                    .get("nextAfter")
+                    .ok_or("Missing child detail cursor")?;
+                if !next.is_null()
+                    && (rows.len() != 50 || next.as_u64() != Some(cursor) || cursor <= after)
+                {
+                    return Err("Invalid child detail cursor".into());
+                }
+                let owner_cursor = owner
+                    .get("detailCursor")
+                    .and_then(Value::as_u64)
+                    .ok_or("Missing child owner cursor")?;
+                if owner_cursor < cursor {
+                    return Err("Child details beyond owner cursor".into());
+                }
+                let dirty = self.child_dirty;
+                self.child_dirty = false;
+                staged.child = owner.clone();
+                staged.cursor = cursor;
+                self.child_thread = Some(staged);
+                let pending_change = dirty
+                    && self.child_card(&child).is_some_and(|card| {
+                        let expected = card
+                            .get("detailCursor")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        expected > cursor
+                            || (expected >= cursor
+                                && str_at(card, "state") != str_at(owner, "state"))
+                    });
+                if next.as_u64().is_some() || pending_change {
+                    self.read_child(cursor);
+                }
+            }
+            Pending::ChildStop { chat, child, epoch } => {
+                if self.mode() == Mode::Chats
+                    && self.selected.as_deref() == Some(&chat)
+                    && self.selected_child.as_deref() == Some(&child)
+                    && self.child_epoch == epoch
+                {
+                    if !valid_owned(&value, &self.scope, Some(&child))
+                        || str_at(&value, "conversationId") != Some(&chat)
+                    {
+                        return Err("Foreign child stop receipt".into());
+                    }
+                    // Stop receipt is not a projection. Refresh original parent and child.
+                    self.refresh_current();
+                    self.read_child(self.child_thread.as_ref().map(|t| t.cursor).unwrap_or(0));
                 }
             }
             Pending::ChatQueue { chat, text } => {

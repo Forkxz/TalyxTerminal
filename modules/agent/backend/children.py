@@ -68,6 +68,8 @@ class ChildRuns:
         self.active, self.stopping = {}, set()
 
     def read(self, identity, workspace=None, conversation=None):
+        if self.store._native_core is not None:
+            return self.store._native_core.child_read(self.store, identity, workspace, conversation)
         row = self.store.db.execute("SELECT value FROM child_runs WHERE id=?", (identity,)).fetchone()
         if row is None:
             raise ContractError("target_gone", t("The child run is unavailable"))
@@ -85,8 +87,11 @@ class ChildRuns:
     def save(self, value):
         value = {**value, "usage": self.service.usage.summary(group_by="model", child_run_id=value["id"])["groups"]}
         with self.store.transaction():
-            self.store.db.execute("INSERT OR REPLACE INTO child_runs VALUES (?,?,?,?)",
-                (value["id"], value["conversationId"], value["turnId"], encoded(value)))
+            if self.store._native_core is not None:
+                self.store._native_core.child_store(self.store, value)
+            else:
+                self.store.db.execute("INSERT OR REPLACE INTO child_runs VALUES (?,?,?,?)",
+                    (value["id"], value["conversationId"], value["turnId"], encoded(value)))
             parent = self.store.turn(value["turnId"])
             self.service.runtime_card(parent, {"type": "child_run", **self.project(value)})
         return value
@@ -99,6 +104,8 @@ class ChildRuns:
     def detail(self, turn, card):
         identity = turn["childRunId"]
         with self.store.transaction():
+            if self.store._native_core is not None:
+                return self.store._native_core.child_detail(self, turn, card, stamp_card)
             previous = self.store.db.execute('SELECT value FROM child_details WHERE child=? AND card_id=? ORDER BY seq DESC LIMIT 1', (identity,card['id'])).fetchone()
             sequence = self.store.db.execute('SELECT COALESCE(MAX(seq),0)+1 FROM child_details').fetchone()[0]
             value = stamp_card({**card, "childRunId": identity},json.loads(previous[0]) if previous is not None else None,sequence)
@@ -118,6 +125,8 @@ class ChildRuns:
             self.save(child)
 
     def details(self, identity, workspace, conversation, after=0):
+        if self.store._native_core is not None:
+            return self.store._native_core.child_details(self, identity, workspace, conversation, after)
         child = self.read(identity, workspace, conversation)
         rows = self.store.db.execute("SELECT seq,value FROM child_details WHERE child=? AND seq>? ORDER BY seq LIMIT 51", (identity, after)).fetchall()
         return {"child": self.project(child), "items": [{"seq": row["seq"], "card": json.loads(row["value"])} for row in rows[:50]],
@@ -140,5 +149,7 @@ class ChildRuns:
 
     async def delete(self, conversation):
         with self.store.transaction():
+            if self.store._native_core is not None:
+                return self.store._native_core.child_delete(self.store, conversation)
             self.store.db.execute("DELETE FROM child_details WHERE child IN (SELECT id FROM child_runs WHERE conversation=?)", (conversation,))
             self.store.db.execute("DELETE FROM child_runs WHERE conversation=?", (conversation,))

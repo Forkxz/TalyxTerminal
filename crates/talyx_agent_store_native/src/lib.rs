@@ -5,7 +5,9 @@ use pyo3::{
     types::{PyDict, PyList, PyTuple},
 };
 mod bot;
+mod child;
 use bot::*;
+use child::*;
 type O<'p> = Bound<'p, PyAny>;
 type D<'p> = Bound<'p, PyDict>;
 fn sql<'p, P: IntoPyObject<'p>>(s: &O<'p>, query: &str, params: P) -> PyResult<O<'p>> {
@@ -775,7 +777,12 @@ fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         bot_message,
         bot_due_run,
         bot_group_handoff,
-        bot_queue
+        bot_queue,
+        child_read,
+        child_store,
+        child_detail,
+        child_details,
+        child_delete
     );
     Ok(())
 }
