@@ -51,6 +51,40 @@ macro_rules! forward {
 }
 forward!(talyx_runtime_socket_recv, talyx_socket_recv);
 forward!(talyx_runtime_socket_peek,talyx_socket_peek,out:*mut u32);
+/// Selected experimental combined read status; same existing peek and
+/// counts, one exact authenticated owner lookup and FFI crossing.
+/// No recv/take/pump, no additional bytes accepted, no state cache.
+#[unsafe(no_mangle)]
+pub extern "C" fn talyx_runtime_socket_peek_counts_abi() -> u32 {
+    1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_socket_peek_counts(
+    h: *mut c_void,
+    key: u64,
+    out: *mut u32,
+    n: usize,
+) -> i32 {
+    if out.is_null() || n != 5 {
+        return -1;
+    }
+    let socket = unsafe { current(h, key) };
+    let mut lengths = [0u32; 2];
+    let status = unsafe { talyx_socket_peek(socket, lengths.as_mut_ptr()) };
+    if status != 0 && status != 1 {
+        return status;
+    }
+    let mut counts = [0u32; 3];
+    let count_status = unsafe { talyx_socket_counts(socket, counts.as_mut_ptr()) };
+    if count_status != 0 {
+        return count_status;
+    }
+    // Publish only after both existing checks succeeded, even on
+    // incomplete status (zero lengths) and no partial error receipt.
+    let row = [lengths[0], lengths[1], counts[0], counts[1], counts[2]];
+    unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out, row.len()) };
+    status
+}
 forward!(talyx_runtime_socket_take,talyx_socket_take,out:*mut u8,n:usize);
 // Raw original forwarding/control also counts. New aggregate refusal is
 // nonmutating; original per-socket overflow/invalid failure remains unchanged.
@@ -122,6 +156,121 @@ mod tests {
         let p = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         p.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         (l.accept().unwrap().0.into_raw_fd(), p)
+    }
+    #[test]
+    fn combined_read_status_exact_unchanged_counts_fragment_and_foreign_refusal() {
+        unsafe {
+            let a = talyx_runtime_new();
+            let b = talyx_runtime_new();
+            let slot = talyx_runtime_registry_apply(a, 1, 0, 0) as u64;
+            let key = talyx_runtime_registry_apply(a, 2, slot, 1) as u64;
+            let (fd, mut peer) = pair();
+            assert_eq!(talyx_runtime_socket_adopt(a, key, fd), 0);
+            assert_eq!(talyx_runtime_registry_apply(a, 3, key, slot), 0);
+            let mut out = [u32::MAX; 5];
+            assert_eq!(
+                talyx_runtime_socket_peek_counts(b, key, out.as_mut_ptr(), 5),
+                -1
+            );
+            assert_eq!(out, [u32::MAX; 5]);
+            assert_eq!(
+                talyx_runtime_socket_peek_counts(a, key, out.as_mut_ptr(), 4),
+                -1
+            );
+            assert_eq!(out, [u32::MAX; 5]);
+            assert_eq!(
+                talyx_runtime_socket_peek_counts(a, key, out.as_mut_ptr(), 5),
+                0
+            );
+            assert_eq!(out, [0; 5]);
+            // Genuine queued outbound body and fragmented inbound prefix.
+            assert_eq!(
+                talyx_runtime_socket_enqueue(a, key, b"{}".as_ptr(), 2, b"Q".as_ptr(), 1),
+                0
+            );
+            peer.write_all(&[2, 0, 0, 0, 3]).unwrap();
+            let mut seen = 0;
+            for _ in 0..100 {
+                seen = talyx_runtime_socket_recv(a, key);
+                if seen > 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(seen, 5);
+            assert_eq!(
+                talyx_runtime_socket_peek_counts(a, key, out.as_mut_ptr(), 5),
+                0
+            );
+            assert_eq!(out, [0, 0, 5, 11, 11]);
+            // Complete the body and append another complete frame together.
+            peer.write_all(&[
+                0, 0, 0, b'{', b'}', b'a', b'b', b'c', 2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}',
+            ])
+            .unwrap();
+            let mut status = 0;
+            for _ in 0..100 {
+                let got = talyx_runtime_socket_recv(a, key);
+                assert!(got >= 0);
+                status = talyx_runtime_socket_peek_counts(a, key, out.as_mut_ptr(), 5);
+                if status == 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(status, 1);
+            let mut old_len = [0; 2];
+            let mut old_counts = [0; 3];
+            assert_eq!(talyx_runtime_socket_peek(a, key, old_len.as_mut_ptr()), 1);
+            assert_eq!(
+                talyx_runtime_socket_counts(a, key, old_counts.as_mut_ptr()),
+                0
+            );
+            assert_eq!(out[..2], old_len);
+            assert_eq!(out[2..], old_counts);
+            assert_eq!(out[..2], [2, 3]);
+            let mut body = [0u8; 5];
+            let pending = out[2];
+            assert_eq!(talyx_runtime_socket_take(a, key, body.as_mut_ptr(), 5), 0);
+            assert_eq!(&body, b"{}abc");
+            assert_eq!(
+                talyx_runtime_socket_counts(a, key, old_counts.as_mut_ptr()),
+                0
+            );
+            assert_eq!(pending - old_counts[0], 13);
+            assert_eq!(old_counts[1..], [11, 11]);
+            assert_eq!(talyx_runtime_socket_pump(a, key), 0);
+            let mut delivered = [0u8; 11];
+            peer.read_exact(&mut delivered).unwrap();
+            assert_eq!(&delivered[8..], b"{}Q");
+            // Exact retired generation cannot query or alter fresh socket.
+            assert_eq!(talyx_runtime_registry_apply(a, 5, key, slot), 0);
+            out = [u32::MAX; 5];
+            assert_eq!(
+                talyx_runtime_socket_peek_counts(a, key, out.as_mut_ptr(), 5),
+                -1
+            );
+            assert_eq!(out, [u32::MAX; 5]);
+            assert_eq!(talyx_runtime_socket_free(a, key), 0);
+            let fresh = talyx_runtime_registry_apply(a, 2, slot, 1) as u64;
+            let (fd, _) = pair();
+            assert_eq!(talyx_runtime_socket_adopt(a, fresh, fd), 0);
+            assert_eq!(talyx_runtime_registry_apply(a, 3, fresh, slot), 0);
+            assert_eq!(
+                talyx_runtime_socket_peek_counts(a, key, out.as_mut_ptr(), 5),
+                -1
+            );
+            assert_eq!(out, [u32::MAX; 5]);
+            assert_eq!(
+                talyx_runtime_socket_peek_counts(a, fresh, out.as_mut_ptr(), 5),
+                0
+            );
+            assert_eq!(out, [0; 5]);
+            assert_eq!(talyx_runtime_registry_apply(a, 5, fresh, slot), 0);
+            assert_eq!(talyx_runtime_socket_free(a, fresh), 0);
+            talyx_runtime_free(a);
+            talyx_runtime_free(b);
+        }
     }
     #[test]
     fn exact_ownership_single_adoption_retirement_and_fresh_generation() {

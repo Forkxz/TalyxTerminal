@@ -16,7 +16,8 @@ class RuntimeUnavailable(ContractError):
 
 _DOMAINS=frozenset(("waiting","calls","streams","events","registry"))
 class NativeRuntime:
-    def __init__(self,lib,*,budget=None):
+    def __init__(self,lib,*,budget=None,batched_read_status=False):
+        if type(batched_read_status) is not bool:raise RuntimeUnavailable()
         self.lib=lib;self.thread=threading.get_ident()
         lib.talyx_runtime_abi.argtypes=[];lib.talyx_runtime_abi.restype=ctypes.c_uint32
         if lib.talyx_runtime_abi()!=1:raise RuntimeUnavailable()
@@ -28,6 +29,16 @@ class NativeRuntime:
         if not self.handle:raise RuntimeUnavailable()
         self.claims=set();self.used=set();self.sockets={}
         self.budget=budget
+        self.batched_read_status=batched_read_status
+        if batched_read_status:
+            try:
+                lib.talyx_runtime_socket_peek_counts_abi.argtypes=[]
+                lib.talyx_runtime_socket_peek_counts_abi.restype=ctypes.c_uint32
+                lib.talyx_runtime_socket_peek_counts.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.POINTER(ctypes.c_uint32),ctypes.c_size_t]
+                lib.talyx_runtime_socket_peek_counts.restype=ctypes.c_int32
+                if lib.talyx_runtime_socket_peek_counts_abi()!=1:raise RuntimeUnavailable()
+            except (AttributeError,RuntimeUnavailable):
+                lib.talyx_runtime_free(self.handle);self.handle=None;raise RuntimeUnavailable() from None
         if budget is not None:
             lib.talyx_runtime_budget_abi.argtypes=[];lib.talyx_runtime_budget_abi.restype=ctypes.c_uint32
             lib.talyx_runtime_budget_configure.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64]

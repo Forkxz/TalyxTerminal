@@ -128,10 +128,11 @@ class NativeSocket:
     def _status(self,status):
         if status==0:return
         self._fail({-2:"oversize",-3:"truncated",-4:"clean-eof",-5:"socket-io",-6:"queue-capacity"}.get(status,"native-socket"))
-    def _counts(self):
+    def _counts(self,values=None):
         self._check()
-        values=(ctypes.c_uint32*3)()
-        self._status(self._native("counts",values))
+        if values is None:
+            values=(ctypes.c_uint32*3)()
+            self._status(self._native("counts",values))
         a,b,c=values
         if a>_BUFFER or not 0<=b<=c<=_QUEUE:self._fail("native-count")
         self.metrics["max_pending"]=max(self.metrics["max_pending"],a)
@@ -150,10 +151,22 @@ class NativeSocket:
         try:
             while True:
                 self._check()
-                lengths=(ctypes.c_uint32*2)()
-                status=self._native("peek",lengths)
+                before=None
+                if self.runtime is not None and self.runtime.batched_read_status:
+                    receipt=(ctypes.c_uint32*5)()
+                    status=self._native("peek_counts",receipt,5)
+                    if status not in (0,1):self._status(status)
+                    h,b=lengths=receipt[:2]
+                    if status==0 and (h or b):self._fail("native-length")
+                    # Original independent count bounds and metrics; only the
+                    # two consecutive native queries have been combined.
+                    before=self._counts(receipt[2:])[0]
+                else:
+                    lengths=(ctypes.c_uint32*2)()
+                    status=self._native("peek",lengths)
                 if status==1:
-                    h,b=lengths;before=self._counts()[0]
+                    h,b=lengths
+                    if before is None:before=self._counts()[0]
                     if not 0<h<=_HEAD or not 0<=b<=_BODY or before<8+h+b:self._fail("native-length")
                     raw=bytearray(h+b);out=(ctypes.c_ubyte*len(raw)).from_buffer(raw)
                     self._status(self._native("take",out,len(raw)))
@@ -167,7 +180,7 @@ class NativeSocket:
                     self.metrics["frames"]+=1
                     return env,bytes(memoryview(raw)[h:])
                 self._status(status)
-                if self._counts()[0]:self.metrics["partial_reads"]+=1
+                if (self._counts()[0] if before is None else before):self.metrics["partial_reads"]+=1
                 n=self._native("recv")
                 if n<0:self._status(n)
                 if n:
