@@ -20,6 +20,8 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import mark, t
 from talyx_sdk.jobs import spawn
 
+from .native_packaging import native_packaging
+
 PLATFORM = Path(__file__).resolve().parents[3]
 CONTRACT_GENERATE_TIMEOUT = 60.0
 
@@ -329,6 +331,7 @@ async def create_module(
     generate_contract_fn: Callable[[Path], Awaitable[object]] | None = None,
 ) -> tuple[str, Path]:
     """Write a new module into ``modules_dir/<id>``, contract included; only into a folder that does not exist."""
+    native = native_packaging()  # Validate explicit opt-in before staging.
     name = name.strip()
     if not name:
         raise ContractError("invalid_input", t("Name the module with at least one letter, or give its id."))
@@ -344,10 +347,13 @@ async def create_module(
     to_write = validate_rendered_files(rendered_files) if rendered_files is not None else files(identifier, name)
     staging = root / f".new-{uuid4().hex}"
     try:
-        for relative, content in to_write.items():
-            target = staging / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8", newline="\n")
+        if native is not None:
+            native.template_targets((staging / relative, content) for relative, content in to_write.items())
+        else:
+            for relative, content in to_write.items():
+                target = staging / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8", newline="\n")
         staging.rename(directory)
     finally:
         shutil.rmtree(staging, ignore_errors=True)

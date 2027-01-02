@@ -15,6 +15,8 @@ from talyx_sdk import ContractError
 from talyx_sdk.atomic import replace_atomic
 from talyx_sdk.i18n import t
 
+from .native_packaging import native_packaging
+
 MODULE_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 BUILD_ARTIFACT_DIR_NAMES = frozenset({"dist", "build"})
 ALWAYS_EXCLUDED_DIR_NAMES = frozenset({
@@ -198,6 +200,39 @@ def _should_skip_file(path: Path) -> bool:
     return False
 
 
+def _archive_members(root, module_id, warnings, preserved, ref_norms, out_norm, tmp_norm):
+    """Original authorization and exclusions, lazily yielding each exact member."""
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        in_build_dir = any(part in BUILD_ARTIFACT_DIR_NAMES for part in current.relative_to(root).parts)
+        kept_dirs = []
+        for dname in sorted(dirnames):
+            sub = current / dname
+            if sub.is_symlink():
+                warnings.append(t("Skipped symlink directory {path}.", path=sub.relative_to(root).as_posix()))
+                continue
+            if _should_skip_dir(sub, preserved):
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            fpath = current / fname
+            if fpath.is_symlink():
+                warnings.append(t("Skipped symlink file {path}.", path=fpath.relative_to(root).as_posix()))
+                continue
+            if _should_skip_file(fpath):
+                continue
+            norm_f = os.path.normcase(str(fpath.resolve()))
+            if norm_f in (out_norm, tmp_norm):
+                continue
+            if in_build_dir and fpath.suffix.lower() == ".zip" and norm_f not in ref_norms:
+                continue
+            rel_posix = fpath.relative_to(root).as_posix()
+            arcname = f"{module_id}/{rel_posix}"
+            yield fpath, arcname
+
+
 def _write_archive(
     root: Path,
     module_id: str,
@@ -206,6 +241,7 @@ def _write_archive(
     preserved_build_dirs: set[str] | None = None,
     manifest_ref_norms: set[str] | None = None,
 ) -> tuple[int, int, str]:
+    native = native_packaging()
     preserved = preserved_build_dirs or set()
     ref_norms = manifest_ref_norms or set()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -215,40 +251,21 @@ def _write_archive(
     files_count = 0
     try:
         with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-                current = Path(dirpath)
-                in_build_dir = any(part in BUILD_ARTIFACT_DIR_NAMES for part in current.relative_to(root).parts)
-                kept_dirs = []
-                for dname in sorted(dirnames):
-                    sub = current / dname
-                    if sub.is_symlink():
-                        warnings.append(t("Skipped symlink directory {path}.", path=sub.relative_to(root).as_posix()))
-                        continue
-                    if _should_skip_dir(sub, preserved):
-                        continue
-                    kept_dirs.append(dname)
-                dirnames[:] = kept_dirs
-
-                for fname in sorted(filenames):
-                    fpath = current / fname
-                    if fpath.is_symlink():
-                        warnings.append(t("Skipped symlink file {path}.", path=fpath.relative_to(root).as_posix()))
-                        continue
-                    if _should_skip_file(fpath):
-                        continue
-                    norm_f = os.path.normcase(str(fpath.resolve()))
-                    if norm_f in (out_norm, tmp_norm):
-                        continue
-                    if in_build_dir and fpath.suffix.lower() == ".zip" and norm_f not in ref_norms:
-                        continue
-                    rel_posix = fpath.relative_to(root).as_posix()
-                    arcname = f"{module_id}/{rel_posix}"
+            members = _archive_members(root, module_id, warnings, preserved, ref_norms, out_norm, tmp_norm)
+            if native is not None:
+                files_count = native.archive_members(zf, members)
+            else:
+                for fpath, arcname in members:
                     zf.write(fpath, arcname)
                     files_count += 1
         replace_atomic(tmp_path, out_path)
     finally:
         tmp_path.unlink(missing_ok=True)
 
+    if native is not None:
+        with out_path.open("rb") as fh:
+            size, digest = native.digest_stream(fh)
+        return files_count, size, digest
     hasher = hashlib.sha256()
     size = 0
     with out_path.open("rb") as fh:
@@ -268,6 +285,7 @@ async def package_module_dir(
     generate_contract_fn: Callable[[Path], Awaitable[object]],
 ) -> dict:
     """Validate a module folder, build its contract via Host, and pack a clean ``<moduleId>/...`` ZIP."""
+    native_packaging()  # Validate explicit opt-in before any contract/project write.
     resolved = root.resolve()
     manifest, warnings = await asyncio.to_thread(_validate_manifest_and_files, resolved)
     await generate_contract_fn(resolved)
