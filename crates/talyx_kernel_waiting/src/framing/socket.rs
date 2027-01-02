@@ -72,6 +72,19 @@ impl Socket {
         code
     }
     fn recv(&mut self) -> i32 {
+        self.recv_bounded(None)
+    }
+    pub(crate) fn decoder_capacity(&self) -> u64 {
+        self.decoder.buf.capacity() as u64
+    }
+    pub(crate) fn release_empty_decoder(&mut self, headroom: usize) {
+        // No copy/eviction: only after all bytes of complete frames consumed.
+        if self.decoder.pending() == 0 && self.decoder.buf.capacity() > headroom {
+            self.decoder.buf = Vec::new();
+            self.decoder.offset = 0;
+        }
+    }
+    pub(crate) fn recv_bounded(&mut self, limit: Option<usize>) -> i32 {
         if self.poison != 0 {
             return self.poison;
         }
@@ -87,7 +100,11 @@ impl Socket {
                 self.fail(if x == 0 { EOF } else { x })
             }
             Ok(n) => {
-                let x = self.decoder.feed(&buf[..n]);
+                let x = if let Some(cap) = limit {
+                    self.decoder.feed_bounded(&buf[..n], Some(cap))
+                } else {
+                    self.decoder.feed(&buf[..n])
+                };
                 if x != 0 { self.fail(x) } else { n as i32 }
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => 0,

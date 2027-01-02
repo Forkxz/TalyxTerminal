@@ -17,7 +17,11 @@ pub unsafe extern "C" fn talyx_runtime_socket_adopt(h: *mut c_void, key: u64, fd
         return -1;
     }
     let r = unsafe { &mut *h.cast::<Runtime>() };
-    if r.sockets.contains_key(&key) || !r.budget_adopt() || !r.registry.claim_socket(key) {
+    if r.sockets.contains_key(&key)
+        || !r.budget_adopt()
+        || !r.receive_adopt()
+        || !r.registry.claim_socket(key)
+    {
         return -1;
     }
     let mut s = Box::new(s);
@@ -49,7 +53,29 @@ macro_rules! forward {
         }
     }
 }
-forward!(talyx_runtime_socket_recv, talyx_socket_recv);
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_socket_recv(h: *mut c_void, key: u64) -> i32 {
+    if h.is_null() {
+        return -1;
+    }
+    let r = unsafe { &mut *h.cast::<Runtime>() };
+    if r.receive_budget.is_none() {
+        return unsafe { talyx_socket_recv(current(h, key)) };
+    }
+    if !r.registry.active_exact(key) {
+        return -1;
+    }
+    let Some(limit) = r.receive_allowance(key) else {
+        return -1;
+    };
+    let Some(socket) = r.sockets.get_mut(&key) else {
+        return -1;
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        socket.recv_bounded(Some(limit))
+    }))
+    .unwrap_or(-1)
+}
 forward!(talyx_runtime_socket_peek,talyx_socket_peek,out:*mut u32);
 /// Selected experimental combined read status; same existing peek and
 /// counts, one exact authenticated owner lookup and FFI crossing.
@@ -85,7 +111,25 @@ pub unsafe extern "C" fn talyx_runtime_socket_peek_counts(
     unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out, row.len()) };
     status
 }
-forward!(talyx_runtime_socket_take,talyx_socket_take,out:*mut u8,n:usize);
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_socket_take(
+    h: *mut c_void,
+    key: u64,
+    out: *mut u8,
+    n: usize,
+) -> i32 {
+    let status = unsafe { talyx_socket_take(current(h, key), out, n) };
+    if status == 0 {
+        let r = unsafe { &mut *h.cast::<Runtime>() };
+        if let Some(b) = r.receive_budget {
+            r.sockets
+                .get_mut(&key)
+                .expect("current socket")
+                .release_empty_decoder(b.headroom as usize);
+        }
+    }
+    status
+}
 // Raw original forwarding/control also counts. New aggregate refusal is
 // nonmutating; original per-socket overflow/invalid failure remains unchanged.
 #[unsafe(no_mangle)]

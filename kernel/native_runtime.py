@@ -16,7 +16,7 @@ class RuntimeUnavailable(ContractError):
 
 _DOMAINS=frozenset(("waiting","calls","streams","events","registry"))
 class NativeRuntime:
-    def __init__(self,lib,*,budget=None,batched_read_status=False):
+    def __init__(self,lib,*,budget=None,batched_read_status=False,receive_budget=None):
         if type(batched_read_status) is not bool:raise RuntimeUnavailable()
         self.lib=lib;self.thread=threading.get_ident()
         lib.talyx_runtime_abi.argtypes=[];lib.talyx_runtime_abi.restype=ctypes.c_uint32
@@ -29,6 +29,7 @@ class NativeRuntime:
         if not self.handle:raise RuntimeUnavailable()
         self.claims=set();self.used=set();self.sockets={}
         self.budget=budget
+        self.receive_budget=receive_budget
         self.batched_read_status=batched_read_status
         if batched_read_status:
             try:
@@ -52,6 +53,20 @@ class NativeRuntime:
             if lib.talyx_runtime_budget_abi()!=1 or lib.talyx_runtime_budget_configure(self.handle,*budget)!=0:
                 lib.talyx_runtime_free(self.handle);self.handle=None;raise RuntimeUnavailable()
 
+        if receive_budget is not None:
+            try:
+                lib.talyx_runtime_receive_budget_abi.argtypes=[];lib.talyx_runtime_receive_budget_abi.restype=ctypes.c_uint32
+                lib.talyx_runtime_receive_budget_configure.argtypes=[ctypes.c_void_p]+[ctypes.c_uint64]*3
+                lib.talyx_runtime_receive_budget_configure.restype=ctypes.c_int32
+                lib.talyx_runtime_receive_budget_snapshot.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64),ctypes.c_size_t]
+                lib.talyx_runtime_receive_budget_snapshot.restype=ctypes.c_int32
+                lib.talyx_runtime_resource_socket.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.POINTER(ctypes.c_uint64),ctypes.c_size_t]
+                lib.talyx_runtime_resource_socket.restype=ctypes.c_int32
+                lib.talyx_runtime_resources.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64),ctypes.c_size_t]
+                lib.talyx_runtime_resources.restype=ctypes.c_int32
+                if lib.talyx_runtime_receive_budget_abi()!=1 or lib.talyx_runtime_receive_budget_configure(self.handle,*receive_budget)!=0:raise RuntimeUnavailable()
+            except (AttributeError,RuntimeUnavailable):
+                lib.talyx_runtime_free(self.handle);self.handle=None;raise RuntimeUnavailable() from None
         lib.talyx_runtime_socket_abi.argtypes=[];lib.talyx_runtime_socket_abi.restype=ctypes.c_uint32
         if lib.talyx_runtime_socket_abi()!=1:raise RuntimeUnavailable()
         lib.talyx_runtime_socket_adopt.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_int]
@@ -103,6 +118,31 @@ class NativeRuntime:
         if allocated!=sum(owners.values()) or staged!=pn+rn or charge!=charged or not allocated+staged<=charge<=limit:raise RuntimeUnavailable()
         return {"limit":limit,"headroom":reserve,"allocated":allocated,"staged":staged,"charged":charge,
                 "owners":owners,"usage":used,"promotion":(po,pn),"recorded":(ro,rn)}
+
+    def receive_budget_state(self):
+        # Independently sum the exact immutable scalar resource projection;
+        # native owns all allocations and no payload is sent to this query.
+        if self.receive_budget is None:return None
+        self._owner();raw=(ctypes.c_uint64*6)()
+        if self.lib.talyx_runtime_receive_budget_snapshot(self.handle,raw,6)!=0:raise RuntimeUnavailable()
+        limit,owner,headroom,allocated,charge,count=raw
+        if (limit,owner,headroom)!=self.receive_budget or count!=self.socket_count():raise RuntimeUnavailable()
+        owners={}
+        for key in self.sockets:
+            row=(ctypes.c_uint64*9)()
+            if self.lib.talyx_runtime_resource_socket(self.handle,key,row,9)!=0:raise RuntimeUnavailable()
+            if not 0<=row[5]<=row[6]<=row[7]<=owner:raise RuntimeUnavailable()
+            owners[key]=(int(row[5]),int(row[7]))
+        cap=sum(c for _,c in owners.values());used=sum(max(c,headroom) for _,c in owners.values())
+        allrows=(ctypes.c_uint64*44)()
+        if self.lib.talyx_runtime_resources(self.handle,allrows,44)!=0:raise RuntimeUnavailable()
+        if (allrows[17]!=count or allrows[23]!=sum(p for p,_ in owners.values()) or allrows[25]!=cap
+                or allocated!=cap or charge!=used or not cap<=charge<=limit):raise RuntimeUnavailable()
+        return {"limit":limit,"per_owner":owner,"headroom":headroom,"allocated":allocated,"charged":charge,"owners":owners}
+    @staticmethod
+    def receive_allowance(state,key):
+        own=state["owners"][key][1]
+        return min(state["per_owner"],state["limit"]-state["charged"]+max(own,state["headroom"]))
 
     @staticmethod
     def budget_allows(state,key,size):

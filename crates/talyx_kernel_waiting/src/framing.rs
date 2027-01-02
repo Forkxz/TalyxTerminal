@@ -6,7 +6,8 @@ const HEAD: usize = 1024 * 1024;
 const BODY: usize = 16 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
 const HEADER: usize = 8;
-const BUFFER: usize = HEADER + HEAD + BODY + CHUNK;
+pub(crate) const BUFFER: usize = HEADER + HEAD + BODY + CHUNK;
+pub(crate) const RECEIVE_FULL: i32 = -8;
 const BAD: i32 = -1;
 const OVERSIZE: i32 = -2;
 const TRUNCATED: i32 = -3;
@@ -49,6 +50,9 @@ impl Decoder {
         Ok(Some((h, b)))
     }
     fn feed(&mut self, data: &[u8]) -> i32 {
+        self.feed_bounded(data, None)
+    }
+    fn feed_bounded(&mut self, data: &[u8], limit: Option<usize>) -> i32 {
         if self.poison != 0 {
             return self.poison;
         }
@@ -68,11 +72,24 @@ impl Decoder {
             self.offset = 0;
         }
         let required = self.buf.len() + data.len();
+        if let Some(cap) = limit {
+            if required > cap || self.buf.capacity() > cap {
+                return self.fail(RECEIVE_FULL);
+            }
+        }
         if required > self.buf.capacity() {
             let target = required.max(self.buf.capacity().saturating_mul(2).max(CHUNK).min(BUFFER));
+            let target = limit.map_or(target, |cap| target.min(cap));
             if self.buf.try_reserve_exact(target - self.buf.len()).is_err() {
                 return self.fail(BAD);
             }
+        }
+        // Global allocator may reserve more physical memory than requested.
+        // The public Vec logical capacity is the budgeted resource. Refuse
+        // any unexpected excess without publishing a decoded frame.
+        if limit.is_some_and(|cap| self.buf.capacity() > cap) {
+            self.buf = Vec::new();
+            return self.fail(RECEIVE_FULL);
         }
         self.buf.extend_from_slice(data);
         match self.peek() {
@@ -340,3 +357,31 @@ mod tests {
 
 #[cfg(target_os = "linux")]
 pub(super) mod socket;
+
+#[cfg(test)]
+mod receive_budget_tests {
+    use super::*;
+    #[test]
+    fn receive_growth_exact_capacity_and_no_growth_when_refused() {
+        let mut d = Decoder::default();
+        let mut raw = vec![b'a'; 3 * CHUNK];
+        raw[..4].copy_from_slice(&2u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&((3 * CHUNK - HEADER - 2) as u32).to_le_bytes());
+        raw[8..10].copy_from_slice(b"{}");
+        assert_eq!(d.feed_bounded(&raw[..CHUNK], Some(CHUNK + 100)), 0);
+        assert_eq!(d.buf.capacity(), CHUNK);
+        assert_eq!(
+            d.feed_bounded(&raw[CHUNK..CHUNK + 100], Some(CHUNK + 100)),
+            0
+        );
+        assert_eq!(d.buf.capacity(), CHUNK + 100);
+        assert_eq!(d.pending(), CHUNK + 100);
+        assert_eq!(
+            d.feed_bounded(&raw[CHUNK + 100..CHUNK + 101], Some(CHUNK + 100)),
+            RECEIVE_FULL
+        );
+        assert_eq!(d.buf.capacity(), CHUNK + 100);
+        assert_eq!(d.pending(), 0);
+        assert_eq!(d.peek(), Err(RECEIVE_FULL));
+    }
+}

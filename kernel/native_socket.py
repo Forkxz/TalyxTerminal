@@ -11,7 +11,7 @@ import orjson
 from talyx_sdk import wire
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import platform_t
-from .native_runtime import AggregateQueueUnavailable
+from .native_runtime import AggregateQueueUnavailable,RuntimeUnavailable
 from .native_framing import FrameUnavailable,NativeConnection,_HEAD,_BODY,_BUFFER,_CHUNK
 
 _QUEUE=32*1024*1024
@@ -127,7 +127,32 @@ class NativeSocket:
         raise FrameUnavailable(reason)
     def _status(self,status):
         if status==0:return
-        self._fail({-2:"oversize",-3:"truncated",-4:"clean-eof",-5:"socket-io",-6:"queue-capacity"}.get(status,"native-socket"))
+        self._fail({-2:"oversize",-3:"truncated",-4:"clean-eof",-5:"socket-io",-6:"queue-capacity",-8:"receive-capacity"}.get(status,"native-socket"))
+    def _receive_state(self):
+        if self.runtime is None or self.runtime.receive_budget is None:return None
+        try:
+            state=self.runtime.receive_budget_state()
+            if self.registry_key not in state["owners"]:raise RuntimeUnavailable()
+            return state
+        except RuntimeUnavailable:self._fail("receive-budget-receipt")
+    def _receive_verified(self,prior,n,take=False):
+        if prior is None:return
+        after=self._receive_state()
+        key=self.registry_key
+        p,c=prior["owners"][key];q,d=after["owners"][key]
+        peers={k:v for k,v in prior["owners"].items() if k!=key}
+        if {k:v for k,v in after["owners"].items() if k!=key}!=peers:self._fail("receive-budget-peer")
+        if take:
+            expected=0 if p==n and c>prior["headroom"] else c
+            if q!=p-n or d!=expected:self._fail("receive-budget-consume")
+        elif n>=0:
+            if q!=p+n or not c<=d<=self.runtime.receive_allowance(prior,key):self._fail("receive-budget-growth")
+            if n==0 and d!=c:self._fail("receive-budget-idle")
+        elif n==-8:
+            # The native read consumed a bounded stack chunk but never
+            # granted decoder growth beyond the exact live allowance.
+            if d>c or q!=0:self._fail("receive-budget-refusal")
+        self.metrics["max_decoder_capacity"]=max(self.metrics.get("max_decoder_capacity",0),d)
     def _counts(self,values=None):
         self._check()
         if values is None:
@@ -169,7 +194,10 @@ class NativeSocket:
                     if before is None:before=self._counts()[0]
                     if not 0<h<=_HEAD or not 0<=b<=_BODY or before<8+h+b:self._fail("native-length")
                     raw=bytearray(h+b);out=(ctypes.c_ubyte*len(raw)).from_buffer(raw)
+                    resource=self._receive_state()
+                    if resource is not None and resource["owners"][self.registry_key][0]!=before:self._fail("receive-budget-pending")
                     self._status(self._native("take",out,len(raw)))
+                    self._receive_verified(resource,8+h+b,take=True)
                     after=self._counts()[0]
                     if before-after!=8+h+b:self._fail("native-consume")
                     if after:self.metrics["coalesced_frames"]+=1
@@ -181,7 +209,9 @@ class NativeSocket:
                     return env,bytes(memoryview(raw)[h:])
                 self._status(status)
                 if (self._counts()[0] if before is None else before):self.metrics["partial_reads"]+=1
+                resource=self._receive_state()
                 n=self._native("recv")
+                if n>=0 or n==-8:self._receive_verified(resource,n)
                 if n<0:self._status(n)
                 if n:
                     if n>_CHUNK:self._fail("native-read")
