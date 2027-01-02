@@ -1,0 +1,92 @@
+# Developer native module
+
+Independent Rust/egui migration of the Developer plugin, based on
+`4f0ef745dbf40682c6007dbd9a4f99c35f49404f` (TALYX 0.4.11).
+This is a **functional native primary-panel slice**, not a full product
+replacement. Neither the manifest nor the original Python and React/Monaco
+entries are modified. The original backend still owns project registration,
+permissions, document source canonicalization, versioning, save and recovery.
+The Shell owns its authenticated transport and workspace transaction.
+
+## Module boundaries
+
+- `Workbench::new(Scope, saved_json)`, `start_restore()`, `ui(&mut egui::Ui)`.
+  Scope contains the owning workspace, panel, mount, module generation and epoch.
+  The Shell must validate the same scope at dispatch and delivery; it must not
+  relabel a reply from another generation or reuse a model across generations.
+- `take_request()` emits an exact ID and a typed action/private-route request
+  targeting the **existing** Developer API. `complete(Reply)` accepts only the
+  matching scope and in-flight ID. The controller never holds credentials,
+  opens a filesystem path, constructs a Host URL, or launches a process.
+- `document_changed(scope, event)` and `projects_changed(scope)` consume
+  scoped authoritative event notifications; no optimistic external data.
+- `capture_state()` preserves unknown original v6 state fields, and captures
+  the original `view`, `activeProjectId`, `sources`, `activeSource`, and
+  `treeWidth`. Incomplete restore retains the old saved state and refuses
+  workspace preparation. `begin_prepare_save(unique_submission_id)` waits for
+  actual document edit/save/read-back receipts followed by the original
+  checkpoint request. Then `state().prepared` contains the exact candidate
+  state, with the original checkpoint reference. Only
+  `finish_workspace_save(scope, submission_id, accepted)` promotes it.
+  A failed outer layout write **does not roll back source files already saved**
+  under the original prepareSave authority; this matches original Developer's
+  separation of source save and workspace persistence. The old workspace state
+  remains unmodified. The current integration does not claim that the Shell
+  has wired the original coordinated workspace writer or `onSaved` hooks.
+- `prepare_leave()` conservatively vetoes dirty, unresolved, unknown,
+  preparation or restore state until resolved; the Shell owns panel-close
+  coordination. The workbench has one buffer per authoritative document ID.
+  The original cross-panel last-view arbitration and embedded-view participants
+  are subsequent work, not simulated here.
+
+## Feature inventory / migration status
+
+| Original Developer function | Native status at this slice |
+|---|---|
+| Home/open existing source project; project navigation and lazy file tree | Real original project routes with native egui workbench; no arbitrary direct file access |
+| Primary editor/tab/shared document buffer and original open target | Native multiline text editor, one buffer per authoritative document ID, deduplicated tabs; current text editing, source reference read-only, Ctrl/Cmd-S |
+| Shared-document editing, conflict and save | Real `documents.edit` using expected version, exact receipt, no auto replay of ambiguous writes, disk and concurrent buffer comparison using original APIs; real file save/read-back; fail-closed dirty guard |
+| Workspace restore, checkpoint, prepare/leave | Original saved JSON preserved and actual checkpoint/restore actions, exact coordinator completion acknowledgment; local participant model only |
+| Original embedded `editor`, `text_editor`, `project_editor`, Monaco assistance/markers/syntax and cursor persistence | Not yet migrated; original module remains the compatibility implementation |
+| Recovery listing / compare/checkpoint resolution and file history UI | Core buffer/disk conflict path and checkpoint restore migrated; full recovery/history browsing and explicit saved-version conflict resolution remain |
+| New module templates, module packaging/reload, portal and SDK reference UI | Original backend/frontend compatibility, not yet native |
+| Actual language-service session, external editor, debug operations, task/agent development support | Original authority and frontend retained; not invoked by native slice |
+| Actual integrated Dock, authenticated Host routing, cross-participant commit, Electron reopen on original workspace and macOS/Windows | Shell integration and release acceptance remain unverified |
+
+The `developer_fixture` binary is a disposable JSON-line test harness, NOT a
+production transport. It emits the same model requests as the native panel;
+its Python driver forwards them to a real original Host and original Developer
+worker under the repository's established test harness. The driver creates
+only temporary synthetic projects and never exercises IDE/debug/task/network
+actions. No Market, Chart, Shell or cross-plugin code changes here.
+
+## Reproduce
+
+From this crate:
+
+```sh
+cargo test --locked
+cargo build --locked
+```
+
+From the repository root with normal original Host dependencies (Python 3.12
+was used for this Linux fixture; the release target remains unchanged):
+
+```sh
+PYTHONPATH=.:sdk python -B crates/talyx_developer_native/tests/real_host.py \
+  /path/to/target/debug/developer_fixture
+PYTHONPATH=.:sdk python -B -m pytest -q tests/unit/test_developer_documents.py \
+  tests/unit/test_developer_checkpoints.py tests/unit/test_developer_recovery.py \
+  tests/unit/test_developer_project_view.py
+```
+
+Verified in the isolated Linux environment: Rust 1.101.0, egui 0.37.0 locked;
+8 reducer/render tests, 38 unchanged Python tests; real Host + original
+Developer worker (37 actual requests), then distinct restarted Host/worker
+(11 actual requests) restoring 3 tabs and exact contents. Tested UTF-8 and CRLF
+load, actual edits and source saves, read-only references, shared ID, wrong
+scope/reply ID, a true competing writer, disk changed after comparison, a real
+successful edit with deliberately lost acknowledgment (no automatic retry),
+original checkpoint and failed outer state acknowledgment. Actual egui shapes
+and tessellation were exercised headless (53/48 shapes in the end-to-end test);
+no claim of interactive desktop or complete feature parity.
