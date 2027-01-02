@@ -23,20 +23,23 @@ class NativeSend:
         lib.talyx_runtime_send.restype=ctypes.c_int32
         lib.talyx_runtime_send_snapshot.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.POINTER(ctypes.c_uint64)]
         lib.talyx_runtime_send_snapshot.restype=ctypes.c_int32
+        lib.talyx_runtime_send_versioned_snapshot.argtypes=lib.talyx_runtime_send_snapshot.argtypes
+        lib.talyx_runtime_send_versioned_snapshot.restype=ctypes.c_int32
         self.commits=0;self.refusals=0;self.ambiguous=0
 
     @staticmethod
-    def selected(origin,endpoint,caller,route):
+    def selected(origin,endpoint,caller,route,*,waiting=False):
         # Narrow original direct route only. Module/AI/code CallLog, Host
         # internal/window target, event, waiting promotion remain unchanged.
         from host.server import WindowEndpoint
         from host.supervisor import ModuleEndpoint
         return (type(origin) is WindowEndpoint and caller["origin"]=="user"
-                and route.endpoint is endpoint and isinstance(endpoint,ModuleEndpoint))
+                and route.endpoint is (None if waiting else endpoint) and isinstance(endpoint,ModuleEndpoint))
 
-    def _current(self,value,conn,route):
+    def _current(self,value,conn,route,*,waiting=False):
         origin=value.origin;provider=value.provider;reg=self.registry
-        return (route.endpoint is provider and route.module==provider.module
+        return (route.endpoint is (None if waiting else provider) and route.module==provider.module
+                and (not waiting or self.router._native_stream_current(provider))
                 and origin.host.sessions.get(origin.session) is origin
                 and provider.process.endpoint is provider
                 and self.router.ready.get(provider.module) is provider
@@ -51,7 +54,16 @@ class NativeSend:
         self.runtime._owner()
         out=(ctypes.c_uint64*9)()
         if self.lib.talyx_runtime_send_snapshot(self.runtime.handle,key,out)!=0:raise ValueError("socket snapshot")
-        row=list(out);pending,allocated,count=row[:3]
+        return self._validate_snapshot(list(out))
+    def _versioned_snapshot(self,key):
+        self.runtime._owner()
+        out=(ctypes.c_uint64*10)()
+        if self.lib.talyx_runtime_send_versioned_snapshot(self.runtime.handle,key,out)!=0:raise ValueError("versioned socket snapshot")
+        self._validate_snapshot(list(out[:9]))
+        return list(out)
+    @staticmethod
+    def _validate_snapshot(row):
+        pending,allocated,count=row[:3]
         if not 0<=pending<=allocated<=_QUEUE or not 0<=count<=_LIMIT:raise ValueError("queue range")
         if (not count and any(row)) or (count and not 0<row[8]<=allocated):raise ValueError("queue tail")
         if row[3] not in (0,1,2) or (row[3]==0 and any(row[4:8])) or (row[3] and not all(row[4:8])):raise ValueError("queue fact")

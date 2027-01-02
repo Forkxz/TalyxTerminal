@@ -118,6 +118,26 @@ pub unsafe extern "C" fn talyx_runtime_send_snapshot(
     0
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_send_versioned_snapshot(
+    h: *mut c_void,
+    key: u64,
+    out: *mut u64,
+) -> i32 {
+    if h.is_null() || out.is_null() {
+        return -1;
+    }
+    let r = unsafe { &mut *h.cast::<Runtime>() };
+    if !r.registry.ready_module_exact(key) {
+        return -1;
+    }
+    let Some(snapshot) = r.sockets.get(&key).and_then(|s| s.versioned_snapshot()) else {
+        return -1;
+    };
+    unsafe { *out.cast::<[u64; 10]>() = snapshot };
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

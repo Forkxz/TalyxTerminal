@@ -543,3 +543,64 @@ actual queue reservation in one native owner transaction, independently
 verified before pump. Do not enable that by routing existing promotion through
 this direct-user branch or replaying an unknown accepted frame. Retired
 metadata/RSS resource-lifetime qualification remains separate.
+
+### Stage 79: selected waiting→active→actual FIFO promotion
+
+Explicit disposable Linux `promotion_send=True` additionally requires Stage78
+direct-send and the earlier unified/owned-socket fixture. Only a previously
+originally authorized, pending user-window invocation with exact original
+logical module, currently registered ready actual SDK endpoint, live original
+window and same owned runtime socket is selected. Original module/AI/code
+CallLog paths, explicit Host routing, events, platform and nonselected/default
+behavior retain earlier pair promotion or original paths. Existing waiting FIFO
+preview and selectors, target admission selector and deadline are reused.
+No second active add, original deliver, or replay occurs for selected triple.
+
+The optional plan holds one bounded actual encoded frame (not yet in the
+socket queue) using Stage78 encoder and original opaque tag. It separately
+captures exact outbound FIFO state and monotonic **generation-local mutation
+version**: enqueue, each successful partial/complete pump write, poison
+advance it; an old socket drop removes the generation itself, never reuses
+the version on another generation. Version overflow refuses, never wraps.
+This catches even enqueue+complete pump returning to byte/count/tail equality.
+The existing waiting/target full-state CAS and fresh original deadline apply
+to all three: exact still-current module/origin, exact waiting row, complete
+old active ledger and exact FIFO version/snapshot are verified before the
+one reserved, synchronous triple swap. The old pair ABI cannot consume a
+triple plan. Active capacity/duplicate/expired statuses unchanged; selected
+FIFO-full status removes waiting only and leaves prior accepted queue and
+active ledger unchanged. Same logical FIFO limit 32 MiB and 4,096 frames;
+one additional temporary prepared frame is bounded by the existing per-frame
+head/body maximum and is freed on release/abort. No lifetime ID/cap increase
+or new retained historical key table.
+
+Python verifies exact independent original mirrors, queue tag/counters/version
+and native result both before and after plan release, then installs original
+mirror before the only pump. A genuine cancellation/reentry before commit
+abandons exact unused plan, validates live mirrors and refuses only a still
+pending stale candidate; actual deadline crossing uses original exact expiry.
+Wrong/hidden prepare is known unsent, exact unused plan is aborted. If an
+attempted commit, plan release or original mirror install is ambiguous, close
+that exact old socket/readiness before any further pump; the affected current
+caller is **unknown** even if its Python waiting row remains. The remaining
+waiting rows are still unsent/not_started, prior admitted target rows unknown.
+No current double terminal or replay. Original permitted cancel/reply/end,
+worker retirement and actual callbacks retain ownership, and unrelated domains
+remain usable except naturally retired old provider scopes.
+
+`tests/live_promotion_send.py` uses original actual SDK/window and synthetic
+isolated fixture only. Genuine mixed FIFO + reentrant exact later cancel/unsub,
+current cancellation during real prepare, 30-second deadline, actual
+reentrant direct stream ABA with identical FIFO count/tail and unchanged
+waiting/active-call inventories, exact stop/restart, actual original nonwindow
+module pending write/CallLog, wrong/hidden prepare, forged or true commit ACK,
+release and original mirror-install refusal, actual paused starting reader
+56×1 MiB waiting entries with actual waiting-only queue-full rejection and
+successful prior FIFO markers/fresh stream. Optional targeted `--partial`
+proves actual SDK SIGKILL after real partial pump of triple-promoted frames.
+Rust unit tests use real loopback
+socket to prove exact queue-version ABA and no pre-commit pumping, deadline
+and actual full FIFO waiting-only refusal. Prior direct-send and all other
+existing selected/default gates remain regression. No production enable, speed
+claim, Market/provider or Chart implementation change, or Mac/Windows
+qualification.

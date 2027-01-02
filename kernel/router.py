@@ -374,6 +374,10 @@ class Router:
                     and self.native_send.selected(origin,endpoint,caller,route)):
                 self.native_send.dispatch(self.native_calls,host_id,call,{"t":"call","id":host_id,"cap":capability,"from":caller},body,route)
                 return
+            if (self.native_promotion is not None and self.native_promotion.send_enabled and original_resolution
+                    and promotion is not None and self.native_send.selected(origin,endpoint,caller,route,waiting=True)):
+                self.native_promotion.admit(self.native_calls,host_id,call,promotion,forward=({"t":"call","id":host_id,"cap":capability,"from":caller},body,route))
+                return
             if self.native_calls is not None:
                 if promotion is not None:
                     if not self.native_promotion.admit(self.native_calls,host_id,call,promotion):return
@@ -528,6 +532,10 @@ class Router:
             if (self.native_send is not None and promotion is None
                     and self.native_send.selected(origin,endpoint,caller,route)):
                 self.native_send.dispatch(self.native_streams,host_id,subscription,forwarded,body,route)
+                return
+            if (self.native_promotion is not None and self.native_promotion.send_enabled and promotion is not None
+                    and self.native_send.selected(origin,endpoint,caller,route,waiting=True)):
+                self.native_promotion.admit(self.native_streams,host_id,subscription,promotion,forward=(forwarded,body,route))
                 return
             if self.native_streams is not None:
                 from .native_streams import StreamUnavailable

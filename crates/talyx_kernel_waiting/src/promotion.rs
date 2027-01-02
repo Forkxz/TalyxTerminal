@@ -3,12 +3,14 @@
 use super::{
     Fact, Waiting,
     calls::Calls,
+    framing::socket::{FULL as FIFO_FULL, QueuedFrame, SendFact},
     runtime::{NEXT_PLAN, Runtime},
     streams::Streams,
 };
 use std::{
     ffi::c_void,
     panic::{AssertUnwindSafe, catch_unwind},
+    slice,
     sync::atomic::Ordering,
 };
 const W: usize = 1000;
@@ -16,6 +18,11 @@ const ADMIT: u64 = 1;
 const FULL: u64 = 2;
 const DUPLICATE: u64 = 3;
 const EXPIRED: u64 = 4;
+const QUEUE_FULL: u64 = 5;
+struct SendPlan {
+    before: [u64; 10],
+    frame: Option<QueuedFrame>,
+}
 enum Target {
     Call(Calls, Calls),
     Stream(Streams, Streams),
@@ -27,6 +34,7 @@ pub(super) struct Promotion {
     status: u64,
     waiting: (Waiting, Waiting),
     target: Target,
+    send: Option<SendPlan>,
     pub(super) used: bool,
 }
 #[unsafe(no_mangle)]
@@ -85,6 +93,92 @@ pub unsafe extern "C" fn talyx_runtime_promote_prepare(
     now: u64,
     out: *mut u64,
 ) -> u64 {
+    unsafe {
+        prepare(
+            h,
+            ticket,
+            slot,
+            origin,
+            request,
+            kind,
+            deadline,
+            provider,
+            active_ticket,
+            active_request,
+            now,
+            out,
+            None,
+        )
+    }
+}
+/// Selected waiting+active+actual FIFO plan. Output original five fields plus
+/// exact outbound version; frame retained privately until commit/free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_promote_send_prepare(
+    h: *mut c_void,
+    ticket: u64,
+    slot: u64,
+    origin: u64,
+    request: u64,
+    kind: u64,
+    deadline: u64,
+    provider: u64,
+    active_ticket: u64,
+    active_request: u64,
+    now: u64,
+    head: *const u8,
+    a: usize,
+    body: *const u8,
+    b: usize,
+    out: *mut u64,
+) -> u64 {
+    if head.is_null()
+        || a == 0
+        || a > 1024 * 1024
+        || b > 16 * 1024 * 1024
+        || (b > 0 && body.is_null())
+    {
+        return 0;
+    }
+    let head = unsafe { slice::from_raw_parts(head, a) };
+    let body = if b == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(body, b) }
+    };
+    unsafe {
+        prepare(
+            h,
+            ticket,
+            slot,
+            origin,
+            request,
+            kind,
+            deadline,
+            provider,
+            active_ticket,
+            active_request,
+            now,
+            out,
+            Some((head, body)),
+        )
+    }
+}
+unsafe fn prepare(
+    h: *mut c_void,
+    ticket: u64,
+    slot: u64,
+    origin: u64,
+    request: u64,
+    kind: u64,
+    deadline: u64,
+    provider: u64,
+    active_ticket: u64,
+    active_request: u64,
+    now: u64,
+    out: *mut u64,
+    frame: Option<(&[u8], &[u8])>,
+) -> u64 {
     if h.is_null()
         || out.is_null()
         || ticket == 0
@@ -123,7 +217,7 @@ pub unsafe extern "C" fn talyx_runtime_promote_prepare(
             return 0;
         }
         let expired = now >= deadline;
-        let (code, target) = if kind == 1 {
+        let (code, mut target) = if kind == 1 {
             let before = (*r.calls).clone();
             let mut after = before.clone();
             let code = if expired {
@@ -142,7 +236,7 @@ pub unsafe extern "C" fn talyx_runtime_promote_prepare(
             };
             (code, Target::Stream(before, after))
         };
-        let status = if expired {
+        let mut status = if expired {
             EXPIRED
         } else {
             match code {
@@ -151,6 +245,50 @@ pub unsafe extern "C" fn talyx_runtime_promote_prepare(
                 -3 if kind == 2 => DUPLICATE,
                 _ => return 0,
             }
+        };
+        let send = if let Some((head, body)) = frame {
+            if !r.registry.ready_module_exact(provider) {
+                return 0;
+            }
+            let Some(socket) = r.sockets.get_mut(&provider) else {
+                return 0;
+            };
+            let Some(before) = socket.versioned_snapshot() else {
+                return 0;
+            };
+            let prepared = if status == ADMIT {
+                match socket.prepare_frame(
+                    head,
+                    body,
+                    Some(SendFact([
+                        kind,
+                        active_ticket,
+                        origin,
+                        provider,
+                        active_request,
+                    ])),
+                ) {
+                    Ok(frame) => Some(frame),
+                    Err(x) if x == FIFO_FULL => {
+                        status = QUEUE_FULL;
+                        // Target must be unchanged on waiting-only refusal.
+                        match &mut target {
+                            Target::Call(before, after) => *after = before.clone(),
+                            Target::Stream(before, after) => *after = before.clone(),
+                        }
+                        None
+                    }
+                    Err(_) => return 0,
+                }
+            } else {
+                None
+            };
+            Some(SendPlan {
+                before,
+                frame: prepared,
+            })
+        } else {
+            None
         };
         let Ok(id) =
             NEXT_PLAN.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -166,6 +304,11 @@ pub unsafe extern "C" fn talyx_runtime_promote_prepare(
                 provider,
             ];
         }
+        if let Some(s) = send.as_ref() {
+            unsafe {
+                *out.add(5) = s.before[9];
+            }
+        }
         r.promotion = Some(Promotion {
             id,
             row,
@@ -173,6 +316,7 @@ pub unsafe extern "C" fn talyx_runtime_promote_prepare(
             status,
             waiting: (old, next),
             target,
+            send,
             used: false,
         });
         id
@@ -183,6 +327,23 @@ pub unsafe extern "C" fn talyx_runtime_promote_prepare(
 /// monotonic deadline check before any swap. Status ACK as above.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn talyx_runtime_promote_commit(h: *mut c_void, id: u64, now: u64) -> i32 {
+    unsafe { commit(h, id, now, std::ptr::null_mut()) }
+}
+/// Commit versioned FIFO plan once, exact original waiting/active and
+/// outbound FIFO version+state. Output exact post FIFO snapshot, no pump.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_promote_send_commit(
+    h: *mut c_void,
+    id: u64,
+    now: u64,
+    out: *mut u64,
+) -> i32 {
+    if out.is_null() {
+        return -1;
+    }
+    unsafe { commit(h, id, now, out) }
+}
+unsafe fn commit(h: *mut c_void, id: u64, now: u64, out: *mut u64) -> i32 {
     if h.is_null() || now == 0 {
         return -1;
     }
@@ -191,7 +352,7 @@ pub unsafe extern "C" fn talyx_runtime_promote_commit(h: *mut c_void, id: u64, n
         let Some(p) = r.promotion.as_mut() else {
             return -1;
         };
-        if p.id != id || p.used {
+        if p.id != id || p.used || p.send.is_some() != !out.is_null() {
             return -1;
         }
         p.used = true;
@@ -207,12 +368,38 @@ pub unsafe extern "C" fn talyx_runtime_promote_commit(h: *mut c_void, id: u64, n
             Target::Stream(before, _) if *r.streams != *before => return -1,
             _ => {}
         }
-        // No fallible allocation or callbacks during exact pair swap.
-        let after = std::mem::take(&mut p.waiting.1);
-        *r.waiting = after;
+        // Exact snapshot and mutation version: enqueue+complete pump may
+        // return to same counts/tail, but never same generation version.
+        let socket = if let Some(send) = p.send.as_ref() {
+            if !r.registry.ready_module_exact(p.provider) {
+                return -1;
+            }
+            let Some(socket) = r.sockets.get_mut(&p.provider) else {
+                return -1;
+            };
+            if socket.versioned_snapshot() != Some(send.before)
+                || send.frame.is_some() != (p.status == ADMIT)
+            {
+                return -1;
+            }
+            Some(socket)
+        } else {
+            None
+        };
+        // All three writes are reserved/no callback/no pump.
+        *r.waiting = std::mem::take(&mut p.waiting.1);
         match &mut p.target {
             Target::Call(_, after) => *r.calls = std::mem::take(after),
             Target::Stream(_, after) => *r.streams = std::mem::take(after),
+        }
+        if let Some(socket) = socket {
+            if let Some(frame) = p.send.as_mut().unwrap().frame.take() {
+                socket.commit_frame(frame)
+            }
+            unsafe {
+                *out.cast::<[u64; 10]>() =
+                    socket.versioned_snapshot().expect("exact prepared socket")
+            };
         }
         p.status as i32
     }))
@@ -632,6 +819,169 @@ mod tests {
                 talyx_runtime_calls_apply(h, 5, 0, 0, 0, 0, active.as_mut_ptr(), 4096),
                 1
             );
+            talyx_runtime_free(h);
+        }
+    }
+    #[test]
+    fn actual_three_state_fifo_aba_expiry_and_waiting_only_full() {
+        use crate::{
+            runtime_send::talyx_runtime_send_versioned_snapshot,
+            runtime_socket::{
+                talyx_runtime_socket_adopt, talyx_runtime_socket_enqueue,
+                talyx_runtime_socket_free, talyx_runtime_socket_pump,
+            },
+        };
+        use std::{
+            io::Read,
+            net::{TcpListener, TcpStream},
+            os::fd::IntoRawFd,
+            time::Duration,
+        };
+        unsafe {
+            let h = talyx_runtime_new();
+            let slot = talyx_runtime_registry_apply(h, 1, 0, 0) as u64;
+            let p = talyx_runtime_registry_apply(h, 2, slot, 1) as u64;
+            let o = talyx_runtime_registry_apply(h, 2, 0, 2) as u64;
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            assert_eq!(
+                talyx_runtime_socket_adopt(h, p, l.accept().unwrap().0.into_raw_fd()),
+                0
+            );
+            assert_eq!(talyx_runtime_registry_apply(h, 3, p, slot), 0);
+            let head = b"{}";
+            let body = b"opaque";
+            let prep = |ticket, kind, deadline, now, b: &[u8], out: &mut [u64; 6]| {
+                talyx_runtime_promote_send_prepare(
+                    h,
+                    ticket,
+                    slot,
+                    o,
+                    ticket,
+                    kind,
+                    deadline,
+                    p,
+                    ticket,
+                    ticket,
+                    now,
+                    head.as_ptr(),
+                    2,
+                    b.as_ptr(),
+                    b.len(),
+                    out.as_mut_ptr(),
+                )
+            };
+            let mut po = [0; 6];
+            let mut ack = [0; 10];
+            let mut snap = [0; 10];
+            let mut ws = [0; W];
+            let mut active = [0; 4096];
+            queue(h, slot, o, 1, 1, 20);
+            let plan = prep(1, 1, 20, 10, body, &mut po);
+            assert_ne!(plan, 0);
+            assert_eq!(po, [1, 1, 1, 1, p, 0]);
+            // Pending plan has no active entry, actual FIFO bytes or pumping.
+            assert_eq!(
+                talyx_runtime_send_versioned_snapshot(h, p, snap.as_mut_ptr()),
+                0
+            );
+            assert_eq!(snap, [0; 10]);
+            assert_eq!(
+                talyx_runtime_calls_apply(h, 5, 0, 0, 0, 0, active.as_mut_ptr(), 4096),
+                0
+            );
+            // Real enqueue + complete pump: identical queue counts/tail,
+            // exact version advanced, old plan cannot commit.
+            assert_eq!(
+                talyx_runtime_socket_enqueue(h, p, head.as_ptr(), 2, body.as_ptr(), body.len()),
+                0
+            );
+            assert_eq!(talyx_runtime_socket_pump(h, p), 0);
+            assert_eq!(
+                talyx_runtime_send_versioned_snapshot(h, p, snap.as_mut_ptr()),
+                0
+            );
+            assert_eq!(&snap[..9], &[0; 9]);
+            assert_eq!(snap[9], 2);
+            assert_eq!(
+                talyx_runtime_promote_send_commit(h, plan, 11, ack.as_mut_ptr()),
+                -1
+            );
+            assert_eq!(
+                talyx_runtime_calls_apply(h, 5, 0, 0, 0, 0, active.as_mut_ptr(), 4096),
+                0
+            );
+            assert_eq!(
+                talyx_runtime_waiting_apply(h, 5, 0, 0, 0, 0, 0, 0, ws.as_mut_ptr(), W as u32),
+                1
+            );
+            assert_eq!(talyx_runtime_promote_free(h, plan), 0);
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut raw = [0; 16];
+            peer.read_exact(&mut raw).unwrap();
+            // Original pair-only commit cannot consume the three-state plan.
+            let plan = prep(1, 1, 20, 11, body, &mut po);
+            assert_ne!(plan, 0);
+            assert_eq!(talyx_runtime_promote_commit(h, plan, 12), -1);
+            assert_eq!(
+                talyx_runtime_promote_send_commit(h, plan, 20, ack.as_mut_ptr()),
+                -1
+            );
+            assert_eq!(talyx_runtime_promote_free(h, plan), 0);
+            let plan = prep(1, 1, 20, 11, body, &mut po);
+            assert_ne!(plan, 0);
+            assert_eq!(
+                talyx_runtime_promote_send_commit(h, plan, 12, ack.as_mut_ptr()),
+                1
+            );
+            assert_eq!(ack, [16, 16, 1, 1, 1, o, p, 1, 16, 3]);
+            assert_eq!(
+                talyx_runtime_promote_send_commit(h, plan, 12, ack.as_mut_ptr()),
+                -1
+            );
+            assert_eq!(talyx_runtime_promote_free(h, plan), 0);
+            assert_eq!(
+                talyx_runtime_waiting_apply(h, 5, 0, 0, 0, 0, 0, 0, ws.as_mut_ptr(), W as u32),
+                0
+            );
+            assert_eq!(
+                talyx_runtime_calls_apply(h, 5, 0, 0, 0, 0, active.as_mut_ptr(), 4096),
+                1
+            );
+            let large = vec![9; 16 * 1024 * 1024];
+            assert_eq!(
+                talyx_runtime_socket_enqueue(h, p, head.as_ptr(), 2, large.as_ptr(), large.len()),
+                0
+            );
+            assert_eq!(
+                talyx_runtime_send_versioned_snapshot(h, p, snap.as_mut_ptr()),
+                0
+            );
+            let before = snap;
+            queue(h, slot, o, 2, 2, 30);
+            let plan = prep(2, 2, 30, 12, &large, &mut po);
+            assert_ne!(plan, 0);
+            assert_eq!(po, [5, 2, 0, 2, p, before[9]]);
+            assert_eq!(
+                talyx_runtime_promote_send_commit(h, plan, 13, ack.as_mut_ptr()),
+                5
+            );
+            assert_eq!(ack, before);
+            assert_eq!(talyx_runtime_promote_free(h, plan), 0);
+            assert_eq!(
+                talyx_runtime_waiting_apply(h, 5, 0, 0, 0, 0, 0, 0, ws.as_mut_ptr(), W as u32),
+                0
+            );
+            assert_eq!(
+                talyx_runtime_streams_apply(h, 6, 0, 0, 0, 0, active.as_mut_ptr(), 4096),
+                0
+            );
+            assert_eq!(
+                talyx_runtime_send_versioned_snapshot(h, p, snap.as_mut_ptr()),
+                0
+            );
+            assert_eq!(snap, before);
+            assert_eq!(talyx_runtime_socket_free(h, p), 0);
             talyx_runtime_free(h);
         }
     }

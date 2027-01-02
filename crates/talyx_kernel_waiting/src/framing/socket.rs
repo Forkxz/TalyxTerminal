@@ -28,10 +28,12 @@ pub(crate) struct Socket {
     pending: usize,
     poison: i32,
     generation: u64,
+    send_version: u64,
 }
 impl Socket {
     fn fail(&mut self, code: i32) -> i32 {
         self.poison = code;
+        self.send_version = self.send_version.saturating_add(1);
         self.queue.clear();
         self.offset = 0;
         self.allocated = 0;
@@ -72,6 +74,9 @@ impl Socket {
         if self.poison != 0 {
             return Err(self.poison);
         }
+        if self.send_version == u64::MAX {
+            return Err(BAD);
+        }
         let n = HEADER + h.len() + b.len();
         if self.allocated + n > QUEUE || self.queue.len() >= FRAMES {
             return Err(FULL);
@@ -92,6 +97,7 @@ impl Socket {
         self.pending += frame.raw.len();
         self.allocated += frame.raw.len();
         self.queue.push_back(frame);
+        self.send_version += 1;
     }
     pub(crate) fn send_snapshot(&self) -> Option<[u64; 9]> {
         if self.poison != 0 {
@@ -107,6 +113,13 @@ impl Socket {
             }
             out[8] = row.raw.len() as u64;
         }
+        Some(out)
+    }
+    pub(crate) fn versioned_snapshot(&self) -> Option<[u64; 10]> {
+        let queue = self.send_snapshot()?;
+        let mut out = [0; 10];
+        out[..9].copy_from_slice(&queue);
+        out[9] = self.send_version;
         Some(out)
     }
     fn enqueue(&mut self, h: &[u8], b: &[u8]) -> i32 {
@@ -127,10 +140,14 @@ impl Socket {
             let Some(front) = self.queue.front() else {
                 return 0;
             };
+            if self.send_version == u64::MAX {
+                return self.fail(BAD);
+            }
             let end = (self.offset + budget).min(front.raw.len());
             match self.tcp.write(&front.raw[self.offset..end]) {
                 Ok(0) => return self.fail(IO),
                 Ok(n) => {
+                    self.send_version += 1;
                     budget -= n;
                     self.offset += n;
                     self.pending -= n;
@@ -180,6 +197,7 @@ impl Socket {
             pending: 0,
             poison: 0,
             generation: 0,
+            send_version: 0,
         })
     }
 }
@@ -325,6 +343,7 @@ mod tests {
                 pending: 0,
                 poison: 0,
                 generation: 0,
+                send_version: 0,
             },
             peer,
         )
