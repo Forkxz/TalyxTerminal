@@ -145,6 +145,22 @@ pub enum RunPart {
     Ic,
     Returns,
     Rolling,
+    Periods,
+    #[serde(rename = "longShort")]
+    LongShort,
+    Account,
+    Sectors,
+    Instruments,
+    Style,
+    Costs,
+    Crisis,
+    Turnover,
+    #[serde(rename = "industrySize")]
+    IndustrySize,
+    Styles,
+    Overlay,
+    Windows,
+    Brinson,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -218,6 +234,70 @@ impl ObjectPatch {
             && self.data.is_none()
             && self.run.is_none()
     }
+}
+
+/// Exact original strategy sweep axis. Validation of parameter names and
+/// combination limits remains the original Quant worker's job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Axis {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowType {
+    Anchored,
+    Rolling,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowUnit {
+    Hour,
+    Day,
+    Week,
+    Month,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PickBy {
+    Sharpe,
+    Cagr,
+    Calmar,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WalkWindow {
+    pub window_type: WindowType,
+    pub unit: WindowUnit,
+    pub train_length: u64,
+    pub test_length: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warmup_bars: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warmup_duration: Option<String>,
+}
+impl WalkWindow {
+    pub fn valid(&self) -> bool {
+        self.train_length > 0 && self.test_length > 0
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveTask {
+    pub task_id: String,
+    pub object_id: String,
+    pub origin_request: u64,
+    pub progress: Value,
+    pub cancel_attempted: bool,
+    pub cancel_uncertain: bool,
+    pub status_unavailable: bool,
 }
 
 /// Typed commands only. Effects must be authorized by the host against the
@@ -299,6 +379,35 @@ pub enum Command {
         object_id: String,
         cache_only: bool,
     },
+    StartSweep {
+        object_id: String,
+        axes: Vec<Axis>,
+        metric: Option<String>,
+        cache_only: bool,
+    },
+    StartWalk {
+        object_id: String,
+        axes: Vec<Axis>,
+        window: WalkWindow,
+        pick_by: PickBy,
+        cache_only: bool,
+    },
+    ValidateSweep {
+        object_id: String,
+        axes: Vec<Axis>,
+    },
+    ValidateWalk {
+        object_id: String,
+        axes: Vec<Axis>,
+        window: WalkWindow,
+    },
+    // These are constructed only for the exact TaskRef accepted from this panel's original action.
+    ReadTask {
+        task_id: String,
+    },
+    CancelTask {
+        task_id: String,
+    },
     CancelRun {
         run_id: String,
     },
@@ -354,6 +463,18 @@ pub enum Wire {
         state: Value,
     },
 }
+fn component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char)
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
 fn action(name: &str, input: Value) -> Wire {
     Wire::Action {
         name: format!("quant.{name}"),
@@ -381,6 +502,9 @@ impl Command {
                 | Self::MoveObject { .. }
                 | Self::DeleteObject { .. }
                 | Self::StartRun { .. }
+                | Self::StartSweep { .. }
+                | Self::StartWalk { .. }
+                | Self::CancelTask { .. }
                 | Self::CancelRun { .. }
                 | Self::AnnotateRun { .. }
                 | Self::AddCell { .. }
@@ -454,10 +578,30 @@ impl Command {
                 cell,
                 compare_to,
             } => {
-                let mut v = json!({"runId":run_id,"part":part});
-                optional(&mut v, "cell", cell.map(|x| json!(x)));
-                optional(&mut v, "compareTo", s(compare_to));
-                action("read_run", v)
+                if *part == RunPart::Summary {
+                    let mut v = json!({"runId":run_id,"part":part});
+                    optional(&mut v, "cell", cell.map(|x| json!(x)));
+                    optional(&mut v, "compareTo", s(compare_to));
+                    action("read_run", v)
+                } else {
+                    let encoded_part = serde_json::to_value(part).unwrap();
+                    let mut path = format!(
+                        "/runs/{}?part={}",
+                        component(run_id),
+                        component(encoded_part.as_str().unwrap())
+                    );
+                    if let Some(cell) = cell {
+                        path.push_str(&format!("&cell={cell}"));
+                    }
+                    if let Some(compare) = compare_to {
+                        path.push_str(&format!("&compareTo={}", component(compare)));
+                    }
+                    Wire::Route {
+                        method: "GET".into(),
+                        path,
+                        body: None,
+                    }
+                }
             }
             ReadRunTable {
                 run_id,
@@ -542,6 +686,49 @@ impl Command {
                 "start_run",
                 json!({"objectId":object_id,"mode":"single","cacheOnly":cache_only,"autoFillTicks":false,"autoFillFinancials":false}),
             ),
+            StartSweep {
+                object_id,
+                axes,
+                metric,
+                cache_only,
+            } => {
+                let mut v = json!({"objectId":object_id,"mode":"sweep","axes":axes,"cacheOnly":cache_only,"autoFillTicks":false,"autoFillFinancials":false});
+                optional(&mut v, "metric", s(metric));
+                action("start_run", v)
+            }
+            StartWalk {
+                object_id,
+                axes,
+                window,
+                pick_by,
+                cache_only,
+            } => {
+                let mut v = json!({"objectId":object_id,"mode":"walk_forward","axes":axes,"pickBy":pick_by,"cacheOnly":cache_only,"autoFillTicks":false,"autoFillFinancials":false});
+                for (k, value) in serde_json::to_value(window).unwrap().as_object().unwrap() {
+                    v[k] = value.clone();
+                }
+                action("start_run", v)
+            }
+            ValidateSweep { object_id, axes } => action(
+                "validate_object",
+                json!({"objectId":object_id,"mode":"sweep","axes":axes}),
+            ),
+            ValidateWalk {
+                object_id,
+                axes,
+                window,
+            } => action(
+                "validate_object",
+                json!({"objectId":object_id,"mode":"walk_forward","axes":axes,"window":window}),
+            ),
+            ReadTask { task_id } => Wire::Action {
+                name: "platform.tasks.get".into(),
+                input: json!({"taskId":task_id}),
+            },
+            CancelTask { task_id } => Wire::Action {
+                name: "platform.tasks.cancel".into(),
+                input: json!({"taskId":task_id}),
+            },
             CancelRun { run_id } => action("manage_run", json!({"op":"cancel","runId":run_id})),
             AnnotateRun {
                 run_id,

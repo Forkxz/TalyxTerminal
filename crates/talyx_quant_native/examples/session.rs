@@ -24,6 +24,8 @@ fn main() {
             match op {
                 "navigate" => p.accept_target(v["target"].as_str().ok_or("Missing target")?),
                 "refresh" => p.refresh(),
+                "poll_task" => p.poll_task(),
+                "cancel_task" => p.request_cancel_task(),
                 "all" => p.set_all(v["value"].as_bool().ok_or("Missing all")?),
                 "search" => p.search(
                     v["query"].as_str().unwrap_or("").into(),
@@ -85,7 +87,7 @@ fn main() {
                 .into_iter()
                 .map(|r| json!({"request":r,"wire":r.command.wire()}))
                 .collect();
-            json!({"ok":result.is_ok(),"error":result.err(),"panelError":p.error(),"unknown":p.unknown(),"state":p.capture_state(),"target":p.target(),"feed":p.feed(),"requests":requests,"changes":p.take_state_changes(),"leave":p.prepare_leave("close"),"shapes":shapes})
+            json!({"ok":result.is_ok(),"error":result.err(),"panelError":p.error(),"unknown":p.unknown(),"state":p.capture_state(),"target":p.target(),"feed":p.feed(),"activeTask":p.active_task(),"requests":requests,"changes":p.take_state_changes(),"leave":p.prepare_leave("close"),"shapes":shapes})
         } else {
             json!({"ok":false,"error":result.err()})
         };

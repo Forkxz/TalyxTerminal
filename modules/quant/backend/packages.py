@@ -82,7 +82,9 @@ def jsonc(text: str) -> dict:
 
 def host_environment_info() -> dict:
     """Descriptor for the host Python 3.13 ``.venv``."""
-    exe = Path(sys.executable).resolve()
+    # A POSIX venv often exposes a symlink to the base interpreter. Resolving
+    # this symlink discards the venv and its installed research dependencies.
+    exe = Path(sys.executable).absolute()
     env_root = exe.parent.parent if exe.parent.name.casefold() in {"scripts", "bin"} else exe.parent
     ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     return {

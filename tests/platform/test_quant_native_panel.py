@@ -7,6 +7,7 @@ Set TALYX_QUANT_NATIVE_SESSION to the built Rust example.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ class Native:
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.counts = {}
         self.frames = []
+        self.task_refs = []
 
     def exchange(self, op, **body):
         assert self.process.stdin and self.process.stdout
@@ -45,10 +47,17 @@ class Native:
             assert req["scope"] == self.scope
             if wire["kind"] == "action":
                 name = wire["name"]
-                assert name.startswith("quant.")
+                assert name.startswith("quant.") or (
+                    name in ("platform.tasks.get", "platform.tasks.cancel")
+                    and req["command"]["type"] in ("read_task", "cancel_task")
+                    and wire["input"]["taskId"] in self.task_refs
+                )
                 self.counts[name] = self.counts.get(name, 0) + 1
                 try:
                     value = await platform.call(name, wire["input"], workspace=self.workspace)
+                    if name == "quant.start_run":
+                        assert isinstance(value.get("taskId"), str) and value["taskId"].startswith("t_")
+                        self.task_refs.append(value["taskId"])
                     outcome = dict(status="ok", value=value)
                 except ContractError as error:
                     detail = error.to_dict()
@@ -57,7 +66,14 @@ class Native:
                     else:
                         outcome = dict(status="rejected", code=error.code, message=error.message)
             else:
-                assert wire["kind"] == "route" and wire["path"].split("?")[0] in ("/home", "/workspace/adopt")
+                assert wire["kind"] == "route"
+                command = req["command"]
+                is_report = command["type"] == "read_run" and command["part"] != "summary"
+                if is_report:
+                    from urllib.parse import quote
+                    assert wire["method"] == "GET" and wire["path"].split("?")[0] == "/runs/" + quote(command["run_id"], safe="-_.~")
+                else:
+                    assert wire["path"].split("?")[0] in ("/home", "/workspace/adopt")
                 path = wire["path"]
                 self.counts[path.split("?")[0]] = self.counts.get(path.split("?")[0], 0) + 1
                 value = await route(platform, "quant", wire["method"], path, self.workspace, wire["body"])
@@ -221,4 +237,249 @@ def test_quant_native_real_workspace_product_slice(tmp_path: Path):
             finally:
                 native.close()
 
+    run(scenario())
+
+
+@pytest.mark.skipif(not SESSION, reason="build native Quant session example first")
+def test_quant_native_original_task_ref_and_terminal_failure(tmp_path: Path):
+    """Original task action, not a mock final run or an invented completion.
+    This fixture does not offer Quant's full research data requirements.
+    A cache-only missing-input outcome must be reported, not as a successful run.
+    """
+    async def scenario():
+        async with real_modules(tmp_path, "quant") as platform:
+            ws = await platform.workspace("Native run task fixture")
+            native = Native(ws, "native-task-panel")
+            try:
+                await native.op(platform, "mount", scope=native.scope, state={})
+                started = await native.op(platform, "submit", command=dict(
+                    type="create_object", kind="strategy", name="Native cached task",
+                    folder=None, preset="strategy_ma_cross", copy_of=None))
+                obj = started["feed"]["detail"]
+                # Actual supported validation against original Python strategy.
+                axes = [{"name":"fast", "values":[5,10]}]
+                validated = await native.op(platform, "submit", command=dict(
+                    type="validate_sweep", object_id=obj["objectId"], axes=axes))
+                assert validated["feed"]["validation"]["valid"] is True, validated["panelError"]
+
+                # The repository fixture Market intentionally lacks usable strategy
+                # research inputs. No real provider fills, credits or package
+                # installs are authorized by this test.
+                out = await native.op(platform, "submit", command=dict(
+                    type="start_run", object_id=obj["objectId"], cache_only=True))
+                assert len(native.task_refs)==1
+                task_id=native.task_refs[0]
+                for _ in range(80):
+                    if out["activeTask"] is None:
+                        break
+                    await asyncio.sleep(0.05)
+                    out = await native.op(platform, "poll_task")
+                assert out["activeTask"] is None, out
+                actual = await platform.call("platform.tasks.get", {"taskId":task_id}, workspace=ws)
+                assert actual["taskId"]==task_id and actual["module"]=="quant" and actual["action"]=="quant.start_run"
+                assert actual["state"] in ("failed","cancelled"), actual
+                assert out["feed"]["last_task"]["taskId"]==task_id
+                assert out["feed"]["last_task"]["state"]==actual["state"]
+                assert out["target"]["type"]=="object"  # failed task is not a run receipt
+                native.frame()
+                print("QUANT_REAL_TASK", json.dumps(dict(actualState=actual["state"],
+                    error=actual.get("error",{}).get("code"), taskCalls=native.counts), sort_keys=True))
+            finally:
+                native.close()
+    run(scenario())
+
+
+def synthetic_market_root(tmp_path: Path):
+    """Real original Market on deterministic local histories, no provider egress."""
+    from tests.platform.test_quant_market import modules_root
+    root = modules_root(tmp_path)
+    # Extend a disposable copy of the original replay Market fixture with six
+    # synthetic instruments. No original module/fixture file is changed.
+    replay = root / "localmarket" / "backend" / "entry.py"
+    source = replay.read_text()
+    marker = '        async def history(source_id, target, kind, timeframe, price_basis, start, end, archive=None):'
+    assert source.count(marker) == 1
+    source = source.replace(marker, """
+        for i in range(6):
+            symbol = "FQNT" + chr(65+i)
+            self.identity.upsert_listings("US", [{"code":symbol,"assetClass":"equity",
+                "securityType":"common_stock","mic":"XNYS","currency":"USD"}], source="nasdaqtrader")
+            day = np.arange(len(spy_open), dtype=float)
+            p = 100. + day * (0.04 + i*.009) + (1+i*.17) * np.sin(day/(5.+i) + i)
+            histories[symbol] = ({"time":spy_open,"close_time":spy_close,
+                "open":p*.999,"high":p*1.003,"low":p*.997,"close":p,
+                "volume":10000.+day*(i+1)}, [])
+""" + marker)
+    replay.write_text(source)
+    return root, ["US:FQNT" + chr(65+i) for i in range(6)]
+
+
+@pytest.mark.skipif(not SESSION, reason="build native Quant session example first")
+def test_quant_native_cached_signal_and_original_report(tmp_path: Path):
+    root, symbols = synthetic_market_root(tmp_path)
+
+    async def scenario():
+        async with real_modules(tmp_path, "quant", root=root) as platform:
+            ws = await platform.workspace("Native signal fixture")
+            for symbol in symbols:
+                cached = await platform.call("market.read_data", {
+                    "symbols":[symbol], "timeframe":"1d", "start":"2025-01-01", "end":"2025-12-31",
+                    "adjustment":"raw",
+                }, workspace=ws)
+                assert len(cached["rows"]) > 100  # public action has a bounded first page
+            native = Native(ws, "native-signal-panel")
+            try:
+                await native.op(platform, "mount", scope=native.scope, state={})
+                out = await native.op(platform, "submit", command=dict(type="create_object",
+                    kind="signal", name="Synthetic cached momentum", folder=None,
+                    preset="signal_momentum_20d", copy_of=None))
+                obj = out["feed"]["detail"]
+                out = await native.op(platform, "submit", command=dict(type="update_object",
+                    object_id=obj["objectId"], revision=revision(obj),
+                    patch={"data":{"symbols":symbols,"timeframe":"1d","start":"2025-01-01",
+                        "end":"2025-12-31","adjustment":"raw"},
+                        "run":{"filters":{"halted":False,"excludeSt":False,"newListingDays":0,
+                            "illiquidPercentile":0.0},"includeFunding":False,"includeStampDuty":False,
+                            "enforcePriceLimits":False,"groups":3}}))
+                assert not out["panelError"], out["panelError"]
+                out = await native.op(platform, "submit", command=dict(type="start_run",
+                    object_id=obj["objectId"],cache_only=True))
+                assert len(native.task_refs) == 1
+                task_id = native.task_refs[0]
+                for _ in range(300):
+                    if out["activeTask"] is None:
+                        break
+                    await asyncio.sleep(0.1)
+                    out = await native.op(platform, "poll_task")
+                assert out["activeTask"] is None
+                actual = await platform.call("platform.tasks.get", {"taskId":task_id}, workspace=ws)
+                print("QUANT_CACHED_SIGNAL_TASK", json.dumps({k:actual.get(k) for k in ("taskId","state","error","progress")}, sort_keys=True))
+                assert actual["state"] == "completed", actual
+                assert out["target"]["type"] == "run"
+                run_id = actual["result"]["runId"]
+                assert out["feed"]["run"]["runId"] == run_id
+                assert out["feed"]["run"]["state"] == "completed"
+                assert out["feed"]["run_part"]["runId"] == run_id
+                original = await route(platform, "quant", "GET", f"/runs/{run_id}?part=results", ws)
+                assert out["feed"]["run_part"] == original
+                native.frame()
+                table = await native.op(platform, "run_table", table="daily")
+                assert table["feed"]["run_table"]
+                native.frame()
+                print("QUANT_CACHED_SIGNAL_REPORT", json.dumps({
+                    "run":run_id,"task":task_id,"calls":native.counts,
+                    "sections":list(original["data"]["sections"]),
+                    "frames":native.frames,
+                    "metrics":original["data"]["metrics"]}, sort_keys=True))
+            finally:
+                native.close()
+    run(scenario())
+
+
+
+@pytest.mark.skipif(not SESSION, reason="build native Quant session example first")
+def test_quant_native_cached_strategy_original_rust_engine(tmp_path: Path):
+    """Actual original strategy adapter + built Rust/PyO3 core on synthetic bars."""
+    from modules.quant.native.strategy_engine.native_bridge import load_rust_engine, compute_local_source_hash
+    try:
+        engine = load_rust_engine()
+    except ModuleNotFoundError:
+        pytest.skip("build original Quant engine extension first")
+    assert engine.abi_version() == 2 and engine.source_hash() == compute_local_source_hash()
+    root, symbols = synthetic_market_root(tmp_path)
+    async def scenario():
+        async with real_modules(tmp_path, "quant", root=root) as platform:
+            ws = await platform.workspace("Native strategy fixture")
+            symbol=symbols[0]
+            cached = await platform.call("market.read_data", {
+                "symbols":[symbol],"timeframe":"1d","start":"2025-01-01","end":"2025-12-31","adjustment":"raw"
+            },workspace=ws)
+            assert len(cached["rows"])>100
+            native=Native(ws,"native-strategy-panel")
+            try:
+                await native.op(platform,"mount",scope=native.scope,state={})
+                out=await native.op(platform,"submit",command=dict(type="create_object",kind="strategy",
+                    name="Synthetic cached crossover",folder=None,preset="strategy_ma_cross",copy_of=None))
+                obj=out["feed"]["detail"]
+                out=await native.op(platform,"submit",command=dict(type="update_object",object_id=obj["objectId"],
+                    revision=revision(obj),patch={"data":{"symbols":[symbol],"timeframe":"1d",
+                        "start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},
+                        "params":{"fast":5,"slow":20},"run":{"benchmark":{"kind":"hold"},
+                        "riskFree":{"basis":"zero"}}}))
+                assert not out["panelError"],out["panelError"]
+                out=await native.op(platform,"submit",command=dict(type="start_run",object_id=obj["objectId"],cache_only=True))
+                assert len(native.task_refs)==1
+                task_id=native.task_refs[0]
+                for _ in range(400):
+                    if out["activeTask"] is None: break
+                    await asyncio.sleep(0.1)
+                    out=await native.op(platform,"poll_task")
+                assert out["activeTask"] is None
+                actual=await platform.call("platform.tasks.get",{"taskId":task_id},workspace=ws)
+                print("QUANT_CACHED_STRATEGY_TASK",json.dumps({k:actual.get(k) for k in ("taskId","state","error","progress")},sort_keys=True))
+                assert actual["state"]=="completed",actual
+                run_id=actual["result"]["runId"]
+                assert out["target"]["type"]=="run" and out["feed"]["run"]["runId"]==run_id
+                original=await route(platform,"quant","GET",f"/runs/{run_id}?part=results",ws)
+                assert out["feed"]["run_part"]==original
+                assert original["data"]
+                native.frame()
+                for table in ("orders","trades"):
+                    out=await native.op(platform,"run_table",table=table)
+                    assert out["feed"]["run_table"]
+                    native.frame()
+                print("QUANT_CACHED_STRATEGY_REPORT",json.dumps({"run":run_id,"task":task_id,
+                    "engineBuildId":engine.engine_build_id(),"sourceHash":engine.source_hash(),
+                    "calls":native.counts,"metrics":actual["result"]["metrics"],
+                    "frames":native.frames},sort_keys=True))
+            finally:
+                native.close()
+    run(scenario())
+
+
+@pytest.mark.skipif(not SESSION, reason="build native Quant session example first")
+def test_quant_native_cached_allocation_original_optimizer(tmp_path: Path):
+    """Original allocation solver and immutable report, on deterministic local data."""
+    root, symbols=synthetic_market_root(tmp_path)
+    async def scenario():
+        async with real_modules(tmp_path,"quant",root=root) as platform:
+            ws=await platform.workspace("Native allocation fixture")
+            for symbol in symbols[:3]:
+                cached=await platform.call("market.read_data",{"symbols":[symbol],"timeframe":"1d",
+                    "start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},workspace=ws)
+                assert len(cached["rows"])>100
+            native=Native(ws,"native-allocation-panel")
+            try:
+                await native.op(platform,"mount",scope=native.scope,state={})
+                out=await native.op(platform,"submit",command=dict(type="create_object",kind="allocation",
+                    name="Synthetic cached allocation",folder=None,preset="allocation_hrp",copy_of=None))
+                obj=out["feed"]["detail"]
+                out=await native.op(platform,"submit",command=dict(type="update_object",object_id=obj["objectId"],
+                    revision=revision(obj),patch={"data":{"symbols":symbols[:3],"timeframe":"1d",
+                        "start":"2025-01-01","end":"2025-12-31"},
+                        "params":{"lookback":40,"frequency":"monthly","risk_free":"zero","benchmark":""}}))
+                assert not out["panelError"],out["panelError"]
+                out=await native.op(platform,"submit",command=dict(type="start_run",object_id=obj["objectId"],cache_only=True))
+                assert len(native.task_refs)==1
+                task_id=native.task_refs[0]
+                for _ in range(400):
+                    if out["activeTask"] is None: break
+                    await asyncio.sleep(0.1)
+                    out=await native.op(platform,"poll_task")
+                assert out["activeTask"] is None
+                actual=await platform.call("platform.tasks.get",{"taskId":task_id},workspace=ws)
+                print("QUANT_CACHED_ALLOCATION_TASK",json.dumps({k:actual.get(k) for k in ("taskId","state","error","progress")},sort_keys=True))
+                assert actual["state"]=="completed",actual
+                run_id=actual["result"]["runId"]
+                assert out["target"]["type"]=="run" and out["feed"]["run"]["runId"]==run_id
+                original=await route(platform,"quant","GET",f"/runs/{run_id}?part=results",ws)
+                assert out["feed"]["run_part"]==original
+                native.frame()
+                table=await native.op(platform,"run_table",table="periods")
+                assert table["feed"]["run_table"]
+                native.frame()
+                print("QUANT_CACHED_ALLOCATION_REPORT",json.dumps({"run":run_id,"task":task_id,
+                    "calls":native.counts,"metrics":actual["result"]["metrics"],"frames":native.frames},sort_keys=True))
+            finally:
+                native.close()
     run(scenario())

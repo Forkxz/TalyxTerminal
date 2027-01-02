@@ -112,7 +112,26 @@ impl QuantPanel {
             });
             if let Some(e)=self.error.clone(){ui.colored_label(Color32::from_rgb(240,130,108),e);}
             if let Some(e)=self.unknown.clone(){ui.colored_label(Color32::from_rgb(235,180,85),format!("Uncertain action: {e}. Check original worker before reloading."));if ui.button("I reviewed the original state · reload").clicked(){let res=self.reconcile_after_review();self.report(res);}}
-            if self.busy(){ui.horizontal(|ui|{ui.spinner();ui.label("Waiting for authoritative result…");});}
+            if let Some(task)=self.active_task().cloned() {
+                ui.group(|ui|{
+                    ui.strong("Original Quant task");
+                    let stage=task.progress.get("stage").and_then(Value::as_str).unwrap_or("Requested");
+                    ui.horizontal(|ui|{ui.spinner();ui.label(stage);if let Some(msg)=task.progress.get("message").and_then(Value::as_str){ui.label(msg);}});
+                    if let Some(p)=task.progress.get("progress").or_else(||task.progress.get("pct")).and_then(Value::as_f64).filter(|p|p.is_finite()&&(0.0..=1.0).contains(p)){ui.add(egui::ProgressBar::new(p as f32).show_percentage());}
+                    if task.cancel_attempted{ui.label(if task.cancel_uncertain{"Cancellation response uncertain; observing original state."}else{"Cancellation requested; awaiting original terminal state."});}
+                    ui.horizontal(|ui|{
+                        if ui.button("Check task").clicked(){let res=self.poll_task();self.report(res);}
+                        if ui.add_enabled(!task.cancel_attempted&&!task.status_unavailable,egui::Button::new("Request cancellation")).clicked(){let res=self.request_cancel_task();self.report(res);}
+                    });
+                });
+                // Retained task observation only: no automatic retry of execution or cancellation.
+                let now=ui.input(|i|i.time);
+                if !task.status_unavailable && now-self.ui.last_task_poll>=0.3 {
+                    self.ui.last_task_poll=now;
+                    let res=self.poll_task();self.report(res);
+                }
+                if !task.status_unavailable {ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));}
+            } else if self.busy(){ui.horizontal(|ui|{ui.spinner();ui.label("Waiting for authoritative result…");});}
             if self.reading(){ui.horizontal(|ui|{ui.spinner();ui.label("Loading research…");});}
             if self.draft_dirty(){ui.colored_label(Color32::from_rgb(235,180,85),"Unsaved edit — save or discard before leaving.");}
             ui.separator();
@@ -130,7 +149,7 @@ impl QuantPanel {
                     ui.strong("Review action");ui.label(match &command {
                         Command::DeleteObject{..}=>"Delete this research object and its project, using original Quant’s undo backup.",
                         Command::DeleteCell{..}=>"Delete this notebook cell.",
-                        Command::StartRun{..}=>"Run the saved research using existing cached data. No automatic data purchases or fills.",
+                        Command::StartRun{..}|Command::StartSweep{..}|Command::StartWalk{..}=>"Run the saved research using existing cached data. No automatic data purchases or fills.",
                         Command::CancelRun{..}=>"Request cancellation through original Quant.",
                         _=>"Submit this change to the original Quant worker.",
                     });
@@ -519,6 +538,9 @@ impl QuantPanel {
                 }
             });
         });
+        if row.kind == Kind::Strategy && row.workspace_id == self.scope().workspace_id {
+            self.run_modes_ui(ui, id);
+        }
         if let Some(v) = self.feed().validation.as_ref() {
             if v.get("valid").and_then(Value::as_bool) == Some(true) {
                 ui.colored_label(Color32::from_rgb(100, 200, 140), "Validation passed");
@@ -577,6 +599,39 @@ impl QuantPanel {
                 }
             }
         }
+    }
+    fn run_modes_ui(&mut self, ui: &mut Ui, id: &str) {
+        egui::CollapsingHeader::new("Strategy validation and run modes").show(ui,|ui|{
+            ui.label("Parameter sweep and walk-forward use the original Quant engine and its own validation rules.");
+            ui.add_enabled_ui(!self.busy()&&!self.draft_dirty(),|ui|{
+                ui.horizontal(|ui|{ui.label("Parameter");ui.text_edit_singleline(&mut self.ui.run_axis_name);});
+                ui.horizontal(|ui|{ui.label("Values (JSON array)");ui.text_edit_singleline(&mut self.ui.run_axis_values);});
+                if ui.button("Add parameter axis").clicked(){
+                    let result=(||{
+                        let name=self.ui.run_axis_name.trim().to_owned();
+                        let values:Vec<Value>=serde_json::from_str(&self.ui.run_axis_values).map_err(|e|e.to_string())?;
+                        if name.is_empty()||values.len()<2||self.ui.run_axes.iter().any(|a|a.name==name){return Err("Enter a new parameter name and at least two values".into())}
+                        self.ui.run_axes.push(Axis{name,values:Some(values),start:None,stop:None,step:None});
+                        self.ui.run_axis_name.clear();self.ui.run_axis_values.clear();
+                        Ok(())
+                    })();self.report(result);
+                }
+                let mut remove=None;
+                for (i,a) in self.ui.run_axes.iter().enumerate(){ui.horizontal(|ui|{ui.label(format!("{}: {}",a.name,serde_json::to_value(&a.values).unwrap()));if ui.small_button("Remove").clicked(){remove=Some(i);}});}
+                if let Some(i)=remove{self.ui.run_axes.remove(i);}
+                if ui.add_enabled(!self.ui.run_axes.is_empty(),egui::Button::new("Validate sweep")).clicked(){
+                    let res=self.submit(Command::ValidateSweep{object_id:id.into(),axes:self.ui.run_axes.clone()});self.report(res);
+                }
+                if ui.add_enabled(!self.ui.run_axes.is_empty(),egui::Button::new("Run cached sweep…")).clicked(){
+                    self.ui.confirm=Some(Command::StartSweep{object_id:id.into(),axes:self.ui.run_axes.clone(),metric:Some("dailySharpe".into()),cache_only:true});
+                }
+                if self.ui.walk_train==0{self.ui.walk_train=12;}if self.ui.walk_test==0{self.ui.walk_test=3;}
+                ui.horizontal(|ui|{ui.label("Train (months)");ui.add(egui::DragValue::new(&mut self.ui.walk_train).range(1..=600));ui.label("Test (months)");ui.add(egui::DragValue::new(&mut self.ui.walk_test).range(1..=600));});
+                let window=WalkWindow{window_type:WindowType::Rolling,unit:WindowUnit::Month,train_length:self.ui.walk_train,test_length:self.ui.walk_test,warmup_bars:None,warmup_duration:None};
+                if ui.add_enabled(!self.ui.run_axes.is_empty(),egui::Button::new("Validate rolling walk-forward")).clicked(){let res=self.submit(Command::ValidateWalk{object_id:id.into(),axes:self.ui.run_axes.clone(),window:window.clone()});self.report(res);}
+                if ui.add_enabled(!self.ui.run_axes.is_empty(),egui::Button::new("Run cached rolling walk-forward…")).clicked(){self.ui.confirm=Some(Command::StartWalk{object_id:id.into(),axes:self.ui.run_axes.clone(),window,pick_by:PickBy::Sharpe,cache_only:true});}
+            });
+        });
     }
     fn cells_ui(&mut self, ui: &mut Ui, id: &str, part: &Value, rv: Option<Revision>) {
         ui.heading("Notebook cells");
@@ -800,6 +855,21 @@ impl QuantPanel {
                 ("Risk", RunPart::Risk),
                 ("Sweep", RunPart::Sweep),
                 ("Walk-forward", RunPart::WalkForward),
+                ("Rolling", RunPart::Rolling),
+                ("Periods", RunPart::Periods),
+                ("Long/short", RunPart::LongShort),
+                ("Account", RunPart::Account),
+                ("Sectors", RunPart::Sectors),
+                ("Instruments", RunPart::Instruments),
+                ("Style", RunPart::Style),
+                ("Costs", RunPart::Costs),
+                ("Crisis", RunPart::Crisis),
+                ("Turnover", RunPart::Turnover),
+                ("Industry/size", RunPart::IndustrySize),
+                ("Styles", RunPart::Styles),
+                ("Overlay", RunPart::Overlay),
+                ("Windows", RunPart::Windows),
+                ("Brinson", RunPart::Brinson),
             ] {
                 if ui.small_button(name).clicked() {
                     let res = self.read_run_part(part);
@@ -808,6 +878,7 @@ impl QuantPanel {
             }
         });
         if let Some(p) = self.feed().run_part.as_ref() {
+            crate::report::render_figures(ui, p, run["objectKind"].as_str());
             data_table(ui, p);
             json_display(ui, "Original report projection", p);
         }

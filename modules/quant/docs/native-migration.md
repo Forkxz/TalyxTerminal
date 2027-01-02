@@ -4,7 +4,7 @@ Native crate: `crates/talyx_quant_native`, package `talyx-quant-native`.
 Quant alone owns the native Quant views and domain/controller. Shell owns Dock,
 Host/session/permission/persistence orchestration; Market and Chart remain
 independent. No module protocol or original Python/TypeScript entrypoint is replaced
-by this first slice. Existing `talyx_quant_engine` is already the Rust strategy
+by this workbench migration. Existing `talyx_quant_engine` is already the Rust strategy
 execution engine behind the original Python bridge (PyO3)—keep using the original
 worker; do not create a second order matcher/backtest engine.
 
@@ -14,16 +14,16 @@ worker; do not create a second order matcher/backtest engine.
 |---|---|
 | QuantShell / Home, workspace-scoped directory, search, kind/folder filters, presets, creation and navigation | Native controller and egui view; original authoritative public actions and private home/adopt routes |
 | Versioned project object operations (rename, move, copy, delete, formula, data/parameter settings) | Native using expectedVersion + expectedProjectDigest; unchanged worker/validation/store; unsupported complex editors use original compatibility |
-| Signal / Allocation / Strategy setup, underlying data/material plan, formula/code validation | Native shared editing and formula validation; dedicated data source selectors, code editor, run-mode setup, publish and full advanced reports still require parity |
-| Single run, histories, representative run, immutable result/report projections, run table, note/star/cancel | Native request/control/history/report and table baseline; cached run command goes to original worker; full successful engine end-to-end, plot/layout, sweep/walk-forward/analysis setup still require parity |
+| Signal / Allocation / Strategy setup, underlying data/material plan, formula/code validation | Native shared editing and formula validation; native single/sweep/walk-forward setup and original validations; dedicated data source selectors, code editor, publish and advanced analyses still require parity |
+| Single run, histories, representative run, immutable result/report projections, run table, note/star/cancel | Native request/control/history, original scoped task polling/cancel, section/table reads, notes and stars, genuine successful cache-only Signal/Allocation/Strategy runs; core result charts are native; remaining advanced visualizations, full sweep/walk-forward report workflows, comparison and analyses require parity |
 | Notebook persisted cells (read/add/replace/delete) | Native version/digest-based operations; rich outputs, live kernel streams, execution queue, interrupts, session leave semantics and extraction stay original until migrated |
 | Immutable snapshot Library | Native browse items/version metadata and pages; import/publish, values, code/report/refs, compare and archive stay original |
 | Package settings | Native status; install/uninstall, original optional packages, environment ownership stay original |
-| Original strategy execution `talyx_quant_engine` | Existing Rust/PyO3 native engine retained; Python adapter/immutable material planning, reporting and store compatibility remain |
+| Original strategy execution `talyx_quant_engine` | Existing Rust/PyO3 native engine retained and validated through actual cached strategy; Python adapter/immutable material planning, reporting and store compatibility remain |
 | Signal/math, allocation optimizer, notebook runtime, material storage, triggers, notifications | Original Python/NumPy/Pandas/CVXPY/other dependencies; migrate domain pieces while preserving original numerical/data semantics and Python strategy/notebook code compatibility |
 | Host/module ACL, cross-module Market instruments and Chart layers, Developer coordination | Not Quant-native ownership; original fixture/compatibility interface, no duplicated Shell, Chart or providers |
 
-This is a functional native frontend slice, **not yet a full Quant replacement**.
+This is a functional native research workbench, **not yet a full Quant replacement**.
 Migration priority: usable functional parity first, not additional standalone performance
 optimizations. Build out the missing dedicated editors, result views and interactive
 Notebook workflow, then migrate backend domains with equivalence tests against original
@@ -43,7 +43,17 @@ until embedding/feature compatibility is proven.
   using `take_requests()`. `request.command.wire()` maps known typed operations to
   the exact original public `quant.*` action or private route. Shell enforces actual
   ACL/caller/module/workspace/generation, handles user confirmations and transport;
-  the library cannot make network/file/system calls. Deliver authoritative
+  exact original `platform.tasks.get` and `platform.tasks.cancel` are permitted
+  only for an accepted task reference in the mounted Quant workspace. Original
+  `quant.start_run` returns `{taskId}`; it is **not** a run identity. Only the
+  completed original task record with matching taskId/action/module/workspace/
+  objectId and authoritative runId permits opening a report. ACK to cancel is
+  not terminal. Detached panels do not cancel accepted tasks. Report summaries
+  use the public original `quant.read_run` action; full report sections use
+  the existing frontend's private GET `/runs/{encodedRunId}?part=…` after
+  authorized run summary validation, with typed section/cell/compare identity.
+  No generic platform or route pass-through is exposed.
+  The library cannot make network/file/system calls. Deliver authoritative
   `Reply { scope, id, outcome }`; stale/disposed/foreign correlations are rejected.
   For known `not_started` failures use Rejected; for lost/ambiguous attempted
   effects use Unknown. Never replay unknown mutations; explicit review/reload required.
@@ -59,9 +69,18 @@ until embedding/feature compatibility is proven.
   workbench fallback, not a fake UI or transport. Preserve exact saved state and
   original participant authority; no unsupported workflow is marked migrated.
 
-The native library accepts **opaque authoritative JSON** for rich report projections
-while enforcing object version/digest/identity and typed commands at action boundaries.
-The scope is not security enforcement; the original Host is.
+The native library retains **opaque authoritative JSON** for rich report
+projections while enforcing identity and typed commands at action boundaries.
+It enables serde_json float round-trip decoding, so original report numbers
+survive the Rust JSON transport exactly. Native Quant-owned egui plots cover
+original line/scatter/vertical bar report traces (explicit null breaks and real
+date spacing), Signal quantile/event study/daily and cumulative IC/IC decay/
+turnover, and Allocation equity/drawdown (separate explicit scales) and turnover.
+The same original rich source remains available through the raw report view
+and compatibility participant. Unsupported stacked/heatmap/multi-axis/shaded
+or other plot types are visibly unsupported instead of drawn incorrectly.
+This crate is not a new Chart plugin. The scope is not security enforcement;
+the original Host is.
 
 ## Build and exercise
 
@@ -85,3 +104,28 @@ to the original action/private route handlers and returns their true JSON outcom
 The Rust session uses the same `QuantPanel::show` and controller as the future Shell,
 including actual egui frames. This does not test full original Electron or native GUI
 transport/session authority; the Shell integration gate remains independent.
+
+
+### Original engine and cached-run validation
+
+On Linux, build the existing engine from its unchanged checked-in sources:
+```sh
+PYO3_PYTHON="$(command -v python)" cargo build --locked   --manifest-path crates/talyx_quant_engine/Cargo.toml --features extension-module
+cp crates/talyx_quant_engine/target/debug/libtalyx_quant_engine.so   modules/quant/native/strategy_engine/_talyx_quant_engine.so
+```
+The binary is ignored by git. The original bridge enforces ABI and source
+hash. The cached strategy test is skipped if the binary is not built, and
+runs it for real when supplied. Quant's host interpreter descriptor retains
+the venv interpreter path (rather than resolving a POSIX symlink to the
+base executable, which loses installed packages).
+
+The genuine integration test uses disposable copies of original local Market
+replay fixture and six synthetic US listings, never a real quote/provider or
+order. Signal (six instruments), HRP Allocation (three instruments) and MA
+crossover Strategy (one instrument) all use exact original worker admission,
+immutable inputs, actual isolated execution, terminal task identity and full
+report projection. A separate missing cached-input case expects genuine
+terminal failure; no fabricated completion. Native report feed is compared
+against the original private report HTTP result, and original run-table
+actions and real headless egui frames are exercised. This is not a GUI
+platform packaging test or an investment recommendation.

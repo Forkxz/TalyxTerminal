@@ -296,3 +296,121 @@ fn concurrent_refresh_cannot_rebase_unsaved_draft() {
         .is_err()
     );
 }
+
+fn task_record(task: &str, state: &str) -> Value {
+    json!({"taskId":task,"workspaceId":"ws","module":"quant","action":"quant.start_run","state":state,
+        "progress":{"stage":"preparing","progress":0.3},"result":null,"error":null})
+}
+fn loaded_research() -> QuantPanel {
+    let mut p = p(json!({}));
+    p.take_requests();
+    p.navigate(Target::Object {
+        object_id: "a".into(),
+    })
+    .unwrap();
+    let r = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Summary,
+                ..
+            }
+        )
+    });
+    ok(&mut p, &r, object("a", 1));
+    p
+}
+#[test]
+fn accepted_task_is_not_run_and_cancel_ack_is_not_terminal() {
+    let mut p = loaded_research();
+    p.submit(Command::StartRun {
+        object_id: "a".into(),
+        cache_only: true,
+    })
+    .unwrap();
+    let start = get(&mut p, |c| matches!(c, Command::StartRun { .. }));
+    ok(&mut p, &start, json!({"taskId":"t_one"}));
+    assert_eq!(p.active_task().unwrap().task_id, "t_one");
+    let poll = get(&mut p, |c| matches!(c, Command::ReadTask { .. }));
+    assert_eq!(
+        poll.command.wire(),
+        Wire::Action {
+            name: "platform.tasks.get".into(),
+            input: json!({"taskId":"t_one"})
+        }
+    );
+    p.request_cancel_task().unwrap();
+    assert!(!ok(&mut p, &poll, task_record("t_one", "running")));
+    let cancel = get(&mut p, |c| matches!(c, Command::CancelTask { .. }));
+    ok(&mut p, &cancel, task_record("t_one", "running"));
+    assert!(p.active_task().unwrap().cancel_attempted);
+    assert!(p.request_cancel_task().is_err());
+    assert!(
+        p.submit(Command::StartRun {
+            object_id: "a".into(),
+            cache_only: true
+        })
+        .is_err()
+    );
+    p.poll_task().unwrap();
+    let r = get(&mut p, |c| matches!(c, Command::ReadTask { .. }));
+    let mut cancelled = task_record("t_one", "cancelled");
+    cancelled["error"] = json!({"code":"cancelled","message":"Cancelled by original worker","execution":"failed","effects":"may_have_occurred"});
+    ok(&mut p, &r, cancelled);
+    assert!(p.active_task().is_none());
+    assert!(matches!(p.target(), Target::Object { .. }));
+    assert_eq!(p.feed().last_task.as_ref().unwrap()["state"], "cancelled");
+}
+#[test]
+fn task_completion_exact_identity_and_run_projection() {
+    let mut p = loaded_research();
+    p.submit(Command::StartRun {
+        object_id: "a".into(),
+        cache_only: true,
+    })
+    .unwrap();
+    let started = get(&mut p, |c| matches!(c, Command::StartRun { .. }));
+    ok(&mut p, &started, json!({"taskId":"t_two"}));
+    let poll = get(&mut p, |c| matches!(c, Command::ReadTask { .. }));
+    let mut done = task_record("t_two", "completed");
+    done["result"] = json!({"runId":"run-actual","objectId":"a","workspaceId":"ws"});
+    ok(&mut p, &poll, done);
+    assert!(p.active_task().is_none());
+    assert_eq!(
+        p.target(),
+        &Target::Run {
+            run_id: "run-actual".into(),
+            cell: None,
+            compare_to: None
+        }
+    );
+    let requests = p.take_requests();
+    assert!(
+        requests
+            .iter()
+            .any(|r| matches!(&r.command,Command::ReadRun{run_id,..} if run_id=="run-actual"))
+    );
+}
+#[test]
+fn wrong_task_subject_quarantine_and_no_replay() {
+    let mut p = loaded_research();
+    p.submit(Command::StartRun {
+        object_id: "a".into(),
+        cache_only: true,
+    })
+    .unwrap();
+    let started = get(&mut p, |c| matches!(c, Command::StartRun { .. }));
+    ok(&mut p, &started, json!({"taskId":"t_three"}));
+    let poll = get(&mut p, |c| matches!(c, Command::ReadTask { .. }));
+    ok(&mut p, &poll, task_record("t_wrong", "completed"));
+    assert!(p.unknown().is_some());
+    assert!(p.active_task().unwrap().status_unavailable);
+    assert!(p.request_cancel_task().is_err());
+    assert!(
+        p.submit(Command::StartRun {
+            object_id: "a".into(),
+            cache_only: true
+        })
+        .is_err()
+    );
+}

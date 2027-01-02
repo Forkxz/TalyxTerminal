@@ -69,6 +69,8 @@ enum Slot {
     Library,
     Packages,
     Validation,
+    Task,
+    TaskCancel,
     Mutation,
 }
 impl Slot {
@@ -95,7 +97,9 @@ impl Slot {
             ReadRun { .. } => Self::RunPart,
             ReadRunTable { .. } => Self::RunTable,
             ReadLibrary { .. } => Self::Library,
-            ValidateObject { .. } => Self::Validation,
+            ValidateObject { .. } | ValidateSweep { .. } | ValidateWalk { .. } => Self::Validation,
+            ReadTask { .. } => Self::Task,
+            CancelTask { .. } => Self::TaskCancel,
             _ => Self::Mutation,
         }
     }
@@ -120,6 +124,7 @@ pub struct Feed {
     pub library_next: Option<String>,
     pub packages: Option<Value>,
     pub validation: Option<Value>,
+    pub last_task: Option<Value>,
 }
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UiState {
@@ -143,6 +148,12 @@ pub(crate) struct UiState {
     pub confirm: Option<Command>,
     pub section: Option<ObjectPart>,
     pub new_folder: String,
+    pub run_axis_name: String,
+    pub run_axis_values: String,
+    pub run_axes: Vec<Axis>,
+    pub walk_train: u64,
+    pub walk_test: u64,
+    pub last_task_poll: f64,
 }
 
 /// A single instance of Quant's original workspace panel. The embedder must
@@ -163,6 +174,7 @@ pub struct QuantPanel {
     pub(crate) unknown: Option<String>,
     pub(crate) invalidated: bool,
     mounted: bool,
+    active_task: Option<ActiveTask>,
 }
 impl QuantPanel {
     /// Saved opaque state is preserved on untouched captures. Canonical targets
@@ -216,6 +228,7 @@ impl QuantPanel {
             unknown: None,
             invalidated: false,
             mounted: false,
+            active_task: None,
         })
     }
     pub fn scope(&self) -> &Scope {
@@ -244,6 +257,43 @@ impl QuantPanel {
     }
     pub fn busy(&self) -> bool {
         self.pending.values().any(Command::is_write)
+            || self
+                .active_task
+                .as_ref()
+                .is_some_and(|t| !t.status_unavailable)
+    }
+    pub fn active_task(&self) -> Option<&ActiveTask> {
+        self.active_task.as_ref()
+    }
+    /// Polling is idempotent and can only address the exact accepted TaskRef.
+    /// The embedding Shell owns the actual scheduling and original task API auth.
+    pub fn poll_task(&mut self) -> Result<(), String> {
+        let t = self.active_task.as_ref().ok_or("No accepted task")?;
+        if self
+            .pending
+            .values()
+            .any(|c| matches!(c, Command::ReadTask { .. } | Command::CancelTask { .. }))
+        {
+            return Ok(());
+        }
+        self.enqueue(Command::ReadTask {
+            task_id: t.task_id.clone(),
+        })
+    }
+    pub fn request_cancel_task(&mut self) -> Result<(), String> {
+        let t = self.active_task.as_ref().ok_or("No accepted task")?;
+        if t.cancel_attempted || t.status_unavailable {
+            return Err("Cancellation already requested or task status unavailable; inspect original task status.".into());
+        }
+        let id = t.task_id.clone();
+        // A previous read might return out of order. Retire only that observation;
+        // never cancel/replay the actual action.
+        self.pending
+            .retain(|_, c| !matches!(c, Command::ReadTask { .. }));
+        self.queue.retain(|q| self.pending.contains_key(&q.id));
+        self.enqueue(Command::CancelTask { task_id: id })?;
+        self.active_task.as_mut().unwrap().cancel_attempted = true;
+        Ok(())
     }
     pub fn reading(&self) -> bool {
         self.pending.values().any(|c| !c.is_write())
@@ -282,7 +332,10 @@ impl QuantPanel {
         Ok(())
     }
     pub fn prepare_leave(&self, _reason: &str) -> LeaveDecision {
-        if self.busy() || self.draft_dirty || self.unknown.is_some() {
+        if self.pending.values().any(Command::is_write)
+            || self.draft_dirty
+            || self.unknown.is_some()
+        {
             return LeaveDecision::Block{message:"Save or discard changes and reconcile any uncertain action before leaving this research.".into()};
         }
         // Interactive notebook kernels belong to the original compatibility
@@ -294,11 +347,16 @@ impl QuantPanel {
         self.pending.clear();
         self.queue.clear();
         self.changes.clear();
+        // UI detach is not cancellation. Original task continues under Host ownership.
+        self.active_task = None;
     }
     pub fn accept_target(&mut self, target: &str) -> Result<(), String> {
         self.navigate(Target::parse(target))
     }
     pub fn navigate(&mut self, target: Target) -> Result<(), String> {
+        if self.active_task.is_some() {
+            return Err("Wait for the accepted task to finish or close this panel; closing does not cancel it.".into());
+        }
         if !matches!(self.prepare_leave("detach"), LeaveDecision::Allow) {
             return Err("Finish pending edits before navigation.".into());
         }
@@ -346,6 +404,9 @@ impl QuantPanel {
         self.ui.confirm = None;
         self.ui.section = None;
         self.ui.cell_id = None;
+        self.ui.run_axes.clear();
+        self.ui.run_axis_name.clear();
+        self.ui.run_axis_values.clear();
         self.error = None;
         self.draft_dirty = false;
     }
@@ -429,7 +490,10 @@ impl QuantPanel {
         if self.invalidated || !self.mounted {
             return Err("Panel is not mounted".into());
         }
-        if command.is_write() && (self.busy() || self.unknown.is_some()) {
+        if command.is_write()
+            && !matches!(command, Command::CancelTask { .. })
+            && (self.busy() || self.unknown.is_some())
+        {
             return Err("One action is unresolved; do not retry.".into());
         }
         if !command.is_write() {
@@ -490,14 +554,8 @@ impl QuantPanel {
                 self.feed.run_part = None;
                 self.feed.run_table = None;
                 self.enqueue(Command::ReadRun {
-                    run_id: run_id.clone(),
-                    part: RunPart::Summary,
-                    cell,
-                    compare_to: compare_to.clone(),
-                })?;
-                self.enqueue(Command::ReadRun {
                     run_id,
-                    part: RunPart::Results,
+                    part: RunPart::Summary,
                     cell,
                     compare_to,
                 })
@@ -567,6 +625,9 @@ impl QuantPanel {
         {
             return false;
         }
+        if self.active_task.is_some() {
+            return self.poll_task().is_ok();
+        }
         if self.draft_dirty || self.busy() || self.unknown.is_some() {
             self.error = Some(
                 "Research changed elsewhere. Finish or discard your draft, then reload.".into(),
@@ -616,6 +677,14 @@ impl QuantPanel {
         else {
             return Err("No run selected".into());
         };
+        if !self
+            .feed
+            .run
+            .as_ref()
+            .is_some_and(|v| field(v, "runId") == run_id)
+        {
+            return Err("Wait for the authorized original run summary".into());
+        }
         self.feed.run_part = None;
         self.enqueue(Command::ReadRun {
             run_id,
@@ -761,9 +830,34 @@ impl QuantPanel {
             Command::StartRun { object_id, .. } => {
                 if current_id != Some(object_id)
                     || self.draft_dirty
-                    || current.is_some_and(|o| o.kind == Kind::Notebook)
+                    || current.is_some_and(|o| {
+                        o.kind == Kind::Notebook || o.workspace_id != self.scope.workspace_id
+                    })
                 {
-                    return Err("Require saved research object".into());
+                    return Err("Require saved research object in this workspace".into());
+                }
+            }
+            Command::StartSweep {
+                object_id, axes, ..
+            }
+            | Command::ValidateSweep { object_id, axes }
+            | Command::StartWalk {
+                object_id, axes, ..
+            }
+            | Command::ValidateWalk {
+                object_id, axes, ..
+            } => {
+                if current_id != Some(object_id)
+                    || self.draft_dirty
+                    || !current.is_some_and(|o| {
+                        o.kind == Kind::Strategy && o.workspace_id == self.scope.workspace_id
+                    })
+                    || axes.is_empty()
+                    || axes.iter().any(|a| a.name.trim().is_empty())
+                {
+                    return Err(
+                        "Require saved strategy in this workspace and named sweep axes.".into(),
+                    );
                 }
             }
             Command::CancelRun { run_id } | Command::AnnotateRun { run_id, .. } => {
@@ -811,6 +905,12 @@ impl QuantPanel {
             }
             _ => return Err("Use scoped read/navigation methods".into()),
         }
+        if let Command::StartWalk { ref window, .. } | Command::ValidateWalk { ref window, .. } =
+            command
+            && !window.valid()
+        {
+            return Err("Walk-forward train and test length must be positive.".into());
+        }
         if let Command::ReplaceCell { ref cell_id, .. } | Command::DeleteCell { ref cell_id, .. } =
             command
         {
@@ -841,6 +941,13 @@ impl QuantPanel {
             return Err("Action is still in flight".into());
         }
         self.unknown = None;
+        if self
+            .active_task
+            .as_ref()
+            .is_some_and(|t| t.status_unavailable)
+        {
+            self.active_task = None;
+        }
         self.draft_dirty = false;
         self.ui.draft_id = None;
         self.ui.draft_revision = None;
@@ -856,17 +963,41 @@ impl QuantPanel {
         match reply.outcome {
             Outcome::Rejected { code, message } => {
                 self.error = Some(format!("{code}: {message}"));
+                if matches!(command, Command::ReadTask { .. })
+                    && matches!(code.as_str(), "not_found" | "permission_denied")
+                {
+                    if let Some(t) = self.active_task.as_mut() {
+                        t.status_unavailable = true;
+                    }
+                    self.unknown = Some(format!("Task result unavailable: {code}: {message}"));
+                } else if matches!(command, Command::CancelTask { .. }) {
+                    if let Some(t) = self.active_task.as_mut() {
+                        t.cancel_uncertain = true;
+                    }
+                }
             }
             Outcome::Unknown { message } => {
                 self.error = Some(message.clone());
-                if command.is_write() {
+                if matches!(command, Command::CancelTask { .. }) {
+                    if let Some(t) = self.active_task.as_mut() {
+                        t.cancel_uncertain = true;
+                    }
+                } else if command.is_write() {
                     self.unknown = Some(message);
                 }
             }
             Outcome::Ok { value } => {
-                if let Err(e) = self.apply(&command, value) {
+                if let Err(e) = self.apply(&command, value, reply.id) {
                     self.error = Some(e.clone());
-                    if command.is_write() {
+                    if matches!(
+                        command,
+                        Command::ReadTask { .. } | Command::CancelTask { .. }
+                    ) {
+                        if let Some(t) = self.active_task.as_mut() {
+                            t.status_unavailable = true;
+                        }
+                        self.unknown = Some(e);
+                    } else if command.is_write() {
                         self.unknown = Some(e);
                     }
                 }
@@ -874,7 +1005,7 @@ impl QuantPanel {
         }
         true
     }
-    fn apply(&mut self, c: &Command, v: Value) -> Result<(), String> {
+    fn apply(&mut self, c: &Command, v: Value, request_id: u64) -> Result<(), String> {
         use Command::*;
         match c {
             Adopt { .. } => {
@@ -1029,7 +1160,10 @@ impl QuantPanel {
                 self.feed.runs_next = text(&v, "nextCursor");
             }
             ReadRun {
-                run_id, part, cell, ..
+                run_id,
+                part,
+                cell,
+                compare_to,
             } => {
                 if field(&v, "runId") != run_id
                     || (cell.is_some()
@@ -1046,7 +1180,16 @@ impl QuantPanel {
                     }
                     self.ui.run_note = text(&v, "note").unwrap_or_default();
                     self.feed.run = Some(v);
+                    self.enqueue(Command::ReadRun {
+                        run_id: run_id.clone(),
+                        part: RunPart::Results,
+                        cell: *cell,
+                        compare_to: compare_to.clone(),
+                    })?;
                 } else {
+                    if v.get("part") != Some(&serde_json::to_value(part).unwrap()) {
+                        return Err("Report section identity mismatch".into());
+                    }
                     self.feed.run_part = Some(v);
                 }
             }
@@ -1098,7 +1241,7 @@ impl QuantPanel {
                     self.feed.library = Some(v)
                 }
             }
-            ValidateObject { .. } => {
+            ValidateObject { .. } | ValidateSweep { .. } | ValidateWalk { .. } => {
                 if v.get("valid").and_then(Value::as_bool).is_none() {
                     return Err("Invalid validation response".into());
                 }
@@ -1147,19 +1290,35 @@ impl QuantPanel {
                 self.set_target(Target::Objects);
                 self.refresh()?;
             }
-            StartRun { object_id, .. } => {
-                if field(&v, "objectId") != object_id {
-                    return Err("Run creation identity mismatch".into());
+            StartRun { object_id, .. }
+            | StartSweep { object_id, .. }
+            | StartWalk { object_id, .. } => {
+                // Original quant.start_run is a task action and returns {taskId}.
+                // An embedding adapter may also await the exact completed result,
+                // but never treat taskId as a runId.
+                if let Some(task_id) = text(&v, "taskId") {
+                    if !task_id.starts_with("t_")
+                        || text(&v, "runId").is_some()
+                        || self.active_task.is_some()
+                    {
+                        return Err("Malformed or duplicate TaskRef".into());
+                    }
+                    self.active_task = Some(ActiveTask {
+                        task_id,
+                        object_id: object_id.clone(),
+                        origin_request: request_id,
+                        progress: Value::Null,
+                        cancel_attempted: false,
+                        cancel_uncertain: false,
+                        status_unavailable: false,
+                    });
+                    self.feed.last_task = None;
+                    self.poll_task()?;
+                } else {
+                    self.finish_run(object_id, v)?;
                 }
-                let id = text(&v, "runId").ok_or("Missing created run id")?;
-                self.cancel_reads();
-                self.set_target(Target::Run {
-                    run_id: id,
-                    cell: None,
-                    compare_to: None,
-                });
-                self.refresh()?;
             }
+            ReadTask { task_id } | CancelTask { task_id } => self.apply_task(task_id, v)?,
             CancelRun { run_id } | AnnotateRun { run_id, .. } => {
                 if field(&v, "runId") != run_id {
                     return Err("Run update identity mismatch".into());
@@ -1212,6 +1371,76 @@ impl QuantPanel {
             OpenCompatibility { .. } => {}
         }
         Ok(())
+    }
+    fn finish_run(&mut self, object_id: &str, v: Value) -> Result<(), String> {
+        if field(&v, "objectId") != object_id || field(&v, "workspaceId") != self.scope.workspace_id
+        {
+            return Err("Completed run identity mismatch".into());
+        }
+        let id = text(&v, "runId").ok_or("Missing created run id")?;
+        self.cancel_reads();
+        self.set_target(Target::Run {
+            run_id: id,
+            cell: None,
+            compare_to: None,
+        });
+        self.refresh()
+    }
+    fn apply_task(&mut self, task_id: &str, v: Value) -> Result<(), String> {
+        let active = self.active_task.as_ref().ok_or("No accepted task")?;
+        if active.task_id != task_id
+            || field(&v, "taskId") != task_id
+            || field(&v, "module") != "quant"
+            || field(&v, "action") != "quant.start_run"
+            || field(&v, "workspaceId") != self.scope.workspace_id
+        {
+            return Err("Task status identity mismatch; reconcile original task.".into());
+        }
+        if field(&v, "state") == "running" {
+            let a = self.active_task.as_mut().unwrap();
+            if a.status_unavailable {
+                self.unknown = None;
+            }
+            a.status_unavailable = false;
+            a.progress = v.get("progress").cloned().unwrap_or(Value::Null);
+            return Ok(());
+        }
+        let object_id = active.object_id.clone();
+        match field(&v, "state") {
+            "completed" | "failed" | "cancelled" => {
+                self.active_task = None;
+                // Ignore delayed stale poll/cancel acknowledgement now that the
+                // original task is conclusively terminal. Never replay it.
+                self.pending.retain(|_, c| {
+                    !matches!(c, Command::ReadTask { .. } | Command::CancelTask { .. })
+                });
+                self.queue.retain(|q| self.pending.contains_key(&q.id));
+                self.unknown = None;
+                if field(&v, "state") == "completed" {
+                    self.finish_run(
+                        &object_id,
+                        v.get("result").cloned().ok_or("Missing task result")?,
+                    )?;
+                } else {
+                    let e = v.get("error").unwrap_or(&Value::Null);
+                    self.error = Some(format!(
+                        "Task {}: {}",
+                        field(&v, "state"),
+                        e.get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("See original task status")
+                    ));
+                    if e.get("execution").and_then(Value::as_str) == Some("unknown") {
+                        self.unknown = Some(self.error.clone().unwrap());
+                    } else {
+                        self.refresh()?;
+                    }
+                    self.feed.last_task = Some(v);
+                }
+                Ok(())
+            }
+            _ => Err("Invalid original task state".into()),
+        }
     }
     fn populate_draft(&mut self, row: &ObjectRow) {
         self.ui.draft_id = Some(row.object_id.clone());
