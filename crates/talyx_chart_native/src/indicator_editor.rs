@@ -480,6 +480,14 @@ impl Review {
                     .get(instance)
                     .ok_or("No authoritative output metadata")?;
                 for (key, value) in &draft.styles {
+                    if normalized_styles(&Value::Object(Map::from_iter([(
+                        key.clone(),
+                        value.clone(),
+                    )])))
+                    .is_none()
+                    {
+                        return Err("Invalid output style");
+                    }
                     if old_styles.get(key) == Some(value) {
                         continue;
                     }
@@ -775,7 +783,9 @@ impl Editor {
             let Some(catalog)=&self.catalog else{return;};
             if let Some(review)=self.review.clone(){
                 ui.separator();ui.label(review.description());
-                ui.monospace(review.request()["commands"].to_string());
+                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                    ui.monospace(review.request()["commands"].to_string());
+                });
                 ui.horizontal(|ui|{
                     if ui.add_enabled(edit_ready&&self.allow_edits&&review.current(feed),egui::Button::new("Confirm indicator edit")).clicked(){
                         action=Some(Action::CommitIndicator(review.clone()));
@@ -795,7 +805,13 @@ impl Editor {
                     ui.checkbox(&mut draft.visible,"Visible");
                     if ui.button("Defaults").clicked(){draft.defaults(entry);self.numeric_text.clear();}
                 });
-                let mut draft_valid=true;
+                let mut draft_valid=self.numeric_text.iter().all(|(key,text)|{
+                    let Some(input)=entry.inputs.iter().find(|i|&i.id==key) else{return false;};
+                    let value=draft.params.get(key).unwrap_or(&input.default);
+                    if matches!(input.kind.as_str(),"int"|"float"|"time"){
+                        (text.is_empty()&&value.is_null())||text.parse::<f64>().ok().is_some_and(|n|value.as_f64()==Some(n))
+                    } else {text==value.as_str().unwrap_or("")}
+                });
                 egui::ScrollArea::vertical().max_height(320.0).show(ui,|ui|{
                     if draft.reset {ui.label("Default reset staged; review or discard.");}
                     else if self.style_tab{

@@ -92,10 +92,9 @@ fn original_catalog_indicator_add_and_settings() {
     });
     assert_eq!(sent.observe(&feed), Outcome::Confirmed);
     read_until(&w, &mut feed, |f| {
-        f.indicators
-            .get(&instance)
-            .is_some_and(|d| !d.meta.is_empty() && !d.rows.time.is_empty())
-            || f.indicator_errors.contains_key(&instance)
+        f.indicators.get(&instance).is_some_and(|d| {
+            !d.meta.is_empty() && d.rows.plots.values().any(|rows| !rows.is_empty())
+        }) || f.indicator_errors.contains_key(&instance)
     });
     assert!(
         !feed.indicator_errors.contains_key(&instance),
