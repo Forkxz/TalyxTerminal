@@ -580,3 +580,71 @@ Market data-source compatibility remains deferred by design. Original
 Electron GUI cannot be launched in this Linux cloud sandbox, so no
 Electron cross-reopen GUI signoff, complete production default, Mac/Windows
 package, or desktop latency claim follows from this gate.
+
+## Gate 7: real Rust HTTP/WebSocket serving of the same original Host
+
+Selected native transport, **not** a reverse proxy or new HTTP protocol:
+
+```sh
+python scripts/native_shell_preview.py --confirm-disposable --demo native-plugins \
+  --native-runtime --composed-native-modules /absolute/path/to/verified-bundles \
+  --native-host-transport /absolute/path/to/granian-2.8.10-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+```
+
+The wheel is the official Granian Rust Hyper/Tokio ASGI transport, pinned
+to exact SHA256 `2de2011db782708d26c929853fc622c9ab2f6b2e01f2c700116cea07126bc1ba`
+and native library SHA256
+`0b99581f3bceb40f080c9919529cc6fd97655c50a25cf67495841f966acb39f9`.
+It is staged only into the new disposable profile and imported only by
+the original Host process. Nothing is installed into user Python, and
+no runtime dependency download or silent Uvicorn fallback occurs. The
+original Python environment must already provide the ordinary application
+dependencies (including click). The original launcher reserves exactly
+one loopback socket; the child adopts its actual inode once into the
+Rust listener without close/rebind, fd duplication, another acceptor,
+or additional exposed network service.
+
+`NativeHostServer` keeps the same original ASGI app, original
+`HostRequests` shutdown/cancellation, `LocalControlPlaneGuard`,
+`/ws/bridge` Origin/session/caller logic, original private routes and
+workspace authority. The original lifespan boots and closes the real
+original Host and five independently composed workers, not a fake
+ASGI app or proxy. Only the physical HTTP/WebSocket parser, I/O and
+socket serving are replaced. The Rust SDK IPC Runtime from Gate 5/6
+continues to own authenticated module sockets and ledgers separately.
+Window sessions, permissions and routing still belong to original
+Python; this is a Rust transport migration rather than a claim that
+all Host services or the security-sensitive session model are Rust.
+
+Actual selected startup catalog check, original local-control-plane
+and duplicated/missing/foreign Origin rejection (original Uvicorn parser
+rejects duplicate Origin with HTTP 400; Rust transport reaches the same
+original ASGI authority and returns 403; neither grants a session),
+wrong/foreign/replayed
+workspace claim, premount Chart edit refusal (no mutation), new actual
+window stale ticket refusal all PASS. Real physical five-panel GUI
+Chart edit/Developer prepare/checkpoint/save/original callbacks/fresh
+window reopen PASS; original late Developer conflict after actual Chart
+saved commit with truthful partial rollback PASS; actual Quant SDK
+SIGKILL/restart with verified new owner and old UI retirement PASS.
+Each run adopts exactly its own inherited socket inode, observes
+original ASGI HTTP/websocket scopes and on exit independently verifies
+the original inode is gone, original ASGI request set empty, Rust SDK
+Runtime closed, every owned worker exited and disposable profile removed.
+Scope counts are requests/connections, **not** performance results:
+check-only 1/1; auth 14/5; save/reopen 32/42; late failure 23/21;
+worker restart 37/17. Linux Xvfb/Mesa actual GUI; no new Rust Shell
+binary required since all existing native/UI and original Host app
+contracts were preserved.
+
+This adapter uses the upstream exact v2.8.10 experimental embedded
+ASGI server and its pinned Linux SocketHolder API; do not install another
+Granian version or assume platform support. Upstream implementation:
+https://github.com/emmett-framework/granian/tree/v2.8.10 .
+No production adoption, complete HTTP/WS behavior equivalence, paid
+runner, real account, external-provider/private WebSocket feature, or
+Mac/Windows GUI/packaging claim. The default launcher and original
+desktop production path remain Uvicorn. Remaining coherent product
+boundaries include original Host-owned persistent workspaces/settings
+and storage contracts, separate from Developer's own document/checkpoint
+storage, and gradual actual Rust services behind SDK/contract compatibility.

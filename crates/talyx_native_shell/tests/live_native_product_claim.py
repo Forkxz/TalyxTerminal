@@ -4,6 +4,7 @@ import json, os, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 import httpx
 from websockets.sync.client import connect
+from websockets.exceptions import InvalidStatus
 from live_native_integrated_workspace import wire
 import native_shell_preview as launch
 
@@ -22,9 +23,14 @@ def main():
             from scripts.native_product_composition import freeze as freeze_modules
             artifacts=freeze(launch.ROOT,profile)
             freeze_modules(launch.ROOT,profile,Path(composed).resolve())
+        native_transport=os.environ.get("TALYX_PRODUCT_NATIVE_HOST_TRANSPORT")
+        if native_transport:
+            assert composed
+            from scripts.native_host_transport import freeze as freeze_transport
+            freeze_transport(profile,Path(native_transport).resolve())
         report=Path(sys.argv[1])
         with (profile/"host.log").open("wb") as log:
-            host=subprocess.Popen([sys.executable,str(launch.SCRIPT),"--internal-demo-composed" if composed else "--internal-demo",mode,str(profile),str(reserved.fileno()),str(writer)],cwd=launch.ROOT,env=env,
+            host=subprocess.Popen([sys.executable,str(launch.SCRIPT),"--internal-demo-native-host" if native_transport else "--internal-demo-composed" if composed else "--internal-demo",mode,str(profile),str(reserved.fileno()),str(writer)],cwd=launch.ROOT,env=env,
                 pass_fds=(reserved.fileno(),writer),stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
             workers=launch.OwnedWorkers(host)
             os.close(writer);reserved.close()
@@ -34,6 +40,17 @@ def main():
                 assert workers.verified(identity["workers"].values())
                 health=launch.await_health(identity,host,time.monotonic()+10,mode)
                 base=f"http://127.0.0.1:{port}"
+                # The original ASGI guard must see actual request headers,
+                # and the original bridge still owns Origin and session auth.
+                with httpx.Client(trust_env=False,timeout=5) as check:
+                    for headers_ in ({"Host":"nonlocal.invalid"},{"Forwarded":"for=127.0.0.1"}):
+                        assert check.get(base+"/api/platform/health",headers=headers_).status_code==403
+                for origin_,extra in ((None,None),("http://127.0.0.1:9",None),(base,[("Origin",base)])):
+                    try:
+                        with connect(f"ws://127.0.0.1:{port}/ws/bridge",origin=origin_,additional_headers=extra,proxy=None):
+                            raise AssertionError("Original unauthorized Origin was accepted")
+                    except InvalidStatus as error:
+                        assert error.response.status_code==(400 if extra and not native_transport else 403)
                 with connect(f"ws://127.0.0.1:{port}/ws/bridge",origin=base,proxy=None) as ws, httpx.Client(trust_env=False,timeout=5) as client:
                     welcome=json.loads(ws.recv(timeout=3).split(b"\n",1)[0])
                     saved=wire(ws,"platform.workspace.load",{"snapshotId":identity["snapshot"]})
@@ -87,6 +104,12 @@ def main():
                     assert host_exit==0 and proof["runtimeClosed"] and proof["restartActorClosed"] and not proof["remainingSocketOwners"]
                     assert len(proof["generations"])==1 and set(proof["generations"][0]["backends"])=={"agent","developer","quant","chart","market"}
                     value=json.loads(report.read_text());value.update(nativeRuntime=proof,nativeRuntimeArtifacts=artifacts,ownedWorkerCleanup=cleanup)
+                    if native_transport:
+                        transport=json.loads((profile/"native-host-transport-proof.json").read_text())
+                        assert transport["singleAdoption"] and transport["listenerRetired"] and transport["originalRequestsRetired"]
+                        assert transport["httpScopes"]>=10 and transport["websocketScopes"]>=5
+                        value["nativeHostTransportProof"]=transport
+                    value["originalHostAndOriginGuards"]=True
                     report.write_text(json.dumps(value,indent=2))
                 if not report.exists():print((profile/"host.log").read_text()[-6000:],flush=True)
 if __name__=="__main__":main()

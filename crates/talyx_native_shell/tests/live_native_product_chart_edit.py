@@ -35,6 +35,8 @@ def main():
     if late:args+=("--test-product-late-failure",)
     if composed or os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes":args+=("--native-runtime",)
     if composed:args+=("--composed-native-modules",composed)
+    native_transport=os.environ.get("TALYX_PRODUCT_NATIVE_HOST_TRANSPORT")
+    if native_transport:args+=("--native-host-transport",native_transport)
     proc=demo.launch("native-plugins",out/"native-plugins.json",*args,
                      env=dict(os.environ,TALYX_NATIVE_DISPOSABLE_LAUNCHER_TEST="yes"))
     win=None

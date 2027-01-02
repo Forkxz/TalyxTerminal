@@ -70,6 +70,8 @@ def main():
     composed=os.environ.get("TALYX_PRODUCT_COMPOSED_NATIVE_MODULES")
     args=("--native-runtime",) if composed or os.environ.get("TALYX_PRODUCT_NATIVE_RUNTIME")=="yes" else ()
     if composed:args+=("--composed-native-modules",composed)
+    native_transport=os.environ.get("TALYX_PRODUCT_NATIVE_HOST_TRANSPORT")
+    if native_transport:args+=("--native-host-transport",native_transport)
     conn=display.Display();proc=demo.launch("native-plugins",report,*args)
     win=None
     try:
