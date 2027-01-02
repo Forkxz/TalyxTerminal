@@ -12,6 +12,9 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from .. import formula as F
+from ..rank_core import load as _load_rank_core
+
+_alpha_core = _load_rank_core()
 
 try:
     import bottleneck as _bn
@@ -46,6 +49,12 @@ def alpha158_names() -> list[str]:
 
 ALPHA158_NAMES: tuple[str, ...] = tuple(alpha158_names())
 assert len(ALPHA158_NAMES) == 157  # noqa: S101
+
+# Coherent structural price family; the external stable rolling-moment,
+# correlation, OLS and volume/activity kernels keep their original semantics.
+_NATIVE_STRUCTURAL = frozenset((*KBAR_NAMES, *PRICE_NAMES,
+    *(f"{op}{d}" for op in ("ROC","MAX","MIN","QTLU","QTLD","RANK","RSV","IMAX","IMIN","IMXD") for d in WINDOWS)))
+assert len(_NATIVE_STRUCTURAL) == 62
 
 
 def _fast_move_mean(arr: np.ndarray, d: int) -> np.ndarray:
@@ -182,7 +191,23 @@ def _corr_from_cache(cache, x: np.ndarray, y: np.ndarray, d: int) -> np.ndarray:
     return out
 
 
-def _compute_slice(
+def _compute_slice(o,h,l_,c,v,keep):
+    selected = _NATIVE_STRUCTURAL if keep is None else _NATIVE_STRUCTURAL.intersection(keep)
+    if (_alpha_core is not None and selected and c.ndim == 2
+        and all(a.shape == c.shape and a.dtype == np.float64 for a in (o,h,l_,c,v))):
+        native = _alpha_core.alpha158_structural(o,h,l_,c,
+            [name for name in ALPHA158_NAMES if name in selected],F._bn is not None)
+        if native is not None:
+            if set(native) != selected:
+                raise RuntimeError("Native Alpha158 structural feature identity mismatch")
+            rest = set(ALPHA158_NAMES if keep is None else keep) - selected
+            if rest:
+                native.update(_python_compute_slice(o,h,l_,c,v,rest))
+            return native
+    return _python_compute_slice(o,h,l_,c,v,keep)
+
+
+def _python_compute_slice(
     o: np.ndarray,
     h: np.ndarray,
     l_: np.ndarray,

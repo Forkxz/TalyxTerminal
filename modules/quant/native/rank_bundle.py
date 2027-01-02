@@ -16,6 +16,7 @@ REQUIRED=(
     "economic_prices","trade_schedule","forward_labels","hold_rows","link_attribution",
     "group_attribution_inputs","period_close_returns","funding_intervals","combine_factors","rolling_ml_splits","ml_fit_preprocessor","ml_transform","ml_fold_rows",
     "allocation_calendar_schedule","allocation_stale_assets","allocation_execution_day","allocation_publication_pending",
+    "alpha158_structural",
 )
 
 def source_digest(root):

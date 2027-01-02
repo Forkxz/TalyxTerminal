@@ -1573,3 +1573,96 @@ def weights(returns_window, prev_weights, ctx=None):
             print("QUANT_ALLOCATION_DECISION_WORKER_PROVENANCE",json.dumps({"workerPid":worker_pid,"task":req["taskId"],
                 "run":task["result"]["runId"],"provenance":expected},sort_keys=True))
     run(scenario())
+
+
+def test_quant_native_alpha158_full_worker_report(tmp_path: Path):
+    """Actual original rolling Ridge uses all fixed 157 Alpha158 features on local cache."""
+    root,symbols=synthetic_market_root(tmp_path)
+    async def scenario():
+        async with real_modules(tmp_path,"quant",root=root) as platform:
+            ws=await platform.workspace("Native full Alpha158 fixture")
+            worker_pid=platform.process("quant").process.pid
+            for symbol in symbols:
+                page=await platform.call("market.read_data",{"symbols":[symbol],"timeframe":"1d","start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},workspace=ws)
+                assert len(page["rows"])>100
+            obj=await platform.call("quant.create_object",{"kind":"signal","mode":"tabular_ml","name":"Full Alpha158 Ridge fixture",
+                "params":{"algorithm":"ridge","featureSet":"alpha158","trainBars":65,"valBars":10,"testBars":25,"stepBars":25,
+                    "seed":21,"hyperparams":{"alpha":1.25}},
+                "data":{"symbols":symbols,"timeframe":"1d","start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},
+                "run":{"filters":{"halted":False,"excludeSt":False,"newListingDays":0,"illiquidPercentile":0.0},"groups":3,
+                    "includeFunding":False,"includeStampDuty":False,"enforcePriceLimits":False}},workspace=ws)
+            req=await platform.call("quant.start_run",{"objectId":obj["objectId"],"mode":"single","cacheOnly":True,
+                "autoFillTicks":False,"autoFillFinancials":False},workspace=ws)
+            for _ in range(500):
+                task=await platform.call("platform.tasks.get",{"taskId":req["taskId"]},workspace=ws)
+                if task["state"] in ("completed","failed","cancelled"):break
+                await asyncio.sleep(.1)
+            assert task["state"]=="completed",task
+            rid=task["result"]["runId"]; report=await route(platform,"quant","GET",f"/runs/{rid}?part=results",ws)
+            data=report["data"]; windows=data["sections"]["windows"]
+            assert len(windows["windows"])>=3 and any(w.get("effectiveEnd") for w in windows["windows"])
+            feature_importance=data["sections"]["styles"]["featureImportance"]
+            assert len(feature_importance)==157
+            result=tmp_path/"alpha158-numeric-projection.json"
+            result.write_text(json.dumps({"metrics":data["metrics"],"sections":{k:data["sections"][k] for k in ("ic","returns","turnover","windows","styles")}},sort_keys=True))
+            import hashlib
+            print("QUANT_ALPHA158_FULL_WORKER",json.dumps({"bytes":result.stat().st_size,"sha256":hashlib.sha256(result.read_bytes()).hexdigest(),
+                "features":len(feature_importance),"workerPid":worker_pid,"task":req["taskId"],"run":rid},sort_keys=True))
+    run(scenario())
+
+
+def test_quant_native_alpha158_actual_worker_provenance(tmp_path: Path):
+    """Original isolated code Worker verifies ABI9 native structural Alpha158."""
+    from modules.quant.native.rank_core import provenance
+    expected=provenance()
+    if expected.get("mode")!="bundle" or expected.get("abi",0)<9:
+        pytest.skip("build current structural Alpha158 native bundle")
+    root,symbols=synthetic_market_root(tmp_path)
+    code=f"""import numpy as np
+from quant.native.rank_core import provenance
+from quant.native.signal_engine import alpha158 as a158
+from quant.native import metrics
+
+def compute(data):
+    assert provenance() == {expected!r}
+    assert a158._alpha_core is metrics._rank_core
+    assert len(a158._NATIVE_STRUCTURAL)==62
+    c=np.array([[1.,2.],[2.,2.],[2.,3.],[np.nan,4.],[2.,5.],[3.,6.]])
+    o=c-.25;h=c+.5;l=c-.5;v=np.ones_like(c)
+    previous=a158._python_compute_slice
+    def deny(*args,**kwargs):
+        raise AssertionError("ordinary native structural Alpha158 fell back")
+    a158._python_compute_slice=deny
+    try:
+        result=a158.compute_alpha158(o,h,l,c,v,only=a158._NATIVE_STRUCTURAL)
+        assert len(result)==62 and result["ROC5"].shape==(6,2)
+        np.testing.assert_array_equal(result["RANK5"][:3,0],[.5,1.,.75])
+        assert np.isnan(result["RANK5"][3,0])
+        assert result["IMAX5"][4,0]==0.
+        assert result["ROC5"][5,0]==1./(3.+1e-12)
+        assert result["KMID"][4,0]==.25/(1.75+1e-12)
+    finally:
+        a158._python_compute_slice=previous
+    return data.close.pct_change(5)
+"""
+    async def scenario():
+        async with real_modules(tmp_path,"quant",root=root) as platform:
+            ws=await platform.workspace("Native full Alpha158 provenance fixture")
+            worker_pid=platform.process("quant").process.pid
+            for symbol in symbols:
+                page=await platform.call("market.read_data",{"symbols":[symbol],"timeframe":"1d","start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},workspace=ws)
+                assert len(page["rows"])>100
+            obj=await platform.call("quant.create_object",{"kind":"signal","mode":"code","name":"Actual Alpha158 ABI provenance","code":code,
+                "data":{"symbols":symbols,"timeframe":"1d","start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},
+                "run":{"filters":{"halted":False,"excludeSt":False,"newListingDays":0,"illiquidPercentile":0.0},"groups":3,
+                    "includeFunding":False,"includeStampDuty":False,"enforcePriceLimits":False}},workspace=ws)
+            req=await platform.call("quant.start_run",{"objectId":obj["objectId"],"mode":"single","cacheOnly":True,
+                "autoFillTicks":False,"autoFillFinancials":False},workspace=ws)
+            for _ in range(400):
+                task=await platform.call("platform.tasks.get",{"taskId":req["taskId"]},workspace=ws)
+                if task["state"] in ("completed","failed","cancelled"):break
+                await asyncio.sleep(.1)
+            assert task["state"]=="completed",task
+            print("QUANT_ALPHA158_WORKER_PROVENANCE",json.dumps({"workerPid":worker_pid,"task":req["taskId"],
+                "run":task["result"]["runId"],"provenance":expected},sort_keys=True))
+    run(scenario())
