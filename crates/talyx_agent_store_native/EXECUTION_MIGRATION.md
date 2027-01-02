@@ -134,3 +134,13 @@ authority; do not put secret bytes in native requests/logs/save artifacts.
 Actual Shell mounting and original worker process integration follows the
 module's existing independent public protocol. Market remains untouched.
 No performance microbenchmarks are a gate for these functional slices.
+
+Checkpoint copy traversal now has one selected Rust owner for source/destination
+identity, ancestry ordering, nested child discovery and exact sequential
+checkpoint/write receipts. Original authorized History/Workspace callers keep
+head/conflict checks and rollback. Original LangGraph saver still serializes
+and stores all data with the original async transport and transactions.
+Remaining original dependencies include the actual LangGraph saver codec and
+database transport, graph engine/middleware, official provider SDK clients,
+and original ToolExecutor/Host capability authority. This is not an all-Rust
+execution engine or a replacement for the provider SDKs.

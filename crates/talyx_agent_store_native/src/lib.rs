@@ -9,7 +9,9 @@ mod bot_receipts;
 mod bot_runtime;
 use bot_receipts::*;
 use bot_runtime::*;
+mod checkpoint_copy;
 mod child;
+use checkpoint_copy::*;
 mod child_execution;
 use child_execution::*;
 mod execution;
@@ -756,6 +758,7 @@ fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ScopedBotMap>()?;
     m.add_class::<BotRuntime>()?;
     m.add_class::<ProviderLeases>()?;
+    m.add_class::<CheckpointCopyPlan>()?;
     m.add_class::<GraphAttempt>()?;
     m.add_class::<GraphStream>()?;
     m.add_class::<ModelProjection>()?;

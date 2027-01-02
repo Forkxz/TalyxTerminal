@@ -1032,7 +1032,7 @@ class AgentService:
             conversations, attachments = copy_workspace_db(self, source, copy)
             await asyncio.to_thread(copy_workspace_files, self.root, conversations, attachments)
             for original, copied in conversations.items():
-                await checkpoints.copy_thread(self.engine.checkpointer, self.history.thread(original), copied)
+                await checkpoints.copy_thread(self.engine.checkpointer, self.history.thread(original), copied, native=self.store._native_core)
             copied_experience = True
             await self.bots.experience.copy_workspace_state(source, copy)
         except BaseException:

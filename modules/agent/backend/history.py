@@ -66,7 +66,7 @@ class History:
         saver = self.service.engine.checkpointer
         if checkpoint_id is not None:
             try:
-                await checkpoints.copy_thread(saver, self.thread(cid), dest, checkpoint_id)
+                await checkpoints.copy_thread(saver, self.thread(cid), dest, checkpoint_id, native=self.store._native_core)
             except ContractError as error:
                 if error.code != "not_found":
                     raise
@@ -234,7 +234,7 @@ class History:
         original, _, card, seq = self.boundary(cid, workspace, item, "assistant")
         dest = uuid4().hex
         saver = self.service.engine.checkpointer
-        await checkpoints.copy_thread(saver, self.thread(cid), dest, card["checkpointId"])
+        await checkpoints.copy_thread(saver, self.thread(cid), dest, card["checkpointId"], native=self.store._native_core)
         clamped_trim = await self._clamped_trim_boundary(cid, dest)
         material_files = self.service.root / "attachments"
         cards = self.cards_at(cid, seq)
@@ -306,7 +306,7 @@ class History:
         dest = uuid4().hex
         saver = self.service.engine.checkpointer
         if card["checkpointId"] is not None:
-            await checkpoints.copy_thread(saver, self.thread(cid), dest, card["checkpointId"])
+            await checkpoints.copy_thread(saver, self.thread(cid), dest, card["checkpointId"], native=self.store._native_core)
         clamped_trim = await self._clamped_trim_boundary(cid, dest if card["checkpointId"] is not None else None)
         try:
             if undo:

@@ -26,7 +26,32 @@ def child_namespaces(value):
             yield from child_namespaces(item)
 
 
-async def copy_thread(saver, source, destination, checkpoint=None):
+async def _copy_native(saver, source, destination, head, native):
+    plan = native.CheckpointCopyPlan(source, destination, head, ToolMessage)
+    while (entry := plan.take_namespace()) is not None:
+        _, item = entry
+        while item is not None:
+            parent = plan.observe(item)
+            item = await saver.aget_tuple(parent) if parent else None
+        plan.finish_collect()
+        while (step := plan.next_step()) is not None:
+            parent, item = step
+            receipt = await saver.aput(parent, item.checkpoint, item.metadata, item.checkpoint["channel_versions"])
+            plan.ack_put(receipt)
+            while (write := plan.next_write()) is not None:
+                parent, batch, task = write
+                await saver.aput_writes(parent, batch, task)
+                plan.ack_write()
+        while (child := plan.next_child()) is not None:
+            child_head = await saver.aget_tuple(config(source, child))
+            if child_head is None:
+                raise ContractError("not_found", t("A completed subagent's checkpoint is missing"))
+            plan.ack_child(child_head)
+    if not plan.done():
+        raise RuntimeError("Original checkpoint copy receipt incomplete")
+
+
+async def copy_thread(saver, source, destination, checkpoint=None, *, native=None):
     head = await saver.aget_tuple(config(source, checkpoint=checkpoint))
     if head is None:
         if checkpoint is not None:
@@ -34,9 +59,11 @@ async def copy_thread(saver, source, destination, checkpoint=None):
         return
     if await saver.aget_tuple(config(destination)) is not None:
         raise ContractError("conflict", t("The destination conversation already has a history"))
-    pending = {"": head}
-    copied = set()
     try:
+        if native is not None:
+            return await _copy_native(saver, source, destination, head, native)
+        pending = {"": head}
+        copied = set()
         while pending:
             namespace, item = pending.popitem()
             copied.add(namespace)

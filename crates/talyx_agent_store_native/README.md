@@ -213,3 +213,14 @@ exercises actual original ProviderRuntime and original usage callback/ledger
 using only an inert local SDK adapter; original refusal, unknown transport
 error, cancellation, concurrent local guards, close and exact usage rows.
 No real provider/network/credential/tool is used.
+
+Checkpoint copy native boundary: selected native copy plan owns original
+source/destination namespace, ordered ancestry, child namespace discovery,
+ordered checkpoint and grouped pending-write receipt transitions. Original
+History/Workspace permission and LangGraph AsyncSqliteSaver remain the sole
+authorization, codec, async read/write and rollback authorities; no second
+saver or fallback writer. Run tests/checkpoint_copy_differential.py with a
+disposable extension directory and real temporary AsyncSqliteSaver. It
+checks source/destination raw rows, child ancestry, exact original pending
+writes, foreign receipts and failure/cancellation cleanup using only inert
+synthetic checkpoint contents.
