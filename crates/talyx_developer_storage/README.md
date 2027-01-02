@@ -216,6 +216,52 @@ revision identity and exact index bytes, same selected versions, 50 cap,
 sibling source unchanged. Original native loader verified in both worker
 generations. No real project paths or actual external programs.
 
+## Document recovery/save/resolve/revert orchestration (ABI7)
+
+Rust loads original recovery record JSON from the original recovery directory,
+using existing path and decoder; actual recovery commit writes (or removes
+clean recovery file) through original atomic writer/missing-ok portable unlink
+before replacing original live buffer and original event/snapshot callback.
+Failed recovery commit does not replace live buffer or publish a new event.
+Explicit purge preserves original pop-before-unlink behavior and original
+effect/error semantics. No new recovery directory, ID format, second writer,
+database, independent registry, or Host/SDK transport.
+
+Under original asyncio lock, Rust prepares original captured save request,
+version/readonly, conflict/clean refusal/receipt, completes original async
+save via original saved/journal callbacks and exact captured reply while
+newer concurrent provider edits are retained. Original file read/write/CAS and
+provider extension await/lock-release points remain Python. Native final
+discard/resolve candidate after original asynchronous source read maintains
+original sourceVersion checks, dirty/content/version/external-state rules
+and original recovery/event commit. Native undo/redo computes original
+disk vs buffer modification flags, exact redo snapshot, BOM choice and final
+buffer state; original async history preservation, physical CAS/recycler and
+provider writes and checkpoint journal authority unchanged. Native watcher
+candidates exclude removed project IDs and final success/error handling
+preserves original asynchronous stat/source reads, error dedup,
+reloaded version semantics and live-only unchanged-stat update. Original
+workspace cleanup/provider authorization/actual process remains original.
+
+Original/native targeted document/recovery 34 tests each passed; new actual
+synthetic recovery unlink failure after physical source commit preserves
+previous live dirty generation and prior recovery bytes/no new event,
+physical source effect remains truthful, explicit re-read/resolve works.
+Actual watcher repeated same source error commits once, successful authorized
+reread clears and publishes original disk event once. Existing tests cover
+concurrent provider save while edits continue, dirty/restart, stale source
+and version, guarded discard, checkpoint and resolve. Previous direct
+source/batch/path/location/history physical fixtures all pass on ABI7.
+Actual genuine original/native Host Developer Worker each16 actions passed:
+clean save, stale buffer version and stale external resolve exact conflict
+errors, physical CAS conflict followed by explicit mine resolve and CRLF
+save; actual unsaved recovery file was retained byte-for-byte across
+complete original Host restart, same document/version recovered. Subsequent
+external conflict and explicit external resolve cleared dirty/conflict and
+removed the original recovery file while source and sibling sentinels
+remained intended. Original native loader verified both Worker generations,
+no external provider or debug process.
+
 ## Fixture-only explicit opt-in
 
 A trusted deployment test on a disposable source can select:
@@ -229,13 +275,13 @@ TALYX_DEVELOPER_STORAGE_DISPOSABLE=yes
 The exact absolute artifact SHA and fixture gate are checked before a source
 or checkpoint write transaction. The original project registration metadata
 path is independent. No provider, document or public input can select a
-native extension. Native ABI 6 specified (obsolete ABI 1/2/3/4/5 rejected), wrong hash or missing disposable
+native extension. Native ABI 7 specified (obsolete ABI 1/2/3/4/5/6 rejected), wrong hash or missing disposable
 gate fails closed. The expected current CPython extension ABI must match
 the original worker; this Linux CPython3.12 verification is not shipped
 Python3.13, macOS or Windows packaging qualification.
 
 Built with locked offline Rust1.101 / PyO3 0.24.2, actual fixture library
-SHA-256 `c1bf9ef302d913bf16bab0a5d7df458e650746bd5e4fed9e864b46b6f5b3cfcb`.
+SHA-256 `1319fc22e14f5ecade607004656d85cf3cf913c432bbe04d75e3c7245f3d9c3d`.
 
 ```sh
 PYO3_PYTHON=/path/to/original/python cargo build --locked
@@ -255,6 +301,7 @@ PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/locate_store.py 
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_admission_worker.py /absolute/path/to/libtalyx_developer_storage.so
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/history_store.py /absolute/path/to/libtalyx_developer_storage.so
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_history_worker.py /absolute/path/to/libtalyx_developer_storage.so
+PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_recovery_worker.py /absolute/path/to/libtalyx_developer_storage.so
 ```
 
 Actual original/native ProjectService results and source bytes matched

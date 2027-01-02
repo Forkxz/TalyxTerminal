@@ -8,6 +8,8 @@ use pyo3::{
 };
 type O<'p> = Bound<'p, PyAny>;
 type D<'p> = Bound<'p, PyDict>;
+mod recovery;
+use recovery::*;
 
 fn truth(object: &O<'_>, method: &str) -> PyResult<bool> {
     object.call_method0(method)?.is_truthy()
@@ -42,7 +44,7 @@ fn contract(error_class: &O<'_>, translate: &O<'_>, code: &str, message: &str) -
 }
 #[pyfunction]
 fn abi_version() -> u32 {
-    6
+    7
 }
 
 /// Original caller owns ProjectService.lock across this whole operation.
@@ -1365,5 +1367,20 @@ fn talyx_developer_storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(history_capture, m)?)?;
     m.add_function(wrap_pyfunction!(history_list, m)?)?;
     m.add_function(wrap_pyfunction!(history_read, m)?)?;
+    m.add_function(wrap_pyfunction!(recovery_load, m)?)?;
+    m.add_function(wrap_pyfunction!(recovery_commit, m)?)?;
+    m.add_function(wrap_pyfunction!(recovery_purge, m)?)?;
+    m.add_function(wrap_pyfunction!(document_save_prepare, m)?)?;
+    m.add_function(wrap_pyfunction!(document_save_finish, m)?)?;
+    m.add_function(wrap_pyfunction!(document_discard_apply, m)?)?;
+    m.add_function(wrap_pyfunction!(document_resolve_apply, m)?)?;
+    m.add_function(wrap_pyfunction!(document_revert_flags, m)?)?;
+    m.add_function(wrap_pyfunction!(document_redo_snapshot, m)?)?;
+    m.add_function(wrap_pyfunction!(document_revert_disk_text, m)?)?;
+    m.add_function(wrap_pyfunction!(document_revert_finish, m)?)?;
+    m.add_function(wrap_pyfunction!(document_unsaved, m)?)?;
+    m.add_function(wrap_pyfunction!(document_refresh_candidates, m)?)?;
+    m.add_function(wrap_pyfunction!(document_refresh_finish, m)?)?;
+    m.add_function(wrap_pyfunction!(document_refresh_error, m)?)?;
     Ok(())
 }

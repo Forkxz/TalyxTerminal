@@ -540,3 +540,61 @@ async def test_contributed_buffer_admission_preserves_opaque_target_and_provider
                      {"sourceKey": "fixture", "target": second_target},
                      {"sourceKey": "fixture", "target": first_target},
                      {"sourceKey": "fixture", "target": {"unknown": "missing"}}]
+
+
+@pytest.mark.anyio
+async def test_failed_recovery_unlink_after_actual_source_save_keeps_original_dirty_record_and_event(setup, monkeypatch):
+    documents, source, events = setup
+    opened = await open_file(documents, source)
+    assert (await documents.save({"documentId": opened["documentId"]}))["status"] == "clean"
+    draft = await edit(documents, opened, "new saved fixture", "editor")
+    recovery = documents.root / (draft["documentId"].split(":")[1] + ".json")
+    previous = recovery.read_bytes()
+    count = len(events)
+    unlink = Path.unlink
+    def denied(path, *args, **kwargs):
+        if path == recovery:
+            raise PermissionError("recovery unlink unavailable")
+        return unlink(path, *args, **kwargs)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, "unlink", denied)
+        with pytest.raises(PermissionError, match="recovery unlink unavailable"):
+            await documents.save({"documentId": draft["documentId"], "expectedVersion": draft["version"]}, caller("editor"))
+    # Existing original semantics: physical source already committed; a
+    # recovery-file failure does not falsely publish/return a new live state.
+    assert source.read_text() == "new saved fixture"
+    assert recovery.read_bytes() == previous
+    assert current(documents, draft["documentId"]) == draft and len(events) == count
+    restarted = DocumentService(documents.developer, documents.projects, documents.root.parent)
+    assert current(restarted, draft["documentId"]) == draft
+    # Explicit retry after original source reread, never automatic replay.
+    reread = await restarted.read_source({"source": draft["source"]})
+    assert reread["dirty"] and reread["conflict"] and reread["content"] == draft["content"]
+    compared = await restarted.versions(draft["documentId"])
+    resolved = await restarted.resolve(draft["documentId"], "external", reread["version"], compared["disk"]["version"])
+    assert not resolved["dirty"] and not resolved["conflict"] and not recovery.exists()
+
+
+@pytest.mark.anyio
+async def test_refresh_recovery_error_commits_once_then_clears_on_authorized_reread(setup, monkeypatch):
+    documents, source, events = setup
+    opened = await open_file(documents, source)
+    source.write_text("changed external file")
+    actual = documents.source_read
+    async def denied(_source):
+        raise ContractError("permission_denied", "fixture source temporarily unavailable")
+    count = len(events)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(documents, "source_read", denied)
+        await documents.refresh()
+        assert current(documents, opened["documentId"])["error"] == "fixture source temporarily unavailable"
+        assert len(events) == count + 1 and events[-1][1]["origin"] == "source"
+        await documents.refresh()
+        assert len(events) == count + 1
+    assert documents.source_read == actual
+    await documents.refresh()
+    updated = current(documents, opened["documentId"])
+    assert updated["error"] is None and updated["content"] == "changed external file"
+    assert len(events) == count + 2 and events[-1][1]["origin"] == "disk"
+    await documents.refresh()
+    assert len(events) == count + 2

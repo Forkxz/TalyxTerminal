@@ -21,7 +21,7 @@ def mode(library=None):
         for key in (PATH,HASH,GATE):os.environ.pop(key,None)
     native_storage.cache_clear()
     assert bool(native_storage())==bool(library)
-    if library:assert native_storage().abi_version()==6
+    if library:assert native_storage().abi_version()==7
 
 def refusal(func,code):
     try:func()

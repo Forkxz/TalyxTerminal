@@ -83,12 +83,16 @@ class DocumentService:
 
     def __init__(self, developer, projects, root: Path):
         native_domain()  # Validate explicit deployment before handling any documents.
+        storage = native_storage()
         self.developer, self.projects = developer, projects
         self.root = Path(root) / "unsaved-documents"
         self.checkpoints = CheckpointStore(Path(root))
         self.changes = DocumentChanges(Path(root), self.checkpoints)
-        self.records = {record["documentId"]: record for path in self.root.glob("*.json")
-                        for record in [json.loads(path.read_text(encoding="utf-8"))]}
+        if storage is not None:
+            self.records = storage.recovery_load(self.root, json.loads)
+        else:
+            self.records = {record["documentId"]: record for path in self.root.glob("*.json")
+                            for record in [json.loads(path.read_text(encoding="utf-8"))]}
         self.lock = asyncio.Lock()
         self.watcher: asyncio.Task | None = None
 
@@ -108,6 +112,9 @@ class DocumentService:
 
     def commit(self, record, kind, by):
         """Store the record; only unsaved buffers are kept on disk for recovery."""
+        storage = native_storage()
+        if storage is not None:
+            return storage.recovery_commit(self, record, kind, by, atomic_json)
         path = self.root / (record["documentId"].split(":")[1] + ".json")
         if record["content"] != record["baseContent"]:
             atomic_json(path, record)
@@ -379,23 +386,31 @@ class DocumentService:
 
     async def save(self, value, call=None):
         """Write the buffer; edits made while a provider saves stay unsaved on top of it."""
+        storage = native_storage()
         async with self.lock:
-            record = copy.deepcopy(self.record(value["documentId"]))
-            if value.get("expectedVersion") is not None:
-                self.check_version(record, value["expectedVersion"])
-            if record["readOnly"]:
-                raise ContractError("permission_denied", t("This source is read-only."))
-            result = {"documentId": record["documentId"], "version": record["version"], "message": None}
-            if record["conflict"]:
-                return {**result, "status": "conflict", "message": t("Compare the external source before saving.")}
-            if record["content"] == record["baseContent"] and record["externalState"] == "present":
-                return {**result, "status": "clean"}
+            if storage is not None:
+                record, result, terminal = storage.document_save_prepare(self, value, copy.deepcopy, t, ContractError)
+                if terminal:
+                    return result
+            else:
+                record = copy.deepcopy(self.record(value["documentId"]))
+                if value.get("expectedVersion") is not None:
+                    self.check_version(record, value["expectedVersion"])
+                if record["readOnly"]:
+                    raise ContractError("permission_denied", t("This source is read-only."))
+                result = {"documentId": record["documentId"], "version": record["version"], "message": None}
+                if record["conflict"]:
+                    return {**result, "status": "conflict", "message": t("Compare the external source before saving.")}
+                if record["content"] == record["baseContent"] and record["externalState"] == "present":
+                    return {**result, "status": "clean"}
             source, content = record["source"], record["content"]
             if source["kind"] == "file":
                 project_id, path = self.file_location(record)
                 saved = await asyncio.to_thread(self.projects.write, project_id, path, content, record["baseVersion"])
                 # Commit before the watcher can see the new file, so it is not taken for an external change.
                 stat = await asyncio.to_thread(disk_stat, self.projects.path(project_id, path))
+                if storage is not None:
+                    return storage.document_save_finish(self, record, content, saved, stat, call, result)
                 self.saved(record["documentId"], content, saved, stat, call)
                 if saved["status"] == "saved":
                     self.changes.remember(call, record, self.record(record["documentId"]), "save")
@@ -405,10 +420,14 @@ class DocumentService:
             **{key: source[key] for key in ("sourceKey", "target") if source.get(key) is not None},
             "content": content, "expectedVersion": record["baseVersion"]})
         async with self.lock:
-            self.saved(record["documentId"], content, saved, None, call)
-            if saved["status"] == "saved":
-                self.changes.remember(call, record, self.record(record["documentId"]), "save")
-        return {**result, "status": saved["status"], "message": saved.get("message")}
+            if storage is not None:
+                receipt = storage.document_save_finish(self, record, content, saved, None, call, result)
+            else:
+                self.saved(record["documentId"], content, saved, None, call)
+                if saved["status"] == "saved":
+                    self.changes.remember(call, record, self.record(record["documentId"]), "save")
+                receipt = {**result, "status": saved["status"], "message": saved.get("message")}
+        return receipt
 
     def saved(self, document_id, content, saved, stat, call):
         current = copy.deepcopy(self.record(document_id))
@@ -425,6 +444,7 @@ class DocumentService:
             self.commit(current, "changed", "source")
 
     async def revert(self, call_id, direction):
+        storage = native_storage()
         writes_source, original, changed = self.changes.read_pair(call_id)
         snapshot = original if direction == "undo" else changed
         source = snapshot["source"]
@@ -436,10 +456,14 @@ class DocumentService:
             current = await self.source_read(source) if writes_source else None
             user_modified = False
             if direction == "undo":
-                disk_exists = bool(current and current.get("exists", True))
-                disk_modified = bool(writes_source and current is not None and current["version"] != changed["sourceVersion"])
-                buffer_modified = record["content"] != changed["content"]
-                user_modified = disk_modified or buffer_modified
+                if storage is not None:
+                    disk_exists, disk_modified, buffer_modified, user_modified = storage.document_revert_flags(
+                        record, current, writes_source, changed)
+                else:
+                    disk_exists = bool(current and current.get("exists", True))
+                    disk_modified = bool(writes_source and current is not None and current["version"] != changed["sourceVersion"])
+                    buffer_modified = record["content"] != changed["content"]
+                    user_modified = disk_modified or buffer_modified
                 if user_modified:
                     if source["kind"] == "file":
                         project, relative = self.file_location(record)
@@ -449,16 +473,21 @@ class DocumentService:
                             self.projects._capture_history(project, relative, disk_bytes, mark("Before AI undo"))
                         if buffer_modified:
                             self.projects._capture_history(project, relative, record["content"].encode("utf-8"), mark("Before AI undo"))
-                    redo_snapshot = {
-                        "capturedDocumentId": record["documentId"],
-                        "source": copy.deepcopy(record["source"]),
-                        "name": record["name"],
-                        "version": record["version"],
-                        "content": current["content"] if (disk_modified and not buffer_modified and current is not None) else record["content"],
-                        "baseContent": current["content"] if current is not None else record["baseContent"],
-                        "sourceVersion": current["version"] if current is not None else record["baseVersion"],
-                    }
+                    if storage is not None:
+                        redo_snapshot = storage.document_redo_snapshot(record, current, disk_modified,
+                                                                        buffer_modified, copy.deepcopy)
+                    else:
+                        redo_snapshot = {
+                            "capturedDocumentId": record["documentId"],
+                            "source": copy.deepcopy(record["source"]),
+                            "name": record["name"],
+                            "version": record["version"],
+                            "content": current["content"] if (disk_modified and not buffer_modified and current is not None) else record["content"],
+                            "baseContent": current["content"] if current is not None else record["baseContent"],
+                            "sourceVersion": current["version"] if current is not None else record["baseVersion"],
+                        }
                     self.changes.update_redo(call_id, redo_snapshot)
+            version = None
             if writes_source:
                 content = snapshot["baseContent"]
                 if source["kind"] == "file":
@@ -471,7 +500,10 @@ class DocumentService:
                             path.unlink(missing_ok=True)
                         version = None
                     else:
-                        disk_text = "\ufeff" + content if content_digest("\ufeff" + content) == snapshot["sourceVersion"] else content
+                        if storage is not None:
+                            disk_text = storage.document_revert_disk_text(content, snapshot, content_digest)
+                        else:
+                            disk_text = "\ufeff" + content if content_digest("\ufeff" + content) == snapshot["sourceVersion"] else content
                         result = await asyncio.to_thread(self.projects.write, project, relative, disk_text, current["version"])
                         if result["status"] != "saved":
                             raise ContractError("conflict", result["message"])
@@ -485,12 +517,17 @@ class DocumentService:
                     if result["status"] != "saved":
                         raise ContractError("conflict", result["message"])
                     version = result["version"]
-                record.update(baseContent=content, baseVersion=version, externalState="deleted" if version is None else "present")
-            record.update(content=snapshot["content"], conflict=False, version=record["version"] + 1)
-            self.commit(record, "changed", "source")
+                if storage is None:
+                    record.update(baseContent=content, baseVersion=version, externalState="deleted" if version is None else "present")
+            if storage is not None:
+                storage.document_revert_finish(self, record, snapshot, writes_source, version)
+            else:
+                record.update(content=snapshot["content"], conflict=False, version=record["version"] + 1)
+                self.commit(record, "changed", "source")
 
     async def discard(self, document_id: str, *, expected_version: int | None = None) -> dict:
         """Discard unsaved edits; an explicit native recovery review may supply the buffer version."""
+        storage = native_storage()
         async with self.lock:
             record = copy.deepcopy(self.record(document_id))
             if expected_version is not None:
@@ -500,6 +537,8 @@ class DocumentService:
             except (ContractError, OSError):
                 self._purge_record(document_id)
                 return {"documentId": document_id, "discarded": True, "removed": True}
+            if storage is not None:
+                return storage.document_discard_apply(self, document_id, record, external)
             if not external.get("exists", True):
                 self._purge_record(document_id)
                 return {"documentId": document_id, "discarded": True, "removed": True}
@@ -516,6 +555,10 @@ class DocumentService:
             return {"documentId": document_id, "discarded": True, "removed": False}
 
     def _purge_record(self, document_id: str) -> None:
+        storage = native_storage()
+        if storage is not None:
+            storage.recovery_purge(self, document_id)
+            return
         self.records.pop(document_id, None)
         path = self.root / (document_id.split(":")[1] + ".json")
         path.unlink(missing_ok=True)
@@ -555,12 +598,16 @@ class DocumentService:
 
     async def resolve(self, document_id, mode, expected_version, expected_source_version, by="user"):
         """Keep the unsaved buffer against the current disk version, or replace it with that version."""
+        storage = native_storage()
         async with self.lock:
             record = copy.deepcopy(self.record(document_id))
             self.check_version(record, expected_version)
             if record["readOnly"]:
                 raise ContractError("permission_denied", t("This source is read-only."))
             external = await self.source_read(record["source"])
+            if storage is not None:
+                return storage.document_resolve_apply(self, record, external, mode, expected_source_version,
+                                                      by, t, ContractError)
             if external["version"] != expected_source_version:
                 raise ContractError("conflict", t("The external version changed again. Compare it before resolving."))
             record.update(baseContent=external["content"], baseVersion=external["version"], conflict=False, stat=external.get("stat"),
@@ -570,6 +617,9 @@ class DocumentService:
             return self.commit(record, "resolved", by)
 
     def unsaved_records(self):
+        storage = native_storage()
+        if storage is not None:
+            return storage.document_unsaved(self)
         return [record for record in self.records.values() if record["content"] != record["baseContent"]]
 
     def unsaved(self):
@@ -577,11 +627,15 @@ class DocumentService:
 
     async def refresh(self):
         """Reread files whose size or modification time changed on disk."""
-        candidates = [
-            (record["documentId"], record["uri"], record["source"].get("projectId"))
-            for record in list(self.records.values())
-            if record["source"]["kind"] == "file" and record["source"].get("projectId") not in self.projects.removed_projects
-        ]
+        storage = native_storage()
+        if storage is not None:
+            candidates = storage.document_refresh_candidates(self)
+        else:
+            candidates = [
+                (record["documentId"], record["uri"], record["source"].get("projectId"))
+                for record in list(self.records.values())
+                if record["source"]["kind"] == "file" and record["source"].get("projectId") not in self.projects.removed_projects
+            ]
 
         def file_stats():
             stats = {}
@@ -608,10 +662,14 @@ class DocumentService:
                     changed = self.reloaded(updated, await self.source_read(updated["source"]))
                 except (ContractError, OSError) as exc:
                     message = exc.message if isinstance(exc, ContractError) else str(exc)
-                    if record["error"] != message:
+                    if storage is not None:
+                        storage.document_refresh_error(self, record, updated, message)
+                    elif record["error"] != message:
                         self.commit({**updated, "error": message}, "changed", "source")
                     continue
-                if changed or record["error"] is not None:
+                if storage is not None:
+                    storage.document_refresh_finish(self, document_id, record, updated, changed)
+                elif changed or record["error"] is not None:
                     updated["error"] = None
                     self.commit(updated, "changed", "disk")
                 else:
