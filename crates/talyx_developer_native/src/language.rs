@@ -46,6 +46,105 @@ impl LanguageFeature {
         }
     }
 }
+/// Presentation of an original diagnostic at the exact current LSP version.
+/// Positions remain UTF-16 and are displayed 1-based only when present.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LanguageDiagnostic {
+    pub message: String,
+    pub severity: String,
+    pub line: Option<u64>,
+    pub column: Option<u64>,
+}
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LanguageHoverBlock {
+    pub kind: String,
+    pub text: String,
+    pub language: Option<String>,
+}
+pub fn diagnostic_display(value: &Value) -> Option<LanguageDiagnostic> {
+    let message = value.get("message")?.as_str()?;
+    if message.is_empty() || message.len() > 64 * 1024 {
+        return None;
+    }
+    let severity = match value.get("severity").and_then(Value::as_u64) {
+        Some(1) => "error",
+        Some(2) => "warning",
+        Some(3) => "information",
+        Some(4) => "hint",
+        _ => "unspecified",
+    };
+    let location = &value["range"]["start"];
+    let position = location["line"]
+        .as_u64()
+        .and_then(|n| n.checked_add(1))
+        .zip(
+            location["character"]
+                .as_u64()
+                .and_then(|n| n.checked_add(1)),
+        );
+    Some(LanguageDiagnostic {
+        message: message.into(),
+        severity: severity.into(),
+        line: position.map(|(a, _)| a),
+        column: position.map(|(_, b)| b),
+    })
+}
+/// LSP Hover.contents permits a MarkupContent object, a MarkedString, or an
+/// array of MarkedString. Render their actual text only, never issue actions.
+pub fn hover_display(result: &Value) -> Vec<LanguageHoverBlock> {
+    fn block(value: &Value) -> Option<LanguageHoverBlock> {
+        if let Some(text) = value.as_str() {
+            return Some(LanguageHoverBlock {
+                kind: "markdown".into(),
+                text: text.into(),
+                language: None,
+            });
+        }
+        let text = value.get("value")?.as_str()?;
+        if let Some(language) = value.get("language").and_then(Value::as_str) {
+            return Some(LanguageHoverBlock {
+                kind: "code".into(),
+                text: text.into(),
+                language: Some(language.into()),
+            });
+        }
+        let kind = value.get("kind")?.as_str()?;
+        if !matches!(kind, "markdown" | "plaintext") {
+            return None;
+        }
+        Some(LanguageHoverBlock {
+            kind: kind.into(),
+            text: text.into(),
+            language: None,
+        })
+    }
+    let Some(contents) = result.get("contents") else {
+        return vec![];
+    };
+    let values = if let Some(items) = contents.as_array() {
+        if items.len() > 64 {
+            return vec![];
+        }
+        items.iter().collect::<Vec<_>>()
+    } else {
+        vec![contents]
+    };
+    let mut total = 0usize;
+    let mut output = vec![];
+    for value in values {
+        let Some(item) = block(value) else {
+            return vec![];
+        };
+        total = total.saturating_add(item.text.len());
+        if total > 64 * 1024 || item.language.as_ref().is_some_and(|s| s.len() > 128) {
+            return vec![];
+        }
+        output.push(item);
+    }
+    output
+}
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LanguageState {
@@ -53,6 +152,8 @@ pub struct LanguageState {
     pub document_id: Option<String>,
     pub version: u64,
     pub diagnostics: Vec<Value>,
+    pub diagnostic_display: Vec<LanguageDiagnostic>,
+    pub hover_contents: Vec<LanguageHoverBlock>,
     pub result: Option<Value>,
     pub feature: Option<LanguageFeature>,
 }
@@ -143,6 +244,16 @@ impl Language {
             document_id: self.document.clone(),
             version: self.version,
             diagnostics: self.diagnostics.clone(),
+            diagnostic_display: self
+                .diagnostics
+                .iter()
+                .filter_map(diagnostic_display)
+                .collect(),
+            hover_contents: if self.feature == Some(LanguageFeature::Hover) {
+                self.result.as_ref().map(hover_display).unwrap_or_default()
+            } else {
+                vec![]
+            },
             result: self.result.clone(),
             feature: self.feature,
         }
@@ -543,10 +654,18 @@ impl Workbench {
             }
         });
         if state.document_id.as_deref() == Some(id) {
-            for d in state.diagnostics.iter().take(30) {
-                if let Some(m) = d["message"].as_str() {
-                    ui.colored_label(egui::Color32::YELLOW, m);
-                }
+            for d in state.diagnostic_display.iter().take(30) {
+                let position = d
+                    .line
+                    .zip(d.column)
+                    .map(|(line, column)| format!("L{line}:{column} · "))
+                    .unwrap_or_default();
+                let color = match d.severity.as_str() {
+                    "error" => egui::Color32::LIGHT_RED,
+                    "warning" => egui::Color32::YELLOW,
+                    _ => ui.visuals().weak_text_color(),
+                };
+                ui.colored_label(color, format!("{position}{} · {}", d.severity, d.message));
             }
             if let Some(result) = state.result {
                 egui::CollapsingHeader::new("Language result")
@@ -569,6 +688,31 @@ impl Workbench {
                                             ui.weak(detail);
                                         }
                                     });
+                                }
+                            }
+                        } else if state.feature == Some(LanguageFeature::Hover) {
+                            if state.hover_contents.is_empty() {
+                                ui.weak("No supported hover contents.");
+                            }
+                            for block in &state.hover_contents {
+                                match block.kind.as_str() {
+                                    "markdown" => {
+                                        let mut page = 0;
+                                        crate::reference::paint_markdown(
+                                            ui,
+                                            &block.text,
+                                            &mut page,
+                                        );
+                                    }
+                                    "code" => {
+                                        if let Some(language) = &block.language {
+                                            ui.weak(language);
+                                        }
+                                        ui.monospace(&block.text);
+                                    }
+                                    _ => {
+                                        ui.label(&block.text);
+                                    }
                                 }
                             }
                         } else {

@@ -108,7 +108,7 @@ async def exercise(binary, root):
                     diagnostic=await wait_for(lambda msg,accepted:msg.get("method")=="textDocument/publishDiagnostics" and msg["params"]["uri"]==source.as_uri() and any("undefined_fixture_name" in d["message"] for d in msg["params"]["diagnostics"]))
                     version=diagnostic["params"].get("version")
                     if version==1:
-                        assert any("undefined_fixture_name" in d["message"] for d in v.state()["language"]["diagnostics"])
+                        assert any("undefined_fixture_name" in d["message"] and d["line"]==7 for d in v.state()["language"]["diagnosticDisplay"])
                         diagnostics_status="exact_version_displayed"
                     else:
                         assert not v.state()["language"]["diagnostics"]
@@ -118,6 +118,8 @@ async def exercise(binary, root):
                     assert await pump()==["textDocument/hover"]
                     hover=await wait_for(lambda msg,accepted:accepted and "result" in msg and v.state()["language"]["feature"]=="hover")
                     assert "score" in json.dumps(hover["result"])
+                    assert any("score" in block["text"] for block in v.state()["language"]["hoverContents"])
+                    hover_shapes=v.intent("paint")["shapes"]; assert hover_shapes>0
                     v.intent("language_feature",id=document_id,cursor=len(SOURCE.rstrip("\n")),feature="completion")
                     assert await pump()==["textDocument/completion"]
                     completion=await wait_for(lambda msg,accepted:accepted and "result" in msg and v.state()["language"]["feature"]=="completion")
@@ -143,7 +145,7 @@ async def exercise(binary, root):
                 await asyncio.wait_for(cleanup(),15)
                 print(json.dumps({"actualOriginalQuantLanguageSupport":True,"originalAuthenticatedWindowPrivateSocket":True,
                                   "genuineBasedpyright":True,"diagnosticsStatus":diagnostics_status,
-                                  "diagnosticVersion":version,"hoverReceived":True,"completionLabelsVerified":["score","sample"],
+                                  "diagnosticVersion":version,"hoverReceived":True,"hoverShapes":hover_shapes,"completionLabelsVerified":["score","sample"],
                                   "foreignAndRetiredTicketRejected":True,"nativePaintShapes":paint["shapes"],
                                   "syntheticSourceUnmodified":True,"originalRuntimeCleanup":True,"sourceExecuted":False}))
             finally:v.close()

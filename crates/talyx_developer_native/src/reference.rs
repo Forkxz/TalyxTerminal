@@ -896,7 +896,7 @@ fn paint_inline(ui: &mut egui::Ui, text: &str) {
     ui.label(job);
 }
 /// Text is always inert: no raw HTML, URLs, image fetching or browser handoff.
-fn paint_markdown(ui: &mut egui::Ui, content: &str, page: &mut usize) {
+pub(super) fn paint_markdown(ui: &mut egui::Ui, content: &str, page: &mut usize) {
     let blocks = markdown_blocks(content);
     let pages = blocks.len().div_ceil(150).max(1);
     *page = (*page).min(pages - 1);

@@ -380,3 +380,22 @@ fn language_unavailable_original_resolution_no_socket() {
     assert_eq!(w.language_state().status, "unavailable");
     assert!(w.take_language_command().is_none());
 }
+
+#[test]
+fn original_language_hover_and_diagnostic_presentation_are_inert_and_exact() {
+    use talyx_developer_native::{diagnostic_display, hover_display};
+    let d=diagnostic_display(&json!({"message":"unknown fixture","severity":1,"range":{"start":{"line":2,"character":4}}})).unwrap();
+    assert_eq!(
+        (d.line, d.column, d.severity.as_str()),
+        (Some(3), Some(5), "error")
+    );
+    let d = diagnostic_display(&json!({"message":"without location"})).unwrap();
+    assert_eq!((d.line, d.column), (None, None));
+    let h = hover_display(
+        &json!({"contents":[{"language":"python","value":"score: int"},"[external](https://example.invalid)"]}),
+    );
+    assert_eq!(h[0].text, "score: int");
+    assert_eq!(h[0].kind, "code");
+    assert_eq!(h[1].text, "[external](https://example.invalid)");
+    assert!(hover_display(&json!({"contents":{"kind":"html","value":"<script>"}})).is_empty());
+}
