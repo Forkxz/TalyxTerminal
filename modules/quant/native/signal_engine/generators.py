@@ -213,6 +213,52 @@ def generate_multi_factor(
     for idx in range(k):
         daily_ics[:, idx] = M.rank_correlation(tensor[idx], forward_returns, minimum=MIN_NAMES)
 
+    weights, combined = _combine_factor_domain(
+        tensor, daily_ics, eligible, panel.close_times, stl_arr,
+        lag=lag, win=win, min_days=min_days, weighting=weighting,
+        negative_ic=negative_ic, cov_thresh=cov_thresh,
+    )
+
+    if post_scale in ("zscore", "rank"):
+        combined = preprocess_cross_section(combined, eligible, extremes="none", scale=post_scale)
+
+    return {
+        "mode": "multi_factor",
+        "signal": combined,
+        "weights": weights,
+        "factorNames": names,
+        "dailyIcs": daily_ics,
+        "correlationMatrix": corr_matrix,
+        "lagBars": lag,
+    }
+
+
+
+# The original numerical fallback owns unusual layouts/threshold cases and
+# remains available on unbuilt source trees. The normal native calculation
+# consumes only already-cleaned arrays and original settlement times.
+_combiner_core = M._rank_core
+
+def _combine_factor_domain(tensor, daily_ics, eligible, close_times, stl_arr, *,
+                           lag, win, min_days, weighting, negative_ic, cov_thresh):
+    if _combiner_core is not None and tensor.dtype == np.float64 and tensor.flags.c_contiguous:
+        result = _combiner_core.combine_factors(
+            tensor, np.asarray(daily_ics, dtype=np.float64), np.asarray(eligible, dtype=np.bool_),
+            np.asarray(close_times, dtype=np.int64), stl_arr,
+            lag, win, min_days, weighting, negative_ic, cov_thresh,
+        )
+        if result is not None:
+            return result
+    return _python_combine_factor_domain(
+        tensor, daily_ics, eligible, close_times, stl_arr, lag=lag,
+        win=win, min_days=min_days, weighting=weighting,
+        negative_ic=negative_ic, cov_thresh=cov_thresh,
+    )
+
+
+def _python_combine_factor_domain(tensor, daily_ics, eligible, close_times, stl_arr, *,
+                                  lag, win, min_days, weighting, negative_ic, cov_thresh):
+    k, t_len, n_cols = tensor.shape
     # Compute per-bar factor weights (T, K) with strict lag & settlement <= close_times[bar].
     weights = np.full((t_len, k), np.nan, dtype=np.float64)
     if weighting == "equal":
@@ -225,7 +271,7 @@ def generate_multi_factor(
             s_start = max(0, s_end - win + 1)
             hist = daily_ics[s_start:s_end + 1]
             if stl_arr is not None:
-                settled_mask = stl_arr[s_start:s_end + 1] <= int(panel.close_times[bar])
+                settled_mask = stl_arr[s_start:s_end + 1] <= int(close_times[bar])
                 hist = hist[settled_mask]
             raw_w = np.full(k, np.nan, dtype=np.float64)
             for idx in range(k):
@@ -266,18 +312,7 @@ def generate_multi_factor(
         val[~eligible[bar]] = np.nan
         combined[bar] = val
 
-    if post_scale in ("zscore", "rank"):
-        combined = preprocess_cross_section(combined, eligible, extremes="none", scale=post_scale)
-
-    return {
-        "mode": "multi_factor",
-        "signal": combined,
-        "weights": weights,
-        "factorNames": names,
-        "dailyIcs": daily_ics,
-        "correlationMatrix": corr_matrix,
-        "lagBars": lag,
-    }
+    return weights, combined
 
 
 # ---------------------------------------------------------------------------------------------------------------- Mode 3: Tabular ML

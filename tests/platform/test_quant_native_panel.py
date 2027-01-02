@@ -1195,3 +1195,82 @@ def test_quant_native_saved_notebook_extract_three_research_kinds(tmp_path: Path
             finally:
                 native.close()
     run(scenario())
+
+
+@pytest.mark.skipif(not SESSION, reason="build native Quant session example first")
+def test_quant_native_multifactor_original_combiner_reports(tmp_path: Path):
+    """Actual original Worker synthetic immutable factors, all three weighting modes."""
+    import math
+    root, symbols = synthetic_market_root(tmp_path, point_in_time=True)
+    async def scenario():
+        async with real_modules(tmp_path,"quant",root=root) as platform:
+            ws=await platform.workspace("Native combiner fixture")
+            folder=await platform.call("platform.workspace.folder",{"workspaceId":ws},workspace=ws)
+            series=[]
+            for n,symbol in enumerate(symbols):
+                page=await platform.call("market.read_data",{"symbols":[symbol],"timeframe":"1d","start":"2025-01-01",
+                    "end":"2025-12-31","adjustment":"raw","limit":500},workspace=ws)
+                assert len(page["rows"]) > 100
+                series.append((symbol.split(":")[1],page["rows"]))
+            native=Native(ws,"native-combiner")
+            async def finish(out):
+                for _ in range(400):
+                    if out["activeTask"] is None: break
+                    await asyncio.sleep(.1);out=await native.op(platform,"poll_task")
+                assert out["activeTask"] is None
+                task=await platform.call("platform.tasks.get",{"taskId":native.task_refs[-1]},workspace=ws)
+                assert task["state"]=="completed",task
+                return out,task["result"]
+            try:
+                await native.op(platform,"mount",scope=native.scope,state={})
+                versions=[]
+                for k in range(2):
+                    await native.op(platform,"navigate",target="library")
+                    name=f"Fixture factor {k+1}"
+                    file=f"factor{k}.csv"
+                    lines=["date,symbol,value"]
+                    for n,(sym,rows) in enumerate(series):
+                        for i,row in enumerate(rows):
+                            day=row[1]
+                            assert len(day)==10 and day[4]=="-",row
+                            if k==1 and (i+n)%19==0: continue
+                            value= math.sin(i/(5.+k*3)+n*.7) + math.cos(n*(.2+k)+i*.012) + (n-2.5)*(.09 if k==0 else -.07)
+                            lines.append(f"{day},{sym},{value:.12f}")
+                    (Path(folder["path"])/file).write_text("\n".join(lines)+"\n")
+                    cfg=dict(kind="signal",filePath=file,columns=dict(date="date",symbol="symbol",value="value"),
+                        marketHint="US",timingRule="closeAt",nonTradingDay="error")
+                    out=await native.op(platform,"submit",command=dict(type="preview_import",config=cfg,preview_id=None,cursor=None))
+                    out,preview=await finish(out)
+                    assert preview["counts"]["unmatched"]==0 and preview["counts"]["ambiguous"]==0,preview["counts"]
+                    out=await native.op(platform,"submit",command=dict(type="publish_import",preview_id=preview["previewId"],name=name,
+                        note=None,resolutions={},request_id=f"combiner-fixture-{k}"))
+                    out,published=await finish(out)
+                    versions.append({"versionId":published["versionId"],"name":name,"itemId":published["itemId"],"version":published["version"]})
+                obj=await platform.call("quant.create_object",{"kind":"signal","mode":"multi_factor","name":"Native multi-factor fixture",
+                    "params":{"inputs":versions,"weighting":"equal","window":30,"minValidDays":12,"negativeIc":"allow_flip","minCoverage":0.35,"postScale":"none"},
+                    "data":{"symbols":symbols,"timeframe":"1d","start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},
+                    "run":{"filters":{"halted":False,"excludeSt":False,"newListingDays":0,"illiquidPercentile":0.0},
+                           "groups":3,"includeFunding":False,"includeStampDuty":False,"enforcePriceLimits":False}},workspace=ws)
+                oid=obj["objectId"]
+                reports={}
+                for weighting in ("equal","rolling_ic","rolling_icir"):
+                    out=await native.op(platform,"navigate",target="object:"+oid)
+                    if weighting!="equal":
+                        out=await native.op(platform,"submit",command=dict(type="update_object",object_id=oid,
+                            revision=revision(out["feed"]["detail"]),patch={"params":{"weighting":weighting}}))
+                    out=await native.op(platform,"submit",command=dict(type="start_run",object_id=oid,cache_only=True))
+                    out,receipt=await finish(out)
+                    rid=receipt["runId"]
+                    report=await route(platform,"quant","GET",f"/runs/{rid}?part=results",ws)
+                    assert out["feed"]["run_part"]==report
+                    data=report["data"]
+                    reports[weighting]={"metrics":data["metrics"],"sections":{k:data["sections"][k] for k in ("ic","returns","turnover","windows")}}
+                    native.frame()
+                result=tmp_path/"combiner-numeric-projection.json"
+                result.write_text(json.dumps(reports,sort_keys=True))
+                import hashlib
+                print("QUANT_COMBINER_REPORTS",json.dumps({"bytes":result.stat().st_size,"sha256":hashlib.sha256(result.read_bytes()).hexdigest(),
+                    "weightings":list(reports),"frames":native.frames,"calls":native.counts},sort_keys=True))
+            finally:
+                native.close()
+    run(scenario())

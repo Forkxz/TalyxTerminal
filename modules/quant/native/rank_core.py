@@ -10,7 +10,7 @@ import hashlib
 import importlib
 from pathlib import Path
 
-ABI_VERSION = 5
+ABI_VERSION = 6
 
 
 def source_hash():
