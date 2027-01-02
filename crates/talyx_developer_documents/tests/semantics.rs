@@ -54,3 +54,54 @@ fn reload_and_edit_do_not_touch_opaque_fields() {
     .unwrap();
     assert_eq!(result, json!({"content":"updated","version":8}));
 }
+
+#[test]
+fn history_retention_preserves_stable_order_and_shared_blobs() {
+    let input = json!({"files":[
+        [{"revisionId":"a","version":"shared","createdAt":"1","size":5},
+         {"revisionId":"b","version":"other","createdAt":"2","size":7}],
+        [{"revisionId":"c","version":"shared","createdAt":"1","size":5},
+         {"revisionId":"d","version":"last","createdAt":"3","size":2}]
+    ],"maxBytes":9,"maxRevisions":50});
+    // Equal timestamps retain insertion order and a shared blob counts only
+    // once until its last reference is retired.
+    assert_eq!(
+        operation(7, input.to_string().as_bytes()).unwrap(),
+        json!([[1], [1]])
+    );
+}
+#[test]
+fn checkpoint_positions_are_exact_and_opaque() {
+    assert_eq!(
+        operation(8, br#"{"sourceKeys":["b","a","c"]}"#).unwrap(),
+        json!([1, 0, 2])
+    );
+    assert_eq!(
+        operation(8, br#"{"sourceKeys":["a","a"]}"#).unwrap_err(),
+        "duplicate_source"
+    );
+    assert_eq!(
+        operation(
+            9,
+            br#"{"sourceKeys":["a","b","c"],"selected":["c","a","a"]}"#
+        )
+        .unwrap(),
+        json!([0, 2])
+    );
+    assert_eq!(
+        operation(9, br#"{"sourceKeys":["a"],"selected":["x"]}"#).unwrap_err(),
+        "source_unavailable"
+    );
+    assert_eq!(
+        operation(
+            10,
+            br#"{"revisionIds":["first","second"],"revisionId":"second"}"#
+        )
+        .unwrap(),
+        json!(1)
+    );
+    assert_eq!(
+        operation(11, b"\xef\xbb\xbfhello").unwrap(),
+        json!("\u{feff}hello")
+    );
+}

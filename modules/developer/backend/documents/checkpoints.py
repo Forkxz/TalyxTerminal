@@ -12,6 +12,7 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from ..projects.service import atomic_json
+from .native_domain import native_domain
 
 
 def digest(value) -> str:
@@ -79,9 +80,13 @@ class CheckpointStore:
             prepared.append({**{key: item[key] for key in ("capturedDocumentId", "source", "name", "content", "baseContent", "version", "sourceVersion")},
                              **({"codeOrigin": item["codeOrigin"]} if "codeOrigin" in item else {}),
                              "sourceKey": source_identity(item["source"]), "contentDigest": hashlib.sha256(item["content"].encode("utf-8")).hexdigest()})
-        if len({item["sourceKey"] for item in prepared}) != len(prepared):
-            raise ContractError("invalid_input", t("Capture each document source only once."))
-        prepared.sort(key=lambda item: item["sourceKey"])
+        native = native_domain()
+        if native is not None:
+            prepared = [prepared[i] for i in native.checkpoint_order([item["sourceKey"] for item in prepared])]
+        else:
+            if len({item["sourceKey"] for item in prepared}) != len(prepared):
+                raise ContractError("invalid_input", t("Capture each document source only once."))
+            prepared.sort(key=lambda item: item["sourceKey"])
         record = {"formatVersion": 1, "request": request, "checkpoint": {"checkpointId": checkpoint_id, "digest": digest(prepared)}, "documents": prepared}
         if max_bytes is not None and len(json.dumps(record, ensure_ascii=False).encode("utf-8")) > max_bytes:
             raise ContractError("invalid_input", t("The source checkpoint exceeds 16 MiB. Capture a smaller document selection."))
@@ -102,6 +107,10 @@ class CheckpointStore:
                 raise ContractError("source_unavailable", t("The saved source checkpoint is unavailable. Keep the workspace and current edits."))
             if record["checkpoint"] != checkpoint:
                 raise ContractError("checkpoint_damaged", t("The saved source checkpoint reference does not match its content."))
+            native = native_domain()
+            if native is not None:
+                positions = native.checkpoint_select([item["sourceKey"] for item in record["documents"]], source_keys)
+                return {"checkpoint": record["checkpoint"], "documents": [record["documents"][i] for i in positions]}
             selected = set(source_keys) if source_keys is not None else None
             if selected is not None and selected - {item["sourceKey"] for item in record["documents"]}:
                 raise ContractError("source_unavailable", t("A selected document is absent from this source checkpoint."))

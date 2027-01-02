@@ -38,7 +38,7 @@ class NativeDocuments:
         library = ctypes.CDLL(str(path))
         library.talyx_developer_documents_abi.argtypes = []
         library.talyx_developer_documents_abi.restype = ctypes.c_uint32
-        if library.talyx_developer_documents_abi() != 1:
+        if library.talyx_developer_documents_abi() != 2:
             raise RuntimeError("Unsupported Developer document domain ABI")
         self._call = library.talyx_developer_documents_call
         self._call.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t]
@@ -48,7 +48,7 @@ class NativeDocuments:
         self._free.restype = None
         # Keep library alive as long as the function addresses are held.
         self._library = library
-        logging.getLogger(__name__).info("Native Developer document domain loaded ABI 1")
+        logging.getLogger(__name__).info("Native Developer document domain loaded ABI 2")
 
     def _decode(self, code: int, payload: bytes):
         ptr = self._call(code, payload, len(payload))
@@ -63,8 +63,12 @@ class NativeDocuments:
         error = result.get("error") if isinstance(result, dict) else None
         if code == 1 and error == "invalid_input":
             raise ContractError("invalid_input", t("Line edits must cover existing, non-overlapping lines"))
-        if code == 6 and error == "binary_resource":
+        if code in (6, 11) and error == "binary_resource":
             raise UnicodeError()
+        if code == 8 and error == "duplicate_source":
+            raise ContractError("invalid_input", t("Capture each document source only once."))
+        if code == 9 and error == "source_unavailable":
+            raise ContractError("source_unavailable", t("A selected document is absent from this source checkpoint."))
         raise RuntimeError("Native Developer document domain refused its internal input")
 
     def _json(self, code: int, value):
@@ -112,8 +116,41 @@ class NativeDocuments:
             patch["baseVersion"] = receipt["version"]
         return patch
 
-    def decode_source(self, data: bytes):
-        return self._decode(6, data)
+    @staticmethod
+    def _positions(positions, size, *, sorted_order=True):
+        if not isinstance(positions, list) or any(type(i) is not int or not 0 <= i < size for i in positions):
+            raise RuntimeError("Native Developer metadata returned an invalid selection")
+        if len(set(positions)) != len(positions) or (sorted_order and sorted(positions) != positions):
+            raise RuntimeError("Native Developer metadata returned duplicate or unordered positions")
+        return positions
+
+    def history_plan(self, files, max_bytes, max_revisions):
+        plan = self._json(7, {"files": [[{k: revision[k] for k in ("revisionId", "version", "createdAt", "size")}
+                                        for revision in revisions] for revisions in files],
+                              "maxBytes": max_bytes, "maxRevisions": max_revisions})
+        if not isinstance(plan, list) or len(plan) != len(files):
+            raise RuntimeError("Native Developer history plan did not match its exact file inventory")
+        return [self._positions(positions, len(revisions)) for positions, revisions in zip(plan, files)]
+
+    def checkpoint_order(self, source_keys):
+        order = self._positions(self._json(8, {"sourceKeys": source_keys}), len(source_keys), sorted_order=False)
+        if len(order) != len(source_keys):
+            raise RuntimeError("Native Developer checkpoint order was incomplete")
+        return order
+
+    def checkpoint_select(self, source_keys, selected):
+        return self._positions(self._json(9, {"sourceKeys": source_keys, "selected": selected}), len(source_keys))
+
+    def history_select(self, revision_ids, revision_id):
+        selected = self._json(10, {"revisionIds": revision_ids, "revisionId": revision_id})
+        if selected is None:
+            return None
+        if type(selected) is not int or not 0 <= selected < len(revision_ids) or revision_ids[selected] != revision_id:
+            raise RuntimeError("Native Developer history selection was invalid")
+        return selected
+
+    def decode_source(self, data: bytes, *, keep_bom=False):
+        return self._decode(11 if keep_bom else 6, data)
 
 
 @lru_cache(maxsize=1)

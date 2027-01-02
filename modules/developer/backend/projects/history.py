@@ -13,6 +13,8 @@ from talyx_sdk import ContractError
 from talyx_sdk.atomic import read_bytes_shared, write_atomic
 from talyx_sdk.i18n import t
 
+from ..documents.native_domain import native_domain
+
 MAX_FILE = 16 * 1024 * 1024
 MAX_PROJECT = 64 * 1024 * 1024
 MAX_REVISIONS = 50
@@ -24,6 +26,21 @@ def path_key(relative: str):
 
 def atomic_bytes(path: Path, data: bytes):
     write_atomic(path, data, fsync=False)
+
+
+def _retention_python(files, max_bytes, max_revisions):
+    all_revisions = sorted((revision for revisions in files for revision in revisions), key=lambda revision: revision["createdAt"])
+    keep = {item["revisionId"] for item in all_revisions}
+    sizes = {}
+    for item in all_revisions:
+        sizes[item["version"]] = item["size"]
+    while sum(sizes.values()) > max_bytes and all_revisions:
+        removed = all_revisions.pop(0)
+        keep.discard(removed["revisionId"])
+        if not any(item["version"] == removed["version"] for item in all_revisions):
+            sizes.pop(removed["version"], None)
+    return [[i for i in range(max(0, len(revisions) - max_revisions), len(revisions)) if revisions[i]["revisionId"] in keep]
+            for revisions in files]
 
 
 class FileHistory:
@@ -41,18 +58,11 @@ class FileHistory:
 
     def _save(self, project_id: str, index):
         # Evict history material, never source files. Identical content is shared.
-        all_revisions = sorted((revision for source in index["files"].values() for revision in source["revisions"]), key=lambda revision: revision["createdAt"])
-        keep = {item["revisionId"] for item in all_revisions}
-        sizes = {}
-        for item in all_revisions:
-            sizes[item["version"]] = item["size"]
-        while sum(sizes.values()) > MAX_PROJECT and all_revisions:
-            removed = all_revisions.pop(0)
-            keep.discard(removed["revisionId"])
-            if not any(item["version"] == removed["version"] for item in all_revisions):
-                sizes.pop(removed["version"], None)
-        for source in index["files"].values():
-            source["revisions"] = [item for item in source["revisions"][-MAX_REVISIONS:] if item["revisionId"] in keep]
+        files = [source["revisions"] for source in index["files"].values()]
+        native = native_domain()
+        plan = native.history_plan(files, MAX_PROJECT, MAX_REVISIONS) if native is not None else _retention_python(files, MAX_PROJECT, MAX_REVISIONS)
+        for source, positions in zip(index["files"].values(), plan):
+            source["revisions"] = [source["revisions"][i] for i in positions]
         directory = self._directory(project_id)
         atomic_bytes(directory / "index.json", (json.dumps(index, ensure_ascii=False) + "\n").encode("utf-8"))
         used = {item["version"] for source in index["files"].values() for item in source["revisions"]}
@@ -98,14 +108,19 @@ class FileHistory:
         relative = relative.replace("\\", "/")
         with self.lock:
             source = self._source(self._index(project_id), relative)
-            item = next((item for item in source["revisions"] if item["revisionId"] == revision_id), None)
+            native = native_domain()
+            if native is not None:
+                selected = native.history_select([item["revisionId"] for item in source["revisions"]], revision_id)
+                item = source["revisions"][selected] if selected is not None else None
+            else:
+                item = next((item for item in source["revisions"] if item["revisionId"] == revision_id), None)
             if not item:
                 raise ContractError("source_unavailable", t("This file revision is no longer available."))
             data = read_bytes_shared(self._directory(project_id) / "blobs" / item["version"])
             if hashlib.sha256(data).hexdigest() != item["version"]:
                 raise ContractError("invalid_material", t("The saved revision is damaged. The current file is unchanged."))
             try:
-                content = data.decode("utf-8" if keep_bom else "utf-8-sig")
+                content = native.decode_source(data, keep_bom=keep_bom) if native is not None else data.decode("utf-8" if keep_bom else "utf-8-sig")
                 if "\x00" in content:
                     raise UnicodeError()
             except UnicodeError:

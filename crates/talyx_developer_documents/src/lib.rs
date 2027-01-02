@@ -2,6 +2,7 @@
 //! locks, identity/permissions, file and SQLite I/O, history and event dispatch.
 //! Native operations return candidate values/patches; never touch storage.
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, c_char};
 
 const SNAPSHOT_KEYS: [&str; 14] = [
@@ -209,6 +210,116 @@ fn saved(content: &str, receipt: &Value, stat: &Value) -> Result<Value> {
         Ok(json!({"conflict":status=="conflict"}))
     }
 }
+/// Return retained revision positions in original source/insertion order.
+/// The original history owner applies the result and alone deletes blobs.
+fn history_plan(v: &Value) -> Result<Value> {
+    let files = v["files"].as_array().ok_or(INVALID)?;
+    let max_bytes = v["maxBytes"].as_u64().ok_or(INVALID)? as u128;
+    let max_revisions = v["maxRevisions"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or(INVALID)?;
+    struct Revision<'a> {
+        id: &'a str,
+        version: &'a str,
+        date: &'a str,
+        size: u64,
+    }
+    let mut all = Vec::new();
+    for revisions in files {
+        for item in revisions.as_array().ok_or(INVALID)? {
+            all.push(Revision {
+                id: str_field(item, "revisionId")?,
+                version: str_field(item, "version")?,
+                date: str_field(item, "createdAt")?,
+                size: item["size"].as_u64().ok_or(INVALID)?,
+            });
+        }
+    }
+    // Stable sort is required for equal createdAt (original Python ordering).
+    all.sort_by(|a, b| a.date.cmp(b.date));
+    let mut keep: BTreeSet<&str> = all.iter().map(|item| item.id).collect();
+    let mut sizes = BTreeMap::new();
+    for item in &all {
+        sizes.insert(item.version, item.size);
+    }
+    let mut first = 0;
+    while sizes.values().map(|n| *n as u128).sum::<u128>() > max_bytes && first < all.len() {
+        let removed = &all[first];
+        first += 1;
+        keep.remove(removed.id);
+        if !all[first..]
+            .iter()
+            .any(|item| item.version == removed.version)
+        {
+            sizes.remove(removed.version);
+        }
+    }
+    let mut plan = Vec::new();
+    for source in files {
+        let revisions = source.as_array().ok_or(INVALID)?;
+        let mut positions = Vec::new();
+        for (index, item) in revisions
+            .iter()
+            .enumerate()
+            .skip(revisions.len().saturating_sub(max_revisions))
+        {
+            if keep.contains(str_field(item, "revisionId")?) {
+                positions.push(index);
+            }
+        }
+        plan.push(positions);
+    }
+    Ok(json!(plan))
+}
+fn checkpoint_order(v: &Value) -> Result<Value> {
+    let sources = v["sourceKeys"].as_array().ok_or(INVALID)?;
+    let mut keys = Vec::new();
+    let mut unique = BTreeSet::new();
+    for (index, key) in sources.iter().enumerate() {
+        let key = key.as_str().ok_or(INVALID)?;
+        if !unique.insert(key) {
+            return Err("duplicate_source");
+        }
+        keys.push((key, index));
+    }
+    keys.sort_by(|a, b| a.0.cmp(b.0));
+    Ok(json!(keys.into_iter().map(|(_, i)| i).collect::<Vec<_>>()))
+}
+fn checkpoint_select(v: &Value) -> Result<Value> {
+    let keys = v["sourceKeys"].as_array().ok_or(INVALID)?;
+    let selected = v.get("selected").ok_or(INVALID)?;
+    if selected.is_null() {
+        return Ok(json!((0..keys.len()).collect::<Vec<_>>()));
+    }
+    let selected: BTreeSet<&str> = selected
+        .as_array()
+        .ok_or(INVALID)?
+        .iter()
+        .map(|x| x.as_str().ok_or(INVALID))
+        .collect::<Result<_>>()?;
+    let available: BTreeSet<&str> = keys
+        .iter()
+        .map(|x| x.as_str().ok_or(INVALID))
+        .collect::<Result<_>>()?;
+    if !selected.is_subset(&available) {
+        return Err("source_unavailable");
+    }
+    Ok(json!(
+        keys.iter()
+            .enumerate()
+            .filter_map(|(i, key)| key.as_str().filter(|s| selected.contains(s)).map(|_| i))
+            .collect::<Vec<_>>()
+    ))
+}
+fn history_select(v: &Value) -> Result<Value> {
+    let id = str_field(v, "revisionId")?;
+    let keys = v["revisionIds"].as_array().ok_or(INVALID)?;
+    Ok(json!(
+        keys.iter().position(|value| value.as_str() == Some(id))
+    ))
+}
 pub fn decode_source(bytes: &[u8]) -> Result<&str> {
     let raw = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
     let text = std::str::from_utf8(raw).map_err(|_| "binary_resource")?;
@@ -219,8 +330,18 @@ pub fn decode_source(bytes: &[u8]) -> Result<&str> {
     }
 }
 pub fn operation(op: u32, input: &[u8]) -> Result<Value> {
-    if op == 6 {
-        return decode_source(input).map(|s| json!(s));
+    if op == 6 || op == 11 {
+        return if op == 6 {
+            decode_source(input)
+        } else {
+            let text = std::str::from_utf8(input).map_err(|_| "binary_resource")?;
+            if text.contains('\0') {
+                Err("binary_resource")
+            } else {
+                Ok(text)
+            }
+        }
+        .map(|s| json!(s));
     }
     let v: Value = serde_json::from_slice(input).map_err(|_| INVALID)?;
     match op {
@@ -229,12 +350,16 @@ pub fn operation(op: u32, input: &[u8]) -> Result<Value> {
         3 => reloaded(&v["record"], &v["loaded"]),
         4 => edit(&v["record"], str_field(&v, "content")?),
         5 => saved(str_field(&v, "content")?, &v["receipt"], &v["stat"]),
+        7 => history_plan(&v),
+        8 => checkpoint_order(&v),
+        9 => checkpoint_select(&v),
+        10 => history_select(&v),
         _ => Err(INVALID),
     }
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn talyx_developer_documents_abi() -> u32 {
-    1
+    2
 }
 /// Safety: caller retains readable input (or null for zero bytes) until return.
 /// Returned allocation belongs to this library and must be freed exactly once

@@ -34,7 +34,7 @@ async def one(root,library=None):
     data,user=root/"data",root/"user"
     out=[]
     async with running(root, official_root=REPO/"modules",only={"developer"},wait=("developer",),data_dir=data,user_dir=user) as host:
-        assert any("Native Developer document domain loaded ABI 1" in line for line in host.process("developer").output)==bool(library)
+        assert any("Native Developer document domain loaded ABI 2" in line for line in host.process("developer").output)==bool(library)
         workspace=await host.workspace("Original/native domain fixture")
         async def action(name,value):return await host.call("developer."+name,value,workspace=workspace)
         async def read(id):return select(await action("documents.read",{"documentId":id,"full":True}))
@@ -72,7 +72,7 @@ async def one(root,library=None):
         out.append((await action("documents.read",{"documentId":refdoc["documentId"],"full":True}))["content"])
     # Original unsaved record survives actual worker/Host restart, not another writer.
     async with running(root,official_root=REPO/"modules",only={"developer"},wait=("developer",),data_dir=data,user_dir=user) as host:
-        assert any("Native Developer document domain loaded ABI 1" in line for line in host.process("developer").output)==bool(library)
+        assert any("Native Developer document domain loaded ABI 2" in line for line in host.process("developer").output)==bool(library)
         workspace=await host.workspace("Restart fixture")
         snap=await host.call("developer.documents.read",{"documentId":id,"full":True},workspace=workspace)
         out.append(select(snap));assert snap["content"]=="unsaved retained\n" and snap["conflict"]
