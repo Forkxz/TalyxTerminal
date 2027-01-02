@@ -59,6 +59,44 @@ implementation, network, arbitrary path lookup or process launch. Python
 original default remains intact when no explicit native artifact is
 configured. No schema, manifest, public contract, or other plugin changes.
 
+## Project registration and index lifecycle (ABI3)
+
+Original ProjectService resolves/expands the selected directory, creates it when
+explicitly requested, validates its directory status, and holds its existing
+RLock. Native code selects an exact already registered root for explicit
+name/identity rebind, otherwise the original deepest enclosing project, or
+registers a new project with original ID/name/identity values. Explicit open
+restores removed-list metadata and original project ID, removes only removal
+markers and refreshes original root identity. New/restored registration
+uses the same original atomic index writer and rolls back original dictionary
+membership on an I/O failure, as original semantics require. Existing rebind
+keeps original error policy. Original name lookup/manifest read unchanged.
+
+Original removal authorization checks the selected project, expected root and
+captured identity, async unsaved-document guard, and original protected-root /
+linked/replaced-folder checks. Rust moves only the admitted listing to the
+original removed index under the same lock, commits through original atomic
+writer, restores original index state on write failure. Actual recycler
+operation, second root identity check and original exception translation
+remain original Python; no new source-side delete or recycle API. On recycler
+failure the native restore-index helper restores the original listing before
+original persistence. The native part never moves/removes a source file/folder.
+Wrong pinned artifact now also rejects before creation of any directory.
+
+Original/native disposable registration/remove targeted suite 18 each passed
+(8 expected Windows/protected skips, 4 real home/drive/repository/data root
+tests intentionally excluded for synthetic-only runs). Actual original/native
+Host Worker each 15 public calls: manifest name, nested reuse, explicit rename,
+dirty buffer and stale root identity refused, saved CRLF source preserved,
+list-only forget and complete Host restart, same original project ID/name
+restored. Source directory never removed. The unit fixtures also check
+deepest nested project, actual replaced synthetic root explicit rebind,
+new/restored index persist failure rollback, no notification on failed commit,
+removed metadata restored across restart, source preservation. Original
+synthetic recycler callback tests cover failure/original root guard, no real
+Windows trash call or real user roots. Prior source CAS, multi-file rollback,
+history and checkpoint direct and real worker tests passed under ABI3.
+
 ## Fixture-only explicit opt-in
 
 A trusted deployment test on a disposable source can select:
@@ -72,13 +110,13 @@ TALYX_DEVELOPER_STORAGE_DISPOSABLE=yes
 The exact absolute artifact SHA and fixture gate are checked before a source
 or checkpoint write transaction. The original project registration metadata
 path is independent. No provider, document or public input can select a
-native extension. Native ABI 2 specified (obsolete ABI 1 rejected), wrong hash or missing disposable
+native extension. Native ABI 3 specified (obsolete ABI 1/2 rejected), wrong hash or missing disposable
 gate fails closed. The expected current CPython extension ABI must match
 the original worker; this Linux CPython3.12 verification is not shipped
 Python3.13, macOS or Windows packaging qualification.
 
 Built with locked offline Rust1.101 / PyO3 0.24.2, actual fixture library
-SHA-256 `9cbddf3f9840d3b1f2b4573ca0e71ffa954bd9c20dc1c45fc0843e3daf43fa7c`.
+SHA-256 `53ef4ffee9c8ada63b5ec6e57b27e3ac0c926fb265a18810882048a5ac3b51eb`.
 
 ```sh
 PYO3_PYTHON=/path/to/original/python cargo build --locked
@@ -91,6 +129,7 @@ PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/storage_store.py
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_worker.py /absolute/path/to/libtalyx_developer_storage.so
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/batch_store.py /absolute/path/to/libtalyx_developer_storage.so
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_batch_worker.py /absolute/path/to/libtalyx_developer_storage.so
+PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_project_worker.py /absolute/path/to/libtalyx_developer_storage.so
 ```
 
 Actual original/native ProjectService results and source bytes matched

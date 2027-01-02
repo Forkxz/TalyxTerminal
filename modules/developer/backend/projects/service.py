@@ -64,6 +64,17 @@ def _write_source_temporary(path: Path, data: bytes):
         stream.write(data)
 
 
+def _project_name(root: Path) -> str:
+    name = root.name or str(root)
+    try:
+        manifest = json.loads((root / "talyx.module.json").read_text(encoding="utf-8"))
+        if isinstance(manifest.get("name"), str) and manifest["name"].strip():
+            name = manifest["name"].strip()
+    except (OSError, ValueError, AttributeError):
+        pass
+    return name
+
+
 class ProjectService:
     def __init__(self, data_dir: Path, *, recycler=None, protected_paths=(), before_remove=None):
         """``data_dir``: Developer's own data directory. ``protected_paths``: folders no project inside, around or
@@ -124,12 +135,16 @@ class ProjectService:
     def open(self, directory: str, *, create=False, name=None):
         if not isinstance(directory, str) or not directory.strip():
             raise ContractError("invalid_input", t("Choose a directory to open."))
+        native = native_storage()
         root = Path(directory).expanduser().resolve()
         if create:
             root.mkdir(parents=True, exist_ok=False)
         if not root.is_dir():
             raise ContractError("source_unavailable", t("The selected directory is unavailable."))
         with self.lock:
+            if native is not None:
+                return native.project_open(self, root, create, name, identity, os.path.normcase,
+                                           Path, uuid4, _project_name)
             for project in self.projects.values():
                 if os.path.normcase(str(root)) == os.path.normcase(project["root"]):
                     # Choosing this directory again is the explicit rebinding
@@ -145,13 +160,7 @@ class ProjectService:
                 return self.summary(max(enclosing, key=lambda project: len(project["root"])))
             project_id = uuid4().hex
             if not name:
-                name = root.name or str(root)
-                try:
-                    manifest = json.loads((root / "talyx.module.json").read_text(encoding="utf-8"))
-                    if isinstance(manifest.get("name"), str) and manifest["name"].strip():
-                        name = manifest["name"].strip()
-                except (OSError, ValueError, AttributeError):
-                    pass
+                name = _project_name(root)
             project = {"projectId": project_id, "name": name, "root": str(root), "kind": "local", "rootIdentity": identity(root)}
             # Removing a listing preserves its metadata and file history. Only an
             # explicit Open folder restores it, including after a Bin restore.
@@ -197,19 +206,27 @@ class ProjectService:
             if os.path.normcase(expected_root) != os.path.normcase(project["root"]) or root_identity != project.get("rootIdentity"):
                 raise ContractError("conflict", t("The project changed while the dialog was open. Review it and try again."))
             root = self._trash_target(project) if mode == "trash" else None
-            previous_removed = self.removed_projects.get(project_id)
-            self.projects.pop(project_id)
-            self.removed_projects[project_id] = {**project, "removedAt": datetime.now(UTC).isoformat(), "removalMode": mode}
-            try:
-                # Check and save the listing before touching the source. History,
-                # builds, recoveries and old locators remain where they were.
-                self._persist()
-            except OSError as exc:
-                self.projects[project_id] = project
-                self.removed_projects.pop(project_id)
-                if previous_removed is not None:
-                    self.removed_projects[project_id] = previous_removed
-                raise ContractError("storage_unavailable", t("The project list could not be saved. The project folder is preserved.")) from exc
+            native = native_storage()
+            if native is not None:
+                try:
+                    previous_removed = native.project_remove_index(
+                        self, project_id, project, mode, datetime.now(UTC).isoformat())
+                except OSError as exc:
+                    raise ContractError("storage_unavailable", t("The project list could not be saved. The project folder is preserved.")) from exc
+            else:
+                previous_removed = self.removed_projects.get(project_id)
+                self.projects.pop(project_id)
+                self.removed_projects[project_id] = {**project, "removedAt": datetime.now(UTC).isoformat(), "removalMode": mode}
+                try:
+                    # Check and save the listing before touching the source. History,
+                    # builds, recoveries and old locators remain where they were.
+                    self._persist()
+                except OSError as exc:
+                    self.projects[project_id] = project
+                    self.removed_projects.pop(project_id)
+                    if previous_removed is not None:
+                        self.removed_projects[project_id] = previous_removed
+                    raise ContractError("storage_unavailable", t("The project list could not be saved. The project folder is preserved.")) from exc
             if root is not None:
                 try:
                     self._trash_target(project)
@@ -220,10 +237,13 @@ class ProjectService:
                     if root.exists():
                         raise OSError("The project directory is still present.")
                 except Exception as exc:
-                    self.projects[project_id] = project
-                    self.removed_projects.pop(project_id)
-                    if previous_removed is not None:
-                        self.removed_projects[project_id] = previous_removed
+                    if native is not None:
+                        native.project_restore_index(self, project_id, project, previous_removed)
+                    else:
+                        self.projects[project_id] = project
+                        self.removed_projects.pop(project_id)
+                        if previous_removed is not None:
+                            self.removed_projects[project_id] = previous_removed
                     try:
                         self._persist()
                     except OSError:

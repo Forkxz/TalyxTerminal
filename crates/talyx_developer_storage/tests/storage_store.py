@@ -145,10 +145,16 @@ if __name__=="__main__":
     with tempfile.TemporaryDirectory(prefix="talyx-developer-source-storage-") as tmp:
         root=Path(tmp);old=fixture(root/"old");new=fixture(root/"native",lib)
         assert old==new,(old,new)
-        mode(lib);os.environ[HASH]="0"*64;native_storage.cache_clear()
         preserved=root/"old"/"project"/"a.py"
         before=preserved.read_bytes()
+        mode()
         svc=ProjectService(root/"bad-data");project=svc.open(str(preserved.parent))
+        mode(lib);os.environ[HASH]="0"*64;native_storage.cache_clear()
+        absent=root/"forbidden-create"
+        try:svc.open(str(absent),create=True)
+        except RuntimeError:pass
+        else:raise AssertionError("Wrong registration artifact accepted")
+        assert not absent.exists()
         try:svc.write(project["projectId"],"a.py","must not write",digest(before))
         except RuntimeError:pass
         else:raise AssertionError("Wrong artifact accepted")

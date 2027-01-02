@@ -42,7 +42,7 @@ fn contract(error_class: &O<'_>, translate: &O<'_>, code: &str, message: &str) -
 }
 #[pyfunction]
 fn abi_version() -> u32 {
-    2
+    3
 }
 
 /// Original caller owns ProjectService.lock across this whole operation.
@@ -320,6 +320,143 @@ fn restore_revision<'p>(
         (project, relative, previous.get_item("content")?, expected),
     )
 }
+/// Project index registration lifecycle under original ProjectService RLock.
+/// Path expansion, creation, authorization, identity and atomic persistence
+/// remain original portable Python primitives. Only original dictionaries.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+fn project_open<'p>(
+    service: &O<'p>,
+    root: &O<'p>,
+    create: &O<'p>,
+    name: &O<'p>,
+    identity: &O<'p>,
+    normcase: &O<'p>,
+    path_cls: &O<'p>,
+    uuid: &O<'p>,
+    default_name: &O<'p>,
+) -> PyResult<O<'p>> {
+    let projects = service.getattr("projects")?.downcast_into::<PyDict>()?;
+    let removed_projects = service
+        .getattr("removed_projects")?
+        .downcast_into::<PyDict>()?;
+    let root_str = root.str()?;
+    let normalized = normcase.call1((&root_str,))?;
+    for (_, project) in projects.iter() {
+        if normalized.eq(normcase.call1((project.get_item("root")?,))?)? {
+            project.set_item("rootIdentity", identity.call1((root,))?)?;
+            if name.is_truthy()? {
+                project.set_item("name", name)?;
+            }
+            // Same explicit rebind/persist path and original exception policy.
+            service.call_method0("_persist")?;
+            return service.call_method1("summary", (project,));
+        }
+    }
+    // Original deepest enclosing project, stable first on tie.
+    if !create.is_truthy()? {
+        let mut enclosing: Option<(usize, O<'p>)> = None;
+        for (_, project) in projects.iter() {
+            let registered = project.get_item("root")?;
+            if root
+                .call_method1("is_relative_to", (path_cls.call1((&registered,))?,))?
+                .is_truthy()?
+            {
+                let len = registered.len()?;
+                if enclosing.as_ref().is_none_or(|(n, _)| len > *n) {
+                    enclosing = Some((len, project));
+                }
+            }
+        }
+        if let Some((_, project)) = enclosing {
+            return service.call_method1("summary", (project,));
+        }
+    }
+    let mut id = uuid.call0()?.getattr("hex")?;
+    let chosen_name = if name.is_truthy()? {
+        name.clone()
+    } else {
+        default_name.call1((root,))?
+    };
+    let mut project = PyDict::new(service.py());
+    project.set_item("projectId", &id)?;
+    project.set_item("name", chosen_name)?;
+    project.set_item("root", root_str)?;
+    project.set_item("kind", "local")?;
+    project.set_item("rootIdentity", identity.call1((root,))?)?;
+    for (removed_id, removed) in removed_projects.iter() {
+        if normalized.eq(normcase.call1((removed.get_item("root")?,))?)? {
+            id = removed_id;
+            let restored = PyDict::new(service.py());
+            for (key, value) in removed.downcast::<PyDict>()?.iter() {
+                if !key.eq("removedAt")? && !key.eq("removalMode")? {
+                    restored.set_item(key, value)?;
+                }
+            }
+            restored.set_item("rootIdentity", identity.call1((root,))?)?;
+            project = restored;
+            break;
+        }
+    }
+    projects.set_item(&id, &project)?;
+    let removed = removed_projects.call_method1("pop", (&id, service.py().None()))?;
+    if let Err(error) = service.call_method0("_persist") {
+        if error.is_instance_of::<PyOSError>(service.py()) {
+            projects.del_item(&id)?;
+            if !removed.is_none() {
+                removed_projects.set_item(&id, &removed)?;
+            }
+        }
+        return Err(error);
+    }
+    service.call_method1("summary", (project,))
+}
+/// Restore only original index state, under original caller's lock. No
+/// filesystem removal action; original recycler/identity guards stay Python.
+#[pyfunction]
+fn project_restore_index(
+    service: &O<'_>,
+    project_id: &O<'_>,
+    project: &O<'_>,
+    previous: &O<'_>,
+) -> PyResult<()> {
+    let projects = service.getattr("projects")?;
+    let removed = service.getattr("removed_projects")?;
+    projects.set_item(project_id, project)?;
+    removed.call_method1("pop", (project_id,))?;
+    if !previous.is_none() {
+        removed.set_item(project_id, previous)?;
+    }
+    Ok(())
+}
+/// Commit the original selected listing change, before any source-side action.
+/// Original owner supplied selected project, mode, timestamp and approved ACL,
+/// invokes recycler only afterward, and translates errors as before.
+#[pyfunction]
+fn project_remove_index<'p>(
+    service: &O<'p>,
+    project_id: &O<'p>,
+    project: &O<'p>,
+    mode: &O<'p>,
+    removed_at: &O<'p>,
+) -> PyResult<O<'p>> {
+    let projects = service.getattr("projects")?;
+    let removed = service.getattr("removed_projects")?;
+    let previous = removed.call_method1("get", (project_id,))?;
+    projects.call_method1("pop", (project_id,))?;
+    let record = PyDict::new(service.py());
+    record.call_method1("update", (project,))?;
+    record.set_item("removedAt", removed_at)?;
+    record.set_item("removalMode", mode)?;
+    removed.set_item(project_id, &record)?;
+    if let Err(error) = service.call_method0("_persist") {
+        if error.is_instance_of::<PyOSError>(service.py()) {
+            project_restore_index(service, project_id, project, &previous)?;
+        }
+        return Err(error);
+    }
+    Ok(previous)
+}
 #[pymodule]
 fn talyx_developer_storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(abi_version, m)?)?;
@@ -327,5 +464,8 @@ fn talyx_developer_storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(checkpoint_commit, m)?)?;
     m.add_function(wrap_pyfunction!(batch_write, m)?)?;
     m.add_function(wrap_pyfunction!(restore_revision, m)?)?;
+    m.add_function(wrap_pyfunction!(project_open, m)?)?;
+    m.add_function(wrap_pyfunction!(project_remove_index, m)?)?;
+    m.add_function(wrap_pyfunction!(project_restore_index, m)?)?;
     Ok(())
 }

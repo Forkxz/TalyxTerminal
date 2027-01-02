@@ -349,3 +349,64 @@ def test_native_recycling_rejects_replaced_root_before_next_attempt(tmp_path, mo
     assert calls[0] == calls[1]
     assert (directory / "replacement.txt").read_text() == "preserve me"
     assert (tmp_path / "original").is_dir()
+
+
+def test_registration_deepest_reuse_rebind_removed_restore_and_index_failure(tmp_path, monkeypatch):
+    directory = tmp_path / "source"
+    directory.mkdir()
+    (directory / "talyx.module.json").write_text('{"name":" Original Name "}', encoding="utf-8")
+    original_source = directory / "main.py"
+    original_source.write_text("preserve original", encoding="utf-8")
+    service = ProjectService(tmp_path / "state")
+    changes = []
+    service.on_changed = lambda: changes.append("saved")
+    root = service.open(str(directory))
+    root_id = root["projectId"]
+    assert root["name"] == "Original Name" and len(changes) == 1
+
+    child = directory / "child"
+    nested = service.open(str(child), create=True, name="Nested")
+    deep = child / "deep"
+    deep.mkdir()
+    assert service.open(str(deep), name="Ignored for enclosing") == nested
+    assert len(changes) == 2
+    assert service.open(str(directory), name="Explicit")["projectId"] == root_id
+    assert service.get(root_id)["name"] == "Explicit" and len(changes) == 3
+
+    # Explicit rebinding of an actually replaced disposable root keeps its
+    # original identity token only after reopening directory.
+    moved = tmp_path / "old-source"
+    directory.rename(moved)
+    directory.mkdir()
+    (directory / "replacement.py").write_text("new sentinel")
+    assert service.get(root_id)["status"] == "replaced"
+    rebound = service.open(str(directory))
+    assert rebound["projectId"] == root_id and rebound["name"] == "Explicit"
+    assert rebound["rootIdentity"] != root["rootIdentity"] and rebound["status"] == "available"
+    assert len(changes) == 4
+    assert remove(service, rebound)["removed"]
+    assert len(changes) == 5
+    assert (directory / "replacement.py").read_text() == "new sentinel"
+    assert (moved / "main.py").read_text() == "preserve original"
+    index = service.index.read_bytes()
+
+    def denied(*_args):
+        raise PermissionError("index unavailable")
+    other = tmp_path / "different"
+    other.mkdir()
+    with monkeypatch.context() as scoped:
+        scoped.setattr(implementation, "atomic_json", denied)
+        with pytest.raises(PermissionError):
+            service.open(str(other))
+        assert not service.registered(other)
+        with pytest.raises(PermissionError):
+            service.open(str(directory), name="Do not replace removed metadata")
+        assert root_id not in service.projects and root_id in service.removed_projects
+        assert service.index.read_bytes() == index
+        assert len(changes) == 5
+    restored = ProjectService(tmp_path / "state")
+    assert root_id in restored.removed_projects and root_id not in restored.projects
+    reopened = restored.open(str(directory), name="Ignored on removed restoration")
+    assert reopened["projectId"] == root_id and reopened["name"] == "Explicit"
+    assert not restored.removed_projects
+    assert ProjectService(tmp_path / "state").get(root_id) == reopened

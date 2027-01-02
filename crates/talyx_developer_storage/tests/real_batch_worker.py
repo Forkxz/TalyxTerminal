@@ -41,7 +41,7 @@ async def run_mode(root,lib=None):
         assert a.read_bytes()==old and b.read_bytes()==b"b\n" and not new.exists()
         applied=await call("documents.replace_files",{"files":edits})
         assert len(applied)==3 and a.read_bytes()==b"new-a\r\n" and not b.exists() and new.read_bytes()==b"\xef\xbb\xbfcreated\n"
-        assert any("Native Developer storage loaded ABI 2" in line for line in host.process("developer").output)==bool(lib)
+        assert any("Native Developer storage loaded ABI 3" in line for line in host.process("developer").output)==bool(lib)
         after=[await call("documents.read",{"documentId":d["documentId"],"full":True}) for d in opened]
         assert after[1]["externalState"]=="deleted" and after[1]["sourceVersion"] is None
         assert after[2]["content"]=="created\n"
