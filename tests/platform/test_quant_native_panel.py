@@ -1299,3 +1299,110 @@ def test_quant_native_multifactor_original_combiner_reports(tmp_path: Path):
             finally:
                 native.close()
     run(scenario())
+
+
+def test_quant_native_tabular_ml_rolling_original_report(tmp_path: Path):
+    """Real original Ridge model on disposable cached data; overlap and custom labels."""
+    root,symbols=synthetic_market_root(tmp_path)
+    async def scenario():
+        async with real_modules(tmp_path,"quant",root=root) as platform:
+            ws=await platform.workspace("Native rolling tabular ML fixture")
+            for symbol in symbols:
+                page=await platform.call("market.read_data",{"symbols":[symbol],"timeframe":"1d","start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},workspace=ws)
+                assert len(page["rows"])>100
+            obj=await platform.call("quant.create_object",{"kind":"signal","mode":"tabular_ml","name":"Rolling ML fixture",
+                "params":{"algorithm":"ridge","featureSet":"alpha158","onlyColumns":["KMID","KLEN","ROC5","MA5","STD5","RANK5"],
+                    "trainBars":45,"valBars":8,"testBars":19,"stepBars":11,"expanding":False,
+                    "seed":19,"hyperparams":{"alpha":0.75}},
+                "data":{"symbols":symbols,"timeframe":"1d","start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},
+                "run":{"filters":{"halted":False,"excludeSt":False,"newListingDays":0,"illiquidPercentile":0.0},"groups":3,
+                    "includeFunding":False,"includeStampDuty":False,"enforcePriceLimits":False}},workspace=ws)
+            oid=obj["objectId"]; reports={}
+            worker_pid=platform.process("quant").process.pid
+            for mode in ("fixed","expanding_custom_label"):
+                row=await platform.call("quant.read_object",{"objectId":oid,"part":"summary"},workspace=ws)
+                if mode!="fixed":
+                    row=await platform.call("quant.update_object",{"objectId":oid,**revision(row),
+                        "params":{"expanding":True,"labelFormula":"Ref($close,-4)/$close-1"}},workspace=ws)
+                preflight=await platform.call("quant.validate_object",{"objectId":oid,"mode":"signal_inputs"},workspace=ws)
+                req=await platform.call("quant.start_run",{"objectId":oid,"mode":"single","cacheOnly":True,
+                    "autoFillTicks":False,"autoFillFinancials":False},workspace=ws)
+                assert req["taskId"].startswith("t_")
+                for _ in range(500):
+                    task=await platform.call("platform.tasks.get",{"taskId":req["taskId"]},workspace=ws)
+                    if task["state"] in ("completed","failed","cancelled"):break
+                    await asyncio.sleep(.1)
+                assert task["state"]=="completed",task
+                rid=task["result"]["runId"]
+                report=await route(platform,"quant","GET",f"/runs/{rid}?part=results",ws)
+                data=report["data"]
+                windows=data["sections"]["windows"]
+                assert len(windows["windows"])>=4 and any(w.get("effectiveEnd") for w in windows["windows"])
+                reports[mode]={"metrics":data["metrics"],"sections":{k:data["sections"][k] for k in ("ic","returns","turnover","windows")},
+                    "preflight":{k:preflight[k] for k in ("purgeGapBars","minRequiredBars","rollingSplitCount","frozen","valid","windows")}}
+            result=tmp_path/"tabular-ml-numeric-projection.json"
+            result.write_text(json.dumps(reports,sort_keys=True));import hashlib
+            print("QUANT_ROLLING_ML_REPORTS",json.dumps({"bytes":result.stat().st_size,"sha256":hashlib.sha256(result.read_bytes()).hexdigest(),
+                "modes":list(reports),"workerPid":worker_pid},sort_keys=True))
+    run(scenario())
+
+
+def test_quant_native_rolling_ml_actual_worker_provenance(tmp_path: Path):
+    """Original isolated code Worker proves ABI7 bundle and ordinary ML preparation."""
+    from modules.quant.native.rank_core import provenance
+    expected=provenance()
+    if expected.get("mode")!="bundle" or expected.get("abi",0)<7:
+        pytest.skip("build and select current native rolling ML bundle")
+    root,symbols=synthetic_market_root(tmp_path)
+    code=f"""import numpy as np
+import pandas as pd
+from quant.native.rank_core import provenance
+from quant.native.signal_engine import generators as gen
+from quant.native import metrics
+
+def compute(data):
+    assert provenance() == {expected!r}
+    assert gen._ml_core is metrics._rank_core
+    def deny(*args, **kwargs):
+        raise AssertionError('ordinary native ML preparation fell back')
+    old=(gen._python_rolling_splits,gen._python_fold_rows,gen.WindowPreprocessor._fit_python,gen.WindowPreprocessor._transform_python)
+    gen._python_rolling_splits=gen._python_fold_rows=gen.WindowPreprocessor._fit_python=gen.WindowPreprocessor._transform_python=deny
+    try:
+        dec=np.arange(20,dtype=np.int64)
+        split=gen.build_rolling_splits(dec,dec+2,train_bars=5,val_bars=2,test_bars=4,step_bars=3)[0]
+        np.testing.assert_array_equal(split.train_bars,np.arange(5))
+        np.testing.assert_array_equal(split.val_bars,[6,7])
+        np.testing.assert_array_equal(split.test_bars,[9,10,11,12])
+        tensor=np.arange(20*3*2,dtype=float).reshape(20,3,2)
+        targets=np.arange(60,dtype=float).reshape(20,3)
+        mask=np.ones((20,3),dtype=bool);mask[1,1]=False
+        x,y=gen._fold_rows(tensor,targets,mask,split.train_bars)
+        assert x.shape==(14,2) and y.shape==(14,)
+        prep=gen.WindowPreprocessor().fit(x)
+        later=prep.transform(np.array([[np.nan,1e8]]))
+        assert prep.fitted_samples_==14 and later[0,0]==0. and later[0,1]==10.
+    finally:
+        gen._python_rolling_splits,gen._python_fold_rows,gen.WindowPreprocessor._fit_python,gen.WindowPreprocessor._transform_python=old
+    return data.close.pct_change(5)
+"""
+    async def scenario():
+        async with real_modules(tmp_path,"quant",root=root) as platform:
+            ws=await platform.workspace("Native rolling ML provenance fixture")
+            worker_pid=platform.process("quant").process.pid
+            for symbol in symbols:
+                page=await platform.call("market.read_data",{"symbols":[symbol],"timeframe":"1d","start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},workspace=ws)
+                assert len(page["rows"])>100
+            obj=await platform.call("quant.create_object",{"kind":"signal","mode":"code","name":"Actual rolling ML ABI provenance","code":code,
+                "data":{"symbols":symbols,"timeframe":"1d","start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},
+                "run":{"filters":{"halted":False,"excludeSt":False,"newListingDays":0,"illiquidPercentile":0.0},"groups":3,
+                    "includeFunding":False,"includeStampDuty":False,"enforcePriceLimits":False}},workspace=ws)
+            req=await platform.call("quant.start_run",{"objectId":obj["objectId"],"mode":"single","cacheOnly":True,
+                "autoFillTicks":False,"autoFillFinancials":False},workspace=ws)
+            for _ in range(400):
+                task=await platform.call("platform.tasks.get",{"taskId":req["taskId"]},workspace=ws)
+                if task["state"] in ("completed","failed","cancelled"):break
+                await asyncio.sleep(.1)
+            assert task["state"]=="completed",task
+            print("QUANT_ROLLING_ML_WORKER_PROVENANCE",json.dumps({"workerPid":worker_pid,"task":req["taskId"],
+                "run":task["result"]["runId"],"provenance":expected},sort_keys=True))
+    run(scenario())

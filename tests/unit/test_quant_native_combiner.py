@@ -56,4 +56,4 @@ def test_combiner_explicit_boundary_fallback():
     for x,y in zip(a,b):np.testing.assert_array_equal(x,y)
     bad=f.copy();bad[0,0,0]=1e101
     assert G._combiner_core.combine_factors(bad,ics,elig,close,None,*cfg.values()) is None
-    assert G._combiner_core.abi_version()==ABI_VERSION==6
+    assert G._combiner_core.abi_version()==ABI_VERSION

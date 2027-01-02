@@ -353,11 +353,37 @@ def build_rolling_splits(
     """
     dec = np.asarray(decision_times, dtype=np.int64)
     stl = _collapse_settlement_times(settlement_times)
-    t_len = len(dec)
     step = int(step_bars or test_bars)
     if train_bars < 5 or test_bars < 1 or step < 1:
         raise ValueError("train_bars >= 5, test_bars >= 1, and step_bars >= 1 are required.")
 
+    if (_ml_core is not None and dec.ndim == stl.ndim == 1 and dec.shape == stl.shape
+        and val_bars >= 0 and all(isinstance(x, (int, np.integer)) for x in (train_bars,val_bars,test_bars,step))):
+        indices = _ml_core.rolling_ml_splits(dec, stl, train_bars, val_bars, test_bars, step, expanding)
+        result = []
+        for train, val, test in indices:
+            train_idx, val_idx, test_idx = (np.asarray(x, dtype=np.int64) for x in (train, val, test))
+            spec = SplitSpec(
+                train_bars=train_idx, val_bars=val_idx, test_bars=test_idx,
+                train_end_decision=int(dec[train_idx[-1]]),
+                train_max_settlement=int(stl[train_idx].max()),
+                val_first_decision=int(dec[val_idx[0]]) if len(val_idx) else None,
+                val_max_settlement=int(stl[val_idx].max()) if len(val_idx) else None,
+                test_first_decision=int(dec[test_idx[0]]),
+            )
+            # Retain the original independent invariant check at the boundary.
+            assert_no_split_leakage(spec, dec, stl)
+            result.append(spec)
+        return result
+    return _python_rolling_splits(dec, stl, train_bars=train_bars, val_bars=val_bars,
+                                  test_bars=test_bars, step=step, expanding=expanding)
+
+
+_ml_core = M._rank_core
+
+
+def _python_rolling_splits(dec, stl, *, train_bars, val_bars, test_bars, step, expanding):
+    t_len = len(dec)
     splits: list[SplitSpec] = []
     # Anchor each split on `test_start` so we strictly enforce settlement <= next decision!
     test_start = train_bars + val_bars
@@ -434,6 +460,15 @@ class WindowPreprocessor:
 
     def fit(self, x_train: np.ndarray) -> WindowPreprocessor:
         x = np.asarray(x_train, dtype=np.float64)
+        if _ml_core is not None and x.ndim == 2:
+            fitted = _ml_core.ml_fit_preprocessor(x)
+            if fitted is not None:
+                self.medians_, self.scales_ = fitted
+                self.fitted_samples_ = int(x.shape[0])
+                return self
+        return self._fit_python(x)
+
+    def _fit_python(self, x):
         n_feat = x.shape[1]
         med = np.zeros(n_feat, dtype=np.float64)
         scl = np.ones(n_feat, dtype=np.float64)
@@ -458,6 +493,15 @@ class WindowPreprocessor:
     def transform(self, x: np.ndarray) -> np.ndarray:
         if self.medians_ is None or self.scales_ is None:
             raise RuntimeError("WindowPreprocessor must be fit on training data before transform.")
+        arr = np.asarray(x, dtype=np.float64)
+        if (_ml_core is not None and arr.ndim == 2
+            and arr.shape[1] == len(self.medians_) == len(self.scales_)):
+            result = _ml_core.ml_transform(arr, self.medians_, self.scales_)
+            if result is not None:
+                return result
+        return self._transform_python(arr)
+
+    def _transform_python(self, x):
         arr = np.asarray(x, dtype=np.float64).copy()
         for f in range(arr.shape[1]):
             bad = ~np.isfinite(arr[:, f])
@@ -632,6 +676,20 @@ def build_feature_matrix(
     return names, tensor
 
 
+def _python_fold_rows(tensor, labels, mask, bars):
+    selected = mask[bars]
+    return tensor[bars][selected], labels[bars][selected]
+
+
+def _fold_rows(tensor, labels, mask, bars):
+    if (_ml_core is not None and tensor.ndim == 3 and labels.ndim == mask.ndim == 2
+        and tensor.shape[:2] == labels.shape == mask.shape and bars.ndim == 1
+        and tensor.dtype == labels.dtype == np.float64 and mask.dtype == np.bool_
+        and bars.dtype == np.int64 and not (bars < 0).any()):
+        return _ml_core.ml_fold_rows(tensor, labels, mask, bars)
+    return _python_fold_rows(tensor, labels, mask, bars)
+
+
 def generate_tabular_ml(
     panel: SignalPanel,
     forward_returns: np.ndarray,
@@ -707,8 +765,7 @@ def generate_tabular_ml(
         owner[spec.test_bars] = w_idx
         if preflight:
             continue
-        x_tr_raw = tensor[spec.train_bars][tr_mask]
-        y_tr = train_target[spec.train_bars][tr_mask]
+        x_tr_raw, y_tr = _fold_rows(tensor, train_target, labelled, spec.train_bars)
 
         # Fit preprocessing STRICTLY on training window ONLY.
         prep = WindowPreprocessor().fit(x_tr_raw)
@@ -716,14 +773,15 @@ def generate_tabular_ml(
 
         x_va, y_va = None, None
         if len(spec.val_bars):
-            x_va = prep.transform(tensor[spec.val_bars][va_mask])
-            y_va = train_target[spec.val_bars][va_mask]
+            x_va_raw, y_va = _fold_rows(tensor, train_target, labelled, spec.val_bars)
+            x_va = prep.transform(x_va_raw)
 
         model, imp = _fit_tabular_estimator(algorithm, x_tr, y_tr, x_va, y_va, hyperparams=hyperparams, seed=seed + w_idx)
         # Baseline: Ridge linear model on the exact same leak-free training window.
         base_model, _ = _fit_tabular_estimator("ridge", x_tr, y_tr, hyperparams={"alpha": 100.0}, seed=seed + w_idx)
 
-        x_te = prep.transform(tensor[spec.test_bars][te_mask])
+        x_te_raw, _ = _fold_rows(tensor, train_target, eligible, spec.test_bars)
+        x_te = prep.transform(x_te_raw)
         for model_, target in ((model, preds), (base_model, baseline_preds)):
             block = np.full(te_mask.shape, np.nan)
             block[te_mask] = model_.predict(x_te)
