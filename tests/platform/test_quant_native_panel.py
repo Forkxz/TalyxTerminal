@@ -55,7 +55,7 @@ class Native:
                 self.counts[name] = self.counts.get(name, 0) + 1
                 try:
                     value = await platform.call(name, wire["input"], workspace=self.workspace)
-                    if name in ("quant.start_run","quant.run_cell","quant.publish_snapshot","quant.analyze_run"):
+                    if name in ("quant.start_run","quant.run_cell","quant.publish_snapshot","quant.analyze_run","quant.preview_snapshot_import"):
                         assert isinstance(value.get("taskId"), str) and value["taskId"].startswith("t_")
                         self.task_refs.append(value["taskId"])
                     outcome = dict(status="ok", value=value)
@@ -289,7 +289,7 @@ def test_quant_native_original_task_ref_and_terminal_failure(tmp_path: Path):
     run(scenario())
 
 
-def synthetic_market_root(tmp_path: Path):
+def synthetic_market_root(tmp_path: Path, *, point_in_time=False):
     """Real original Market on deterministic local histories, no provider egress."""
     from tests.platform.test_quant_market import modules_root
     root = modules_root(tmp_path)
@@ -310,6 +310,10 @@ def synthetic_market_root(tmp_path: Path):
                 "open":p*.999,"high":p*1.003,"low":p*.997,"close":p,
                 "volume":10000.+day*(i+1)}, [])
 """ + marker)
+    if point_in_time:
+        # Explicit historical listing start for point-in-time CSV resolution.
+        source=source.replace('"securityType":"common_stock","mic":"XNYS","currency":"USD"}], source="nasdaqtrader")',
+            '"securityType":"common_stock","mic":"XNYS","currency":"USD","codeFrom":int(spy_open[0])}], source="nasdaqtrader")')
     replay.write_text(source)
     return root, ["US:FQNT" + chr(65+i) for i in range(6)]
 
@@ -412,6 +416,22 @@ def test_quant_native_cached_signal_and_original_report(tmp_path: Path):
                 assert nxt["feed"]["library_values"]==expected2 and expected2["nextCursor"] is None
                 assert len(actual_page["rows"])+len(expected2["rows"])==actual_page["total"]
                 page2_frame=native.frame()
+                selected=nxt["feed"]["library"]["selectedVersion"]
+                assert selected["canRerun"] is True
+                wrong=native.exchange("submit",command=dict(type="rerun_snapshot",item_id=receipt["itemId"],base_version_id="foreign",note=None,request_id="invalid"))
+                assert not wrong["ok"] and not wrong["requests"]
+                rerun=await native.op(platform,"submit",command=dict(type="rerun_snapshot",item_id=receipt["itemId"],base_version_id=receipt["versionId"],note="fixture exact rerun",request_id="native-fixture-rerun"))
+                for _ in range(300):
+                    if rerun["activeTask"] is None: break
+                    await asyncio.sleep(.1);rerun=await native.op(platform,"poll_task")
+                assert rerun["activeTask"] is None
+                rr=await platform.call("platform.tasks.get",{"taskId":native.task_refs[-1]},workspace=ws)
+                assert rr["state"]=="completed",rr
+                rr_receipt=rr["result"]
+                assert rerun["feed"]["last_publication"]==rr_receipt
+                assert rr_receipt["itemId"]==receipt["itemId"] and rr_receipt["baseVersionId"]==receipt["versionId"] and rr_receipt["version"]==2 and rr_receipt["runId"]!=run_id
+                assert rr_receipt["rowCount"]==receipt["rowCount"]
+                print("QUANT_NATIVE_RERUN",json.dumps(rr_receipt,sort_keys=True))
                 print("QUANT_NATIVE_PUBLICATION",json.dumps({"receipt":{k:receipt[k] for k in ("itemId","versionId","kind","rowCount","runId")},
                     "total":actual_page["total"],"pageSizes":[len(actual_page["rows"]),len(expected2["rows"])],
                     "firstRows":actual_page["rows"][:2],"frames":[frame["shapes"],page2_frame["shapes"]],"calls":native.counts},sort_keys=True))
@@ -419,6 +439,55 @@ def test_quant_native_cached_signal_and_original_report(tmp_path: Path):
                 native.close()
     run(scenario())
 
+
+
+@pytest.mark.skipif(not SESSION, reason="build native Quant session example first")
+def test_quant_native_workspace_import_original_snapshot(tmp_path: Path):
+    root, symbols = synthetic_market_root(tmp_path, point_in_time=True)
+    async def scenario():
+        async with real_modules(tmp_path, "quant", root=root) as platform:
+            ws = await platform.workspace("Native CSV import fixture")
+            folder = await platform.call("platform.workspace.folder", {"workspaceId":ws},workspace=ws)
+            workspace_path = Path(folder["path"])
+            assert workspace_path.is_dir()
+            (workspace_path/"fixture.csv").write_text("date,symbol,value\n2025-03-03,FQNTA,1.5\n2025-03-04,FQNTA,2.5\n2025-03-04,FQNTZ,3.5\n")
+            native=Native(ws,"native-import-panel")
+            async def finish(out):
+                for _ in range(300):
+                    if out["activeTask"] is None: break
+                    await asyncio.sleep(.1);out=await native.op(platform,"poll_task")
+                assert out["activeTask"] is None
+                actual=await platform.call("platform.tasks.get",{"taskId":native.task_refs[-1]},workspace=ws)
+                assert actual["state"]=="completed",actual
+                return out,actual["result"]
+            try:
+                await native.op(platform,"mount",scope=native.scope,state={})
+                await native.op(platform,"navigate",target="library")
+                cfg=dict(kind="signal",filePath="fixture.csv",columns=dict(date="date",symbol="symbol",value="value"),marketHint="US",timingRule="closeAt",nonTradingDay="error")
+                bad=native.exchange("submit",command=dict(type="preview_import",config=dict(cfg,filePath="../fixture.csv"),preview_id=None,cursor=None))
+                assert not bad["ok"] and not bad["requests"]
+                out=await native.op(platform,"submit",command=dict(type="preview_import",config=cfg,preview_id=None,cursor=None))
+                out,preview=await finish(out)
+                assert out["feed"]["import_preview"]==preview
+                assert preview["counts"]["ambiguous"]==0 and preview["counts"]["unmatched"]==1
+                assert preview["counts"]["matched"]==2
+                key=preview["unmatched"][0]["rowKey"]
+                assert preview["unmatched"][0]["input"]=="FQNTZ"
+                unresolved=native.exchange("submit",command=dict(type="publish_import",preview_id=preview["previewId"],name="Native imported",note=None,resolutions={},request_id="unresolved"))
+                assert not unresolved["ok"] and not unresolved["requests"]
+                native.frame()
+                wrong=native.exchange("submit",command=dict(type="publish_import",preview_id="imp_wrong",name="Native imported",note=None,resolutions={},request_id="bad"))
+                assert not wrong["ok"] and not wrong["requests"]
+                out=await native.op(platform,"submit",command=dict(type="publish_import",preview_id=preview["previewId"],name="Native imported",note="fixture only",resolutions={key:"skip"},request_id="native-fixture-import"))
+                out,receipt=await finish(out)
+                assert out["feed"]["last_publication"]==receipt and receipt["kind"]=="signal" and receipt["rowCount"]==2 and receipt["skippedRows"]==1
+                selected=out["feed"]["library"]["selectedVersion"]
+                assert selected["sourceKind"]=="import" and selected["canRerun"] is False
+                native.frame()
+                print("QUANT_NATIVE_CSV_IMPORT",json.dumps(dict(preview=preview["counts"],receipt=receipt,calls=native.counts,frames=native.frames),sort_keys=True))
+            finally:
+                native.close()
+    run(scenario())
 
 
 @pytest.mark.skipif(not SESSION, reason="build native Quant session example first")

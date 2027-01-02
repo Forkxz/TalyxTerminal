@@ -158,6 +158,8 @@ impl QuantPanel {
                         Command::DeleteObject{..}=>"Delete this research object and its project, using original Quant’s undo backup.",
                         Command::DeleteCell{..}=>"Delete this notebook cell.",
                         Command::ExpandCell{..}=>"Generate the selected completed sweep cell report from its original frozen inputs. No automatic data fills or purchases.",
+                        Command::PublishImport{..}=>"Publish this preview as an original immutable snapshot. Original Quant revalidates the workspace file and every explicit resolution.",
+                        Command::RerunSnapshot{..}=>"Rerun the exact original stored source version. This executes preserved research code and can request configured Market data under original permissions.",
                         Command::PublishRun{..}=>"Publish the completed research result as an original global immutable Quant Library snapshot. Only the selected run/cell is used.",
                         Command::RunCell{..}=>"Execute the current saved Python cell in the original notebook kernel. It can change variables and produce files; unsaved drafts are not executed. No automatic retry.",
                         Command::ControlKernel{op:KernelOp::Restart|KernelOp::Stop,..}=>"Stop or restart this exact original notebook kernel. Its in-memory variables will be discarded.",
@@ -1129,9 +1131,66 @@ impl QuantPanel {
             data_table(ui, t);
         }
     }
+    fn import_ui(&mut self, ui: &mut Ui) {
+        ui.collapsing("Import workspace CSV/Parquet", |ui| {
+            ui.label("Workspace-relative file only. Original Quant checks path access, file fingerprint and point-in-time symbol availability.");
+            let u = &mut self.ui;
+            let kind = u.import_kind.get_or_insert(ImportKind::Signal);
+            ui.horizontal(|ui| { ui.selectable_value(kind, ImportKind::Signal, "Signal"); ui.selectable_value(kind, ImportKind::StrategyReturns, "Strategy returns"); });
+            fn edit(ui: &mut Ui, label: &str, value: &mut String) {
+                ui.horizontal(|ui| { ui.label(label); ui.text_edit_singleline(value); });
+            }
+            edit(ui, "Relative CSV/Parquet path", &mut u.import_file);
+            edit(ui, "Date column", &mut u.import_date);
+            edit(ui, "Value column", &mut u.import_value);
+            if *kind == ImportKind::Signal { edit(ui, "Symbol column", &mut u.import_symbol); edit(ui, "Field column (optional)", &mut u.import_field); edit(ui, "Market hint (optional)", &mut u.import_market); }
+            else { edit(ui, "Currency", &mut u.import_currency); edit(ui, "Calendar ID", &mut u.import_calendar); ui.checkbox(&mut u.import_net, "Returns net of costs"); }
+            edit(ui, "Available-at column (optional)", &mut u.import_available_at);
+            edit(ui, "Valid-until column (optional)", &mut u.import_valid_until);
+            edit(ui, "Timezone (optional)", &mut u.import_timezone);
+            ui.horizontal(|ui| {
+                ui.label("Timing");
+                ui.selectable_value(&mut u.import_timing, Some(ImportTiming::CloseAt), "Close");
+                ui.selectable_value(&mut u.import_timing, Some(ImportTiming::OpenAt), "Open");
+                ui.selectable_value(&mut u.import_timing, None, "Explicit available-at");
+            });
+            let day = u.import_non_trading.get_or_insert(NonTrading::Error);
+            ui.horizontal(|ui| { ui.label("Non-trading day"); ui.selectable_value(day, NonTrading::Error, "Error"); ui.selectable_value(day, NonTrading::PreviousClose, "Previous close"); });
+            let optional = |s: &str| if s.trim().is_empty() { None } else { Some(s.trim().to_owned()) };
+            let signal = *kind == ImportKind::Signal;
+            let cfg = ImportConfig {
+                file_path: u.import_file.trim().to_owned(), kind: *kind,
+                columns: ImportColumns { date: u.import_date.trim().to_owned(), value: u.import_value.trim().to_owned(), symbol: if signal {optional(&u.import_symbol)} else {None}, field: if signal {optional(&u.import_field)} else {None}, available_at: optional(&u.import_available_at), valid_until: optional(&u.import_valid_until) },
+                timing_rule:u.import_timing, non_trading_day:*day, market_hint: if signal {optional(&u.import_market)} else {None}, timezone:optional(&u.import_timezone), currency:if signal {None} else {optional(&u.import_currency)}, calendar_id:if signal {None} else {optional(&u.import_calendar)}, net_of_cost: if signal {None} else {Some(u.import_net)},
+            };
+            if ui.add_enabled(cfg.valid(), egui::Button::new("Preview exact file")).clicked() {
+                let res=self.submit(Command::PreviewImport{config:cfg.clone(),preview_id:None,cursor:None}); self.report(res);
+            }
+            let Some(preview)=self.feed().import_preview.clone() else{return};
+            if self.feed().import_config.as_ref()!=Some(&cfg) { ui.label("Import settings changed. Preview the new configuration before publishing."); return; }
+            json_display(ui,"Original preview", &preview);
+            for group in ["matched","ambiguous","unmatched","sample"] { if let Some(rows)=preview[group].as_array(){ if !rows.is_empty() { ui.label(group); data_table(ui,&json!({"rows": rows})); } } }
+            if let Some(cursor)=preview["nextCursor"].as_str(){ if ui.button("Load next preview page").clicked(){ let res=self.submit(Command::PreviewImport{config:cfg,preview_id:Some(string(&preview,"previewId")),cursor:Some(cursor.to_owned())}); self.report(res); } }
+            for (key,row) in self.feed().import_unresolved.clone() {
+                ui.group(|ui| {
+                    ui.label(format!("{} · {}",string(&row,"date"),string(&row,"input")));
+                    let choice=self.ui.import_resolutions.entry(key).or_default();
+                    if let Some(candidates)=row["candidates"].as_array(){for candidate in candidates { let id=string(candidate,"instrumentId"); if ui.selectable_label(*choice==id,format!("{} · {}",string(candidate,"displaySymbol"),id)).clicked(){*choice=id;} } }
+                    else { edit(ui,"Explicit instrument for this date",choice); }
+                    if ui.selectable_label(choice=="skip","Explicitly skip").clicked(){*choice="skip".into();}
+                });
+            }
+            edit(ui,"New snapshot name",&mut self.ui.import_name);
+            edit(ui,"Note",&mut self.ui.import_note);
+            if ui.button("Review import publication").clicked(){
+                self.ui.confirm=Some(Command::PublishImport{preview_id:string(&preview,"previewId"),name:self.ui.import_name.clone(),note:optional(&self.ui.import_note),resolutions:self.ui.import_resolutions.clone(),request_id:self.publication_request_id()});
+            }
+        });
+    }
     fn library_ui(&mut self, ui: &mut Ui, item: Option<&str>, version: Option<&str>) {
         ui.heading("Immutable snapshot library");
         if item.is_none() && version.is_none() {
+            self.import_ui(ui);
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut self.ui.search);
                 if ui.button("Search").clicked() {
@@ -1186,6 +1245,26 @@ impl QuantPanel {
         }
         if let Some(v) = v.get("selectedVersion") {
             json_display(ui, "Selected immutable version", v);
+            if v["canRerun"] == true && v["sourceKind"] != "import" {
+                if let (Some(i), Some(ver)) = (item, version) {
+                    ui.horizontal(|ui| {
+                        ui.label("Rerun note");
+                        ui.text_edit_singleline(&mut self.ui.import_note);
+                    });
+                    if ui.button("Review exact version rerun").clicked() {
+                        self.ui.confirm = Some(Command::RerunSnapshot {
+                            item_id: i.to_owned(),
+                            base_version_id: ver.to_owned(),
+                            note: if self.ui.import_note.trim().is_empty() {
+                                None
+                            } else {
+                                Some(self.ui.import_note.clone())
+                            },
+                            request_id: self.publication_request_id(),
+                        });
+                    }
+                }
+            }
         }
         if self.feed().library_next.is_some() && ui.button("Load more library items").clicked() {
             let res = self.more();

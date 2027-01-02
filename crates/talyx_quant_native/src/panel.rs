@@ -133,6 +133,9 @@ pub struct Feed {
     pub library_values: Option<Value>,
     pub library_values_query: Option<(String, String, String, String)>,
     pub last_publication: Option<Value>,
+    pub import_preview: Option<Value>,
+    pub import_config: Option<ImportConfig>,
+    pub import_unresolved: BTreeMap<String, Value>,
     pub library_next: Option<String>,
     pub packages: Option<Value>,
     pub validation: Option<Value>,
@@ -143,6 +146,24 @@ pub(crate) struct UiState {
     pub search: String,
     pub publish_name: String,
     pub publish_note: String,
+    pub import_file: String,
+    pub import_kind: Option<ImportKind>,
+    pub import_date: String,
+    pub import_symbol: String,
+    pub import_value: String,
+    pub import_available_at: String,
+    pub import_valid_until: String,
+    pub import_field: String,
+    pub import_market: String,
+    pub import_currency: String,
+    pub import_calendar: String,
+    pub import_timezone: String,
+    pub import_timing: Option<ImportTiming>,
+    pub import_non_trading: Option<NonTrading>,
+    pub import_net: bool,
+    pub import_name: String,
+    pub import_note: String,
+    pub import_resolutions: BTreeMap<String, String>,
     pub library_start: String,
     pub library_end: String,
     pub library_as_of: String,
@@ -426,6 +447,7 @@ impl QuantPanel {
         self.ui.library_start.clear();
         self.ui.library_end.clear();
         self.ui.library_as_of.clear();
+        self.ui.import_resolutions.clear();
         self.ui.run_axes.clear();
         self.ui.run_axis_name.clear();
         self.ui.run_axis_values.clear();
@@ -1021,6 +1043,107 @@ impl QuantPanel {
                     return Err("Open current run first".into());
                 }
             }
+            Command::PreviewImport {
+                config,
+                preview_id,
+                cursor,
+            } => {
+                if !matches!(
+                    self.target,
+                    Target::Library {
+                        item_id: None,
+                        version_id: None
+                    }
+                ) || !config.valid()
+                {
+                    return Err("Select the Library directory and complete a workspace-relative CSV/Parquet import".into());
+                }
+                if preview_id.is_some() || cursor.is_some() {
+                    if self.feed.import_config.as_ref() != Some(&*config)
+                        || !self.feed.import_preview.as_ref().is_some_and(|p| {
+                            text(p, "previewId") == *preview_id
+                                && text(p, "nextCursor") == *cursor
+                                && cursor.is_some()
+                        })
+                    {
+                        return Err("Use the exact previous import preview and cursor".into());
+                    }
+                } else {
+                    self.feed.import_preview = None;
+                    self.feed.import_config = None;
+                    self.feed.import_unresolved.clear();
+                    self.ui.import_resolutions.clear();
+                }
+            }
+            Command::PublishImport {
+                preview_id,
+                name,
+                resolutions,
+                request_id,
+                ..
+            } => {
+                let valid_target = matches!(
+                    self.target,
+                    Target::Library {
+                        item_id: None,
+                        version_id: None
+                    }
+                );
+                let Some(p) = self
+                    .feed
+                    .import_preview
+                    .as_ref()
+                    .filter(|p| field(p, "previewId") == preview_id)
+                else {
+                    return Err("Preview this workspace file first".into());
+                };
+                let counts = &p["counts"];
+                let need = counts["ambiguous"]
+                    .as_u64()
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(counts["unmatched"].as_u64().unwrap_or(u64::MAX));
+                if !valid_target
+                    || self.feed.import_config.is_none()
+                    || name.trim().is_empty()
+                    || request_id.is_empty()
+                    || request_id.len() > 128
+                    || need != self.feed.import_unresolved.len() as u64
+                    || resolutions.len() != self.feed.import_unresolved.len()
+                    || !self.feed.import_unresolved.iter().all(|(key, row)| {
+                        resolutions.get(key).is_some_and(|choice| {
+                            !choice.trim().is_empty()
+                                && (choice == "skip"
+                                    || !row["candidates"].is_array()
+                                    || row["candidates"]
+                                        .as_array()
+                                        .unwrap()
+                                        .iter()
+                                        .any(|r| field(r, "instrumentId") == choice))
+                        })
+                    })
+                {
+                    return Err("Read and explicitly resolve all ambiguous/unmatched rows before publication".into());
+                }
+            }
+            Command::RerunSnapshot {
+                item_id,
+                base_version_id,
+                request_id,
+                ..
+            } => {
+                if !matches!(&self.target,Target::Library{item_id:Some(i),version_id:Some(v)} if i==item_id&&v==base_version_id)
+                    || request_id.is_empty()
+                    || request_id.len() > 128
+                    || !self.feed.library.as_ref().is_some_and(|l| {
+                        field(&l["item"], "itemId") == item_id
+                            && field(&l["selectedVersion"], "versionId") == base_version_id
+                            && l["selectedVersion"]["canRerun"] == true
+                            && l["selectedVersion"]["sourceKind"] != "import"
+                    })
+                {
+                    return Err("Select an exact original rerunnable snapshot version".into());
+                }
+            }
             Command::PublishRun {
                 run_id,
                 cell,
@@ -1610,6 +1733,7 @@ impl QuantPanel {
                         publication_run: None,
                         publication_kind: None,
                         expansion: None,
+                        library_task: None,
                         object_id: object_id.clone(),
                         origin_request: request_id,
                         progress: Value::Null,
@@ -1643,7 +1767,106 @@ impl QuantPanel {
                     publication_run: None,
                     publication_kind: None,
                     expansion: Some((run_id.clone(), *cell)),
+                    library_task: None,
                     object_id: field(run, "objectId").into(),
+                    origin_request: request_id,
+                    progress: Value::Null,
+                    cancel_attempted: false,
+                    cancel_uncertain: false,
+                    status_unavailable: false,
+                });
+                self.feed.last_task = None;
+                self.poll_task()?;
+            }
+            PreviewImport {
+                config, preview_id, ..
+            } => {
+                let task_id = text(&v, "taskId")
+                    .filter(|id| id.starts_with("t_"))
+                    .ok_or("Missing original import preview TaskRef")?;
+                self.active_task = Some(ActiveTask {
+                    task_id,
+                    action: "quant.preview_snapshot_import".into(),
+                    cell_id: None,
+                    publication_run: None,
+                    publication_kind: None,
+                    expansion: None,
+                    library_task: Some(LibraryTask::Preview {
+                        config: config.clone(),
+                        preview_id: preview_id.clone(),
+                    }),
+                    object_id: String::new(),
+                    origin_request: request_id,
+                    progress: Value::Null,
+                    cancel_attempted: false,
+                    cancel_uncertain: false,
+                    status_unavailable: false,
+                });
+                self.feed.last_task = None;
+                self.poll_task()?;
+            }
+            PublishImport { preview_id, .. } => {
+                let task_id = text(&v, "taskId")
+                    .filter(|id| id.starts_with("t_"))
+                    .ok_or("Missing original import publication TaskRef")?;
+                let kind = self
+                    .feed
+                    .import_config
+                    .as_ref()
+                    .ok_or("Missing original preview configuration")?
+                    .kind;
+                self.active_task = Some(ActiveTask {
+                    task_id,
+                    action: "quant.publish_snapshot".into(),
+                    cell_id: None,
+                    publication_run: None,
+                    publication_kind: None,
+                    expansion: None,
+                    library_task: Some(LibraryTask::PublishImport {
+                        preview_id: preview_id.clone(),
+                        kind,
+                    }),
+                    object_id: preview_id.clone(),
+                    origin_request: request_id,
+                    progress: Value::Null,
+                    cancel_attempted: false,
+                    cancel_uncertain: false,
+                    status_unavailable: false,
+                });
+                self.feed.last_task = None;
+                self.poll_task()?;
+            }
+            RerunSnapshot {
+                item_id,
+                base_version_id,
+                ..
+            } => {
+                let task_id = text(&v, "taskId")
+                    .filter(|id| id.starts_with("t_"))
+                    .ok_or("Missing original rerun TaskRef")?;
+                let selected = self
+                    .feed
+                    .library
+                    .as_ref()
+                    .ok_or("Missing original selected snapshot")?;
+                let kind = text(&selected["item"], "kind").ok_or("Missing snapshot kind")?;
+                let base_version = selected["selectedVersion"]["version"]
+                    .as_u64()
+                    .ok_or("Missing base snapshot version")?;
+                self.active_task = Some(ActiveTask {
+                    task_id,
+                    action: "quant.publish_snapshot".into(),
+                    cell_id: None,
+                    publication_run: None,
+                    publication_kind: None,
+                    expansion: None,
+                    library_task: Some(LibraryTask::Rerun {
+                        item_id: item_id.clone(),
+                        base_version_id: base_version_id.clone(),
+                        kind,
+                        base_version,
+                    }),
+                    object_id: item_id.clone(),
                     origin_request: request_id,
                     progress: Value::Null,
                     cancel_attempted: false,
@@ -1679,6 +1902,7 @@ impl QuantPanel {
                     publication_run: Some(run_id.clone()),
                     publication_kind: Some(kind.into()),
                     expansion: None,
+                    library_task: None,
                     object_id: field(run, "objectId").into(),
                     origin_request: request_id,
                     progress: Value::Null,
@@ -1706,6 +1930,7 @@ impl QuantPanel {
                     publication_run: None,
                     publication_kind: None,
                     expansion: None,
+                    library_task: None,
                     object_id: object_id.clone(),
                     origin_request: request_id,
                     progress: Value::Null,
@@ -1780,6 +2005,23 @@ impl QuantPanel {
         }
         Ok(())
     }
+    fn finish_library_publication(&mut self, result: Value, task: Value) -> Result<(), String> {
+        let item = text(&result, "itemId").ok_or("Missing immutable item id")?;
+        let version = text(&result, "versionId").ok_or("Missing immutable version id")?;
+        if result["rowCount"].as_u64().is_none_or(|n| n == 0)
+            || result["version"].as_u64().is_none_or(|n| n == 0)
+        {
+            return Err("Invalid immutable publication".into());
+        }
+        self.cancel_reads();
+        self.set_target(Target::Library {
+            item_id: Some(item),
+            version_id: Some(version),
+        });
+        self.feed.last_publication = Some(result);
+        self.feed.last_task = Some(task);
+        self.refresh()
+    }
     fn finish_run(&mut self, object_id: &str, v: Value) -> Result<(), String> {
         if field(&v, "objectId") != object_id || field(&v, "workspaceId") != self.scope.workspace_id
         {
@@ -1824,6 +2066,7 @@ impl QuantPanel {
         let publication_run = active.publication_run.clone();
         let publication_kind = active.publication_kind.clone();
         let expansion = active.expansion.clone();
+        let library_task = active.library_task.clone();
         let progress = active.progress.clone();
         match field(&v, "state") {
             "completed" | "failed" | "cancelled" => {
@@ -1837,7 +2080,85 @@ impl QuantPanel {
                 self.unknown = None;
                 if field(&v, "state") == "completed" {
                     let result = v.get("result").cloned().ok_or("Missing task result")?;
-                    if let Some((run, cell)) = expansion {
+                    if let Some(intent) = library_task {
+                        match intent {
+                            LibraryTask::Preview { config, preview_id } => {
+                                let pid = text(&result, "previewId")
+                                    .filter(|id| id.starts_with("imp_"))
+                                    .ok_or("Invalid original preview receipt")?;
+                                if preview_id.as_ref().is_some_and(|p| p != &pid)
+                                    || field(&result, "kind") != config.kind.key()
+                                    || !result["counts"].is_object()
+                                    || !matches!(
+                                        self.target,
+                                        Target::Library {
+                                            item_id: None,
+                                            version_id: None
+                                        }
+                                    )
+                                {
+                                    return Err("Import preview identity mismatch".into());
+                                }
+                                for group in ["ambiguous", "unmatched"] {
+                                    let rows = result[group]
+                                        .as_array()
+                                        .ok_or("Invalid original preview rows")?;
+                                    for row in rows {
+                                        let key = text(row, "rowKey")
+                                            .ok_or("Missing original row identity")?;
+                                        if self
+                                            .feed
+                                            .import_unresolved
+                                            .get(&key)
+                                            .is_some_and(|old| old != row)
+                                        {
+                                            return Err(
+                                                "Import row changed across original preview pages"
+                                                    .into(),
+                                            );
+                                        }
+                                        self.feed.import_unresolved.insert(key, row.clone());
+                                    }
+                                }
+                                self.feed.import_preview = Some(result);
+                                self.feed.import_config = Some(config);
+                                self.feed.last_task = Some(v);
+                            }
+                            LibraryTask::PublishImport { preview_id, kind } => {
+                                if !self
+                                    .feed
+                                    .import_preview
+                                    .as_ref()
+                                    .is_some_and(|p| field(p, "previewId") == preview_id)
+                                    || field(&result, "kind") != kind.key()
+                                    || text(&result, "runId").is_some()
+                                    || text(&result, "sourceRunId").is_some()
+                                {
+                                    return Err("Imported snapshot receipt mismatch; inspect original library".into());
+                                }
+                                self.finish_library_publication(result, v)?;
+                            }
+                            LibraryTask::Rerun {
+                                item_id,
+                                base_version_id,
+                                kind,
+                                base_version,
+                            } => {
+                                if field(&result, "itemId") != item_id
+                                    || field(&result, "baseVersionId") != base_version_id
+                                    || field(&result, "kind") != kind
+                                    || result["version"].as_u64().is_none_or(|n| n <= base_version)
+                                    || text(&result, "runId").is_none()
+                                {
+                                    return Err(
+                                        "Rerun snapshot receipt mismatch; inspect original library"
+                                            .into(),
+                                    );
+                                }
+                                self.finish_library_publication(result, v)?;
+                            }
+                        }
+                    } else if let Some((run, cell)) = expansion {
                         if field(&result, "runId") != run
                             || field(&result, "kind") != "expand_cell"
                             || result["cell"].as_u64() != Some(cell)

@@ -613,3 +613,91 @@ fn publication_requires_selected_completed_run_and_matching_terminal_receipt() {
     assert!(matches!(p.target(),Target::Run{run_id,..} if run_id=="run-source"));
     assert!(p.submit(command("run-source")).is_err());
 }
+
+#[test]
+fn library_import_exact_preview_cursor_and_explicit_row_resolution() {
+    let mut p = p(json!({"library":true}));
+    p.take_requests();
+    let config: ImportConfig = serde_json::from_value(json!({
+        "filePath":"signals/fixture.csv","kind":"signal",
+        "columns":{"date":"day","symbol":"symbol","value":"value"},
+        "timingRule":"closeAt","nonTradingDay":"error"
+    }))
+    .unwrap();
+    let preview =
+        |config: ImportConfig, pid: Option<&str>, cursor: Option<&str>| Command::PreviewImport {
+            config,
+            preview_id: pid.map(str::to_owned),
+            cursor: cursor.map(str::to_owned),
+        };
+    let mut outside = config.clone();
+    outside.file_path = "../fixture.csv".into();
+    assert!(p.submit(preview(outside, None, None)).is_err());
+    p.submit(preview(config.clone(), None, None)).unwrap();
+    let start = get(&mut p, |c| matches!(c, Command::PreviewImport { .. }));
+    assert_eq!(
+        start.command.wire(),
+        Wire::Action {
+            name: "quant.preview_snapshot_import".into(),
+            input: json!({
+                "filePath":"signals/fixture.csv","kind":"signal",
+                "columns":{"date":"day","symbol":"symbol","value":"value"},"timingRule":"closeAt","nonTradingDay":"error","limit":50
+            })
+        }
+    );
+    ok(&mut p, &start, json!({"taskId":"t_prev1"}));
+    let poll = get(&mut p, |c| matches!(c, Command::ReadTask { .. }));
+    let receipt = |task: &str, result: Value| json!({"taskId":task,"module":"quant","action":"quant.preview_snapshot_import","workspaceId":"ws","state":"completed","result":result});
+    ok(
+        &mut p,
+        &poll,
+        receipt(
+            "t_prev1",
+            json!({"previewId":"imp_exact","kind":"signal","counts":{"ambiguous":1,"unmatched":1},"nextCursor":"50","ambiguous":[{"rowKey":"row:1","input":"X","date":"2025-03-03","candidates":[{"instrumentId":"a"},{"instrumentId":"b"}]}],"unmatched":[]}),
+        ),
+    );
+    let publish = |choices: serde_json::Value| Command::PublishImport {
+        preview_id: "imp_exact".into(),
+        name: "Fixture".into(),
+        note: None,
+        resolutions: serde_json::from_value(choices).unwrap(),
+        request_id: "request".into(),
+    };
+    assert!(p.submit(publish(json!({"row:1":"a"}))).is_err());
+    assert!(
+        p.submit(preview(config.clone(), Some("imp_wrong"), Some("50")))
+            .is_err()
+    );
+    assert!(
+        p.submit(preview(config.clone(), Some("imp_exact"), Some("49")))
+            .is_err()
+    );
+    p.submit(preview(config, Some("imp_exact"), Some("50")))
+        .unwrap();
+    let start = get(&mut p, |c| matches!(c, Command::PreviewImport { .. }));
+    ok(&mut p, &start, json!({"taskId":"t_prev2"}));
+    let poll = get(&mut p, |c| matches!(c, Command::ReadTask { .. }));
+    ok(
+        &mut p,
+        &poll,
+        receipt(
+            "t_prev2",
+            json!({"previewId":"imp_exact","kind":"signal","counts":{"ambiguous":1,"unmatched":1},"nextCursor":null,"ambiguous":[],"unmatched":[{"rowKey":"row:2","input":"Y","date":"2025-03-03"}]}),
+        ),
+    );
+    assert!(
+        p.submit(publish(json!({"row:1":"foreign","row:2":"skip"})))
+            .is_err()
+    );
+    assert!(p.submit(publish(json!({"row:1":"a","row:2":""}))).is_err());
+    p.submit(publish(json!({"row:1":"a","row:2":"skip"})))
+        .unwrap();
+    let cmd = get(&mut p, |c| matches!(c, Command::PublishImport { .. }));
+    assert_eq!(
+        cmd.command.wire(),
+        Wire::Action {
+            name: "quant.publish_snapshot".into(),
+            input: json!({"source":"from_import","previewId":"imp_exact","name":"Fixture","requestId":"request","resolutions":{"row:1":"a","row:2":"skip"},"onUnmatched":"error"})
+        }
+    );
+}

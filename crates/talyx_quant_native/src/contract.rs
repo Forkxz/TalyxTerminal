@@ -289,6 +289,121 @@ impl WalkWindow {
         self.train_length > 0 && self.test_length > 0
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportKind {
+    Signal,
+    StrategyReturns,
+}
+impl ImportKind {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Signal => "signal",
+            Self::StrategyReturns => "strategy_returns",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImportTiming {
+    #[serde(rename = "closeAt")]
+    CloseAt,
+    #[serde(rename = "openAt")]
+    OpenAt,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NonTrading {
+    PreviousClose,
+    Error,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportColumns {
+    pub date: String,
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportConfig {
+    pub file_path: String,
+    pub kind: ImportKind,
+    pub columns: ImportColumns,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing_rule: Option<ImportTiming>,
+    pub non_trading_day: NonTrading,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calendar_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_of_cost: Option<bool>,
+}
+impl ImportConfig {
+    pub fn valid(&self) -> bool {
+        let path = self.file_path.replace('\\', "/");
+        let lower = path.to_ascii_lowercase();
+        !path.is_empty()
+            && !path.starts_with('/')
+            && !path.contains(':')
+            && !path
+                .split('/')
+                .any(|p| p.is_empty() || p == ".." || p == ".")
+            && (lower.ends_with(".csv") || lower.ends_with(".parquet"))
+            && !self.columns.date.trim().is_empty()
+            && !self.columns.value.trim().is_empty()
+            && (self.timing_rule.is_some()
+                || self
+                    .columns
+                    .available_at
+                    .as_ref()
+                    .is_some_and(|s| !s.trim().is_empty()))
+            && match self.kind {
+                ImportKind::Signal => self
+                    .columns
+                    .symbol
+                    .as_ref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                ImportKind::StrategyReturns => {
+                    self.currency.as_ref().is_some_and(|s| !s.trim().is_empty())
+                        && self
+                            .calendar_id
+                            .as_ref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                        && self.net_of_cost.is_some()
+                }
+            }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LibraryTask {
+    Preview {
+        config: ImportConfig,
+        preview_id: Option<String>,
+    },
+    PublishImport {
+        preview_id: String,
+        kind: ImportKind,
+    },
+    Rerun {
+        item_id: String,
+        base_version_id: String,
+        kind: String,
+        base_version: u64,
+    },
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActiveTask {
     pub task_id: String,
@@ -297,6 +412,7 @@ pub struct ActiveTask {
     pub publication_run: Option<String>,
     pub publication_kind: Option<String>,
     pub expansion: Option<(String, u64)>,
+    pub library_task: Option<LibraryTask>,
     pub object_id: String,
     pub origin_request: u64,
     pub progress: Value,
@@ -363,6 +479,24 @@ pub enum Command {
         end: String,
         as_of: String,
         cursor: Option<String>,
+    },
+    PreviewImport {
+        config: ImportConfig,
+        preview_id: Option<String>,
+        cursor: Option<String>,
+    },
+    PublishImport {
+        preview_id: String,
+        name: String,
+        note: Option<String>,
+        resolutions: std::collections::BTreeMap<String, String>,
+        request_id: String,
+    },
+    RerunSnapshot {
+        item_id: String,
+        base_version_id: String,
+        note: Option<String>,
+        request_id: String,
     },
     PublishRun {
         run_id: String,
@@ -550,6 +684,9 @@ impl Command {
                 | Self::ExpandCell { .. }
                 | Self::CancelRun { .. }
                 | Self::AnnotateRun { .. }
+                | Self::PreviewImport { .. }
+                | Self::PublishImport { .. }
+                | Self::RerunSnapshot { .. }
                 | Self::PublishRun { .. }
                 | Self::RunCell { .. }
                 | Self::ControlKernel { .. }
@@ -670,6 +807,38 @@ impl Command {
                 let mut v = json!({"versionId":version_id,"start":start,"end":end,"asOf":as_of,"format":"rows","limit":100});
                 optional(&mut v, "cursor", s(cursor));
                 action("read_library_values", v)
+            }
+            PreviewImport {
+                config,
+                preview_id,
+                cursor,
+            } => {
+                let mut v = serde_json::to_value(config).expect("typed import");
+                optional(&mut v, "previewId", s(preview_id));
+                optional(&mut v, "cursor", s(cursor));
+                v["limit"] = json!(50);
+                action("preview_snapshot_import", v)
+            }
+            PublishImport {
+                preview_id,
+                name,
+                note,
+                resolutions,
+                request_id,
+            } => {
+                let mut v = json!({"source":"from_import","previewId":preview_id,"name":name,"requestId":request_id,"resolutions":resolutions,"onUnmatched":"error"});
+                optional(&mut v, "note", s(note));
+                action("publish_snapshot", v)
+            }
+            RerunSnapshot {
+                item_id,
+                base_version_id,
+                note,
+                request_id,
+            } => {
+                let mut v = json!({"source":"rerun","itemId":item_id,"baseVersionId":base_version_id,"requestId":request_id});
+                optional(&mut v, "note", s(note));
+                action("publish_snapshot", v)
             }
             PublishRun {
                 run_id,
