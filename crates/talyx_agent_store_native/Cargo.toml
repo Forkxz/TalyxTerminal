@@ -1,0 +1,12 @@
+[package]
+name = "talyx_agent_store_native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "talyx_agent_store_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = {version = "=0.24.2", features = ["extension-module"]}

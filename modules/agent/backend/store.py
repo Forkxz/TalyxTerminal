@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -47,6 +48,14 @@ def stamp_card(value, previous, sequence):
 
 class ConversationStore:
     def __init__(self, root, *, on_event=None):
+        self._native_core = None
+        if os.environ.get("TALYX_AGENT_NATIVE_STORE") == "1":
+            # Explicit qualification mode only. Do not silently fall back or adopt
+            # an unverified binary in normal production workers.
+            if os.environ.get("TALYX_NATIVE_DISPOSABLE_AGENT") != "yes":
+                raise RuntimeError("Native Agent store requires a disposable fixture")
+            import talyx_agent_store_native
+            self._native_core = talyx_agent_store_native
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.root / "conversations.sqlite")
@@ -224,12 +233,16 @@ class ConversationStore:
             raise ContractError("invalid_input", t("Choose read_only, auto or full permission"))
 
     def conversation(self, conversation_id, workspace=None):
+        if self._native_core is not None:
+            return self._native_core.conversation(self, conversation_id, workspace)
         row = self.db.execute("SELECT workspace,value FROM conversations WHERE id=?", (conversation_id,)).fetchone()
         if row is None or workspace is not None and row["workspace"] != workspace:
             raise ContractError("target_gone", t("This conversation is unavailable in this workspace"))
         return json.loads(row["value"])
 
     def save_conversation(self, value):
+        if self._native_core is not None:
+            return self._native_core.save_conversation(self, value)
         value = {**value, "updatedAt": time.time()}
         self.db.execute("INSERT OR REPLACE INTO conversations VALUES (?,?,?,?)",
                         (value["id"], value["workspaceId"], value["updatedAt"], encode(value)))
@@ -276,6 +289,8 @@ class ConversationStore:
         return self.describe(value)
 
     def list(self, workspace, offset=0):
+        if self._native_core is not None:
+            return self._native_core.list(self, workspace, offset)
         rows = self.db.execute("SELECT value FROM conversations WHERE workspace=? AND COALESCE(json_extract(value,'$.kind'),'chat')='chat' "
                                "ORDER BY json_extract(value,'$.pinned') DESC,updated DESC LIMIT 26 OFFSET ?",
                                (workspace, offset)).fetchall()
@@ -290,11 +305,15 @@ class ConversationStore:
     def seen(self, conversation_id):
         """The user has the chat on screen: everything in it so far counts as read."""
         with self.transaction():
+            if self._native_core is not None:
+                return self._native_core.seen(self, conversation_id)
             self.db.execute("INSERT OR REPLACE INTO conversation_seen SELECT ?, COALESCE(MAX(seq), 0) FROM events WHERE conversation=?",
                             (conversation_id, conversation_id))
 
     def unread(self, conversation_id):
         """A card arrived since the user last had the chat on screen."""
+        if self._native_core is not None:
+            return self._native_core.unread(self, conversation_id)
         row = self.db.execute("SELECT seq FROM conversation_seen WHERE conversation=?", (conversation_id,)).fetchone()
         return self.db.execute("SELECT 1 FROM events WHERE conversation=? AND seq>? AND json_extract(value,'$.type')='card' LIMIT 1",
                                (conversation_id, row[0] if row is not None else 0)).fetchone() is not None
@@ -305,11 +324,15 @@ class ConversationStore:
         return {"running": self.active(conversation_id) is not None or bool(pending), "waitingApproval": waiting is not None}
 
     def pending_business_turns(self, conversation_id, *, exclude_call_id=None):
+        if self._native_core is not None:
+            return self._native_core.pending_business_turns(self, conversation_id, exclude_call_id)
         return [row[0] for row in self.db.execute("SELECT turn_id FROM cards WHERE conversation=? AND id!=? AND json_extract(value,'$.type')='task' "
             "UNION SELECT turn_id FROM child_runs WHERE conversation=? AND json_extract(value,'$.businessRunning')=1",
             (conversation_id, "task_" + (exclude_call_id or ""), conversation_id))]
 
     def panel_conversation(self, workspace, selected):
+        if self._native_core is not None:
+            return self._native_core.panel_conversation(self, workspace, selected)
         row = self.db.execute("SELECT id FROM conversations WHERE workspace=? AND "
                               "(id=? OR EXISTS (SELECT 1 FROM json_each(conversations.value,'$.copyAncestors') WHERE value=?)) "
                               "ORDER BY id=? DESC LIMIT 1", (workspace, selected, selected, selected)).fetchone()
@@ -319,6 +342,8 @@ class ConversationStore:
         return {**conversation, **self._runtime_settings_for(conversation), "activity": self.activity(conversation["id"])}
 
     def event(self, conversation_id, turn_id, kind, payload):
+        if self._native_core is not None:
+            return self._native_core.event(self, conversation_id, turn_id, kind, payload)
         if kind == "conversation":
             payload = self.describe(payload)
         value = {"conversationId": conversation_id, "workspaceId": self.conversation(conversation_id)["workspaceId"], "turnId": turn_id, "type": kind, "activity": self.activity(conversation_id),
@@ -329,6 +354,8 @@ class ConversationStore:
         return event
 
     def events(self, conversation_id, workspace, after=0):
+        if self._native_core is not None:
+            return self._native_core.events(self, conversation_id, workspace, after)
         self.conversation(conversation_id, workspace)
         rows = self.db.execute("SELECT seq,value FROM events WHERE conversation=? AND seq>? ORDER BY seq LIMIT 101",
                                (conversation_id, after)).fetchall()
@@ -346,6 +373,8 @@ class ConversationStore:
 
     def card(self, conversation_id, turn_id, value):
         with self.transaction():
+            if self._native_core is not None:
+                return self._native_core.card(self, conversation_id, turn_id, value, stamp_card)
             value = self.with_materials(value)
             old = self.db.execute("SELECT created,value FROM cards WHERE id=?", (value["id"],)).fetchone()
             sequence = self.db.execute('SELECT COALESCE(MAX(seq),0)+1 FROM events').fetchone()[0]
@@ -356,6 +385,8 @@ class ConversationStore:
         return value
 
     def read(self, conversation_id, workspace, *, before=None):
+        if self._native_core is not None:
+            return self._native_core.read(self, conversation_id, workspace, before)
         conversation = self.conversation(conversation_id, workspace)
         rows = self.db.execute("SELECT created,turn_id,value FROM cards WHERE conversation=? AND created<? ORDER BY created DESC LIMIT 51",
             (conversation_id, time.time() + 1 if before is None else before)).fetchall()
@@ -392,12 +423,16 @@ class ConversationStore:
                 "nextBefore": page[-1]["created"] if more else None}
 
     def turn(self, turn_id):
+        if self._native_core is not None:
+            return self._native_core.turn(self, turn_id)
         row = self.db.execute("SELECT value FROM turns WHERE id=?", (turn_id,)).fetchone()
         if row is None:
             raise ContractError("target_gone", t("This turn is unavailable"))
         return json.loads(row[0])
 
     def save_turn(self, value):
+        if self._native_core is not None:
+            return self._native_core.save_turn(self, value)
         self.db.execute("INSERT OR REPLACE INTO turns VALUES (?,?,?,?,?)",
             (value["id"], value["conversationId"], value["createdAt"], value["state"], encode(value)))
         self.event(value["conversationId"], value["id"], "turn", value)
@@ -426,6 +461,8 @@ class ConversationStore:
 
     def state(self, turn_id, state, *, error=None):
         with self.transaction():
+            if self._native_core is not None:
+                return self._native_core.state(self, turn_id, state, error)
             value = self.turn(turn_id)
             if value["state"] in TERMINAL:
                 return value
@@ -446,6 +483,8 @@ class ConversationStore:
             return result
 
     def active(self, conversation_id):
+        if self._native_core is not None:
+            return self._native_core.active(self, conversation_id)
         row = self.db.execute("SELECT value FROM turns WHERE conversation=? AND state NOT IN ('completed','failed','cancelled','interrupted','budget_exceeded') ORDER BY state NOT IN ('queued','running','waiting_approval'),created LIMIT 1",
                               (conversation_id,)).fetchone()
         return json.loads(row[0]) if row else None
@@ -473,6 +512,9 @@ class ConversationStore:
 
     def call(self, turn_id, tool_call, call_id, action, value, *, child_run_id=None):
         turn = self.turn(turn_id)
+        if self._native_core is not None:
+            with self.transaction():
+                return self._native_core.record_call(self, turn, tool_call, call_id, action, value, child_run_id)
         record = {"callId": call_id, "toolCallId": tool_call, "action": action, "input": value, "result": None, "response": None, "error": None, "state": "started"}
         record["childRunId"] = child_run_id
         with self.transaction():
@@ -481,15 +523,21 @@ class ConversationStore:
 
     def finish_call(self, call_id, *, host_id=None, result=None, error=None, response=None):
         with self.transaction():
+            if self._native_core is not None:
+                return self._native_core.finish_call(self, call_id, host_id, result, error, response)
             row = self.db.execute("SELECT value FROM calls WHERE id=?", (call_id,)).fetchone()
             value = {**json.loads(row[0]), "result": result, "response": response, "error": error, "state": "completed" if error is None else "failed"}
             value["callId"] = host_id or call_id
             self.db.execute("UPDATE calls SET id=?,value=? WHERE id=?", (value["callId"], encode(value), call_id))
 
     def calls(self, turn_id):
+        if self._native_core is not None:
+            return self._native_core.calls(self, turn_id)
         return [json.loads(row[0]) for row in self.db.execute("SELECT value FROM calls WHERE turn_id=? ORDER BY rowid", (turn_id,))]
 
     def sent_request(self, conversation_id, request_id, identity):
+        if self._native_core is not None:
+            return self._native_core.sent_request(self, conversation_id, request_id, identity)
         row = self.db.execute("SELECT identity,turn_id FROM send_requests WHERE conversation=? AND request_id=?", (conversation_id, request_id)).fetchone()
         if row is None:
             return None
@@ -498,6 +546,8 @@ class ConversationStore:
         return self.turn(row[1])
 
     def remember_send(self, conversation_id, request_id, identity, turn_id):
+        if self._native_core is not None:
+            return self._native_core.remember_send(self, conversation_id, request_id, identity, turn_id)
         self.db.execute("INSERT INTO send_requests VALUES (?,?,?,?)", (conversation_id, request_id, identity, turn_id))
 
     @staticmethod
@@ -506,10 +556,14 @@ class ConversationStore:
                                          sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     def approval_for(self, turn_id, tool_call):
+        if self._native_core is not None:
+            return self._native_core.approval_for(self, turn_id, tool_call)
         row = self.db.execute("SELECT value FROM approvals WHERE turn_id=? AND tool_call=? ORDER BY rowid DESC LIMIT 1", (turn_id, tool_call)).fetchone()
         return json.loads(row[0]) if row else None
 
     def approval(self, approval_id, workspace):
+        if self._native_core is not None:
+            return self._native_core.approval(self, approval_id, workspace)
         row = self.db.execute("SELECT conversation,value FROM approvals WHERE id=?", (approval_id,)).fetchone()
         if row is None:
             raise ContractError("target_gone", t("This approval is unavailable"))
@@ -529,6 +583,9 @@ class ConversationStore:
             else None
         )
         with self.transaction():
+            if self._native_core is not None:
+                self._native_core.request_approval(self, approval, pause_turn)
+                return approval
             self.db.execute("INSERT INTO approvals VALUES (?,?,?,?,?,?)", (approval["id"], turn["conversationId"], turn_id, tool_call, "waiting", encode(approval)))
             if pause_turn:
                 self.state(turn_id, "waiting_approval")
@@ -539,6 +596,8 @@ class ConversationStore:
         if decision not in {"allow", "allow_conversation", "deny"}:
             raise ContractError("invalid_input", t("Choose allow, allow_conversation or deny"))
         with self.transaction():
+            if self._native_core is not None:
+                return self._native_core.decide(self, approval_id, workspace, version, decision, reason, expired)
             value = self.approval(approval_id, workspace)
             turn = self.turn(value["turnId"])
             standalone = value["action"] == "experience_promote_lesson"
@@ -559,6 +618,8 @@ class ConversationStore:
 
     def consume_approval(self, approval_id):
         with self.transaction():
+            if self._native_core is not None:
+                return self._native_core.consume_approval(self, approval_id)
             row = self.db.execute("SELECT value FROM approvals WHERE id=?", (approval_id,)).fetchone()
             value = json.loads(row[0])
             if value["state"] != "allowed":
@@ -569,6 +630,8 @@ class ConversationStore:
 
     def invalidate_approvals(self, turn_id, reason, *, child_run_id=None):
         with self.transaction():
+            if self._native_core is not None:
+                return self._native_core.invalidate_approvals(self, turn_id, reason, child_run_id)
             rows = self.db.execute("SELECT value FROM approvals WHERE turn_id=? AND state IN ('waiting','allowed')", (turn_id,)).fetchall()
             for row in rows:
                 value = json.loads(row[0])
@@ -631,6 +694,8 @@ class ConversationStore:
         if self.active(conversation_id) is not None:
             raise ContractError("conflict", t("Stop the conversation before deleting it"))
         with self.transaction():
+            if self._native_core is not None:
+                return self._native_core.delete(self, conversation_id)
             for table in ("turns", "cards", "events", "approvals", "calls", "send_requests", "attachments", "references_data"):
                 self.db.execute(f"DELETE FROM {table} WHERE conversation=?", (conversation_id,))
             self.db.execute("DELETE FROM conversations WHERE id=?", (conversation_id,))

@@ -30,6 +30,8 @@ def local(host):
     try:return ipaddress.ip_address(host).is_loopback
     except ValueError:return False
 def audit(event,args):
+    if event=="import" and args[0]=="talyx_agent_store_native" and args[1]:
+        with path.open("a") as f:f.write(f"native_store {os.getpid()} {args[1]}\\n")
     target=None
     if event=="socket.connect" and isinstance(args[1],tuple):target=args[1][0]
     elif event=="socket.getaddrinfo":target=args[0]
@@ -147,6 +149,13 @@ async def main():
         root = Path(td)
         modules = prepare(root / "modules", ())
         shutil.copytree(ROOT / "modules/agent", modules / "agent", ignore=shutil.ignore_patterns("__pycache__"))
+        native_store_path = None
+        if os.getenv("TALYX_AGENT_NATIVE_STORE") == "1":
+            extension = Path(os.environ["TALYX_AGENT_NATIVE_STORE_EXTENSION"]).resolve()
+            assert extension.is_file()
+            native_store_path = modules / "talyx_agent_store_native.so"
+            shutil.copyfile(extension, native_store_path)
+        compile(AUDIT, "sitecustomize.py", "exec")
         (modules / "sitecustomize.py").write_text(AUDIT)
         audit = root / "worker-network-audit.log"
         os.environ["TALYX_AGENT_NATIVE_AUDIT"] = str(audit)
@@ -359,6 +368,10 @@ async def main():
                         proof.update(await check_native_settings(client,session,ws,root,folder,settings_binary))
                         assert "blocked " not in audit.read_text()
                         proof["networkAudit"]=audit.read_text()
+                        if native_store_path:
+                            marker = f"native_store {p.process('agent').process.pid} {native_store_path}"
+                            assert marker in audit.read_text().splitlines(), audit.read_text()
+                            proof["nativeStoreLoaded"] = True
                         print("PASS ten real native settings views: global vs workspace defaults, personalization, search settings, skills, read-only knowledge grant + exact access change, usage, monthly limit; no model/provider credential or external network")
                         print(json.dumps(proof,indent=2))
         finally:

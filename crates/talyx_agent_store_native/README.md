@@ -1,0 +1,78 @@
+# Agent native durable journal domain
+
+This independent PyO3 extension implements the existing Agent conversation/turn/card
+and approval journal read and mutation operations, including call receipts and
+send-request idempotency. It is not a model, provider, policy engine, MCP
+implementation or replacement Host.
+
+## Ownership and compatibility
+
+* `ConversationStore` retains its original single `sqlite3.Connection`, schema,
+  WAL, outer nested transaction handling, rollback and post-commit event delivery.
+  Rust owns the journal SQL and its selected domain transitions. It uses that same
+  connection, not a second SQLite library/connection, no duplicated write, no
+  dual-write migration, no extra event dispatcher and no schema changes.
+* JSON is encoded/decoded with the existing Python semantics (ordered keys, Unicode,
+  no NaN); timestamps and card order keys use the existing clock/formatter. Original
+  material enrichment, runtime defaults/description, higher-level operation gates,
+  original permission/ACL checks, ID construction, provider execution, scheduler,
+  child-run/supplement/checkpoint logic and recovery orchestration remain Python.
+* Rust implements workspace-checked conversation lookup, pinned/paginated lists,
+  saved ancestor restore, unread/seen, active/business-running lookup, whole-turn card
+  pagination, event cursors, durable conversation/turn/cards/events, terminal state
+  transitions (including running process steps), approval lookups/request/decision/
+  one-time consumption/invalidation, recorded calls, send-id conflicts/receipt reuse,
+  and deletion after the original ownership/active checks.
+* Rust neither issues a tool call nor replays/executes an approval. A returned
+  decision is durable data interpreted only by the existing execution bridge;
+  original service checks remain authoritative.
+* Native opt-in is deliberately fixture-only
+  (`TALYX_AGENT_NATIVE_STORE=1`, `TALYX_NATIVE_DISPOSABLE_AGENT=yes`). A flag outside
+  the disposable fixture or a missing extension fails closed before opening DB,
+  and errors never retry the mutation via Python. With flag unset/default off,
+  original production path executes unchanged. Deploying the native extension
+  into the regular Worker/installer and migrating its remaining domain/service
+  logic are separate gates; this is not a release toggle.
+
+## Build and qualify (Linux disposable fixture)
+
+From repo root, with the original Host/Agent development Python environment
+and a Rust toolchain capable of building the locked PyO3 dependency:
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target-agent-store"
+PYO3_PYTHON="$(command -v python)" cargo build --manifest-path crates/talyx_agent_store_native/Cargo.toml --locked
+mkdir -p "$CARGO_TARGET_DIR/python"
+cp "$CARGO_TARGET_DIR/debug/libtalyx_agent_store_native.so" "$CARGO_TARGET_DIR/python/talyx_agent_store_native.so"
+TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
+python crates/talyx_agent_store_native/tests/differential.py "$CARGO_TARGET_DIR/python"
+```
+
+The oracle drives isolated original and native databases with deterministic
+clocks/IDs: exact returned values + refusal metadata, committed event order,
+raw SQLite rows (including JSON ordering), cross-workspace refusal, stale/
+consumed/expired approval, terminal-step handling, caller receipt/idempotency,
+attachment material, whole-turn pagination, rollback and opposite-mode
+restart recovery. No execution of any tool/provider in this fixture.
+
+The existing native UI actual Host fixture can use the extension through the
+official worker in its temporary module root; the exact extension import and
+worker PID are checked by the fixture audit hook:
+
+```sh
+TALYX_NATIVE_DISPOSABLE_AGENT=yes TALYX_AGENT_NATIVE_STORE=1 \
+TALYX_AGENT_NATIVE_STORE_EXTENSION="$CARGO_TARGET_DIR/python/talyx_agent_store_native.so" \
+PYTHONPATH="$PWD:$PWD/sdk" \
+python crates/talyx_agent_native/tests/live_original_agent.py /absolute/path/to/fixture_driver /tmp/agent-native-final-proof.json
+```
+
+Build `fixture_driver` and `settings_driver` in the native UI crate first.
+The original authenticated Host, original SDK worker, native Rust chat/settings
+state machines, and original private routes are exercised with all external
+network denied by the worker fixture audit. No provider credentials, actual
+tools or real user data are used.
+
+Actual migration status is journal/storage domain only. Remaining Python
+execution, provider engines and original Host/SDK are intentionally retained and
+no performance improvement or whole Agent rewrite is claimed. macOS and
+Windows packaging/runtime qualification remains to be done.
