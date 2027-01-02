@@ -96,18 +96,30 @@ class RouteCallback(AsyncCallbackHandler):
 
 
 class ModelLease:
-    def __init__(self, model, resolved, route):
+    def __init__(self, model, resolved, route, *, owner=None, identity=None):
         self.model, self.resolved, self.route = model, resolved, route
+        self.owner, self.identity = owner, identity
 
     async def guard(self, operation):
         """Wrap an entire engine invocation to cover quiet streams and summarizer calls."""
+        token = self.owner.begin(*self.identity) if self.owner is not None else None
         try:
             if self.route.loopback:
-                return await operation()
-            return await await_network_route(operation, self.route.fingerprint, route_epoch=self.route.epoch)
+                result = await operation()
+            else:
+                result = await await_network_route(operation, self.route.fingerprint, route_epoch=self.route.epoch)
         except TRANSPORT_ERRORS as error:
+            if self.owner is not None:
+                self.owner.finish(*self.identity, token, "unknown")
             failure = provider_error(error)
             raise ContractError(failure["code"], failure["message"], failure.get("details"), execution="unknown", effects="may_have_occurred") from None
+        except BaseException as error:
+            if self.owner is not None:
+                self.owner.finish(*self.identity, token, "cancelled" if isinstance(error, asyncio.CancelledError) else "failed")
+            raise
+        if self.owner is not None and not self.owner.finish(*self.identity, token, "completed"):
+            raise ContractError("conflict", t("The original provider lease closed before its result was received"), execution="unknown", effects="may_have_occurred")
+        return result
 
     async def invoke(self, messages, *, tools=None, config=None, **kwargs):
         model = self.model.bind_tools(tools) if tools is not None else self.model
@@ -117,34 +129,42 @@ class ModelLease:
 class ProviderRuntime:
     def __init__(self, catalog, ledger, get_secret):
         self.catalog, self.ledger, self.get_secret = catalog, ledger, get_secret
+        self._native = getattr(catalog, "_native_core", None)
+        self.leases = self._native.ProviderLeases() if self._native is not None else None
 
     @asynccontextmanager
     async def model(self, model_id, *, thinking=None, output_reserve=None, require_tools=True, search_units=None,
                     provider_search=False, usage_context=None):
         resolved = self.catalog.resolve(model_id, billing=True)
         connection = self.catalog.connection(resolved["connectionId"])
-        if resolved["contextWindow"] is None:
-            raise ContractError("invalid_input", t("Configure this model's context window before using Agent"))
-        maximum = resolved["maxOutputTokens"]
-        output_reserve = maximum if output_reserve is None else min(output_reserve, maximum)
-        if require_tools and resolved["tools"] is False:
-            raise ContractError("unsupported", t("This model does not support tool calls; choose a tool-capable model"))
-        if require_tools:
-            tested = self.catalog.read_test(model_id)
-            if "tools" in tested["checks"] and tested["checks"]["tools"]["state"] == "failed":
-                raise ContractError("unsupported", t("This connection failed its tool-call test; choose another model or correct its configuration"))
-            if resolved["tools"] is None and ("tools" not in tested["checks"] or tested["checks"]["tools"]["state"] != "passed"):
-                raise ContractError("unsupported", t("Tool support is unknown; test this connection or explicitly configure the model's capabilities"))
-        if provider_search and connection.kind == "official" and connection.providerId not in {"openai", "anthropic", "google", "xai"}:
-            raise ContractError("unsupported", t("This provider's native search is not integrated"))
+        if self._native is not None:
+            output_reserve = self._native.provider_admit(self.catalog, model_id, resolved, connection, output_reserve, require_tools, provider_search)
+        else:
+            if resolved["contextWindow"] is None:
+                raise ContractError("invalid_input", t("Configure this model's context window before using Agent"))
+            maximum = resolved["maxOutputTokens"]
+            output_reserve = maximum if output_reserve is None else min(output_reserve, maximum)
+            if require_tools and resolved["tools"] is False:
+                raise ContractError("unsupported", t("This model does not support tool calls; choose a tool-capable model"))
+            if require_tools:
+                tested = self.catalog.read_test(model_id)
+                if "tools" in tested["checks"] and tested["checks"]["tools"]["state"] == "failed":
+                    raise ContractError("unsupported", t("This connection failed its tool-call test; choose another model or correct its configuration"))
+                if resolved["tools"] is None and ("tools" not in tested["checks"] or tested["checks"]["tools"]["state"] != "passed"):
+                    raise ContractError("unsupported", t("Tool support is unknown; test this connection or explicitly configure the model's capabilities"))
+            if provider_search and connection.kind == "official" and connection.providerId not in {"openai", "anthropic", "google", "xai"}:
+                raise ContractError("unsupported", t("This provider's native search is not integrated"))
         levels = self.catalog.thinking(model_id)
         native, budget = thinking_levels.native(connection, resolved, levels, thinking_levels.level(levels, thinking))
-        if budget:
-            if output_reserve <= 1024:
-                raise ContractError("invalid_input", t("Output limit {output_reserve} tokens cannot fit the minimum 1024-token thinking budget and a reply. Increase the limit or turn thinking off.", output_reserve=output_reserve))
-            native["thinking"]["budget_tokens"] = min(budget, output_reserve - 1)
-        if native.get("thinking_budget", -1) > output_reserve:
-            native["thinking_budget"] = output_reserve - 1
+        if self._native is not None:
+            self._native.provider_thinking_budget(native, budget, output_reserve)
+        else:
+            if budget:
+                if output_reserve <= 1024:
+                    raise ContractError("invalid_input", t("Output limit {output_reserve} tokens cannot fit the minimum 1024-token thinking budget and a reply. Increase the limit or turn thinking off.", output_reserve=output_reserve))
+                native["thinking"]["budget_tokens"] = min(budget, output_reserve - 1)
+            if native.get("thinking_budget", -1) > output_reserve:
+                native["thinking_budget"] = output_reserve - 1
         key = await self.get_secret(connection.secretRef) if connection.secretRef is not None else "local"
         if not key:
             raise ContractError("credential_missing", t("Configure the model connection's API key"))
@@ -214,9 +234,16 @@ class ProviderRuntime:
                 stack.push_async_callback(model._async_client._client.aclose)
             model.profile = {**(model.profile or {}), "max_input_tokens": resolved["contextWindow"],
                              "max_output_tokens": output_reserve}
-            yield ModelLease(model, resolved, route)
+            identity = (self.leases.open(model_id, connection.id), model_id, connection.id) if self.leases is not None else None
+            try:
+                yield ModelLease(model, resolved, route, owner=self.leases, identity=identity)
+            finally:
+                if self.leases is not None:
+                    self.leases.close(*identity)
 
     def native_search_tools(self, model_id):
+        if self._native is not None:
+            return self._native.provider_search_tools(self.catalog, model_id)
         resolved = self.catalog.resolve(model_id)
         if resolved["searchMode"] != "provider":
             return []

@@ -14,6 +14,8 @@ mod child_execution;
 use child_execution::*;
 mod execution;
 mod graph;
+mod provider_runtime;
+use provider_runtime::*;
 mod history;
 use graph::*;
 use history::*;
@@ -753,6 +755,7 @@ fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ChildExecution>()?;
     m.add_class::<ScopedBotMap>()?;
     m.add_class::<BotRuntime>()?;
+    m.add_class::<ProviderLeases>()?;
     m.add_class::<GraphAttempt>()?;
     m.add_class::<GraphStream>()?;
     m.add_class::<ModelProjection>()?;
@@ -808,6 +811,9 @@ fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         bot_finish_rows,
         bot_terminal_projection,
         bot_finish_receipt,
+        provider_admit,
+        provider_thinking_budget,
+        provider_search_tools,
         history_thread,
         history_record_branch,
         history_boundary,

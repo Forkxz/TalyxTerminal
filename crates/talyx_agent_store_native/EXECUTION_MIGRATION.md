@@ -101,7 +101,17 @@ dirty checkpoint/interrupt refusal, trim clamp, branch insert and fork
 reference/child-detail copies in native data code. The actual original
 LangGraph AsyncSqliteSaver remains the sole graph/checkpoint serialization
 and async ancestry authority; file and undo operations, original user and
-scheduler authority are unchanged. Continue the checkpoint/provider transport boundary with the same
+scheduler authority are unchanged. Provider model admission, original read-test/tool/native-search checks and
+reasoning budget clamp now use native data decisions. ProviderLeases owns each
+original configured per-use lease and exact guard pass receipt, same model and
+connection, non-reused lease/pass IDs, cancellation/unknown/failure/completion
+and retired lease refusal. The original credential lookup never passes key
+material to native. Original RouteCallback, network-route guard, official
+SDK clients, usage callbacks and AsyncExitStack remain the sole live
+transport/authorization/cleanup authority; no new capability or retry.
+Actual original ProviderRuntime uses an inert local SDK adapter and genuine
+catalog/usage ledger for qualification, no provider/network/credential.
+Continue the checkpoint/graph serializer and provider SDK transport boundary with the same
 durable/Host lifecycle. For every domain boundary, preserve cancellation,
 current generation, original usage attribution, original authorization
 scope, one-time consumptions, pause/expiry/restart and explicit failure

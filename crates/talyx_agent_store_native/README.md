@@ -201,3 +201,15 @@ disposable guard to exercise actual BotWorker start/run/listener reconnect,
 workspace close/reopen and exact old task/subscription/timer retirement using
 inert local streams and refusing turn/notice fixtures. No provider, tool or
 network action runs.
+
+Original provider runtime native boundary: selected native model admission
+checks original tool test/configured support and provider search mode, clamps
+the original thinking budget, and owns model/connection-bound non-reused
+lease/guard-pass receipts. Original Python configured binding, credential
+lookup, network-route guard, actual SDK transport, usage callbacks and
+AsyncExitStack remain authority, with no key bytes passed native, no new tool
+capability/retry. `tests/provider_runtime_differential.py <extension-directory>`
+exercises actual original ProviderRuntime and original usage callback/ledger
+using only an inert local SDK adapter; original refusal, unknown transport
+error, cancellation, concurrent local guards, close and exact usage rows.
+No real provider/network/credential/tool is used.
