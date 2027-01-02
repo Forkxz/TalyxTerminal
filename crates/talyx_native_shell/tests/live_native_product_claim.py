@@ -47,12 +47,21 @@ def main():
                     # cannot perform a plugin private read. No fake shown frame.
                     denied=client.post(base+"/m/agent/conversation",headers={**headers,"x-talyx-workspace":saved["workspaceId"]},json={"operation":"list","value":{}})
                     assert denied.status_code==403,denied.text
+                    # Existing synthetic Chart record, genuine identity and
+                    # original private route: before the actual workspace
+                    # shows, even the selected session may not edit it.
+                    from host.native_dirty_save import read_rows
+                    rows=read_rows(profile/"host-data",saved["workspaceId"])
+                    cid,_,rev,*_=rows[0]
+                    payload={"chartId":cid,"baseRevision":rev,"commands":[{"type":"drawing.update","id":"native-product-anchor","patch":{"points":[{"time":1700000000000,"price":106}]}}],"syncChartIds":[]}
+                    denied=client.post(base+"/m/chart/charts/commit",headers={**headers,"x-talyx-workspace":saved["workspaceId"]},json=payload)
+                    assert denied.status_code==403 and read_rows(profile/"host-data",saved["workspaceId"])==rows
                     foreign_save=client.post(base+"/_disposable/native-product-save",headers={"x-talyx-session":"foreign"},json={})
                     premature_save=client.post(base+"/_disposable/native-product-save",headers=headers,json={})
                     assert foreign_save.status_code==409 and premature_save.status_code==409
                     assert foreign_save.json()["error"]["execution"]=="not_started" and premature_save.json()["error"]["execution"]=="not_started"
 
-                    report.write_text(json.dumps({"originalWorkerCount":len(data["modules"]),"exactBoot":True,"wrongTicket":403,"foreignSession":403,"wrongRevision":403,"replay":403,"premount":403,"foreignSave":409,"premountSave":409},indent=2))
+                    report.write_text(json.dumps({"originalWorkerCount":len(data["modules"]),"exactBoot":True,"wrongTicket":403,"foreignSession":403,"wrongRevision":403,"replay":403,"premount":403,"premountChartEdit":403,"foreignSave":409,"premountSave":409},indent=2))
                 # Consumed claim cannot be reused from a fresh original
                 # authenticated window even after the first socket closed.
                 time.sleep(.25)

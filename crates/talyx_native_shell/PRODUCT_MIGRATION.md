@@ -360,3 +360,62 @@ user workspace, live Market sources/providers, real model/provider
 execution, Mac/Windows package and original Electron GUI acceptance are
 not changed or claimed. Prior two-Chart durable recovery/Chart+Market lab
 is separate, not a universal five-module atomic transaction.
+
+## Product Gate 4 — actual regular-window Chart edit and five-module save
+
+The same explicit `--demo native-plugins` launcher now seeds one original
+stored, unsynced synthetic anchor in the original Chart worker. The native
+product window uses the pinned Chart crate's shared `DrawingEditorUi`,
+`ChartPanelParticipant` and `Controls` against its **own genuine original
+authenticated window session**. The canvas remains a read-only renderer;
+editing is explicitly reviewed above it. No second observer, replicated
+drawing algorithm, private worker secret, production permission change
+or generic add/delete/navigation write is granted. This selected fixture
+admits one existing anchor update per actual claimed mount, at the exact
+current original saved revision. The original private proxy, original Chart
+commit validation, original worker execution and independently observed
+original document stream determine success; mutation is not inferred from
+the HTTP result alone and never automatically retried.
+
+- Actual physical review/confirm updates the displayed stored line from
+  105 to 106. Independent raw SQLite reads assert the exact original
+  current revision advances once while saved revision/document and the
+  original Host snapshot remain unchanged until workspace confirmation.
+- The original five participant prepare/capture/save path persists the
+  changed Chart revision and exact current document into its original
+  saved columns. Actual Developer original file/checkpoint preparation
+  and onSaved settle separately; Market/Quant/Agent business data are
+  unchanged. The actual reopened new window reads the exact original
+  persisted Host snapshot and Chart rows, not a synthetic editor cache.
+- The explicitly injected stale original Chart onSaved revision returns
+  an actual conflict **after** the original Host snapshot replacement;
+  original rollback restores the precise old Host raw bytes. The Chart
+  dirty current and old saved columns are still exactly their pre-save
+  images, and separately committed Developer source changes remain.
+  Dirty current is NOT lost at rollback. The visible explicit “Discard
+  Chart edit and reopen saved workspace” button triggers the original
+  Host close/open lifecycle, not a direct DB edit: a fresh authorized
+  single-use window ticket, idle owner, exact worker generation, original
+  snapshot bytes and dirty preimage are checked; the original worker must
+  restore the exact saved rows under the original close event before a
+  saved workspace is reopened. A newer/foreign state refuses discard;
+  no silent rebase or overwrite. Real XTEST/native app tests verify
+  fresh original session identity and actual 120-bar Chart rendering.
+- Limits: the original Electron workspace saved hooks deliberately leave
+  already successful module side effects committed if another hook
+  fails. If a later Developer callback fails after Chart has already
+  saved, this candidate does not invent a compensating live DB write or
+  present a verified rollback/reopen receipt on inconsistent rows; inspect
+  the original partial/unknown state. The proven rollback case is the
+  actual Chart refusal before saved-column commit. Cross-store crash or
+  power-loss atomicity, arbitrary Chart edits, full Electron desktop
+  parity and real macOS/Windows are unverified. Production default,
+  independent Chart source, Market/provider sources and real profiles
+  remain unchanged.
+
+Reproduce physical acceptance using
+`crates/talyx_native_shell/tests/live_native_product_chart_edit.py <output-dir>`
+under the isolated authenticated Xvfb display; set
+`TALYX_PRODUCT_SAVE_ROLLBACK=yes` only for the explicit owned synthetic
+failure test. The final native binary SHA256 is
+`774c6197afb1ebde29e0230f6fdd5381032cb603392dfc2424232d77b6ade5f7`.

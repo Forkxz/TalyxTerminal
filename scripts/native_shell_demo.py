@@ -167,6 +167,12 @@ async def seed(host, profile: Path, data: Path, mode: str):
         if not isinstance(routes["port"],int) or not 1<=routes["port"]<=65535:
             raise RuntimeError("Original Chart private route unavailable")
         async with httpx.AsyncClient(trust_env=False,timeout=15,follow_redirects=False) as client:
+            if mode=="native-plugins":
+                response=await client.post(f"http://127.0.0.1:{routes['port']}/charts/commit",
+                    json={"chartId":cid,"baseRevision":rev,"commands":[{"type":"drawing.add","value":{"id":"native-product-anchor","tool":"hline","points":[{"time":1700000000000,"price":105}]}}],"syncChartIds":[]},
+                    headers={"x-talyx-route-secret":routes["secret"],"x-talyx-workspace":ws})
+                response.raise_for_status()
+                rev=response.json()["revision"]
             response=await client.post(f"http://127.0.0.1:{routes['port']}/charts/save",
                 json={"charts":[{"chartId":cid,"revision":rev}]},
                 headers={"x-talyx-route-secret":routes["secret"],"x-talyx-workspace":ws})

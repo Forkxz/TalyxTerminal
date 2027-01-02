@@ -16,8 +16,13 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use talyx_agent_native as agent;
 use talyx_chart_native::panel_participant::{
-    ChartPanelParticipant, PanelBinding, PanelState, PreparedPanel, SaveOperation, Settle,
-    VerifiedCommitReceipt, WorkspaceRevision,
+    ChartPanelParticipant, EditIntent, PanelBinding, PanelState, PreparedPanel, SaveOperation,
+    Settle, VerifiedCommitReceipt, WorkspaceRevision,
+};
+use talyx_chart_native::{
+    controls::{Action, Controls},
+    drawing_commit::DrawingReview,
+    drawing_editor_ui::{DrawingEditorUi, EditorContext, EditorEvent, EditorMode},
 };
 use talyx_developer_native as developer;
 use talyx_quant_native as quant;
@@ -41,6 +46,10 @@ struct Mount {
     chart: Option<Canvas>,
     chart_participant: Option<ChartPanelParticipant>,
     chart_epoch: u64,
+    chart_editor: DrawingEditorUi,
+    chart_controls: Option<Controls>,
+    chart_inflight: Option<EditIntent>,
+    chart_edit_error: Option<String>,
     save_flow: Option<SaveFlow>,
     save_terminal: Option<SaveTerminal>,
     reopen_requested: bool,
@@ -184,6 +193,10 @@ impl Mount {
             chart: None,
             chart_participant: None,
             chart_epoch: 0,
+            chart_editor: DrawingEditorUi::default(),
+            chart_controls: None,
+            chart_inflight: None,
+            chart_edit_error: None,
             save_flow: None,
             save_terminal: None,
             reopen_requested: false,
@@ -236,7 +249,48 @@ impl Mount {
             }
             ModuleKey::Chart => {
                 if let Some(c) = &mut self.chart {
+                    let event = if let Some(p) = &self.chart_participant {
+                        if let Ok(view) = p.editor_view(
+                            &self.chart_request.chart_id,
+                            self.chart_epoch,
+                            c.product_feed(),
+                        ) {
+                            if let Some(done) = view.completed {
+                                ui.label(done.outcome.label());
+                            }
+                            if let Some(failure) = view.failure {
+                                ui.colored_label(egui::Color32::LIGHT_RED, failure);
+                            }
+                            let editable = self.chart_controls.is_some()
+                                && self.ready
+                                && view.completed.is_none();
+                            self.chart_editor.show_stored(
+                                ui,
+                                &EditorContext::from_slot(
+                                    &c.product_scene().chart,
+                                    if editable {
+                                        EditorMode::Editable
+                                    } else {
+                                        EditorMode::ReadOnly
+                                    },
+                                    editable,
+                                    self.chart_inflight.is_some(),
+                                    &view,
+                                ),
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(e) = &self.chart_edit_error {
+                        ui.colored_label(egui::Color32::LIGHT_RED, e);
+                    }
                     c.ui(ui);
+                    if let Some(event) = event {
+                        self.chart_edit_error = self.chart_event(event).err();
+                    }
                 } else {
                     ui.spinner();
                     ui.label("Connecting actual original Chart window stream");
@@ -477,6 +531,13 @@ impl Mount {
                         self.retire_scope("Original shared Chart participant scope invalid".into());
                         continue;
                     }
+                    self.chart_controls = Controls::new(
+                        &self.endpoint.chart_origin(),
+                        &self.binding.info.workspace_id,
+                        &self.chart_request.chart_id,
+                        &session,
+                    )
+                    .ok();
                     if let Some(worker) = &self.worker {
                         self.chart = Some(Canvas::new_product(
                             self.endpoint.clone(),
@@ -529,6 +590,7 @@ impl Mount {
             self.save_terminal=Some(SaveTerminal{message:"Workspace save receipt unavailable; inspect original persisted state and module effects; no retry".into(),revision:None,ticket:None});
             self.save_flow = None;
         }
+        self.chart_controls = None;
         self.chart = None;
         self.market = None;
         self.worker = None;
@@ -561,7 +623,83 @@ impl Mount {
             let _ = participant.disconnected(id, epoch);
             return;
         }
+        if let Some(response) = self.chart_controls.as_mut().and_then(|c| c.poll()) {
+            if let Some(intent) = self.chart_inflight.take() {
+                let _ = participant.acknowledge(
+                    &intent,
+                    &response.action,
+                    response.result.as_ref().map_err(String::as_str),
+                    response.http_status,
+                );
+            }
+        }
         let _ = participant.observe(id, epoch, canvas.product_feed());
+    }
+    fn chart_event(&mut self, event: EditorEvent) -> Result<(), String> {
+        let c = self.chart.as_ref().ok_or("Chart unavailable")?;
+        let feed = c.product_feed();
+        let p = self
+            .chart_participant
+            .as_mut()
+            .ok_or("Chart participant unavailable")?;
+        let id = &self.chart_request.chart_id;
+        let epoch = self.chart_epoch;
+        match event {
+            EditorEvent::Review(DrawingReview::Stored(d)) if d.points.is_some() => {
+                p.stage_stored(epoch, feed, d).map_err(str::to_owned)?;
+            }
+            EditorEvent::Confirm(DrawingReview::Stored(d)) if d.points.is_some() => {
+                let controls = self
+                    .chart_controls
+                    .as_mut()
+                    .ok_or("No original authenticated Chart controls")?;
+                let intent = p
+                    .editor_view(id, epoch, feed)
+                    .map_err(str::to_owned)?
+                    .pending
+                    .filter(|i| !i.sent && i.intent.review() == &DrawingReview::Stored(d))
+                    .ok_or("Review changed")?
+                    .intent
+                    .clone();
+                let action = p
+                    .confirm_dispatch(&intent, feed, None)
+                    .map_err(str::to_owned)?;
+                if !matches!(action, Action::UpdateDrawingAnchors { .. })
+                    || !controls.send(action.clone())
+                {
+                    let _ = p.acknowledge(
+                        &intent,
+                        &action,
+                        Err("Original transport unavailable"),
+                        None,
+                    );
+                    return Err("Chart outcome unresolved; no retry".into());
+                }
+                self.chart_inflight = Some(intent);
+            }
+            EditorEvent::CancelStored | EditorEvent::StopTrackingStored => {
+                let intent = p
+                    .editor_view(id, epoch, feed)
+                    .map_err(str::to_owned)?
+                    .pending
+                    .ok_or("No matching review")?
+                    .intent
+                    .clone();
+                if matches!(event, EditorEvent::CancelStored) {
+                    p.cancel_review(&intent)
+                } else {
+                    p.stop_tracking(&intent)
+                }
+                .map_err(str::to_owned)?;
+            }
+            EditorEvent::Error(e) => return Err(e),
+            _ => {
+                return Err(
+                    "Only reviewed existing anchors are selected in this disposable product".into(),
+                );
+            }
+        }
+        Ok(())
     }
     fn can_save(&self) -> bool {
         self.ready
@@ -764,7 +902,7 @@ impl Mount {
                 if let Some(p) = &mut self.chart_participant {
                     let _ = p.cancel_save(&flow.prepared);
                 }
-                self.save_terminal=Some(SaveTerminal{message:"Workspace save rolled back. Original snapshot restored; committed source changes remain.".into(),revision:Some(rev),ticket:Some(ticket.into())});
+                self.save_terminal=Some(SaveTerminal{message:if self.chart_participant.as_ref().is_some_and(|p|p.dirty()) {"Workspace save rolled back. Dirty Chart edit retained; reopening saved workspace explicitly discards that edit. Committed source changes remain."} else {"Workspace save rolled back. Original snapshot restored; committed source changes remain."}.into(),revision:Some(rev),ticket:Some(ticket.into())});
                 return;
             }
         }
@@ -851,7 +989,8 @@ impl Mount {
         );
     }
     fn unsaved(&self, grid: &Value) -> bool {
-        grid != &self.baseline_grid
+        self.chart_participant.as_ref().is_some_and(|p| p.dirty())
+            || grid != &self.baseline_grid
             || self.quant.capture_state() != self.baseline[&ModuleKey::Quant]
             || serde_json::to_value(self.agent.capture_state())
                 .ok()
@@ -870,7 +1009,12 @@ impl Mount {
         if self.save_terminal.is_some() {
             return self.pending.is_empty() && !self.agent.busy();
         }
-        !self.agent.busy()
+        self.chart_inflight.is_none()
+            && self
+                .chart_participant
+                .as_ref()
+                .is_none_or(|p| p.settle() == Settle::Ready)
+            && !self.agent.busy()
             && matches!(
                 self.quant.prepare_leave("close"),
                 quant::LeaveDecision::Allow
@@ -939,7 +1083,11 @@ impl ProductWorkspace {
             if ui
                 .add_enabled(
                     terminal.ticket.is_some() && !self.leaving,
-                    egui::Button::new("Reopen saved workspace"),
+                    egui::Button::new(if terminal.message.contains("Dirty Chart edit retained") {
+                        "Discard Chart edit and reopen saved workspace"
+                    } else {
+                        "Reopen saved workspace"
+                    }),
                 )
                 .clicked()
             {

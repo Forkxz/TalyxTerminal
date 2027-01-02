@@ -8,6 +8,7 @@ after mounting original shared plugin controllers. Selected original
 requests are additionally fenced to that actual window and exact worker.
 """
 from __future__ import annotations
+import asyncio
 import hmac
 import json
 from pathlib import Path
@@ -33,6 +34,8 @@ class ProductGuard:
         self.ended=False
         self.chart_id=None
         self.save=None
+        self.edit_attempted=False
+        self.discard_on_reopen=None
 
     def _module(self,module):
         item=self.host.catalog.modules.get(module)
@@ -132,8 +135,31 @@ class ProductGuard:
         if not self.selected(session):return
         self._workspace(session)
         self._verify_module(module)
-        if module in ("chart","market"):
-            raise invalid("Chart and Market private HTTP remain read-only compatibility")
+        if module=="market":
+            raise invalid("Market private HTTP remains read-only compatibility")
+        if module=="chart":
+            # One existing synthetic anchor edit via the original private
+            # route. Original session, workspace, proxy and worker revision
+            # checks still execute. Never admit deletion/addition/foreign data.
+            from host.native_dirty_save import read_rows
+            import math
+            try:
+                value=json.loads(body);command,=value["commands"]
+                points=command["patch"]["points"];point,=points
+                rows=read_rows(self.profile/"host-data",self.scope["workspace"])
+                row,=rows
+                valid=(method=="POST" and path=="charts/commit" and not self.edit_attempted
+                       and self.save.active is None and self.save.pending_post is None
+                       and set(value)=={"chartId","baseRevision","commands","syncChartIds"}
+                       and value["chartId"]==row[0]==self.chart_id and type(value["baseRevision"]) is int
+                       and value["baseRevision"]==row[2]==row[4] and row[3]==row[5] and value["syncChartIds"]==[]
+                       and command=={"type":"drawing.update","id":"native-product-anchor","patch":{"points":points}}
+                       and set(point)=={"time","price"} and type(point["time"]) is int
+                       and type(point["price"]) in (int,float) and math.isfinite(point["price"]))
+            except (ValueError,TypeError,KeyError,IndexError,OverflowError):
+                valid=False
+            if not valid:raise invalid("Exact disposable Chart stored anchor edit required")
+            self.edit_attempted=True
         if self.save is not None and self.save.pending_post is not None:
             if module!="developer" or method!="GET" or unquote(path) not in {f"documents/{id}/text" for id in self.save.pending_post["developer_ids"]}:
                 raise invalid("Only captured Developer post-save text reads allowed")
@@ -191,11 +217,43 @@ class ProductGuard:
                     or saved["revision"]!=data["revision"] or record["hasWindow"] or record["unsaved"] is True
                     or sorted(p["kind"] for p in saved["workspace"]["panels"])!=sorted("module:"+m for m in MODULES)):
                     raise invalid("Native product exact original idle workspace required")
+                if self.discard_on_reopen is not None:
+                    # The ticket is only delivered at the explicit rollback
+                    # terminal and consumed by the new actual native window.
+                    # No silent discard at rollback, no stale/newer overwrite.
+                    from host.native_dirty_save import read_rows
+                    from hashlib import sha256
+                    pending=self.discard_on_reopen
+                    self.ticket="";self.discard_on_reopen=None
+                    caller=self.host.sessions[session].caller({"ws":ws})
+                    if (caller!={"origin":"user","module":None,"workspaceId":ws,"session":session}
+                        or read_rows(self.profile/"host-data",ws)!=pending["dirty"]
+                        or sha256(self.host.workspaces._snapshot_path(saved["snapshotId"]).read_bytes()).hexdigest()!=pending["raw"]):
+                        self.ended=True;raise invalid("Dirty rollback preimage changed; no discard")
+                    for m in MODULES:self._verify_module(m)
+                    # Same original Host close implementation as the original
+                    # authorized workspace.close declaration. It marks closing
+                    # before its first await; normal show cannot acquire this
+                    # workspace during the explicit discard.
+                    try:
+                        await self.host.close_workspace(ws)
+                        async with asyncio.timeout(10):
+                            while read_rows(self.profile/"host-data",ws)!=pending["saved"]:
+                                await asyncio.sleep(.05)
+                        if self.host.workspaces.is_open(ws) or session not in self.host.sessions:
+                            raise invalid("Original close/reopen ownership changed")
+                        await self.host.open_workspace(caller,{"snapshotId":saved["snapshotId"]},show=False)
+                        actual=self.host.workspaces.open_record(ws)
+                        if actual["hasWindow"] or actual["snapshotId"]!=saved["snapshotId"] or read_rows(self.profile/"host-data",ws)!=pending["saved"]:
+                            raise invalid("Original reopened saved rows or ownership differ")
+                    except BaseException:
+                        self.ended=True;raise
                 chart=next(p for p in saved["workspace"]["panels"] if p["kind"]=="module:chart")["state"]["state"]
                 charts=chart["layout"]["charts"]
                 if (not isinstance(charts,list) or len(charts)!=1 or not isinstance(charts[0],str) or chart["layout"]["active"]!=charts[0]):
                     raise invalid("Exact saved Chart slot required")
                 self.chart_id=charts[0]
+                self.edit_attempted=False
                 self.modules={m:self._module(m) for m in MODULES}
                 self.ticket="";self.session=session
                 return {"workspaceId":ws,"snapshotId":data["snapshot"],"revision":data["revision"],

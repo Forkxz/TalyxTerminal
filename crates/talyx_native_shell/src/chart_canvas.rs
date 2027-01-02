@@ -145,6 +145,7 @@ impl CanvasWorker {
                 }
             };
             let source = transport::spawn(Source::Live(url));
+            let mut initial_document = true;
             while live.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
                 let event = match source.rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(Event::Connecting) => continue,
@@ -155,13 +156,15 @@ impl CanvasWorker {
                         }) = message.as_ref()
                         {
                             if document.id != request.chart_id
-                                || request.expected_revision.is_some_and(|r| r != *revision)
+                                || (initial_document
+                                    && request.expected_revision.is_some_and(|r| r != *revision))
                             {
                                 let _ = tx.send(CanvasEvent::Failed(
                                     "Original window Chart identity/revision changed".into(),
                                 ));
                                 return;
                             }
+                            initial_document = false;
                         }
                         CanvasEvent::Data(message)
                     }
@@ -516,6 +519,10 @@ impl Canvas {
     #[cfg(feature = "fixture-native-plugins")]
     pub(crate) fn product_feed(&self) -> &Feed {
         &self.feed
+    }
+    #[cfg(feature = "fixture-native-plugins")]
+    pub(crate) fn product_scene(&self) -> &ChartScene {
+        &self.scene
     }
     pub fn document_revision(&self) -> Option<u64> {
         self.feed.revision

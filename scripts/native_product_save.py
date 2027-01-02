@@ -2,8 +2,7 @@
 
 Original snapshot CAS then original Chart / Developer onSaved, with exact
 original snapshot compensation on module failure. Not a cross-store atomic
-transaction. Chart is settled/read-only here; verify all current/saved rows
-unchanged. Developer source flush and immutable checkpoint are real original
+transaction. Chart uses exact current and prior saved row preimages. Developer source flush and immutable checkpoint are real original
 operations, and not undone when the outer snapshot rolls back. Other modules
 are original capture-only.
 """
@@ -58,15 +57,22 @@ class ProductSave:
             m=panel["kind"].removeprefix("module:")
             initial=panel["state"]["state"];captured=proposal["states"][m]
             if not isinstance(initial,dict) or not isinstance(captured,dict):raise invalid("Invalid module capture")
-            if m=="chart" and captured!=initial:raise invalid("Read-only Chart capture changed")
+            if m=="chart":
+                expected=copy.deepcopy(initial)
+                cid=self.guard.chart_id
+                newrev=captured.get("revisions",{}).get(cid)
+                if type(newrev) is not int or newrev < initial["revisions"][cid]:raise invalid("Invalid shared Chart capture revision")
+                expected["revisions"][cid]=newrev
+                if captured!=expected:raise invalid("Chart inventory changed")
             if m=="market":expected_market(initial,captured)
             panel["state"]["state"]=copy.deepcopy(captured)
         return result
 
-    def chart_rows(self,ws,chart):
+    def chart_rows(self,ws,chart,old_chart=None):
         cid=self.guard.chart_id;rev=chart["revisions"].get(cid)
         rows=read_rows(self.guard.profile/"host-data",ws)
-        if len(rows)!=1 or rows[0][0]!=cid or rows[0][1]!=ws or rows[0][2]!=rev or rows[0][4]!=rev or rows[0][3]!=rows[0][5]:
+        saved_rev=(old_chart or chart)["revisions"].get(cid)
+        if len(rows)!=1 or rows[0][0]!=cid or rows[0][1]!=ws or rows[0][2]!=rev or rows[0][4]!=saved_rev or (rev==saved_rev and rows[0][3]!=rows[0][5]):
             raise invalid("Original Chart not settled at exact existing saved inventory")
         return rows
 
@@ -95,7 +101,7 @@ class ProductSave:
         tx["write_started"]=True
         session=caller["session"]
         def scoped(old):
-            if self.exact(session)!=old or old!=tx["old"] or self.chart_rows(caller["workspaceId"],tx["chart"])!=tx["rows"]:
+            if self.exact(session)!=old or old!=tx["old"] or self.chart_rows(caller["workspaceId"],tx["chart"],tx["old_chart"])!=tx["rows"]:
                 raise invalid("Saved or Chart capture stale before original CAS")
             return {"workspace":tx["args"]["workspace"],"summary":tx["args"]["summary"]}
         return await self.host.workspaces.save(args,caller["workspaceId"],scoped_snapshot=scoped)
@@ -124,7 +130,7 @@ class ProductSave:
     async def rollback(self,pending,message):
         g=self.guard;old=pending["old"];receipt=pending["receipt"];caller=pending["caller"];session=caller["session"]
         self.exact(session,revision_=receipt["revision"])
-        if self.chart_rows(old["workspaceId"],pending["chart"])!=pending["rows"]:raise unknown()
+        if self.chart_rows(old["workspaceId"],pending["chart"],pending["old_chart"])!=pending["rows"]:raise unknown()
         restored=await self.host.internal.call(caller,"platform.workspace.rollback_save",{"snapshotId":old["snapshotId"],"revision":receipt["revision"]})
         if restored["revision"]!=old["revision"] or self.host.workspaces._snapshot_path(old["snapshotId"]).read_bytes()!=pending["old_bytes"]:raise unknown()
         g.scope["revision"]=old["revision"];self.exact(session)
@@ -132,6 +138,9 @@ class ProductSave:
             proof=g.profile/"native-product-save-failure.json";value=json.loads(proof.read_text())
             value["restoredRevision"]=old["revision"];value["restoredRawSha256"]=hashlib.sha256(pending["old_bytes"]).hexdigest()
             proof.write_text(json.dumps(value))
+        dirty=pending["rows"]
+        saved=tuple((r[0],r[1],r[4],r[5],r[4],r[5]) for r in dirty)
+        g.discard_on_reopen={"dirty":dirty,"saved":saved,"raw":hashlib.sha256(pending["old_bytes"]).hexdigest()} if dirty!=saved else None
         g.ticket=secrets.token_hex(32);self.pending_post=None
         return {"status":"rolled_back","submission":receipt["submission"],"snapshotId":old["snapshotId"],"workspaceId":old["workspaceId"],
                 "revision":old["revision"],"failedRevision":receipt["revision"],"message":message,"reopenTicket":g.ticket}
@@ -149,10 +158,12 @@ class ProductSave:
         caller=self.host.sessions[session].caller({"ws":old["workspaceId"]})
         if caller!={"origin":"user","module":None,"workspaceId":old["workspaceId"],"session":session}:raise invalid("Original user authority mismatch")
         args={"name":old["name"],"snapshotId":old["snapshotId"],"expectedRevision":old["revision"],**composed}
-        old_bytes=self.host.workspaces._snapshot_path(old["snapshotId"]).read_bytes();rows=self.chart_rows(old["workspaceId"],chart)
+        old_chart=next(p["state"]["state"] for p in old["workspace"]["panels"] if p["kind"]=="module:chart")
+        old_bytes=self.host.workspaces._snapshot_path(old["snapshotId"]).read_bytes();rows=self.chart_rows(old["workspaceId"],chart,old_chart)
+        after_rows=tuple((*row[:4],row[2],row[3]) for row in rows)
         if len(self.used)>=64:raise invalid("Disposable save submission budget exhausted")
         self.used.add(op)
-        tx={"caller":caller,"args":args,"old":old,"rows":rows,"chart":chart,"write_started":False}
+        tx={"caller":caller,"args":args,"old":old,"rows":rows,"chart":chart,"old_chart":old_chart,"write_started":False}
         self.active=tx;saved=None
         try:
             developer_state=proposal["states"]["developer"]
@@ -180,17 +191,17 @@ class ProductSave:
             # explicit synthetic failure acceptance, after actual Host write.
             saved_chart=await self.chart_post("/charts/save",{"charts":[{"chartId":g.chart_id,"revision":rev}]},session,saved["revision"])
             if saved_chart!={}:raise unknown()
-            if self.chart_rows(old["workspaceId"],chart)!=rows:raise unknown()
+            if self.chart_rows(old["workspaceId"],chart)!=after_rows:raise unknown()
             actual=self.exact(session,revision_=saved["revision"])
             g.scope["revision"]=actual["revision"]
             receipt={"status":"awaiting_post_saved","submission":op,"snapshotId":actual["snapshotId"],"workspaceId":actual["workspaceId"],
                      "revision":actual["revision"],"workspace":actual["workspace"],"chartCapture":capture}
-            self.pending_post={"receipt":receipt,"caller":caller,"old":old,"old_bytes":old_bytes,"chart":chart,"rows":rows,"developer_ids":developer_ids}
+            self.pending_post={"receipt":receipt,"caller":caller,"old":old,"old_bytes":old_bytes,"chart":chart,"old_chart":old_chart,"rows":rows,"after_rows":after_rows,"developer_ids":developer_ids}
             return receipt
         except Exception as exc:
             if saved is not None:
                 # Exact original failure compensation, never overwrite newer.
-                try:return await self.rollback({"receipt":{"revision":saved["revision"],"submission":op},"caller":caller,"old":old,"old_bytes":old_bytes,"chart":chart,"rows":rows},
+                try:return await self.rollback({"receipt":{"revision":saved["revision"],"submission":op},"caller":caller,"old":old,"old_bytes":old_bytes,"chart":chart,"old_chart":old_chart,"rows":rows},
                     "Original module onSaved failed; prior snapshot restored. Prepared source saves remain.")
                 except Exception:g.ended=True;raise unknown() from exc
             if tx["write_started"] and not (isinstance(exc,ContractError) and exc.execution=="not_started"
@@ -218,7 +229,7 @@ class ProductSave:
             if receipt["submission"]!=body["submission"] or receipt["revision"]!=body["revision"] or pending["caller"]["session"]!=session:raise invalid("Foreign post-save receipt")
             self.finishing=True;owned=True
             self.exact(session,revision_=receipt["revision"])
-            if self.chart_rows(receipt["workspaceId"],pending["chart"])!=pending["rows"]:raise unknown()
+            if self.chart_rows(receipt["workspaceId"],pending["chart"])!=pending["after_rows"]:raise unknown()
             if not body["accepted"]:
                 return await self.rollback(pending,"Original Developer onSaved failed; prior snapshot restored. Committed source writes remain.")
             # Native controller's actual original onSaved requests drained;
