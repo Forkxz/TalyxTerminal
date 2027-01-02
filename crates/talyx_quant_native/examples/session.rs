@@ -40,6 +40,7 @@ fn main() {
                     v["folder"].as_str().map(str::to_owned),
                 ),
                 "more" => p.more(),
+                "more_object_part" => p.more_object_part(),
                 "read_part" => p.read_part(
                     serde_json::from_value(v["part"].clone()).map_err(|e| e.to_string())?,
                 ),

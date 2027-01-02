@@ -872,3 +872,60 @@ def weights(returns_window, prev_weights, ctx=None):
             finally:
                 native.close()
     run(scenario())
+
+@pytest.mark.skipif(not SESSION, reason="build native Quant session example first")
+def test_quant_native_original_code_mode_and_revision_editor(tmp_path: Path):
+    """Original saved formula -> generated code -> exact source edits/cursors/CAS -> mode restore."""
+    async def scenario():
+        async with real_modules(tmp_path,"quant") as platform:
+            ws=await platform.workspace("Native entry source editor fixture")
+            native=Native(ws,"native-source-editor")
+            try:
+                await native.op(platform,"mount",scope=native.scope,state={})
+                out=await native.op(platform,"submit",command=dict(type="create_object",kind="signal",
+                    name="Native editor fixture",folder=None,preset="signal_momentum_20d",copy_of=None))
+                before=out["feed"]["detail"]
+                assert before["mode"]=="formula"
+                invalid=native.exchange("submit",command=dict(type="update_object",object_id=before["objectId"],revision=revision(before),patch={"mode":"standard"}))
+                assert not invalid["ok"] and not invalid["requests"]
+                out=await native.op(platform,"submit",command=dict(type="update_object",object_id=before["objectId"],revision=revision(before),patch={"writeAsCode":True}))
+                code=out["feed"]["detail"]
+                assert code["mode"]=="code" and code["version"]>before["version"] and code["entry"].endswith(".py")
+                unread=native.exchange("submit",command=dict(type="update_object",object_id=code["objectId"],revision=revision(code),patch={"code":"# unsourced"}))
+                assert not unread["ok"] and not unread["requests"]
+                out=await native.op(platform,"read_part",part="code")
+                while out["feed"]["object_part_cursor"] is not None:
+                    out=await native.op(platform,"more_object_part")
+                src=out["feed"]["source_read"]
+                assert src["complete"] and src["entry"]==code["entry"] and src["entry_text"]
+                native.frame()
+                # Unicode codepoints, multiple original 12k-char pages. Harmless
+                # comments preserve the converted original function.
+                updated=src["entry_text"]+"\n# "+("量化·研究 " * 2500)+"\n"
+                out=await native.op(platform,"submit",command=dict(type="validate_object",object_id=code["objectId"],mode="code",text=updated))
+                assert out["feed"]["validation"]["valid"] is True
+                out=await native.op(platform,"submit",command=dict(type="update_object",object_id=code["objectId"],revision=revision(code),patch={"code":updated}))
+                edited=out["feed"]["detail"]
+                assert edited["version"]>code["version"] and edited["projectDigest"]!=code["projectDigest"]
+                assert out["feed"]["source_read"] is None
+                stale=native.exchange("submit",command=dict(type="update_object",object_id=code["objectId"],revision=revision(code),patch={"code":updated}))
+                assert not stale["ok"] and not stale["requests"]
+                out=await native.op(platform,"read_part",part="code")
+                assert out["feed"]["object_part_cursor"] is not None
+                partial=native.exchange("submit",command=dict(type="update_object",object_id=edited["objectId"],revision=revision(edited),patch={"code":updated}))
+                assert not partial["ok"] and not partial["requests"]
+                pages=1
+                while out["feed"]["object_part_cursor"] is not None:
+                    out=await native.op(platform,"more_object_part"); pages+=1
+                src=out["feed"]["source_read"]
+                assert src["complete"] and src["entry_text"]==updated and pages>=2
+                native.frame()
+                out=await native.op(platform,"submit",command=dict(type="update_object",object_id=edited["objectId"],revision=revision(edited),patch={"mode":"formula"}))
+                restored=out["feed"]["detail"]
+                assert restored["mode"]=="formula" and restored["settings"]["formula"]==before["settings"]["formula"]
+                assert restored["settings"]["params"]==before["settings"]["params"]
+                assert restored["version"]>edited["version"]
+                print("QUANT_NATIVE_SOURCE_EDITOR",json.dumps(dict(pages=pages,characters=len(updated),versions=[before["version"],code["version"],edited["version"],restored["version"]],frames=native.frames,calls=native.counts),sort_keys=True))
+            finally:
+                native.close()
+    run(scenario())

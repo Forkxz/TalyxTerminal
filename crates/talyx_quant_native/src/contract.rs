@@ -209,9 +209,40 @@ impl Revision {
         self.version > 0 && !self.project_digest.is_empty()
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResearchMode {
+    Formula,
+    MultiFactor,
+    TabularMl,
+    Code,
+    Standard,
+}
+impl ResearchMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Formula => "formula",
+            Self::MultiFactor => "multi_factor",
+            Self::TabularMl => "tabular_ml",
+            Self::Code => "code",
+            Self::Standard => "standard",
+        }
+    }
+    pub fn valid(self, kind: Kind) -> bool {
+        match kind {
+            Kind::Signal => self != Self::Standard,
+            Kind::Allocation => matches!(self, Self::Standard | Self::Code),
+            _ => false,
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObjectPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ResearchMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_as_code: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -227,7 +258,9 @@ pub struct ObjectPatch {
 }
 impl ObjectPatch {
     pub fn empty(&self) -> bool {
-        self.name.is_none()
+        self.mode.is_none()
+            && self.write_as_code.is_none()
+            && self.name.is_none()
             && self.formula.is_none()
             && self.code.is_none()
             && self.params.is_none()

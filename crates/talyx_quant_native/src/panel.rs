@@ -111,6 +111,68 @@ impl Slot {
         }
     }
 }
+/// Exact original read_object/code page assembly. Only the original entry
+/// text becomes editable; other project file offsets are checked, not copied
+/// into an editor or persisted. Python chunk offsets are Unicode characters.
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceRead {
+    pub object_id: String,
+    pub revision: Revision,
+    pub entry: String,
+    pub total: usize,
+    pub received: usize,
+    pub next: Option<String>,
+    pub offsets: BTreeMap<String, usize>,
+    pub entry_text: String,
+    pub complete: bool,
+}
+impl SourceRead {
+    fn apply(&mut self, v: &Value, cursor: Option<&str>) -> Result<(), String> {
+        if self.complete
+            || self.next.as_deref() != cursor
+            || v["chars"].as_u64() != Some(self.total as u64)
+        {
+            return Err("Source page scope or cursor changed".into());
+        }
+        let chunks = v["files"].as_array().ok_or("Missing source chunks")?;
+        for chunk in chunks {
+            let name = text(chunk, "file")
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.starts_with('/')
+                        && !s.contains('\\')
+                        && !s.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+                })
+                .ok_or("Invalid project file identity")?;
+            let body = chunk["text"].as_str().ok_or("Missing source text")?;
+            let count = body.chars().count();
+            let offset = self.offsets.entry(name.clone()).or_default();
+            if chunk["from"].as_u64() != Some(*offset as u64) || count == 0 {
+                return Err("Original source chunk was duplicated or incomplete".into());
+            }
+            *offset = offset.checked_add(count).ok_or("Source size overflow")?;
+            self.received = self
+                .received
+                .checked_add(count)
+                .ok_or("Source size overflow")?;
+            if name == self.entry {
+                self.entry_text.push_str(body);
+            }
+        }
+        if self.received > self.total {
+            return Err("Source page exceeds original character count".into());
+        }
+        self.next = match v.get("nextOffset") {
+            Some(Value::Null) if self.received == self.total => None,
+            Some(n) if n.as_u64() == Some(self.received as u64) && self.received < self.total => {
+                Some(self.received.to_string())
+            }
+            _ => return Err("Source page has invalid continuation".into()),
+        };
+        self.complete = self.next.is_none() && self.offsets.contains_key(&self.entry);
+        Ok(())
+    }
+}
 #[derive(Default, Debug, Clone, Serialize)]
 pub struct Feed {
     pub home: Option<Value>,
@@ -121,6 +183,7 @@ pub struct Feed {
     pub objects_next: Option<String>,
     pub detail: Option<ObjectRow>,
     pub object_part: Option<Value>,
+    pub source_read: Option<SourceRead>,
     pub object_part_cursor: Option<String>,
     pub kernel: Option<Value>,
     pub last_cell_result: Option<Value>,
@@ -177,6 +240,7 @@ pub(crate) struct UiState {
     pub code: String,
     pub params: String,
     pub data: String,
+    pub run_settings: String,
     pub draft_id: Option<String>,
     pub draft_revision: Option<Revision>,
     pub edit_folder: String,
@@ -706,6 +770,10 @@ impl QuantPanel {
             return Err("No object selected".into());
         };
         self.feed.object_part = None;
+        if part == ObjectPart::Code {
+            self.feed.source_read = None;
+            self.ui.code.clear();
+        }
         self.ui.section = Some(part);
         self.enqueue(Command::ReadObject {
             object_id,
@@ -960,6 +1028,65 @@ impl QuantPanel {
             } => {
                 if !exact_revision(object_id, revision) || patch.empty() {
                     return Err("Require current object version/digest and changes".into());
+                }
+                if let Some(mode) = patch.mode {
+                    if self.draft_dirty
+                        || !current.is_some_and(|o| {
+                            mode.valid(o.kind)
+                                && o.workspace_id == self.scope.workspace_id
+                                && o.mode.as_deref() != Some(mode.key())
+                        })
+                        || patch.write_as_code.is_some()
+                        || patch.code.is_some()
+                        || patch.formula.is_some()
+                        || patch.name.is_some()
+                        || patch.params.is_some()
+                        || patch.data.is_some()
+                        || patch.run.is_some()
+                    {
+                        return Err(
+                            "Save edits first, then switch one supported original research mode"
+                                .into(),
+                        );
+                    }
+                }
+                if patch.write_as_code.is_some() {
+                    if patch.write_as_code != Some(true)
+                        || self.draft_dirty
+                        || !current.is_some_and(|o| {
+                            o.kind == Kind::Signal
+                                && o.workspace_id == self.scope.workspace_id
+                                && o.mode.as_deref() == Some("formula")
+                        })
+                        || patch.mode.is_some()
+                        || patch.code.is_some()
+                        || patch.formula.is_some()
+                        || patch.name.is_some()
+                        || patch.params.is_some()
+                        || patch.data.is_some()
+                        || patch.run.is_some()
+                    {
+                        return Err(
+                            "Save the original signal formula before converting to code".into()
+                        );
+                    }
+                }
+                if patch.code.is_some()
+                    && !current.is_some_and(|o| {
+                        (o.kind == Kind::Strategy || o.mode.as_deref() == Some("code"))
+                            && o.workspace_id == self.scope.workspace_id
+                            && self.feed.source_read.as_ref().is_some_and(|source| {
+                                source.complete
+                                    && source.object_id == o.object_id
+                                    && source.revision == *revision
+                                    && o.entry.as_deref() == Some(source.entry.as_str())
+                            })
+                    })
+                {
+                    return Err(
+                        "Read the complete original entry source at the current revision first"
+                            .into(),
+                    );
                 }
                 if patch.name.as_ref().is_some_and(|v| v.trim().is_empty()) {
                     return Err("Name cannot be empty".into());
@@ -1516,6 +1643,55 @@ impl QuantPanel {
                         || text(&v, "projectDigest") != current.project_digest
                     {
                         return Err("Object revision changed while reading".into());
+                    }
+                }
+                if *part == ObjectPart::Code {
+                    let current = self
+                        .feed
+                        .detail
+                        .as_ref()
+                        .ok_or("Missing original project")?;
+                    if current.kind != Kind::Notebook
+                        && current.workspace_id == self.scope.workspace_id
+                    {
+                        if let Some(entry) = current.entry.as_ref().filter(|s| s.ends_with(".py")) {
+                            let rev = current
+                                .revision()
+                                .ok_or("Missing current source revision")?;
+                            let total = v["chars"]
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .filter(|n| *n <= 16_000_000)
+                                .ok_or("Original source size exceeds native editor bound")?;
+                            let mut source = if cursor.is_none() {
+                                SourceRead {
+                                    object_id: object_id.clone(),
+                                    revision: rev.clone(),
+                                    entry: entry.clone(),
+                                    total,
+                                    received: 0,
+                                    next: None,
+                                    offsets: BTreeMap::new(),
+                                    entry_text: String::new(),
+                                    complete: false,
+                                }
+                            } else {
+                                self.feed
+                                    .source_read
+                                    .clone()
+                                    .filter(|s| {
+                                        s.object_id == *object_id
+                                            && s.revision == rev
+                                            && s.entry == *entry
+                                    })
+                                    .ok_or("Missing exact original source page context")?
+                            };
+                            source.apply(&v, cursor.as_deref())?;
+                            if source.complete {
+                                self.ui.code = source.entry_text.clone();
+                            }
+                            self.feed.source_read = Some(source);
+                        }
                     }
                 }
                 self.feed.object_part_cursor = text(&v, "nextCursor").or_else(|| {
@@ -2258,11 +2434,62 @@ impl QuantPanel {
         self.ui.data =
             serde_json::to_string_pretty(&row.settings.get("data").cloned().unwrap_or(json!({})))
                 .unwrap();
-        self.ui.code.clear();
+        self.ui.run_settings =
+            serde_json::to_string_pretty(&row.settings.get("run").cloned().unwrap_or(json!({})))
+                .unwrap();
+        if let Some(source) = self.feed.source_read.as_ref().filter(|s| {
+            Some(s.revision.clone()) == row.revision()
+                && s.object_id == row.object_id
+                && row.entry.as_deref() == Some(s.entry.as_str())
+        }) {
+            // The same authoritative revision remains loaded, but discarding a
+            // draft must restore its original saved text, never keep dirty text.
+            self.ui.code = if source.complete {
+                source.entry_text.clone()
+            } else {
+                String::new()
+            };
+        } else {
+            self.feed.source_read = None;
+            self.ui.code.clear();
+        }
     }
     pub(crate) fn report(&mut self, res: Result<(), String>) {
         if let Err(e) = res {
             self.error = Some(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod source_draft_tests {
+    use super::*;
+    #[test]
+    fn discard_reverts_same_revision_entry_text() {
+        let mut p = QuantPanel::new(
+            Scope {
+                workspace_id: "ws".into(),
+                panel_id: "panel".into(),
+                generation: 1,
+            },
+            json!({}),
+        )
+        .unwrap();
+        let row:ObjectRow=serde_json::from_value(json!({"objectId":"a","kind":"strategy","workspaceId":"ws","name":"Fixture","version":2,"entry":"main.py","projectDigest":"digest","settings":{}})).unwrap();
+        p.feed.source_read = Some(SourceRead {
+            object_id: "a".into(),
+            revision: row.revision().unwrap(),
+            entry: "main.py".into(),
+            total: 5,
+            received: 5,
+            next: None,
+            offsets: BTreeMap::from([("main.py".into(), 5)]),
+            entry_text: "saved".into(),
+            complete: true,
+        });
+        p.ui.code = "unsaved".into();
+        p.populate_draft(&row);
+        assert_eq!(p.ui.code, "saved");
+        assert!(p.feed.source_read.as_ref().unwrap().complete);
     }
 }

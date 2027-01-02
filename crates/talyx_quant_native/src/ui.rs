@@ -157,6 +157,9 @@ impl QuantPanel {
                     ui.strong("Review action");ui.label(match &command {
                         Command::DeleteObject{..}=>"Delete this research object and its project, using original Quant’s undo backup.",
                         Command::DeleteCell{..}=>"Delete this notebook cell.",
+                        Command::UpdateObject{patch,..} if patch.write_as_code==Some(true)=>"Convert this saved signal formula to equivalent original generated code. The original Quant worker preserves its prior mode configuration.",
+                        Command::UpdateObject{patch,..} if patch.mode.is_some()=> "Switch only the saved research mode. Original Quant retains inactive parameter settings and supplies the new mode defaults.",
+
                         Command::ExpandCell{..}=>"Generate the selected completed sweep cell report from its original frozen inputs. No automatic data fills or purchases.",
                         Command::PublishImport{..}=>"Publish this preview as an original immutable snapshot. Original Quant revalidates the workspace file and every explicit resolution.",
                         Command::RerunSnapshot{..}=>"Rerun the exact original stored source version. This executes preserved research code and can request configured Market data under original permissions.",
@@ -427,6 +430,35 @@ impl QuantPanel {
                 }
             });
             if row.kind != Kind::Notebook {
+                if matches!(row.kind,Kind::Signal|Kind::Allocation) {
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label("Research mode");
+                        for (label,mode) in [("Formula",ResearchMode::Formula),("Multi-factor",ResearchMode::MultiFactor),("Tabular ML",ResearchMode::TabularMl),("Standard",ResearchMode::Standard),("Code",ResearchMode::Code)] {
+                            if mode.valid(row.kind)&&ui.add_enabled(!self.draft_dirty(),egui::Button::selectable(row.mode.as_deref()==Some(mode.key()),label)).clicked()&&row.mode.as_deref()!=Some(mode.key()) {
+                                self.ui.confirm=Some(Command::UpdateObject{object_id:id.into(),revision:revision.clone().unwrap(),patch:ObjectPatch{mode:Some(mode),..Default::default()}});
+                            }
+                        }
+                    });
+                    if row.kind==Kind::Signal&&row.mode.as_deref()==Some("formula")&&ui.add_enabled(!self.draft_dirty(),egui::Button::new("Convert saved formula to code…")).clicked(){
+                        self.ui.confirm=Some(Command::UpdateObject{object_id:id.into(),revision:revision.clone().unwrap(),patch:ObjectPatch{write_as_code:Some(true),..Default::default()}});
+                    }
+                }
+                if row.kind==Kind::Strategy||row.mode.as_deref()==Some("code") {
+                    ui.group(|ui|{
+                        ui.strong("Original entry source");
+                        let source=self.feed().source_read.clone().filter(|s|s.object_id==id&&Some(s.revision.clone())==revision);
+                        if let Some(source)=source.as_ref().filter(|s|s.complete){
+                            ui.label(&source.entry);
+                            if ui.add(egui::TextEdit::multiline(&mut self.ui.code).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).desired_rows(14)).changed(){self.set_draft_dirty(true)}
+                            if ui.button("Validate entry code").clicked(){let res=self.submit(Command::ValidateObject{object_id:id.into(),mode:ValidateMode::Code,text:self.ui.code.clone()});self.report(res);}
+                        }else{
+                            ui.label("Read all original source pages at this revision before editing the primary entry; additional project files are read-only here.");
+                            if let Some(source)=source {ui.label(format!("Read {} / {} characters",source.received,source.total));}
+                            if ui.add_enabled(!self.draft_dirty(),egui::Button::new("Read entry source")).clicked(){let res=self.read_part(ObjectPart::Code);self.report(res);}
+                            if self.ui.section==Some(ObjectPart::Code)&&self.feed().object_part_cursor.is_some()&&ui.button("Continue original source pages").clicked(){let res=self.more_object_part();self.report(res);}
+                        }
+                    });
+                }
                 if row.mode.as_deref() == Some("formula") {
                     ui.strong("Formula");
                     if ui.text_edit_multiline(&mut self.ui.formula).changed() {
@@ -455,6 +487,9 @@ impl QuantPanel {
                             self.set_draft_dirty(true);
                         }
                     });
+                egui::CollapsingHeader::new("Run settings").show(ui,|ui|{
+                    if ui.add(egui::TextEdit::multiline(&mut self.ui.run_settings).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY)).changed(){self.set_draft_dirty(true)}
+                });
                 egui::CollapsingHeader::new("Data settings").show(ui, |ui| {
                     if ui
                         .add(
@@ -490,6 +525,13 @@ impl QuantPanel {
                                 != Value::Object(d.clone())
                             {
                                 patch.data = Some(d);
+                            }
+                            let run=parse_map(&self.ui.run_settings)?;
+                            if row.settings.get("run").cloned().unwrap_or(json!({}))!=Value::Object(run.clone()){patch.run=Some(run);}
+                            if row.kind==Kind::Strategy||row.mode.as_deref()==Some("code"){
+                                if let Some(src)=self.feed().source_read.as_ref().filter(|s|s.complete&&s.object_id==id&&Some(s.revision.clone())==revision){
+                                    if self.ui.code!=src.entry_text {patch.code=Some(self.ui.code.clone());}
+                                }
                             }
                             if row.mode.as_deref() == Some("formula")
                                 && row.settings.get("formula").and_then(Value::as_str)

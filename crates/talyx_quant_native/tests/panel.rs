@@ -701,3 +701,98 @@ fn library_import_exact_preview_cursor_and_explicit_row_resolution() {
         }
     );
 }
+
+#[test]
+fn source_pages_exact_unicode_offsets_and_revision_guard() {
+    let mut p = p(json!({}));
+    p.take_requests();
+    p.navigate(Target::Object {
+        object_id: "a".into(),
+    })
+    .unwrap();
+    let read = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Summary,
+                ..
+            }
+        )
+    });
+    let mut row = object("a", 2);
+    row["entry"] = json!("main.py");
+    assert!(ok(&mut p, &read, row));
+    let rv = p.feed().detail.as_ref().unwrap().revision().unwrap();
+    let edit = || Command::UpdateObject {
+        object_id: "a".into(),
+        revision: rv.clone(),
+        patch: ObjectPatch {
+            code: Some("# edited".into()),
+            ..Default::default()
+        },
+    };
+    assert!(p.submit(edit()).is_err());
+    p.read_part(ObjectPart::Code).unwrap();
+    let read = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Code,
+                ..
+            }
+        )
+    });
+    let page = |from: u64, txt: &str, next: Value, digest: &str| json!({"objectId":"a","part":"code","version":2,"projectDigest":digest,"chars":5,"files":[{"file":"main.py","from":from,"text":txt}],"nextOffset":next});
+    assert!(ok(&mut p, &read, page(0, "量化", json!(2), "digest")));
+    assert!(!p.feed().source_read.as_ref().unwrap().complete);
+    assert!(p.submit(edit()).is_err());
+    p.more_object_part().unwrap();
+    let read = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Code,
+                ..
+            }
+        )
+    });
+    assert!(ok(&mut p, &read, page(1, "研究α", Value::Null, "digest")));
+    assert_eq!(p.feed().source_read.as_ref().unwrap().entry_text, "量化");
+    assert!(p.submit(edit()).is_err());
+    p.more_object_part().unwrap();
+    let read = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Code,
+                ..
+            }
+        )
+    });
+    assert!(ok(&mut p, &read, page(2, "研究α", Value::Null, "foreign")));
+    assert!(!p.feed().source_read.as_ref().unwrap().complete);
+    p.more_object_part().unwrap();
+    let read = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Code,
+                ..
+            }
+        )
+    });
+    assert!(ok(&mut p, &read, page(2, "研究α", Value::Null, "digest")));
+    let src = p.feed().source_read.as_ref().unwrap();
+    assert!(src.complete);
+    assert_eq!(src.received, 5);
+    assert_eq!(src.entry_text, "量化研究α");
+    p.submit(edit()).unwrap();
+    let write = get(&mut p, |c| matches!(c, Command::UpdateObject { .. }));
+    assert_eq!(
+        write.command.wire(),
+        Wire::Action {
+            name: "quant.update_object".into(),
+            input: json!({"objectId":"a","expectedVersion":2,"expectedProjectDigest":"digest","code":"# edited"})
+        }
+    );
+}
