@@ -14,6 +14,7 @@ use url::Url;
 pub enum Action {
     ReadIndicatorCatalog(u64),
     CommitIndicator(crate::indicator_editor::Review),
+    CommitChartConfiguration(crate::chart_configuration::Review),
     Older {
         bars: usize,
     },
@@ -58,6 +59,7 @@ impl Action {
         match *self {
             Self::ReadIndicatorCatalog(_) => ("indicators/catalog", json!({})),
             Self::CommitIndicator(ref review) => ("charts/commit", review.request()),
+            Self::CommitChartConfiguration(ref review) => ("charts/commit", review.request()),
             Self::UpdateAlertPrice(ref update) => ("alerts/update", update.request()),
             Self::CreateAlert(ref create) => ("alerts/create", create.request()),
             Self::SetAlertState(ref update) => ("alerts/state", update.request()),
@@ -184,6 +186,7 @@ impl Controls {
     pub fn send(&mut self, action: Action) -> bool {
         if self.pending
             || matches!(&action, Action::CommitIndicator(review) if review.chart_id()!=self.chart_id)
+            || matches!(&action, Action::CommitChartConfiguration(review) if review.chart_id()!=self.chart_id)
         {
             return false;
         }

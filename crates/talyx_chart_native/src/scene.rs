@@ -441,12 +441,21 @@ impl ChartScene {
             self.last_document = Some(doc.clone());
         }
         self.chart.set_chart_type(self.document_type(feed));
-        self.chart
-            .set_price_formatter(feed.price_format.as_ref().map(|p| {
-                Arc::new(egui_charts::scales::DefaultPriceFormatter::with_precision(
-                    p.precision.min(16) as usize,
-                )) as _
-            }));
+        let precision = feed
+            .document
+            .as_ref()
+            .and_then(crate::chart_configuration::display_precision)
+            .map(usize::from)
+            .or_else(|| {
+                feed.price_format
+                    .as_ref()
+                    .map(|p| p.precision.min(16) as usize)
+            });
+        self.chart.set_price_formatter(precision.map(|p| {
+            Arc::new(egui_charts::scales::DefaultPriceFormatter::with_precision(
+                p,
+            )) as _
+        }));
         self.install_main_bars(feed, batch.closed_append_reuse)
     }
     fn rebuild_main_bars(&mut self, feed: &Feed) -> SceneUpdate {

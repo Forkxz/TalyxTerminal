@@ -297,6 +297,7 @@ fn same_document_scope(doc: &Document, before: &Document) -> bool {
         && doc.drawings == before.drawings
         && doc.display == before.display
         && doc.comparisons == before.comparisons
+        && doc.layers == before.layers
 }
 fn normalize_style(v: &Value) -> Option<Value> {
     let o = v.as_object()?;

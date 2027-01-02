@@ -377,6 +377,7 @@ struct NativeChart {
     control_shared: bool,
     drawing_editor: DrawingEditorUi,
     indicator_editor: talyx_chart_native::indicator_editor::Editor,
+    chart_configuration: talyx_chart_native::chart_configuration::Editor,
     fixture_stored_preview: bool,
     reviewed_stored: Option<(StoredDraft, bool)>,
     sent_stored: std::collections::BTreeSet<(String, String, String, u64)>,
@@ -425,6 +426,7 @@ impl NativeChart {
             control_shared: false,
             drawing_editor: DrawingEditorUi::default(),
             indicator_editor: Default::default(),
+            chart_configuration: Default::default(),
             fixture_stored_preview: false,
             reviewed_stored: None,
             sent_stored: std::collections::BTreeSet::new(),
@@ -1492,6 +1494,7 @@ impl NativeChart {
     fn invalidate_drawing_reviews(&mut self) {
         self.drawing_editor.invalidate();
         self.indicator_editor.interrupt();
+        self.chart_configuration.interrupt();
         self.invalidate_alert_review("Review invalidated by chart connection change.");
         if self
             .reviewed_drawing
@@ -1569,6 +1572,10 @@ impl NativeChart {
         let Some(response) = self.controls.as_mut().and_then(Controls::poll) else {
             return;
         };
+        if matches!(&response.action, Action::CommitChartConfiguration(_)) {
+            self.chart_configuration.receive(&response);
+            return;
+        }
         if matches!(
             &response.action,
             Action::ReadIndicatorCatalog(_) | Action::CommitIndicator(_)
@@ -2086,7 +2093,7 @@ impl NativeChart {
                 if ui.button("Latest / 120").clicked() { self.scene.chart.set_visible_bars(120); self.scene.chart.scroll_to_real_time(false); }
                 ui.separator();
                 ui.label(format!("Backend plots: {}", self.scene.backend_plots()));
-                if self.controls.is_some(){ui.checkbox(&mut self.indicator_editor.open,"Indicators");}
+                if self.controls.is_some(){ui.checkbox(&mut self.indicator_editor.open,"Indicators");ui.checkbox(&mut self.chart_configuration.open,"Chart configuration");}
                 ui.label("Local studies:");
                 for (i, label) in ["SMA20", "EMA50", "RSI14", "BB20"].iter().enumerate() { self.toggle_study(ui, i, label); }
             });
@@ -2138,10 +2145,29 @@ impl NativeChart {
         });
         let indicator_available =
             !self.fixture && self.transport == "Receiving" && self.controls.is_some();
+        let config_busy = self.controls_busy()
+            || self.pending_drawing.is_some()
+            || self.pending_alert.is_some()
+            || self.pending_create.is_some()
+            || self.indicator_editor.capture_blocked()
+            || self.reviewed_drawing.is_some()
+            || self.reviewed_stored.is_some()
+            || !talyx_chart_native::chart_configuration::no_local_geometry(&self.scene.chart);
+        if let Some(action) =
+            self.chart_configuration
+                .show(ui.ctx(), &self.feed, indicator_available, config_busy)
+        {
+            if let Some(controls) = &mut self.controls
+                && controls.send(action.clone())
+            {
+                self.chart_configuration.sent(&action);
+            }
+        }
         let indicator_busy = self.controls_busy()
             || self.pending_drawing.is_some()
             || self.pending_alert.is_some()
-            || self.pending_create.is_some();
+            || self.pending_create.is_some()
+            || self.chart_configuration.capture_blocked();
         if let Some(action) =
             self.indicator_editor
                 .show(ui.ctx(), &self.feed, indicator_available, indicator_busy)

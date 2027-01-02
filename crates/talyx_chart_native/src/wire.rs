@@ -153,7 +153,7 @@ pub struct BarsFrame {
     pub columns: BarColumns,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Document {
     pub id: String,
@@ -172,6 +172,8 @@ pub struct Document {
     pub panes: Vec<Value>,
     #[serde(default)]
     pub comparisons: Vec<Value>,
+    #[serde(default)]
+    pub layers: Vec<Value>,
 }
 impl Document {
     pub fn symbol(&self) -> &str {
