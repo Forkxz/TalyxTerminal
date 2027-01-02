@@ -47,8 +47,22 @@ def main():
                     # cannot perform a plugin private read. No fake shown frame.
                     denied=client.post(base+"/m/agent/conversation",headers={**headers,"x-talyx-workspace":saved["workspaceId"]},json={"operation":"list","value":{}})
                     assert denied.status_code==403,denied.text
-                    report.write_text(json.dumps({"originalWorkerCount":len(data["modules"]),"exactBoot":True,"wrongTicket":403,"foreignSession":403,"wrongRevision":403,"replay":403,"premount":403},indent=2))
-                    print("PASS real original Host/5 worker private claim, foreign/replay and unmounted operation denied",flush=True)
+                    foreign_save=client.post(base+"/_disposable/native-product-save",headers={"x-talyx-session":"foreign"},json={})
+                    premature_save=client.post(base+"/_disposable/native-product-save",headers=headers,json={})
+                    assert foreign_save.status_code==409 and premature_save.status_code==409
+                    assert foreign_save.json()["error"]["execution"]=="not_started" and premature_save.json()["error"]["execution"]=="not_started"
+
+                    report.write_text(json.dumps({"originalWorkerCount":len(data["modules"]),"exactBoot":True,"wrongTicket":403,"foreignSession":403,"wrongRevision":403,"replay":403,"premount":403,"foreignSave":409,"premountSave":409},indent=2))
+                # Consumed claim cannot be reused from a fresh original
+                # authenticated window even after the first socket closed.
+                time.sleep(.25)
+                with connect(f"ws://127.0.0.1:{port}/ws/bridge",origin=base,proxy=None) as fresh, httpx.Client(trust_env=False,timeout=5) as client:
+                    new=json.loads(fresh.recv(timeout=3).split(b"\n",1)[0])["session"]
+                    assert new!=welcome["session"]
+                    for stale in ("",ticket):
+                        assert client.post(url,headers={"x-talyx-session":new},json={"ticket":stale,**scope}).status_code==403
+                value=json.loads(report.read_text());value["freshWindowConsumedOrEmptyTicket"]=403;report.write_text(json.dumps(value,indent=2))
+                print("PASS real original Host/5 worker private claim, foreign/replay, unmounted action and empty/consumed ticket on fresh window denied",flush=True)
             finally:
                 os.close(fd)
                 launch.stop(host);assert workers.finish()["allExited"]

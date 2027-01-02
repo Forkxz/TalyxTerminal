@@ -245,3 +245,118 @@ fake connected socket or provider access. The next product milestone owns
 the common workspace transaction/lifecycle; independent plugin branches
 continue their remaining domain/backend migration. Electron remains the
 default application until functional acceptance.
+
+## Product Gate 3 — real five-participant workspace save and fresh reopen
+
+The same one-command `native-plugins` disposable main window now offers
+**Review workspace save → Confirm workspace save**. This is a functional
+workspace persistence candidate, not a layout-only save or five metadata
+previews. The original plugin pins listed in Gate 2 are unchanged. The
+original Electron app, ordinary Host path and Market provider/source module
+remain unchanged; this feature is still explicitly disposable Linux-only.
+
+Actual native mounted participants and original workflow:
+
+* Shared Chart's actual ordinary original worker feed is consumed by its
+  existing `ChartPanelParticipant`, using the exact original chart slot,
+  true window/worker binding, stream generation and current drawing
+  observation. Exact settled capture is required, not a saved-value
+  fallback. Chart is **read-only in this integrated gate**; both current
+  and saved rows must match the exact existing captured revision.
+* Developer's original native `Workbench::begin_prepare_save` actually
+  flushes dirty shown documents through original scoped edit/save, then
+  creates the immutable original checkpoint. Verify original checkpoint
+  content digest, identity derived from this exact stable submission, two
+  exact captured synthetic source references, and captured document IDs
+  through the original worker's read API. The original `workspace_on_saved`
+  callback really runs and settles before final success.
+* Quant, Agent and unchanged Market originally supply capture-only panel
+  state. Freeze actual presenters and capture settled Quant, Agent and
+  local Market Board state. No invented prepareSave/onSaved obligation for
+  those modules. No provider/model operation or Market backend migration.
+* Preserve the complete original v6 panel inventory/order/module envelopes,
+  opaque layout and exact split topology; validated geometry and active
+  panel plus each actual plugin capture replace only corresponding state.
+  The actual authenticated original user action `platform.workspace.save`
+  is validated by the original Router/contract and original Host
+  full expected-SHA CAS. Scoped private fixture admission runs under the
+  original snapshot lock. The ordinary action/default path is unchanged.
+* Original Chart `onSaved` adopts the exact existing full inventory and
+  calls actual original `/charts/save` at the captured revision. Require
+  exact original response shapes and exact unchanged original Chart
+  current/saved rows. Then actual Developer postSaved settles and an
+  independent original checkpoint/readback verifies final receipt before
+  showing success. The native shared Chart receipt only updates the local
+  baseline after that verified terminal outcome.
+* On an actual original module failure after replacement, call original
+  `platform.workspace.rollback_save` against precisely the new revision.
+  Verify exact previous raw snapshot bytes and old original revision.
+  Never compensate a newer ordinary snapshot or manufacture a success.
+  Already committed Developer source file saves and its immutable checkpoint
+  remain, including on outer snapshot failure, matching original operation
+  boundaries. This is original ordered save + verified compensation,
+  **not crash-atomic storage across module stores**. An ambiguous receipt
+  retires/quarantines the selected preview instead of retrying.
+* Explicit **Reopen saved workspace** retires the old actual window and
+  its presence, waits for original ownership to clear, loads the exact
+  original saved snapshot and uses a new single-use private ticket. A
+  genuine new authenticated original window session mounts the five fresh
+  native controllers in the same actual application process. Empty,
+  consumed, stale, foreign or premature ticket/save requests are rejected.
+  This is an actual fresh native remount from original stored state, not
+  a manually fabricated `workspace.shown` or an Electron GUI reopen.
+
+Actual acceptance (Linux/Xvfb, disposable original Host/5 real workers,
+same locked optimized Rust binary):
+
+1. Physical native Market Sources, Quant Objects, Agent Bots and
+   Developer first.txt selection and dirty source typing. Original
+   saved snapshot and on-disk editor bytes unchanged before explicit
+   Confirm. Developer prepare really persists the draft source and
+   checkpoint. Original snapshot full SHA advanced from
+   `f5a69bc4cf29ecb07c93d82257b20e2843f884f06e5db5961f8aaf119025bf07`
+   to
+   `ac6df4d3d0eb6c1893f007b709b2c1cb2793ab3b9546fd2254d277e6c114bfd2`.
+   Actual original module capture state, original checkpoint, correct
+   fresh window inventory and equal original saved reopen read back.
+   Actual reopened UI has Sources/Objects/Bots, selected Developer
+   first.txt at version 2 and shared Chart 120 closed bars. Original
+   Chart current/saved rows, Market watchlist, Quant research and Agent
+   conversation metadata unchanged; Developer second file untouched.
+2. Explicit isolated acceptance only: after original Host replacement
+   `0c490f137fd3f8fcb00c39fc05daa98f8bcf956cc125b23932fb3c85f972c156`,
+   actual original Chart worker rejects stale captured revision with
+   HTTP 409 `conflict`. Original rollback action restores the precise
+   old revision
+   `e2bc722f40217c913d4e27f96352c3c25063ec1d577f866daad42e4e92bd69a3`
+   and exact old raw SHA
+   `46472906edf958b470e4a3ed3d1b14d5da52dbd3816d907d6f24cadea1dfd170`.
+   The actual Developer source prepare write remains; unrelated file and
+   Chart/Market/Quant/Agent business state unchanged. Actual fresh original
+   native session reopened the exact old saved panel selections.
+3. Both real windows explicitly close, native and original Host exit 0,
+   all actual owned worker descendants stopped, private profile removed.
+   The actual original claim test additionally rejects foreign and
+   pre-mount save, as well as empty or consumed ticket even with a
+   fresh original authenticated socket. No test fabricates the mounted
+   instance inventory.
+
+Reproduce with `live_native_product_save.py <new-output-directory>` under
+the same owned Xvfb, original Python fixture runtime and
+`TALYX_NATIVE_DISPOSABLE_LAUNCHER=yes`; set
+`TALYX_PRODUCT_SAVE_ROLLBACK=yes` for the actual original worker conflict
+case (launcher explicit `--test-product-rollback`, not a production mode).
+The test drives physical XTEST controls and reads original authoritative
+Host/worker results independently. Initial OCR locator mistakes are
+retained in evidence; no change to safety tests or actual persisted assertions.
+
+Remaining product replacement requirements: shared **editable** Chart
+inside this actual integrated product window, generalized receipt/journal
+and recovery covering true dirty Chart + other real module saves,
+remaining original module private WebSocket/OS compatibility functions,
+current independently published plugin refinements, actual Host runtime
+deployment with original application contract. Default Electron, real
+user workspace, live Market sources/providers, real model/provider
+execution, Mac/Windows package and original Electron GUI acceptance are
+not changed or claimed. Prior two-Chart durable recovery/Chart+Market lab
+is separate, not a universal five-module atomic transaction.

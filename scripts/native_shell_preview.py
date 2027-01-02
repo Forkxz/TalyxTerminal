@@ -334,6 +334,8 @@ def run_preview(args, report: dict) -> int:
             env = child_environment(profile)
             if args.test_layout_rollback:
                 env["TALYX_NATIVE_LAYOUT_ROLLBACK_TEST"]="yes"
+            if args.test_product_rollback:
+                env["TALYX_NATIVE_PRODUCT_ROLLBACK_TEST"]="yes"
             host = shell = None
             workers = None
             if args.demo:
@@ -432,10 +434,13 @@ def main() -> int:
     parser.add_argument("--demo",choices=tuple(MODES),help="Explicit synthetic read-only module demo; default is catalog only")
     parser.add_argument("--check-only", action="store_true", help="Read-only native catalog probe, then stop")
     parser.add_argument("--test-layout-rollback", action="store_true",help=argparse.SUPPRESS)
+    parser.add_argument("--test-product-rollback", action="store_true",help=argparse.SUPPRESS)
     parser.add_argument("--report", type=Path, help="Optional new JSON evidence file (refuses overwrite)")
     args = parser.parse_args()
     if args.test_layout_rollback and (args.demo!="workspace" or args.check_only or os.environ.get("TALYX_NATIVE_DISPOSABLE_LAUNCHER_TEST")!="yes"):
         parser.error("Layout rollback probe requires explicit isolated acceptance test")
+    if args.test_product_rollback and (args.demo!="native-plugins" or args.check_only or os.environ.get("TALYX_NATIVE_DISPOSABLE_LAUNCHER_TEST")!="yes"):
+        parser.error("Product onSaved rollback requires explicit isolated original worker acceptance")
     if args.startup_timeout is None:args.startup_timeout=75 if args.demo else 30
     if args.demo:
         if not hasattr(os,"pidfd_open") or not hasattr(signal,"pidfd_send_signal"):

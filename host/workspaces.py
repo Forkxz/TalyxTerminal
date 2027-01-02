@@ -570,10 +570,13 @@ class Workspaces:
                 for item in sorted(saved, key=lambda item: item["savedAt"], reverse=True)]
         return {"saved": summaries, "unreadable": unreadable}
 
-    async def save(self, args: dict, workspace_id: str | None, *, layout_only: Callable[[dict], dict] | None = None, layout_verify: Callable[[dict], None] | None = None) -> dict:
+    async def save(self, args: dict, workspace_id: str | None, *, layout_only: Callable[[dict], dict] | None = None, layout_verify: Callable[[dict], None] | None = None, scoped_snapshot: Callable[[dict], dict] | None = None) -> dict:
         """Save a workspace's state under its name: a new snapshot, or (``snapshotId`` with ``expectedRevision``)
         over an existing one. Names are unique. The snapshot is the workspace's and the workspace opens from it. A
         workspace has one saved state."""
+        if layout_only is not None and scoped_snapshot is not None:
+            raise ValueError("Multiple scoped snapshot writers")
+        scoped = layout_only or scoped_snapshot
         name = args["name"].strip()
         if not name:
             raise ContractError("invalid_input", t("Workspace name cannot be empty"))
@@ -601,13 +604,13 @@ class Workspaces:
                 raise ContractError("already_exists", t("A workspace is being copied as {name}", name=name))
             if same_name:
                 raise ContractError("already_exists", t("A saved workspace is already called {name}", name=same_name[0]['name']))
-            if layout_only is not None:
-                # Private internal disposable geometry-only adapter, not a
+            if scoped is not None:
+                # Private internal disposable scoped capture adapter, not a
                 # public action/body field. Retain exact original snapshot
                 # identity and original lock. No module state supplied by UI.
                 if previous is None or snapshot_id is None:
                     raise ContractError("invalid_target", "Layout-only save requires exact saved snapshot")
-                args = {**args, **layout_only(previous)}
+                args = {**args, **scoped(previous)}
                 if len(orjson.dumps(args["workspace"])) > SNAPSHOT_BYTES:
                     raise ContractError("too_large", "Saved layout too large")
             record = {"snapshotId": snapshot_id or uuid4().hex, "workspaceId": workspace_id,
@@ -616,7 +619,7 @@ class Workspaces:
             record["revision"] = hashlib.sha256(orjson.dumps(
                 {key: record[key] for key in ("name", "summary", "workspace")}, option=orjson.OPT_SORT_KEYS)).hexdigest()
             previous_open_name = self.opened[workspace_id]["name"] if workspace_id in self.opened else None
-            if layout_only is None:
+            if scoped is None:
                 await finish_before_cancel(self._write_snapshot(record))
             else:
                 # The selected bounded layout-only guard has already checked

@@ -379,6 +379,9 @@ async def workspace_shown(input: Shown, call) -> Empty:
 async def workspace_save(input: SaveInput, call) -> Saved:
     """Save the calling workspace's state (the window's layout and panels) under a name; a workspace has one saved
     state, saved over with snapshotId and the revision read. Saved from no workspace, it is a new workspace's."""
+    guard = getattr(s.HOST, "native_product_guard", None)
+    if guard is not None and guard.selected(call.caller.get("session")):
+        return await guard.write_product_snapshot(input.model_dump(exclude_unset=True), call.caller)
     return await s.HOST.workspaces.save(input.model_dump(exclude_unset=True), call.caller["workspaceId"])
 
 

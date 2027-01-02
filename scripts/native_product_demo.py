@@ -32,6 +32,7 @@ class ProductGuard:
         self.modules={}
         self.ended=False
         self.chart_id=None
+        self.save=None
 
     def _module(self,module):
         item=self.host.catalog.modules.get(module)
@@ -40,6 +41,10 @@ class ProductGuard:
             or process.state!="ready" or not process.endpoint or not process.process):
             raise invalid("Original native product module not ready")
         return process,process.endpoint,process.process.pid,item.digest
+
+    async def write_product_snapshot(self,args,caller):
+        if self.save is None:raise invalid("Native product save unavailable")
+        return await self.save.original_write(args,caller)
 
     def selected(self,session):
         return self.session is not None and self.session==session
@@ -59,6 +64,14 @@ class ProductGuard:
 
     def frame(self,window,envelope,body):
         if not self.selected(window.session):return
+        if self.save is not None and self.save.active is not None:raise invalid("Native product save is settling")
+        if self.save is not None and self.save.pending_post is not None and envelope.get("t") not in ("cancel","unsub"):
+            if envelope.get("t")!="call" or envelope.get("cap") not in ("developer.documents.edit","developer.documents.save"):
+                raise invalid("Only captured Developer post-save operations may settle")
+            try:value=json.loads(body)
+            except (ValueError,TypeError) as exc:raise invalid("Invalid post-save document action") from exc
+            if not isinstance(value,dict) or value.get("documentId") not in self.save.pending_post["developer_ids"]:
+                raise invalid("Foreign post-save document identity")
         kind=envelope.get("t")
         if kind in ("cancel","unsub"):return  # original exact ownership checks
         if kind not in ("call","sub"):raise invalid("Unsupported native product frame")
@@ -107,6 +120,8 @@ class ProductGuard:
 
     def private(self,session,module,headers):
         if not self.selected(session):return
+        if self.save is not None and (self.save.active is not None or self.save.pending_post is not None and module!="developer"):
+            raise invalid("Native product save is settling")
         ws=self._workspace(session)
         if headers.get("x-talyx-workspace")!=ws:
             raise invalid("Exact native product private workspace required")
@@ -119,6 +134,9 @@ class ProductGuard:
         self._verify_module(module)
         if module in ("chart","market"):
             raise invalid("Chart and Market private HTTP remain read-only compatibility")
+        if self.save is not None and self.save.pending_post is not None:
+            if module!="developer" or method!="GET" or unquote(path) not in {f"documents/{id}/text" for id in self.save.pending_post["developer_ids"]}:
+                raise invalid("Only captured Developer post-save text reads allowed")
         if module=="agent" and (method!="POST" or path not in ("conversation","settings","bots")):
             raise invalid("Unsupported original Agent private path")
         if module=="developer" and body:
@@ -160,15 +178,16 @@ class ProductGuard:
             sessions=request.headers.getlist("x-talyx-session")
             session=sessions[0] if len(sessions)==1 else None
             if (not isinstance(data,dict) or set(data)!={"ticket","snapshot","revision"}
-                or self.session is not None or self.scope is None or session not in self.host.sessions
-                or not isinstance(data["ticket"],str) or not hmac.compare_digest(data["ticket"],self.ticket)):
+                or self.ended or self.session in self.host.sessions or self.scope is None or session not in self.host.sessions
+                or not isinstance(data["ticket"],str) or len(data["ticket"])!=64 or len(self.ticket)!=64
+                or not hmac.compare_digest(data["ticket"],self.ticket)):
                 raise invalid("Private native product claim refused")
             if data["snapshot"]!=self.scope["snapshot"] or data["revision"]!=self.scope["revision"]:
                 raise invalid("Native product snapshot scope mismatch")
             async with self.host.workspaces.lock:
                 saved=await self.host.workspaces.load(data["snapshot"]);ws=self.scope["workspace"]
                 record=self.host.workspaces.open_record(ws)
-                if (self.session is not None or session not in self.host.sessions or saved["workspaceId"]!=ws
+                if (self.session in self.host.sessions or session not in self.host.sessions or saved["workspaceId"]!=ws
                     or saved["revision"]!=data["revision"] or record["hasWindow"] or record["unsaved"] is True
                     or sorted(p["kind"] for p in saved["workspace"]["panels"])!=sorted("module:"+m for m in MODULES)):
                     raise invalid("Native product exact original idle workspace required")
@@ -187,3 +206,7 @@ class ProductGuard:
 def install(app,host,guard):
     host.native_product_guard=guard
     app.post("/_disposable/native-product-claim")(guard.claim)
+    from scripts.native_product_save import ProductSave
+    guard.save=ProductSave(guard)
+    app.post("/_disposable/native-product-save")(guard.save.route)
+    app.post("/_disposable/native-product-finish")(guard.save.finish)

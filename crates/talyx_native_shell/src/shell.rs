@@ -2353,6 +2353,12 @@ impl Shell {
         if let Some(fixture) = &self.mixed_fixture {
             fixture.editor.status_ui(ui);
         }
+        #[cfg(feature = "fixture-native-plugins")]
+        if let Some(product) = &mut self.product_preview {
+            if product.save_ui(ui, w.grid().map(|g| g.encode()), w.selected.clone()) {
+                return;
+            }
+        }
         if !matches!(preview_state, PreviewState::Current { .. }) {
             self.registry.dispose_all();
             let (reason, next) = match preview_state {
@@ -2572,7 +2578,7 @@ Worker digest {}",proof.boot,proof.presentation,proof.module_generation,proof.wo
                     "Another Host window or unsaved session is active · saved layout only",
                 );
             }
-            ui.label(RichText::new(if product_mode {"Saved v6 Dock · actual independent native plugin mounts · outer save not yet enabled"}
+            ui.label(RichText::new(if product_mode {"Saved v6 Dock · actual independent native plugin mounts · scoped workspace save"}
                 else if self.integrated_preview {"Saved v6 Dock · five original module scopes · divider geometry only"}
                 else if quant_mode {"Saved v6 Dock · exact Quant scope · read-only local selection"}
                 else if agent_mode {"Saved v6 Dock · exact Agent metadata scope · no conversation content"}
@@ -3115,6 +3121,11 @@ impl eframe::App for Shell {
         }
         #[cfg(feature = "fixture-native-plugins")]
         if self.product_preview.is_some() {
+            let holds_save = self
+                .product_preview
+                .as_ref()
+                .is_some_and(|p| p.holds_save());
+            let started = self.product_preview.as_ref().is_some_and(|p| p.started());
             let claim = if self.screen == Screen::Workspace
                 && self.catalog_valid
                 && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false))
@@ -3123,10 +3134,18 @@ impl eframe::App for Shell {
                     .iter()
                     .find(|w| Some(&w.id) == self.active.as_ref())
                     .filter(|w| {
-                        matches!(
-                            self.catalog.preview_state(w, self.catalog_valid),
-                            PreviewState::Current { .. }
-                        )
+                        holds_save
+                            || matches!(
+                                self.catalog.preview_state(w, self.catalog_valid),
+                                PreviewState::Current {
+                                    ordinary_busy: false
+                                }
+                            )
+                            || started
+                                && matches!(
+                                    self.catalog.preview_state(w, self.catalog_valid),
+                                    PreviewState::Current { .. }
+                                )
                     })
                     .cloned()
                     .zip(self.endpoint.clone())
@@ -3278,6 +3297,20 @@ impl eframe::App for Shell {
                 && let Some(grid) = grid
             {
                 self.product_preview.as_mut().unwrap().presented(grid);
+            }
+            if self.catalog_valid
+                && let Some((info, ticket)) = self
+                    .product_preview
+                    .as_mut()
+                    .unwrap()
+                    .take_reopen(&self.catalog)
+            {
+                self.product_preview = Some(crate::product_workspace::ProductWorkspace::new(
+                    info.snapshot_id.clone(),
+                    ticket,
+                ));
+                self.product_departure = None;
+                self.open_saved(&info);
             }
             self.show_product_departure(ui.ctx());
             self.registry.dispose_all();

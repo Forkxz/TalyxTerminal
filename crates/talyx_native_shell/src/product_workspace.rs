@@ -15,7 +15,10 @@ use eframe::egui;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use talyx_agent_native as agent;
-use talyx_chart_native::panel_participant::PanelState;
+use talyx_chart_native::panel_participant::{
+    ChartPanelParticipant, PanelBinding, PanelState, PreparedPanel, SaveOperation, Settle,
+    VerifiedCommitReceipt, WorkspaceRevision,
+};
 use talyx_developer_native as developer;
 use talyx_quant_native as quant;
 
@@ -26,6 +29,7 @@ pub struct ProductWorkspace {
     pub error: Option<String>,
     retired: bool,
     leaving: bool,
+    review_save: bool,
 }
 struct Mount {
     endpoint: Endpoint,
@@ -35,6 +39,11 @@ struct Mount {
     baseline_grid: Value,
     chart_request: CanvasRequest,
     chart: Option<Canvas>,
+    chart_participant: Option<ChartPanelParticipant>,
+    chart_epoch: u64,
+    save_flow: Option<SaveFlow>,
+    save_terminal: Option<SaveTerminal>,
+    reopen_requested: bool,
     market_state: Value,
     market_data: Value,
     market: Option<MarketReady>,
@@ -48,6 +57,26 @@ struct Mount {
     last_unsaved: bool,
     pending: BTreeSet<(ModuleKey, u64)>,
     error: Option<String>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveStage {
+    Preparing,
+    Writing,
+    DeveloperPost,
+    Finishing,
+}
+struct SaveFlow {
+    stage: SaveStage,
+    prepared: PreparedPanel,
+    grid: Value,
+    active: String,
+    proposal: Option<Value>,
+    intermediate: Option<Value>,
+}
+struct SaveTerminal {
+    message: String,
+    revision: Option<String>,
+    ticket: Option<String>,
 }
 fn key(p: &PanelInfo) -> Option<ModuleKey> {
     ModuleKey::ALL.into_iter().find(|m| p.module() == m.name())
@@ -153,6 +182,11 @@ impl Mount {
             baseline_grid: grid.encode(),
             chart_request,
             chart: None,
+            chart_participant: None,
+            chart_epoch: 0,
+            save_flow: None,
+            save_terminal: None,
+            reopen_requested: false,
             market_state: mstate,
             market_data: json!({}),
             market: None,
@@ -425,6 +459,24 @@ impl Mount {
             match event {
                 Event::Ready { session } => {
                     self.ready = true;
+                    let identity = &self.binding.modules[&ModuleKey::Chart];
+                    let pb = PanelBinding {
+                        workspace_id: self.binding.info.workspace_id.clone(),
+                        panel_id: self.panels[&ModuleKey::Chart].clone(),
+                        host_boot: self.binding.boot.clone(),
+                        presentation: session.clone(),
+                        module_generation: format!("{}-{}", identity.pid, identity.digest),
+                        owner_generation: format!("native-product-{}", self.binding.generation),
+                    };
+                    self.chart_participant =
+                        PanelState::parse(self.baseline[&ModuleKey::Chart].clone())
+                            .ok()
+                            .zip(WorkspaceRevision::parse(Some(&self.binding.info.revision)).ok())
+                            .and_then(|(p, r)| ChartPanelParticipant::new(pb, p, r).ok());
+                    if self.chart_participant.is_none() {
+                        self.retire_scope("Original shared Chart participant scope invalid".into());
+                        continue;
+                    }
                     if let Some(worker) = &self.worker {
                         self.chart = Some(Canvas::new_product(
                             self.endpoint.clone(),
@@ -465,6 +517,7 @@ impl Mount {
                     name,
                     value,
                 } if self.ready => self.notice(module, &name, value),
+                Event::SaveReceipt { finish, result } => self.save_receipt(finish, result),
                 Event::Retired(error) => self.retire_scope(error),
                 _ => {}
             }
@@ -472,6 +525,10 @@ impl Mount {
     }
     fn retire_scope(&mut self, error: String) {
         self.ready = false;
+        if self.save_flow.is_some() {
+            self.save_terminal=Some(SaveTerminal{message:"Workspace save receipt unavailable; inspect original persisted state and module effects; no retry".into(),revision:None,ticket:None});
+            self.save_flow = None;
+        }
         self.chart = None;
         self.market = None;
         self.worker = None;
@@ -482,6 +539,316 @@ impl Mount {
         for (module, id) in pending {
             self.reply(module,id,Err(json!({"code":"connection_lost","message":"Original operation receipt unavailable after window retirement; verify actual state before retry","execution":"unknown","effects":"may_have_occurred"})));
         }
+    }
+    fn observe_chart(&mut self) {
+        let (Some(canvas), Some(participant)) = (&mut self.chart, &mut self.chart_participant)
+        else {
+            return;
+        };
+        canvas.drain();
+        let epoch = u64::from(canvas.generation);
+        let id = self.chart_request.chart_id.as_str();
+        if epoch == 0 {
+            return;
+        }
+        if epoch != self.chart_epoch {
+            if participant.open(id, epoch).is_err() {
+                return;
+            }
+            self.chart_epoch = epoch;
+        }
+        if canvas.error.is_some() || !canvas.loaded() || canvas.presentation_pending() {
+            let _ = participant.disconnected(id, epoch);
+            return;
+        }
+        let _ = participant.observe(id, epoch, canvas.product_feed());
+    }
+    fn can_save(&self) -> bool {
+        self.ready
+            && self
+                .worker
+                .as_ref()
+                .is_some_and(|w| w.alive.load(std::sync::atomic::Ordering::Acquire))
+            && self.save_flow.is_none()
+            && self.save_terminal.is_none()
+            && self.pending.is_empty()
+            && !self.agent.busy()
+            && !self.developer.state().busy
+            && matches!(
+                self.quant.prepare_leave("save"),
+                quant::LeaveDecision::Allow
+            )
+            && self.market.is_some()
+            && self
+                .chart_participant
+                .as_ref()
+                .is_some_and(|p| p.settle() == Settle::Ready)
+    }
+    fn start_save(&mut self, grid: Value, active: String) -> Result<(), String> {
+        if !self.can_save() {
+            return Err("Wait for actual mounted participants to settle".into());
+        }
+        let participant = self
+            .chart_participant
+            .as_mut()
+            .ok_or("No live shared Chart participant")?;
+        let op = SaveOperation {
+            id: format!("native-save-{}", uuid::Uuid::new_v4().simple()),
+            binding: participant.binding().clone(),
+            expected_workspace_revision: participant.workspace_revision().clone(),
+        };
+        let prepared = participant.prepare_save(op).map_err(str::to_owned)?;
+        if let Err(e) = self
+            .developer
+            .begin_prepare_save(prepared.operation().id.clone())
+        {
+            let _ = participant.cancel_save(&prepared);
+            return Err(e);
+        }
+        self.save_flow = Some(SaveFlow {
+            stage: SaveStage::Preparing,
+            prepared,
+            grid,
+            active,
+            proposal: None,
+            intermediate: None,
+        });
+        Ok(())
+    }
+    fn save_failure(&mut self, message: String, flow: SaveFlow) {
+        if self.developer.state().prepared.is_some() {
+            let _ = self.developer.finish_workspace_save(
+                &self.developer.scope().clone(),
+                &flow.prepared.operation().id,
+                false,
+            );
+        }
+        if let Some(p) = &mut self.chart_participant {
+            let _ = p.cancel_save(&flow.prepared);
+        }
+        self.save_terminal = Some(SaveTerminal {
+            message,
+            revision: None,
+            ticket: None,
+        });
+    }
+    fn advance_save(&mut self) {
+        let Some(mut flow) = self.save_flow.take() else {
+            return;
+        };
+        match flow.stage {
+            SaveStage::Preparing => {
+                let state = self.developer.state();
+                if let Some(dev) = state.prepared {
+                    if dev.submission_id != flow.prepared.operation().id
+                        || dev.scope != *self.developer.scope()
+                    {
+                        self.save_failure(
+                            "Foreign original Developer preparation refused".into(),
+                            flow,
+                        );
+                        return;
+                    }
+                    let chart = match self
+                        .chart_participant
+                        .as_ref()
+                        .and_then(|p| p.capture(&flow.prepared).ok())
+                    {
+                        Some(p) => p.value().clone(),
+                        None => {
+                            self.save_failure(
+                                "Shared Chart observation changed before save; no snapshot written"
+                                    .into(),
+                                flow,
+                            );
+                            return;
+                        }
+                    };
+                    let states = json!({
+                        "chart":chart,"market":self.market.as_ref().map(|m|m.state.clone()),
+                        "quant":self.quant.capture_state(),"agent":self.agent.capture_state(),"developer":dev.state
+                    });
+                    let body = json!({"submission":flow.prepared.operation().id,"snapshot":self.binding.info.snapshot_id,
+                        "revision":self.binding.info.revision,"grid":flow.grid,"activePanel":flow.active,"states":states,
+                        "chartCapture":{"sequence":flow.prepared.sequence(),"digest":flow.prepared.digest()}});
+                    if !self
+                        .worker
+                        .as_ref()
+                        .is_some_and(|w| w.save(false, body.clone()))
+                    {
+                        self.save_failure(
+                            "Original save not sent; prepared source writes remain".into(),
+                            flow,
+                        );
+                        return;
+                    }
+                    flow.proposal = Some(body);
+                    flow.stage = SaveStage::Writing;
+                } else if !state.busy
+                    && let Some(error) = state.error
+                {
+                    self.save_failure(
+                        format!("Developer prepare failed; no workspace save: {error}"),
+                        flow,
+                    );
+                    return;
+                }
+            }
+            SaveStage::DeveloperPost => {
+                let state = self.developer.state();
+                if !state.busy && self.pending.is_empty() {
+                    let Some(receipt) = &flow.intermediate else {
+                        self.save_failure("Missing original saved receipt".into(), flow);
+                        return;
+                    };
+                    // Only actual completed original callback, not a synthetic
+                    // participant success. Any source failure requests rollback.
+                    let body = json!({"submission":flow.prepared.operation().id,"revision":receipt["revision"],"accepted":state.error.is_none()});
+                    if !self.worker.as_ref().is_some_and(|w| w.save(true, body)) {
+                        self.save_failure(
+                            "Original post-save result uncertain; do not retry".into(),
+                            flow,
+                        );
+                        return;
+                    }
+                    flow.stage = SaveStage::Finishing;
+                }
+            }
+            _ => {}
+        }
+        self.save_flow = Some(flow);
+    }
+    fn save_receipt(&mut self, finish: bool, result: Result<Value, Value>) {
+        let Some(mut flow) = self.save_flow.take() else {
+            return;
+        };
+        if (finish && flow.stage != SaveStage::Finishing)
+            || (!finish && flow.stage != SaveStage::Writing)
+        {
+            self.save_failure(
+                "Foreign workspace save reply; inspect original state".into(),
+                flow,
+            );
+            return;
+        }
+        let v = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.save_failure(format!("Workspace save not confirmed: {}. Prepared source writes remain; inspect original state.",error_field(&e,"message","unavailable")),flow);
+                return;
+            }
+        };
+        if v["submission"] != flow.prepared.operation().id
+            || v["snapshotId"] != self.binding.info.snapshot_id
+            || v["workspaceId"] != self.binding.info.workspace_id
+        {
+            self.save_failure(
+                "Foreign workspace save receipt; inspect original state".into(),
+                flow,
+            );
+            return;
+        }
+        let rev = v["revision"].as_str().unwrap_or("").to_owned();
+        if let Some(ticket) = v["reopenTicket"]
+            .as_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            if v["status"] == "rolled_back" && rev == self.binding.info.revision {
+                if !finish && self.developer.state().prepared.is_some() {
+                    let _ = self.developer.finish_workspace_save(
+                        &self.developer.scope().clone(),
+                        &flow.prepared.operation().id,
+                        false,
+                    );
+                }
+                if let Some(p) = &mut self.chart_participant {
+                    let _ = p.cancel_save(&flow.prepared);
+                }
+                self.save_terminal=Some(SaveTerminal{message:"Workspace save rolled back. Original snapshot restored; committed source changes remain.".into(),revision:Some(rev),ticket:Some(ticket.into())});
+                return;
+            }
+        }
+        let expected = flow.proposal.as_ref();
+        let capture_ok = expected.is_some_and(|p| p["chartCapture"] == v["chartCapture"]);
+        let panels_ok = v["workspace"]["panels"].as_array().is_some_and(|ps| {
+            ps.len() == 5
+                && ps.iter().all(|p| {
+                    let kind = p["kind"]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim_start_matches("module:");
+                    expected.is_some_and(|e| e["states"].get(kind) == p["state"].get("state"))
+                })
+        });
+        let r = WorkspaceRevision::parse(Some(&rev));
+        if !capture_ok || !panels_ok || r.is_err() || rev == self.binding.info.revision {
+            self.save_failure(
+                "Invalid independently persisted capture receipt; inspect original state".into(),
+                flow,
+            );
+            return;
+        }
+        if !finish && v["status"] == "awaiting_post_saved" {
+            let scope = self.developer.scope().clone();
+            let op = &flow.prepared.operation().id;
+            let result = self
+                .developer
+                .finish_workspace_save(&scope, op, true)
+                .and_then(|_| self.developer.workspace_on_saved(&scope, op));
+            flow.intermediate = Some(v);
+            if let Err(e) = result {
+                let body = json!({"submission":op,"revision":rev,"accepted":false});
+                if self.worker.as_ref().is_some_and(|w| w.save(true, body)) {
+                    flow.stage = SaveStage::Finishing;
+                } else {
+                    self.save_failure(
+                        format!(
+                            "Original Developer post-save failed; rollback receipt unknown: {e}"
+                        ),
+                        flow,
+                    );
+                    return;
+                }
+            } else {
+                flow.stage = SaveStage::DeveloperPost;
+            }
+            self.save_flow = Some(flow);
+            return;
+        }
+        if finish
+            && v["status"] == "saved"
+            && flow
+                .intermediate
+                .as_ref()
+                .is_some_and(|x| x["revision"] == v["revision"] && x["workspace"] == v["workspace"])
+        {
+            let receipt = VerifiedCommitReceipt {
+                operation: flow.prepared.operation().clone(),
+                capture_sequence: flow.prepared.sequence(),
+                panel_digest: flow.prepared.digest().to_owned(),
+                persisted_panel_state: flow.prepared.state().value().clone(),
+                workspace_revision: r.unwrap(),
+            };
+            if self
+                .chart_participant
+                .as_mut()
+                .is_none_or(|p| p.on_verified_saved(&flow.prepared, &receipt).is_err())
+            {
+                self.save_failure("Original snapshot saved but shared Chart local receipt no longer settles; reopen verified snapshot".into(),flow);
+                return;
+            }
+            if let Some(ticket) = v["reopenTicket"]
+                .as_str()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                self.save_terminal=Some(SaveTerminal{message:"Workspace saved. All five captured module states and original post-save callbacks verified.".into(),revision:Some(rev),ticket:Some(ticket.into())});
+                return;
+            }
+        }
+        self.save_failure(
+            "Unexpected workspace save receipt; inspect original persisted state".into(),
+            flow,
+        );
     }
     fn unsaved(&self, grid: &Value) -> bool {
         grid != &self.baseline_grid
@@ -497,6 +864,12 @@ impl Mount {
                 .is_some_and(|m| m.state != self.market_state)
     }
     fn can_depart(&self) -> bool {
+        if self.save_flow.is_some() {
+            return false;
+        }
+        if self.save_terminal.is_some() {
+            return self.pending.is_empty() && !self.agent.busy();
+        }
         !self.agent.busy()
             && matches!(
                 self.quant.prepare_leave("close"),
@@ -515,6 +888,7 @@ impl ProductWorkspace {
             error: None,
             retired: false,
             leaving: false,
+            review_save: false,
         }
     }
     pub fn prepare(&mut self, endpoint: Endpoint, w: &NativeWorkspace, catalog: &Catalog) {
@@ -524,6 +898,7 @@ impl ProductWorkspace {
         if let Some(m) = &mut self.mount {
             m.rendered.clear();
             m.drain();
+            m.observe_chart();
             if m.error.is_none()
                 && !m
                     .binding
@@ -544,6 +919,117 @@ impl ProductWorkspace {
             Ok(m) => self.mount = Some(m),
             Err(e) => self.error = Some(e),
         }
+    }
+    pub fn save_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        grid: Option<Value>,
+        active: Option<String>,
+    ) -> bool {
+        let Some(m) = &mut self.mount else {
+            return false;
+        };
+        if self.retired && !m.reopen_requested {
+            ui.label("Original native product scope retired; no save");
+            return true;
+        }
+        if let Some(terminal) = &m.save_terminal {
+            ui.heading(&terminal.message);
+            ui.label("The old mount is frozen. Reopen from the original saved snapshot or explicitly leave.");
+            if ui
+                .add_enabled(
+                    terminal.ticket.is_some() && !self.leaving,
+                    egui::Button::new("Reopen saved workspace"),
+                )
+                .clicked()
+            {
+                m.reopen_requested = true;
+                self.leaving = true;
+                m.agent.leave();
+                m.requests();
+            }
+            if self.leaving {
+                ui.spinner();
+                ui.label("Retiring original native window before fresh mount");
+            }
+            return true;
+        }
+        if let Some(flow) = &m.save_flow {
+            ui.spinner();
+            ui.label(match flow.stage {
+                SaveStage::Preparing => {
+                    "Preparing real Developer documents/checkpoint and shared Chart"
+                }
+                SaveStage::Writing => "Saving exact original captured workspace and Chart onSaved",
+                SaveStage::DeveloperPost => "Settling actual Developer onSaved",
+                SaveStage::Finishing => "Verifying final original save/rollback receipt",
+            });
+            return true;
+        }
+        if ui
+            .add_enabled(
+                m.can_save() && grid.is_some() && active.is_some(),
+                egui::Button::new("Review workspace save"),
+            )
+            .clicked()
+        {
+            self.review_save = true;
+        }
+        if self.review_save {
+            ui.label("Capture displayed five modules, flush original Developer files and checkpoint, save exact original snapshot, then actual post-save callbacks. Committed source saves are not rolled back.");
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(m.can_save(), egui::Button::new("Confirm workspace save"))
+                    .clicked()
+                {
+                    if let (Some(grid), Some(active)) = (grid, active) {
+                        if let Err(e) = m.start_save(grid, active) {
+                            m.save_terminal = Some(SaveTerminal {
+                                message: e,
+                                revision: None,
+                                ticket: None,
+                            });
+                        }
+                    }
+                    self.review_save = false;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.review_save = false;
+                }
+            });
+        }
+        m.save_flow.is_some() || m.save_terminal.is_some()
+    }
+    pub fn holds_save(&self) -> bool {
+        self.mount
+            .as_ref()
+            .is_some_and(|m| m.save_flow.is_some() || m.save_terminal.is_some())
+    }
+    pub fn take_reopen(&mut self, catalog: &Catalog) -> Option<(crate::model::SavedInfo, String)> {
+        if !self.retired {
+            return None;
+        }
+        let m = self.mount.as_mut()?;
+        if !m.reopen_requested {
+            return None;
+        }
+        let terminal = m.save_terminal.as_mut()?;
+        let info = catalog
+            .workspaces
+            .saved
+            .iter()
+            .find(|x| {
+                x.snapshot_id == self.snapshot && Some(&x.revision) == terminal.revision.as_ref()
+            })?
+            .clone();
+        if catalog
+            .open
+            .iter()
+            .any(|x| x.workspace_id == info.workspace_id && x.has_window)
+        {
+            return None;
+        }
+        Some((info, terminal.ticket.take()?))
     }
     pub fn panel(&mut self, ui: &mut egui::Ui, panel: &PanelInfo, active: bool) -> bool {
         if self.retired {
@@ -575,6 +1061,14 @@ impl ProductWorkspace {
             return;
         };
         if m.error.is_some() {
+            return;
+        }
+        if m.save_flow.is_some() || m.save_terminal.is_some() {
+            if let Some(worker) = &m.worker {
+                worker.presented();
+                m.requests();
+            }
+            m.advance_save();
             return;
         }
         if self.leaving {

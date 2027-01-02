@@ -130,11 +130,16 @@ pub enum Event {
         name: String,
         value: Value,
     },
+    SaveReceipt {
+        finish: bool,
+        result: Result<Value, Value>,
+    },
     Retired(String),
 }
 enum Command {
     Invoke(Request),
     Shown { unsaved: bool },
+    Save { finish: bool, body: Value },
     Stop,
 }
 pub struct Worker {
@@ -367,6 +372,60 @@ impl Wire {
             }
         }
     }
+    fn save_lifecycle(&self, finish: bool, body: Value) -> Result<Value, Value> {
+        if !self.owner {
+            return Err(unavailable("Original native product window retired"));
+        }
+        let path = if finish {
+            "native-product-finish"
+        } else {
+            "native-product-save"
+        };
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
+            .into();
+        let mut response = agent
+            .post(format!(
+                "http://{}/_disposable/{}",
+                self.endpoint.socket, path
+            ))
+            .header("x-talyx-session", &self.bridge.stamp.session_id)
+            .send_json(body)
+            .map_err(|_| {
+                failed(
+                    "connection_lost",
+                    "Original product save outcome unavailable; no retry",
+                    true,
+                )
+            })?;
+        let status = response.status().as_u16();
+        let v: Value = response.body_mut().read_json().map_err(|_| {
+            failed(
+                "invalid_response",
+                "Original product save receipt unreadable",
+                true,
+            )
+        })?;
+        if (200..300).contains(&status) {
+            Ok(v)
+        } else {
+            Err(v
+                .get("error")
+                .filter(|e| e.is_object())
+                .cloned()
+                .unwrap_or_else(|| {
+                    failed(
+                        "unknown",
+                        "Original product save refused without exact receipt",
+                        true,
+                    )
+                }))
+        }
+    }
     fn claim(&mut self, ticket: String) -> Result<(), Value> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .proxy(None)
@@ -560,6 +619,10 @@ impl Worker {
                                 .set_read_timeout(Some(Duration::from_millis(100)))
                                 .ok();
                         }
+                        Ok(Command::Save { finish, body }) => {
+                            let result = wire.save_lifecycle(finish, body);
+                            let _ = events.send(Event::SaveReceipt { finish, result });
+                        }
                         Ok(Command::Invoke(request)) => {
                             wire.bridge
                                 .ws
@@ -609,6 +672,10 @@ impl Worker {
             | mpsc::TrySendError::Disconnected(Command::Invoke(r)) => r,
             _ => unreachable!(),
         })
+    }
+    pub fn save(&self, finish: bool, body: Value) -> bool {
+        self.alive.load(Ordering::Acquire)
+            && self.tx.try_send(Command::Save { finish, body }).is_ok()
     }
     pub fn shown(&self, unsaved: bool) {
         let _ = self.tx.try_send(Command::Shown { unsaved });

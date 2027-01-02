@@ -68,7 +68,7 @@ def tiles(root, panels, orientation, rect=(0.,0.,1.,1.)):
     return out
 
 
-def layout_record(current, geometry):
+def layout_record(current, geometry, *, allow_unchanged=False):
     workspace=copy.deepcopy(current["workspace"])
     old=workspace["layout"]["grid"]
     if workspace.get("version")!=6 or not isinstance(geometry,dict) or set(geometry)!={"root","width","height","orientation"}:
@@ -83,7 +83,7 @@ def layout_record(current, geometry):
     if len(panels)!=5 or set(panels.values())!={"chart","market","quant","agent","developer"} or set(workspace["layout"]["panels"])!=set(panels):
         raise ValueError("Original panel inventory changed")
     update_weights(old["root"],geometry["root"])
-    if workspace==current["workspace"]:
+    if not allow_unchanged and workspace==current["workspace"]:
         raise ValueError("No layout changes")
     return {"workspace":workspace,"summary":{"tiles":tiles(old["root"],panels,old["orientation"])}}
 

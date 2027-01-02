@@ -513,6 +513,10 @@ impl Canvas {
     pub fn widget_series_count(&self) -> usize {
         self.scene.chart.series().count()
     }
+    #[cfg(feature = "fixture-native-plugins")]
+    pub(crate) fn product_feed(&self) -> &Feed {
+        &self.feed
+    }
     pub fn document_revision(&self) -> Option<u64> {
         self.feed.revision
     }
