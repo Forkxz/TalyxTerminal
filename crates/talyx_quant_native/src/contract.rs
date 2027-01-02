@@ -162,6 +162,30 @@ pub enum RunPart {
     Windows,
     Brinson,
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingLibraryKind {
+    #[default]
+    Signal,
+    StrategyReturns,
+}
+impl BindingLibraryKind {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Signal => "signal",
+            Self::StrategyReturns => "strategy_returns",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryDetailPart {
+    Refs,
+    Source,
+    Report,
+    Table,
+    Summary,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResourcePart {
@@ -543,9 +567,25 @@ pub enum Command {
     },
     BrowseBindingLibrary {
         object_id: String,
+        #[serde(default)]
+        kind: BindingLibraryKind,
         query: String,
         cursor: Option<String>,
         version_id: Option<String>,
+    },
+    AllocationPoolEdit {
+        object_id: String,
+        revision: Revision,
+        version_id: String,
+        remove: bool,
+        params: Option<Map<String, Value>>,
+    },
+    ReadLibraryDetail {
+        item_id: String,
+        version_id: String,
+        part: LibraryDetailPart,
+        compare_to: Option<String>,
+        cursor: Option<String>,
     },
     ReadLibrary {
         item_id: Option<String>,
@@ -717,6 +757,7 @@ impl Command {
             Self::Adopt { .. }
                 | Self::CreateObject { .. }
                 | Self::UpdateObject { .. }
+                | Self::AllocationPoolEdit { .. }
                 | Self::MoveObject { .. }
                 | Self::DeleteObject { .. }
                 | Self::StartRun { .. }
@@ -896,12 +937,13 @@ impl Command {
                 action("publish_snapshot", v)
             }
             BrowseBindingLibrary {
+                kind,
                 query,
                 cursor,
                 version_id,
                 ..
             } => {
-                let mut v = json!({"part":"summary","kind":"signal","limit":100});
+                let mut v = json!({"part":"summary","kind":kind.key(),"limit":100});
                 optional(
                     &mut v,
                     "query",
@@ -909,6 +951,35 @@ impl Command {
                 );
                 optional(&mut v, "cursor", s(cursor));
                 optional(&mut v, "versionId", s(version_id));
+                action("read_library", v)
+            }
+            AllocationPoolEdit {
+                object_id,
+                revision,
+                params,
+                ..
+            } => {
+                let mut v = rev(object_id, revision);
+                if let Some(params) = params {
+                    v["params"] = json!(params);
+                }
+                action("update_object", v)
+            }
+            ReadLibraryDetail {
+                item_id,
+                version_id,
+                part,
+                compare_to,
+                cursor,
+            } => {
+                let mut v =
+                    json!({"itemId":item_id,"versionId":version_id,"part":part,"limit":100});
+                optional(&mut v, "compareTo", s(compare_to));
+                optional(&mut v, "cursor", s(cursor));
+                if *part == LibraryDetailPart::Table {
+                    v["format"] = json!("rows");
+                    v["table"] = json!("values");
+                }
                 action("read_library", v)
             }
             ReadLibrary {

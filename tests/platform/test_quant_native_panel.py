@@ -431,6 +431,19 @@ def test_quant_native_cached_signal_and_original_report(tmp_path: Path):
                 assert rerun["feed"]["last_publication"]==rr_receipt
                 assert rr_receipt["itemId"]==receipt["itemId"] and rr_receipt["baseVersionId"]==receipt["versionId"] and rr_receipt["version"]==2 and rr_receipt["runId"]!=run_id
                 assert rr_receipt["rowCount"]==receipt["rowCount"]
+                wrong_compare=native.exchange("submit",command=dict(type="read_library_detail",item_id=rr_receipt["itemId"],version_id=rr_receipt["versionId"],part="summary",compare_to="sv_foreign",cursor=None))
+                assert not wrong_compare["ok"] and not wrong_compare["requests"]
+                compare=await native.op(platform,"submit",command=dict(type="read_library_detail",item_id=rr_receipt["itemId"],version_id=rr_receipt["versionId"],part="summary",compare_to=receipt["versionId"],cursor=None))
+                original_compare=await platform.call("quant.read_library",{"itemId":rr_receipt["itemId"],"versionId":rr_receipt["versionId"],"part":"summary","compareTo":receipt["versionId"],"limit":100},workspace=ws)
+                assert compare["feed"]["library_detail"]==original_compare
+                assert original_compare["compare"]["rowCountDelta"]==0
+                frozen=await native.op(platform,"submit",command=dict(type="read_library_detail",item_id=rr_receipt["itemId"],version_id=rr_receipt["versionId"],part="source",compare_to=None,cursor=None))
+                source=await platform.call("quant.read_library",{"itemId":rr_receipt["itemId"],"versionId":rr_receipt["versionId"],"part":"source","limit":100},workspace=ws)
+                assert frozen["feed"]["library_detail"]==source and isinstance(source["files"],list) and source["chars"]>=0
+                frozen=await native.op(platform,"submit",command=dict(type="read_library_detail",item_id=rr_receipt["itemId"],version_id=rr_receipt["versionId"],part="report",compare_to=None,cursor=None))
+                report=frozen["feed"]["library_detail"]
+                assert report.get("file") or report.get("report")
+                print("QUANT_NATIVE_LIBRARY_COMPARE",json.dumps(dict(compare=original_compare["compare"],sourceChars=source["chars"],reportMode="handoff" if report.get("file") else "inline",frame=native.frame()["shapes"]),sort_keys=True))
                 print("QUANT_NATIVE_RERUN",json.dumps(rr_receipt,sort_keys=True))
                 print("QUANT_NATIVE_PUBLICATION",json.dumps({"receipt":{k:receipt[k] for k in ("itemId","versionId","kind","rowCount","runId")},
                     "total":actual_page["total"],"pageSizes":[len(actual_page["rows"]),len(expected2["rows"])],
@@ -954,6 +967,83 @@ def test_quant_native_original_code_mode_and_revision_editor(tmp_path: Path):
                 assert restored["settings"]["params"]==before["settings"]["params"]
                 assert restored["version"]>edited["version"]
                 print("QUANT_NATIVE_SOURCE_EDITOR",json.dumps(dict(pages=pages,characters=len(updated),versions=[before["version"],code["version"],edited["version"],restored["version"]],frames=native.frames,calls=native.counts),sort_keys=True))
+            finally:
+                native.close()
+    run(scenario())
+
+@pytest.mark.skipif(not SESSION, reason="build native Quant session example first")
+def test_quant_native_allocation_snapshot_pool_and_library_details(tmp_path: Path):
+    """Actual original strategy-return import, Allocation immutable pool and reference lifecycle."""
+    root,_=synthetic_market_root(tmp_path,point_in_time=True)
+    async def scenario():
+        async with real_modules(tmp_path,"quant",root=root) as platform:
+            ws=await platform.workspace("Native Allocation snapshot pool fixture")
+            folder=await platform.call("platform.workspace.folder",{"workspaceId":ws},workspace=ws)
+            (Path(folder["path"])/"strategy.csv").write_text("date,value\n2025-03-03,0.01\n2025-03-04,-0.005\n")
+            native=Native(ws,"native-allocation-snapshot-pool")
+            async def finish(out):
+                for _ in range(300):
+                    if out["activeTask"] is None: break
+                    await asyncio.sleep(.1);out=await native.op(platform,"poll_task")
+                assert out["activeTask"] is None
+                actual=await platform.call("platform.tasks.get",{"taskId":native.task_refs[-1]},workspace=ws)
+                assert actual["state"]=="completed",actual
+                return out,actual["result"]
+            try:
+                await native.op(platform,"mount",scope=native.scope,state={})
+                await native.op(platform,"navigate",target="library")
+                cfg=dict(kind="strategy_returns",filePath="strategy.csv",columns=dict(date="date",value="value"),
+                    timingRule="closeAt",nonTradingDay="error",currency="USD",calendarId="XNYS",netOfCost=True)
+                out=await native.op(platform,"submit",command=dict(type="preview_import",config=cfg,preview_id=None,cursor=None))
+                out,preview=await finish(out)
+                out=await native.op(platform,"submit",command=dict(type="publish_import",preview_id=preview["previewId"],name="Native strategy returns",note="fixture",resolutions={},request_id="fixture-strategy-returns"))
+                out,receipt=await finish(out)
+                assert receipt["kind"]=="strategy_returns" and receipt["rowCount"]==2
+                item,version=receipt["itemId"],receipt["versionId"]
+                out=await native.op(platform,"submit",command=dict(type="create_object",kind="allocation",name="Native pool consumer",folder=None,preset="allocation_hrp",copy_of=None))
+                alloc=out["feed"]["detail"]
+                out=await native.op(platform,"submit",command=dict(type="update_object",object_id=alloc["objectId"],revision=revision(alloc),patch={"params":{"pool":[{"ticker":"US:FQNTA","name":"FQNTA","group":"Stocks","currency":"USD","from":""}]}}))
+                alloc=out["feed"]["detail"]
+                before=alloc["settings"]["params"]["pool"]
+                def edit(row,remove=False,vid=version):
+                    return dict(type="allocation_pool_edit",object_id=row["objectId"],revision=revision(row),version_id=vid,remove=remove,params=None)
+                bad=native.exchange("submit",command=edit(alloc))
+                assert not bad["ok"] and not bad["requests"]
+                out=await native.op(platform,"submit",command=dict(type="browse_binding_library",object_id=alloc["objectId"],kind="strategy_returns",query="Native strategy returns",cursor=None,version_id=None))
+                assert any(r["latestVersionId"]==version for r in out["feed"]["binding_library"]["items"])
+                out=await native.op(platform,"submit",command=dict(type="browse_binding_library",object_id=alloc["objectId"],kind="strategy_returns",query="",cursor=None,version_id=version))
+                assert out["feed"]["binding_library"]["selectedVersion"]["versionId"]==version
+                foreign=native.exchange("submit",command=edit(alloc,vid="sv_foreign"))
+                assert not foreign["ok"] and not foreign["requests"]
+                out=await native.op(platform,"submit",command=edit(alloc))
+                bound=out["feed"]["detail"]
+                actual=await platform.call("quant.read_object",{"objectId":bound["objectId"],"part":"summary"},workspace=ws)
+                assert actual["settings"]["params"]["pool"][:-1]==before
+                snap=actual["settings"]["params"]["pool"][-1]
+                assert snap["versionId"]==version and snap["currency"]=="USD" and snap["netOfCost"] is True and snap["calendarId"]=="XNYS"
+                assert any(r["versionId"]==version and r["bindingKind"].startswith("pool:") for r in actual["refs"])
+                assert any(c["group"]=="Strategies" and c["bps"]==0 for c in actual["settings"]["params"]["costs"])
+                dup=native.exchange("submit",command=edit(bound))
+                assert not dup["ok"] and not dup["requests"]
+                native.frame()
+                await native.op(platform,"navigate",target=f"library:{item}:{version}")
+                for part in ("refs","source","report","table"):
+                    detail=await native.op(platform,"submit",command=dict(type="read_library_detail",item_id=item,version_id=version,part=part,compare_to=None,cursor=None))
+                    direct={"itemId":item,"versionId":version,"part":part,"limit":100}
+                    if part=="table":direct.update(format="rows",table="values")
+                    actual_detail=await platform.call("quant.read_library",direct,workspace=ws)
+                    assert detail["feed"]["library_detail"]==actual_detail
+                    if part=="refs":assert any(r["ownerId"]==bound["objectId"] and r["versionId"]==version for r in actual_detail["items"])
+                    if part=="table":assert actual_detail["total"]==2
+                native.frame()
+                out=await native.op(platform,"navigate",target="object:"+bound["objectId"])
+                out=await native.op(platform,"submit",command=edit(out["feed"]["detail"],True))
+                removed=out["feed"]["detail"]
+                assert removed["settings"]["params"]["pool"]==before
+                actual_removed=await platform.call("quant.read_object",{"objectId":bound["objectId"],"part":"summary"},workspace=ws)
+                assert not any(r["versionId"]==version for r in actual_removed["refs"])
+                print("QUANT_NATIVE_ALLOCATION_POOL",json.dumps(dict(version=version,poolBefore=len(before),poolBound=len(actual["settings"]["params"]["pool"]),
+                    poolRemoved=len(removed["settings"]["params"]["pool"]),metadata=snap,refs=actual["refs"],frames=native.frames,calls=native.counts),sort_keys=True))
             finally:
                 native.close()
     run(scenario())

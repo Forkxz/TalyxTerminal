@@ -70,6 +70,7 @@ enum Slot {
     Library,
     LibraryValues,
     BindingLibrary,
+    LibraryDetail,
     Packages,
     Validation,
     Task,
@@ -105,6 +106,7 @@ impl Slot {
             ReadRunTable { .. } => Self::RunTable,
             ReadLibrary { .. } => Self::Library,
             BrowseBindingLibrary { .. } => Self::BindingLibrary,
+            ReadLibraryDetail { .. } => Self::LibraryDetail,
             ReadLibraryValues { .. } => Self::LibraryValues,
             ValidateObject { .. } | ValidateSweep { .. } | ValidateWalk { .. } => Self::Validation,
             ReadTask { .. } => Self::Task,
@@ -188,6 +190,11 @@ pub struct Feed {
     pub source_read: Option<SourceRead>,
     pub binding_library: Option<Value>,
     pub binding_query: Option<String>,
+    pub binding_kind: Option<BindingLibraryKind>,
+    pub library_detail: Option<Value>,
+    pub library_detail_part: Option<LibraryDetailPart>,
+    pub library_detail_compare: Option<String>,
+    pub library_detail_next: Option<String>,
     pub object_part_cursor: Option<String>,
     pub kernel: Option<Value>,
     pub last_cell_result: Option<Value>,
@@ -1170,19 +1177,19 @@ impl QuantPanel {
             }
             Command::BrowseBindingLibrary {
                 object_id,
+                kind,
                 query,
                 cursor,
                 version_id,
             } => {
                 if current_id != Some(object_id)
                     || !current.is_some_and(|o| {
-                        o.kind == Kind::Signal
-                            && o.mode.as_deref() == Some("code")
+                        binding_kind_for(o) == Some(*kind)
                             && o.workspace_id == self.scope.workspace_id
                     })
                     || self.draft_dirty
                 {
-                    return Err("Open a saved code Signal in this workspace to select upstream Library versions".into());
+                    return Err("Open a saved code Signal or Allocation in this workspace to select the matching Library versions".into());
                 }
                 if version_id.as_ref().is_some_and(|id| id.trim().is_empty())
                     || (version_id.is_some() && (cursor.is_some() || !query.trim().is_empty()))
@@ -1190,7 +1197,8 @@ impl QuantPanel {
                     return Err("Choose either catalog search or exact version".into());
                 }
                 if cursor.is_some()
-                    && (self.feed.binding_query.as_deref() != Some(query.as_str())
+                    && (self.feed.binding_kind != Some(*kind)
+                        || self.feed.binding_query.as_deref() != Some(query.as_str())
                         || !self
                             .feed
                             .binding_library
@@ -1198,6 +1206,71 @@ impl QuantPanel {
                             .is_some_and(|v| text(v, "nextCursor") == *cursor))
                 {
                     return Err("Use the exact upstream catalog cursor and query".into());
+                }
+            }
+            Command::AllocationPoolEdit {
+                object_id,
+                revision,
+                version_id,
+                remove,
+                params,
+            } => {
+                if self.draft_dirty
+                    || !exact_revision(object_id, revision)
+                    || !current.is_some_and(|o| {
+                        o.kind == Kind::Allocation && o.workspace_id == self.scope.workspace_id
+                    })
+                {
+                    return Err("Open the exact saved Allocation and finish any draft first".into());
+                }
+                let computed = self.allocation_pool_params(version_id, *remove)?;
+                if params.as_ref().is_some_and(|p| p != &computed) {
+                    return Err(
+                        "Allocation pool preview changed; review the original current pool".into(),
+                    );
+                }
+                *params = Some(computed);
+            }
+            Command::ReadLibraryDetail {
+                item_id,
+                version_id,
+                part,
+                compare_to,
+                cursor,
+            } => {
+                if !matches!(&self.target,Target::Library{item_id:Some(i),version_id:Some(v)} if i==item_id&&v==version_id)
+                    || !self.feed.library.as_ref().is_some_and(|l| {
+                        field(&l["item"], "itemId") == item_id
+                            && field(&l["selectedVersion"], "versionId") == version_id
+                    })
+                {
+                    return Err("Open an exact immutable Library version first".into());
+                }
+                if *part == LibraryDetailPart::Summary {
+                    if cursor.is_some()
+                        || !compare_to.as_ref().is_some_and(|other| {
+                            other != version_id
+                                && self.feed.library.as_ref().is_some_and(|l| {
+                                    l["versions"].as_array().is_some_and(|rows| {
+                                        rows.iter().any(|r| field(r, "versionId") == other)
+                                    })
+                                })
+                        })
+                    {
+                        return Err(
+                            "Select a different version of this exact Library item to compare"
+                                .into(),
+                        );
+                    }
+                } else if compare_to.is_some() {
+                    return Err("Only the original summary supports version comparison".into());
+                }
+                if cursor.is_some()
+                    && (matches!(part, LibraryDetailPart::Report | LibraryDetailPart::Summary)
+                        || self.feed.library_detail_part != Some(*part)
+                        || self.feed.library_detail_next.as_ref() != cursor.as_ref())
+                {
+                    return Err("Continue the exact previous Library detail page".into());
                 }
             }
             Command::ValidateObject { object_id, .. } => {
@@ -1891,20 +1964,19 @@ impl QuantPanel {
             }
             BrowseBindingLibrary {
                 object_id,
+                kind,
                 query,
                 cursor,
                 version_id,
             } => {
                 if !self.feed.detail.as_ref().is_some_and(|o| {
-                    o.object_id == *object_id
-                        && o.kind == Kind::Signal
-                        && o.mode.as_deref() == Some("code")
+                    o.object_id == *object_id && binding_kind_for(o) == Some(*kind)
                 }) {
                     return Err("Upstream binding target retired".into());
                 }
                 if let Some(id) = version_id {
                     if field(&v["selectedVersion"], "versionId") != id
-                        || v["item"]["kind"] != "signal"
+                        || v["item"]["kind"] != kind.key()
                     {
                         return Err("Original upstream signal version mismatch".into());
                     }
@@ -1913,7 +1985,7 @@ impl QuantPanel {
                 } else {
                     let rows = v["items"]
                         .as_array()
-                        .filter(|r| r.iter().all(|item| item["kind"] == "signal"))
+                        .filter(|r| r.iter().all(|item| item["kind"] == kind.key()))
                         .ok_or("Invalid upstream signal catalog")?;
                     if cursor.is_some() {
                         let mut old = self
@@ -1932,6 +2004,68 @@ impl QuantPanel {
                     }
                     self.feed.binding_query = Some(query.clone());
                 }
+                self.feed.binding_kind = Some(*kind);
+            }
+            ReadLibraryDetail {
+                item_id,
+                version_id,
+                part,
+                compare_to,
+                ..
+            } => {
+                if !matches!(&self.target,Target::Library{item_id:Some(i),version_id:Some(v)} if i==item_id&&v==version_id)
+                {
+                    return Err("Retired Library detail".into());
+                }
+                match part {
+                    LibraryDetailPart::Refs => {
+                        if !v["items"].as_array().is_some_and(|rows| {
+                            rows.iter().all(|r| {
+                                !field(r, "versionId").is_empty() && !field(r, "ownerId").is_empty()
+                            })
+                        }) {
+                            return Err("Library reference item mismatch".into());
+                        }
+                    }
+                    LibraryDetailPart::Summary => {
+                        if field(&v["item"], "itemId") != item_id
+                            || field(&v["selectedVersion"], "versionId") != version_id
+                            || field(&v["compare"], "baseVersionId") != version_id
+                            || text(&v["compare"], "otherVersionId") != *compare_to
+                        {
+                            return Err("Original comparison mismatch".into());
+                        }
+                    }
+                    LibraryDetailPart::Source => {
+                        if field(&v["item"], "itemId") != item_id
+                            || field(&v, "versionId") != version_id
+                            || !v["files"].is_array()
+                        {
+                            return Err("Original frozen source mismatch".into());
+                        }
+                    }
+                    LibraryDetailPart::Report => {
+                        if !v["file"].is_object()
+                            && (field(&v["item"], "itemId") != item_id
+                                || field(&v, "versionId") != version_id
+                                || v.get("report").is_none())
+                        {
+                            return Err("Original frozen report mismatch".into());
+                        }
+                    }
+                    LibraryDetailPart::Table => {
+                        if !v["file"].is_object()
+                            && (!v["columns"].is_array() || !v["rows"].is_array())
+                        {
+                            return Err("Original snapshot table mismatch".into());
+                        }
+                    }
+                }
+                self.feed.library_detail_next = text(&v, "nextCursor")
+                    .or_else(|| v["nextOffset"].as_u64().map(|n| n.to_string()));
+                self.feed.library_detail_part = Some(*part);
+                self.feed.library_detail_compare = compare_to.clone();
+                self.feed.library_detail = Some(v);
             }
             ReadLibrary {
                 item_id,
@@ -1962,14 +2096,20 @@ impl QuantPanel {
                         .library
                         .take()
                         .ok_or("Missing previous library page")?;
+                    let key = if item_id.is_some() || version_id.is_some() {
+                        "versions"
+                    } else {
+                        "items"
+                    };
                     let rows = v
-                        .get("items")
+                        .get(key)
                         .and_then(Value::as_array)
-                        .ok_or("Missing library rows")?;
-                    old.get_mut("items")
+                        .ok_or("Missing original library page rows")?;
+                    old.get_mut(key)
                         .and_then(Value::as_array_mut)
                         .ok_or("Invalid previous library page")?
                         .extend(rows.clone());
+                    old["nextCursor"] = v["nextCursor"].clone();
                     self.feed.library = Some(old);
                 } else {
                     self.feed.library = Some(v)
@@ -1991,6 +2131,51 @@ impl QuantPanel {
                 self.set_target(Target::Object {
                     object_id: row.object_id.clone(),
                 });
+                self.refresh()?;
+            }
+            AllocationPoolEdit {
+                object_id,
+                revision,
+                version_id,
+                remove,
+                ..
+            } => {
+                let row: ObjectRow = serde_json::from_value(v).map_err(|e| e.to_string())?;
+                let count = row.settings["params"]["pool"]
+                    .as_array()
+                    .map(|pool| {
+                        pool.iter()
+                            .filter(|r| field(r, "versionId") == version_id)
+                            .count()
+                    })
+                    .unwrap_or(usize::MAX);
+                let refs = row
+                    .extra
+                    .get("refs")
+                    .and_then(Value::as_array)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter(|r| {
+                                field(r, "versionId") == version_id
+                                    && field(r, "bindingKind").starts_with("pool:")
+                            })
+                            .count()
+                    })
+                    .unwrap_or(usize::MAX);
+                let desired = usize::from(!*remove);
+                if !row.valid()
+                    || row.kind != Kind::Allocation
+                    || row.object_id != *object_id
+                    || row.workspace_id != self.scope.workspace_id
+                    || row.version <= revision.version
+                    || count != desired
+                    || refs != desired
+                {
+                    return Err("Allocation pool receipt did not confirm the exact original snapshot reference; reconcile original object".into());
+                }
+                self.draft_dirty = false;
+                self.populate_draft(&row);
+                self.feed.detail = Some(row);
                 self.refresh()?;
             }
             UpdateObject {
@@ -2589,6 +2774,126 @@ impl QuantPanel {
             self.ui.code.clear();
         }
     }
+    pub(crate) fn allocation_pool_params(
+        &self,
+        id: &str,
+        remove: bool,
+    ) -> Result<Map<String, Value>, String> {
+        let o = self
+            .feed
+            .detail
+            .as_ref()
+            .filter(|o| o.kind == Kind::Allocation)
+            .ok_or("Open saved Allocation")?;
+        let params = o
+            .settings
+            .get("params")
+            .and_then(Value::as_object)
+            .ok_or("Missing original Allocation parameters")?;
+        let old = params
+            .get("pool")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut next = old.clone();
+        let existing = old.iter().filter(|r| field(r, "versionId") == id).count();
+        if remove {
+            if existing != 1 {
+                return Err("Select exactly one existing strategy snapshot row".into());
+            }
+            next.retain(|r| field(r, "versionId") != id);
+        } else {
+            if existing != 0 {
+                return Err("This immutable snapshot version is already in the pool".into());
+            }
+            let lib = self
+                .feed
+                .binding_library
+                .as_ref()
+                .filter(|_| self.feed.binding_kind == Some(BindingLibraryKind::StrategyReturns))
+                .ok_or("Inspect the exact strategy returns snapshot first")?;
+            let name = text(&lib["item"], "name")
+                .filter(|_| {
+                    lib["item"]["kind"] == "strategy_returns"
+                        && field(&lib["selectedVersion"], "versionId") == id
+                })
+                .ok_or("Inspect the exact strategy returns version")?;
+            let currency = text(&lib["selectedVersion"], "currency")
+                .ok_or("Missing original snapshot currency")?;
+            next.push(json!({"ticker":name,"name":name,"group":"Strategies","currency":currency,"from":"","kind":"strategy_returns","versionId":id}));
+        }
+        let groups = |rows: &Vec<Value>| {
+            rows.iter()
+                .map(|r| {
+                    text(r, "group")
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Other".into())
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let old_groups = groups(&old);
+        let new_groups = groups(&next);
+        if old_groups != new_groups
+            && params
+                .get("budget")
+                .and_then(Value::as_array)
+                .is_some_and(|rows| !rows.is_empty())
+        {
+            return Err("Pool group change requires explicit risk-budget shares; use advanced parameters to adjust the budget and pool together".into());
+        }
+        let removed = old_groups.difference(&new_groups).collect::<Vec<_>>();
+        // Match the original PoolSheet: preserve overrides for existing groups
+        // and write a default for newly active groups from the same Quant
+        // capability specification, rather than duplicating fee constants.
+        let capabilities: Value = serde_json::from_str(include_str!(
+            "../../../modules/quant/native/allocation_capabilities.json"
+        ))
+        .map_err(|_| "Invalid original Allocation capability specification")?;
+        let defaults = capabilities["defaults"]["costs"]
+            .as_array()
+            .ok_or("Missing original group cost defaults")?;
+        let existing_costs = params.get("costs").and_then(Value::as_array);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut costs = Vec::new();
+        for asset in &next {
+            let group = text(asset, "group")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Other".into());
+            if !seen.insert(group.clone()) {
+                continue;
+            }
+            let value = existing_costs
+                .and_then(|rows| rows.iter().rev().find(|r| field(r, "group") == group))
+                .or_else(|| defaults.iter().find(|r| field(r, "group") == group))
+                .or_else(|| defaults.iter().find(|r| field(r, "group") == "Other"))
+                .ok_or("Missing original group fee")?;
+            let bps = value["bps"]
+                .as_f64()
+                .or_else(|| value["bps"].as_str().and_then(|s| s.parse().ok()))
+                .or_else(|| value["bps"].is_null().then_some(0.))
+                .filter(|n| n.is_finite())
+                .ok_or("Invalid original group fee")?;
+            costs.push(json!({"group":group,"bps":bps}));
+        }
+        let mut patch = Map::new();
+        patch.insert("pool".into(), json!(next));
+        patch.insert("costs".into(), json!(costs));
+        if !removed.is_empty() {
+            if let Some(limits) = params.get("group_limits").and_then(Value::as_array) {
+                patch.insert(
+                    "group_limits".into(),
+                    json!(
+                        limits
+                            .iter()
+                            .filter(|r| !removed.iter().any(|g| field(r, "group") == g.as_str()))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    ),
+                );
+            }
+        }
+        Ok(patch)
+    }
     pub(crate) fn report(&mut self, res: Result<(), String>) {
         if let Err(e) = res {
             self.error = Some(e)
@@ -2626,5 +2931,13 @@ mod source_draft_tests {
         p.populate_draft(&row);
         assert_eq!(p.ui.code, "saved");
         assert!(p.feed.source_read.as_ref().unwrap().complete);
+    }
+}
+
+fn binding_kind_for(o: &ObjectRow) -> Option<BindingLibraryKind> {
+    match o.kind {
+        Kind::Allocation => Some(BindingLibraryKind::StrategyReturns),
+        Kind::Signal if o.mode.as_deref() == Some("code") => Some(BindingLibraryKind::Signal),
+        _ => None,
     }
 }

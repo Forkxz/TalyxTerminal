@@ -833,6 +833,7 @@ fn upstream_library_binding_is_exact_scope_version_and_revision() {
     };
     let browse = |id: &str, version: Option<&str>| Command::BrowseBindingLibrary {
         object_id: id.into(),
+        kind: BindingLibraryKind::Signal,
         query: String::new(),
         cursor: None,
         version_id: version.map(str::to_owned),
@@ -887,6 +888,94 @@ fn upstream_library_binding_is_exact_scope_version_and_revision() {
         Wire::Action {
             name: "quant.update_object".into(),
             input: json!({"objectId":"sig","expectedVersion":3,"expectedProjectDigest":"digest","libraryInputs":{"factor":null}})
+        }
+    );
+}
+
+#[test]
+fn allocation_snapshot_pool_requires_inspected_version_and_preserves_existing_rows() {
+    let mut p = p(json!({}));
+    p.take_requests();
+    p.navigate(Target::Object {
+        object_id: "alloc".into(),
+    })
+    .unwrap();
+    let read = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Summary,
+                ..
+            }
+        )
+    });
+    let mut row = object("alloc", 2);
+    row["kind"] = json!("allocation");
+    row["mode"] = json!("standard");
+    let stock = json!({"ticker":"US:FIXTURE","group":"Stocks","currency":"USD","from":""});
+    row["settings"] =
+        json!({"params":{"pool":[stock.clone()],"budget":[{"group":"Stocks","share":100}] }});
+    assert!(ok(&mut p, &read, row.clone()));
+    let edit = |revision: Revision, params: Option<serde_json::Map<String, Value>>| {
+        Command::AllocationPoolEdit {
+            object_id: "alloc".into(),
+            revision,
+            version_id: "sv_1".into(),
+            remove: false,
+            params,
+        }
+    };
+    let revision = p.feed().detail.as_ref().unwrap().revision().unwrap();
+    assert!(p.submit(edit(revision.clone(), None)).is_err());
+    let browse = |kind| Command::BrowseBindingLibrary {
+        object_id: "alloc".into(),
+        kind,
+        query: String::new(),
+        cursor: None,
+        version_id: Some("sv_1".into()),
+    };
+    assert!(p.submit(browse(BindingLibraryKind::Signal)).is_err());
+    p.submit(browse(BindingLibraryKind::StrategyReturns))
+        .unwrap();
+    let read = get(&mut p, |c| {
+        matches!(c, Command::BrowseBindingLibrary { .. })
+    });
+    assert_eq!(
+        read.command.wire(),
+        Wire::Action {
+            name: "quant.read_library".into(),
+            input: json!({"part":"summary","kind":"strategy_returns","limit":100,"versionId":"sv_1"})
+        }
+    );
+    assert!(ok(
+        &mut p,
+        &read,
+        json!({"item":{"kind":"strategy_returns","name":"Synthetic returns"},"selectedVersion":{"versionId":"sv_1","currency":"USD"}})
+    ));
+    assert!(p.submit(edit(revision.clone(), None)).is_err()); // group change needs reviewed risk budget
+    p.refresh().unwrap();
+    let read = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Summary,
+                ..
+            }
+        )
+    });
+    row["version"] = json!(3);
+    row["settings"]["params"]["budget"] = json!([]);
+    assert!(ok(&mut p, &read, row.clone()));
+    let revision = p.feed().detail.as_ref().unwrap().revision().unwrap();
+    let bad = serde_json::from_value(json!({"pool":[]})).unwrap();
+    assert!(p.submit(edit(revision.clone(), Some(bad))).is_err());
+    p.submit(edit(revision, None)).unwrap();
+    let write = get(&mut p, |c| matches!(c, Command::AllocationPoolEdit { .. }));
+    assert_eq!(
+        write.command.wire(),
+        Wire::Action {
+            name: "quant.update_object".into(),
+            input: json!({"objectId":"alloc","expectedVersion":3,"expectedProjectDigest":"digest","params":{"pool":[stock,{"ticker":"Synthetic returns","name":"Synthetic returns","group":"Strategies","currency":"USD","from":"","kind":"strategy_returns","versionId":"sv_1"}],"costs":[{"group":"Stocks","bps":5.0},{"group":"Strategies","bps":0.0}]}})
         }
     );
 }

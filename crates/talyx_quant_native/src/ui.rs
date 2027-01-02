@@ -160,6 +160,7 @@ impl QuantPanel {
                         Command::UpdateObject{patch,..} if patch.write_as_code==Some(true)=>"Convert this saved signal formula to equivalent original generated code. The original Quant worker preserves its prior mode configuration.",
                         Command::UpdateObject{patch,..} if patch.mode.is_some()=> "Switch only the saved research mode. Original Quant retains inactive parameter settings and supplies the new mode defaults.",
                         Command::UpdateObject{patch,..} if patch.library_inputs.is_some()=> "Change this exact saved code-Signal input reference. Original Quant checks immutable snapshot existence, kind and references.",
+                        Command::AllocationPoolEdit{..}=>"Modify one immutable strategy-return pool row. Review the exact original pool patch, including any removed obsolete group limits; original Quant validates fees, budget and references.",
 
                         Command::ExpandCell{..}=>"Generate the selected completed sweep cell report from its original frozen inputs. No automatic data fills or purchases.",
                         Command::PublishImport{..}=>"Publish this preview as an original immutable snapshot. Original Quant revalidates the workspace file and every explicit resolution.",
@@ -460,8 +461,9 @@ impl QuantPanel {
                         }
                     });
                 }
-                if row.kind==Kind::Signal&&row.mode.as_deref()==Some("code") {
-                    self.binding_ui(ui,id,&row,revision.clone().unwrap());
+                if let Some(rev)=revision.clone(){
+                    if row.kind==Kind::Signal&&row.mode.as_deref()==Some("code"){self.binding_ui(ui,id,&row,rev.clone());}
+                    if row.kind==Kind::Allocation{self.allocation_pool_ui(ui,id,&row,rev);}
                 }
                 if row.mode.as_deref() == Some("formula") {
                     ui.strong("Formula");
@@ -677,10 +679,10 @@ impl QuantPanel {
                 }
                 ui.horizontal(|ui|{ui.label("Input name");ui.text_edit_singleline(&mut self.ui.binding_key);});
                 ui.horizontal(|ui|{ui.label("Find signal snapshots");ui.text_edit_singleline(&mut self.ui.binding_search);if ui.button("Search original Library").clicked(){
-                    let res=self.submit(Command::BrowseBindingLibrary{object_id:id.into(),query:self.ui.binding_search.clone(),cursor:None,version_id:None});self.report(res);
+                    let res=self.submit(Command::BrowseBindingLibrary{object_id:id.into(),kind:BindingLibraryKind::Signal,query:self.ui.binding_search.clone(),cursor:None,version_id:None});self.report(res);
                 }});
                 ui.horizontal(|ui|{ui.label("Exact version ID");ui.text_edit_singleline(&mut self.ui.binding_version);if ui.button("Inspect version").clicked(){
-                    let res=self.submit(Command::BrowseBindingLibrary{object_id:id.into(),query:String::new(),cursor:None,version_id:Some(self.ui.binding_version.clone())});self.report(res);
+                    let res=self.submit(Command::BrowseBindingLibrary{object_id:id.into(),kind:BindingLibraryKind::Signal,query:String::new(),cursor:None,version_id:Some(self.ui.binding_version.clone())});self.report(res);
                 }});
                 let Some(result)=self.feed().binding_library.clone() else{return};
                 let mut candidates=Vec::new();
@@ -691,7 +693,37 @@ impl QuantPanel {
                         self.ui.confirm=Some(Command::UpdateObject{object_id:id.into(),revision:revision.clone(),patch:ObjectPatch{library_inputs:Some(std::collections::BTreeMap::from([(self.ui.binding_key.trim().to_owned(),Some(version))])),..Default::default()}});
                     }});
                 }
-                if let (Some(cursor),Some(query))=(result["nextCursor"].as_str(),self.feed().binding_query.clone()){if ui.button("More original signal snapshots").clicked(){let res=self.submit(Command::BrowseBindingLibrary{object_id:id.into(),query,cursor:Some(cursor.into()),version_id:None});self.report(res);}}
+                if let (Some(cursor),Some(query))=(result["nextCursor"].as_str(),self.feed().binding_query.clone()){if ui.button("More original signal snapshots").clicked(){let res=self.submit(Command::BrowseBindingLibrary{object_id:id.into(),kind:BindingLibraryKind::Signal,query,cursor:Some(cursor.into()),version_id:None});self.report(res);}}
+            });
+        });
+    }
+    fn allocation_pool_ui(&mut self, ui: &mut Ui, id: &str, row: &ObjectRow, revision: Revision) {
+        ui.collapsing("Immutable strategy-return pool",|ui|{
+            ui.label("Select a fixed strategy-return Library version. Existing Market rows and unrelated settings remain unchanged.");
+            ui.add_enabled_ui(!self.draft_dirty(),|ui|{
+                if let Some(pool)=row.settings["params"]["pool"].as_array(){
+                    for asset in pool {
+                        if let Some(version)=asset["versionId"].as_str(){
+                            ui.horizontal_wrapped(|ui|{ui.label(format!("{} · {}",string(asset,"name"),version));if ui.small_button("Remove snapshot…").clicked(){
+                                match self.allocation_pool_params(version,true){Ok(params)=>self.ui.confirm=Some(Command::AllocationPoolEdit{object_id:id.into(),revision:revision.clone(),version_id:version.into(),remove:true,params:Some(params)}),Err(e)=>self.report(Err(e))}
+                            }});
+                        }
+                    }
+                }
+                let browse=|query:String,cursor:Option<String>,version_id:Option<String>|Command::BrowseBindingLibrary{object_id:id.into(),kind:BindingLibraryKind::StrategyReturns,query,cursor,version_id};
+                ui.horizontal(|ui|{ui.label("Find strategy-return snapshots");ui.text_edit_singleline(&mut self.ui.binding_search);if ui.button("Search original Library").clicked(){let res=self.submit(browse(self.ui.binding_search.clone(),None,None));self.report(res);}});
+                ui.horizontal(|ui|{ui.label("Exact version ID");ui.text_edit_singleline(&mut self.ui.binding_version);if ui.button("Inspect version").clicked(){let res=self.submit(browse(String::new(),None,Some(self.ui.binding_version.clone())));self.report(res);}});
+                let Some(result)=self.feed().binding_library.clone() else{return};
+                if let Some(rows)=result["items"].as_array(){
+                    for item in rows{let version=string(item,"latestVersionId");if !version.is_empty()&&ui.link(format!("{} · {}",string(item,"name"),version)).clicked(){let res=self.submit(browse(String::new(),None,Some(version)));self.report(res);}}
+                    if let (Some(cursor),Some(query))=(result["nextCursor"].as_str(),self.feed().binding_query.clone()){if ui.button("More strategy-return snapshots").clicked(){let res=self.submit(browse(query,Some(cursor.into()),None));self.report(res);}}
+                }else if let Some(version)=result["selectedVersion"]["versionId"].as_str(){
+                    ui.label(format!("{} · {}",string(&result["item"],"name"),version));
+                    json_display(ui,"Exact original version metadata",&result["selectedVersion"]);
+                    if ui.button("Review adding exact snapshot…").clicked(){
+                        match self.allocation_pool_params(version,false){Ok(params)=>self.ui.confirm=Some(Command::AllocationPoolEdit{object_id:id.into(),revision:revision.clone(),version_id:version.into(),remove:false,params:Some(params)}),Err(e)=>self.report(Err(e))}
+                    }
+                }
             });
         });
     }
@@ -1343,6 +1375,29 @@ impl QuantPanel {
                     }
                 }
             }
+        }
+        if let (Some(i), Some(ver)) = (item, version) {
+            ui.group(|ui|{
+                ui.heading("Frozen version details");
+                let detail=|part,compare_to,cursor|Command::ReadLibraryDetail{item_id:i.into(),version_id:ver.into(),part,compare_to,cursor};
+                ui.horizontal_wrapped(|ui|{
+                    for (name,part) in [("All item references",LibraryDetailPart::Refs),("Frozen source",LibraryDetailPart::Source),("Frozen report",LibraryDetailPart::Report),("Raw immutable table",LibraryDetailPart::Table)]{
+                        if ui.button(name).clicked(){let res=self.submit(detail(part,None,None));self.report(res);}
+                    }
+                });
+                if let Some(rows)=v["versions"].as_array(){
+                    ui.horizontal_wrapped(|ui|{ui.label("Compare selected version with");for row in rows{let other=string(row,"versionId");if !other.is_empty()&&other!=ver&&ui.small_button(format!("v{}",compact(&row["version"]))).clicked(){let res=self.submit(detail(LibraryDetailPart::Summary,Some(other),None));self.report(res);}}});
+                }
+                if let Some(content)=self.feed().library_detail.clone(){
+                    if content["file"].is_object(){ui.label("Original worker supplied a file handoff; open the original compatibility view to consume it. No native file access inferred.");}
+                    if self.feed().library_detail_part==Some(LibraryDetailPart::Table){ui.label("Raw frozen values (not a point-in-time filtered research input).");data_table(ui,&content);}
+                    if self.feed().library_detail_part==Some(LibraryDetailPart::Refs){if let Some(items)=content["items"].as_array(){data_table(ui,&json!({"rows":items}));}}
+                    json_display(ui,"Original frozen detail",&content);
+                    if let (Some(part),Some(cursor))=(self.feed().library_detail_part,self.feed().library_detail_next.clone()){
+                        if ui.button("Next original detail page").clicked(){let res=self.submit(detail(part,self.feed().library_detail_compare.clone(),Some(cursor)));self.report(res);}
+                    }
+                }
+            });
         }
         if self.feed().library_next.is_some() && ui.button("Load more library items").clicked() {
             let res = self.more();
