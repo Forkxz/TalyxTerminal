@@ -376,6 +376,7 @@ struct NativeChart {
     pending_replay: Option<SentReplay>,
     control_shared: bool,
     drawing_editor: DrawingEditorUi,
+    indicator_editor: talyx_chart_native::indicator_editor::Editor,
     fixture_stored_preview: bool,
     reviewed_stored: Option<(StoredDraft, bool)>,
     sent_stored: std::collections::BTreeSet<(String, String, String, u64)>,
@@ -423,6 +424,7 @@ impl NativeChart {
             pending_replay: None,
             control_shared: false,
             drawing_editor: DrawingEditorUi::default(),
+            indicator_editor: Default::default(),
             fixture_stored_preview: false,
             reviewed_stored: None,
             sent_stored: std::collections::BTreeSet::new(),
@@ -1489,6 +1491,7 @@ impl NativeChart {
     // the server reports the same numeric revision after reconnect.
     fn invalidate_drawing_reviews(&mut self) {
         self.drawing_editor.invalidate();
+        self.indicator_editor.interrupt();
         self.invalidate_alert_review("Review invalidated by chart connection change.");
         if self
             .reviewed_drawing
@@ -1566,6 +1569,13 @@ impl NativeChart {
         let Some(response) = self.controls.as_mut().and_then(Controls::poll) else {
             return;
         };
+        if matches!(
+            &response.action,
+            Action::ReadIndicatorCatalog(_) | Action::CommitIndicator(_)
+        ) {
+            self.indicator_editor.receive(&response);
+            return;
+        }
         if let Action::ReadAlertLog(request) = &response.action {
             self.sync_history_scope();
             self.alert_history
@@ -2076,6 +2086,7 @@ impl NativeChart {
                 if ui.button("Latest / 120").clicked() { self.scene.chart.set_visible_bars(120); self.scene.chart.scroll_to_real_time(false); }
                 ui.separator();
                 ui.label(format!("Backend plots: {}", self.scene.backend_plots()));
+                if self.controls.is_some(){ui.checkbox(&mut self.indicator_editor.open,"Indicators");}
                 ui.label("Local studies:");
                 for (i, label) in ["SMA20", "EMA50", "RSI14", "BB20"].iter().enumerate() { self.toggle_study(ui, i, label); }
             });
@@ -2125,6 +2136,22 @@ impl NativeChart {
                 if let Some(message) = problem.get("message").and_then(|v| v.as_str()) { ui.label(message); }
             }
         });
+        let indicator_available =
+            !self.fixture && self.transport == "Receiving" && self.controls.is_some();
+        let indicator_busy = self.controls_busy()
+            || self.pending_drawing.is_some()
+            || self.pending_alert.is_some()
+            || self.pending_create.is_some();
+        if let Some(action) =
+            self.indicator_editor
+                .show(ui.ctx(), &self.feed, indicator_available, indicator_busy)
+        {
+            if let Some(controls) = &mut self.controls
+                && controls.send(action.clone())
+            {
+                self.indicator_editor.sent(&action);
+            }
+        }
         self.scene.prepare_paint(
             &self.feed,
             &theme,

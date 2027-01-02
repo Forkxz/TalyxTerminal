@@ -12,6 +12,8 @@ use url::Url;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    ReadIndicatorCatalog(u64),
+    CommitIndicator(crate::indicator_editor::Review),
     Older {
         bars: usize,
     },
@@ -54,6 +56,8 @@ pub enum Action {
 impl Action {
     fn request(&self, chart: &str) -> (&'static str, Value) {
         match *self {
+            Self::ReadIndicatorCatalog(_) => ("indicators/catalog", json!({})),
+            Self::CommitIndicator(ref review) => ("charts/commit", review.request()),
             Self::UpdateAlertPrice(ref update) => ("alerts/update", update.request()),
             Self::CreateAlert(ref create) => ("alerts/create", create.request()),
             Self::SetAlertState(ref update) => ("alerts/state", update.request()),
@@ -127,6 +131,7 @@ pub struct Controls {
     tx: SyncSender<Action>,
     rx: Receiver<Response>,
     pub pending: bool,
+    chart_id: String,
 }
 impl Controls {
     pub fn new(
@@ -140,6 +145,7 @@ impl Controls {
         base.set_query(None);
         base.set_path("/m/chart/");
         base.set_scheme("http").map_err(|_| "Invalid origin")?;
+        let chart_id = chart.to_owned();
         let (workspace, chart, session) =
             (workspace.to_owned(), chart.to_owned(), session.to_owned());
         let (action_tx, action_rx) = mpsc::sync_channel(1);
@@ -172,10 +178,13 @@ impl Controls {
             tx: action_tx,
             rx: result_rx,
             pending: false,
+            chart_id,
         })
     }
     pub fn send(&mut self, action: Action) -> bool {
-        if self.pending {
+        if self.pending
+            || matches!(&action, Action::CommitIndicator(review) if review.chart_id()!=self.chart_id)
+        {
             return false;
         }
         if self.tx.try_send(action).is_err() {
@@ -226,6 +235,12 @@ fn post(
             .body_mut()
             .with_config()
             .limit(crate::alert_history::MAX_HISTORY_RESPONSE_BYTES)
+            .read_json()
+    } else if route == "indicators/catalog" {
+        response
+            .body_mut()
+            .with_config()
+            .limit(crate::indicator_editor::MAX_CATALOG_BYTES)
             .read_json()
     } else {
         response.body_mut().read_json()

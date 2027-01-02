@@ -51,3 +51,5 @@ pub mod panel_participant;
 pub mod replay_control;
 
 pub mod drawing_editor_ui;
+
+pub mod indicator_editor;
