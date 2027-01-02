@@ -13,6 +13,7 @@ from talyx_sdk.i18n import t
 from talyx_sdk.process import Context
 
 from . import packaging, sdk_sources, templates, vscode
+from .portal_metadata import catalog_plan
 from .documents.actions import page, read_chars
 from .documents.actions import router as document_routes
 from .documents.service import DocumentService
@@ -149,9 +150,11 @@ class Developer:
         state_by_id = {item["id"]: item for item in states if isinstance(item, dict) and item.get("id")}
         source_by_id = {item["moduleId"]: item for item in sources if isinstance(item, dict) and item.get("moduleId")}
 
-        local_projects: list[dict] = []
+        registered_rows: list[dict] = []
+        registered_facts: list[dict] = []
+        candidate_rows: list[tuple] = []
+        candidate_facts: list[dict] = []
         seen_roots: set[str] = set()
-        seen_module_ids: set[str] = set()
         modules_root = self.modules_dir.resolve()
 
         def runtime_of(mid: str | None) -> dict | None:
@@ -164,12 +167,13 @@ class Developer:
             if project.get("readOnly"):
                 continue
             root_path = Path(project["root"]).resolve()
-            seen_roots.add(os.path.normcase(str(root_path)))
+            root_key = os.path.normcase(str(root_path))
+            seen_roots.add(root_key)
             manifest = self._manifest_in(root_path) if project["status"] == "available" else None
             mid = manifest.get("id") if manifest and isinstance(manifest.get("id"), str) else None
-            if mid:
-                seen_module_ids.add(mid)
-            local_projects.append({
+            registered_facts.append({"rootKey":root_key, "moduleId":mid,
+                                     "lastOpened":project.get("lastOpened") or "", "nameKey":project["name"].casefold()})
+            registered_rows.append({
                 "projectId": project["projectId"],
                 "name": project["name"],
                 "root": str(root_path),
@@ -183,47 +187,56 @@ class Developer:
                 "runtime": runtime_of(mid),
             })
 
-        # Unregistered local-development folders directly in installed-modules/ (skip dot-prefixed staging/backups
-        # and skip external GitHub/zip installs which belong in the lighter externalModules list).
+        # Keep the original directory/manifest discovery authority and skip
+        # already inspected eligible roots before reading them again.
         if modules_root.is_dir():
             for child in sorted(modules_root.iterdir(), key=lambda p: p.name.casefold()):
                 if child.name.startswith(".") or not child.is_dir():
                     continue
                 resolved = child.resolve()
-                if os.path.normcase(str(resolved)) in seen_roots:
+                root_key = os.path.normcase(str(resolved))
+                if root_key in seen_roots:
                     continue
                 manifest = self._manifest_in(resolved)
                 if not manifest or not isinstance(manifest.get("id"), str):
                     continue
                 mid = manifest["id"]
-                src_meta = source_by_id.get(mid)
-                # Modules installed through Community (whether GitHub or local ZIP/folder) are recorded in
-                # module-sources.json and belong in externalModules unless explicitly opened in Developer.
-                if src_meta is not None:
-                    continue
-                seen_roots.add(os.path.normcase(str(resolved)))
-                seen_module_ids.add(mid)
-                local_projects.append({
-                    "projectId": None,
-                    "name": str(manifest.get("name") or mid),
-                    "root": str(resolved),
-                    "rootUri": canonical_uri(resolved),
-                    "status": "available",
-                    "lastOpened": None,
-                    "moduleId": mid,
-                    "moduleName": manifest.get("name"),
-                    "moduleVersion": manifest.get("version"),
-                    "installedInModulesDir": True,
-                    "runtime": runtime_of(mid),
-                })
+                # External installs are classified by metadata, not exposed
+                # as local folders unless the user explicitly opened one.
+                # Only mark a root as seen if it was eligible for local work.
+                if mid not in source_by_id:
+                    seen_roots.add(root_key)
+                candidate_rows.append((resolved, manifest, mid))
+                candidate_facts.append({"rootKey":root_key, "moduleId":mid, "lastOpened":"",
+                                        "nameKey":str(manifest.get("name") or mid).casefold()})
+
+        installed = [st for st in states if isinstance(st, dict) and st.get("source") == "installed"]
+        installed_facts = [{"moduleId":st["id"], "nameKey":st["name"].casefold()} for st in installed]
+        plan = catalog_plan(registered_facts, candidate_facts, installed_facts, source_by_id.keys())
+        local_projects: list[dict] = []
+        for item in plan["local"]:
+            if item["kind"] == "registered":
+                local_projects.append(registered_rows[item["index"]])
+                continue
+            resolved, manifest, mid = candidate_rows[item["index"]]
+            local_projects.append({
+                "projectId": None,
+                "name": str(manifest.get("name") or mid),
+                "root": str(resolved),
+                "rootUri": canonical_uri(resolved),
+                "status": "available",
+                "lastOpened": None,
+                "moduleId": mid,
+                "moduleName": manifest.get("name"),
+                "moduleVersion": manifest.get("version"),
+                "installedInModulesDir": True,
+                "runtime": runtime_of(mid),
+            })
 
         external_modules: list[dict] = []
-        for st in states:
-            if not isinstance(st, dict) or st.get("source") != "installed":
-                continue
+        for index in plan["external"]:
+            st = installed[index]
             mid = st["id"]
-            if mid in seen_module_ids:
-                continue
             src_meta = source_by_id.get(mid) or {}
             external_modules.append({
                 "moduleId": mid,
@@ -237,8 +250,6 @@ class Developer:
                 "repo": src_meta.get("repo"),
             })
 
-        local_projects.sort(key=lambda item: (item["lastOpened"] or "", item["name"].casefold()), reverse=True)
-        external_modules.sort(key=lambda item: item["name"].casefold())
         return {
             "templates": self.supports.list_templates(),
             "entries": self.supports.list_entries(),

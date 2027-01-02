@@ -105,3 +105,19 @@ fn checkpoint_positions_are_exact_and_opaque() {
         json!("\u{feff}hello")
     );
 }
+
+#[test]
+fn portal_classification_dedup_preserves_original_stable_sort() {
+    let input = json!({"registered":[{"rootKey":"root-a","moduleId":"external","lastOpened":"2","nameKey":"same"}],
+        "candidates":[{"rootKey":"root-a","moduleId":"other","lastOpened":"","nameKey":"a"},
+            {"rootKey":"root-b","moduleId":"local","lastOpened":"","nameKey":"b"},
+            {"rootKey":"root-c","moduleId":"community","lastOpened":"","nameKey":"c"}],
+        "installed":[{"moduleId":"external","nameKey":"e"},{"moduleId":"local","nameKey":"l"},{"moduleId":"community","nameKey":"c"}],
+        "sourceIds":["external","community"]});
+    assert_eq!(
+        operation(14, input.to_string().as_bytes()).unwrap(),
+        json!({"local":[{"kind":"registered","index":0},{"kind":"candidate","index":1}],"external":[2]})
+    );
+    assert_eq!(operation(12,br#"{"projectId":"p","available":true,"identityMatches":false,"readOnly":true,"referenceExists":true}"#).unwrap(),json!({"status":"replaced","contextId":"project:p"}));
+    assert_eq!(operation(13,br#"{"items":[{"directory":false,"sortKey":"a"},{"directory":true,"sortKey":"b"},{"directory":true,"sortKey":"b"}]}"#).unwrap(),json!([1,2,0]));
+}

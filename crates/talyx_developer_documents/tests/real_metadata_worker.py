@@ -23,7 +23,7 @@ async def run_mode(root,lib=None):
         os.environ[PATH]=str(lib);os.environ[HASH]=hashlib.sha256(lib.read_bytes()).hexdigest()
     else:os.environ.pop(PATH,None);os.environ.pop(HASH,None)
     async with running(root,official_root=REPO/"modules",only={"developer"},wait=("developer",)) as host:
-        assert any("Native Developer document domain loaded ABI 2" in line for line in host.process("developer").output)==bool(lib)
+        assert any("Native Developer document domain loaded ABI 3" in line for line in host.process("developer").output)==bool(lib)
         ws=await host.workspace("Disposable native metadata fixture")
         count=0
         async def call(name,value):

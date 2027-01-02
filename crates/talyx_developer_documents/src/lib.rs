@@ -320,6 +320,94 @@ fn history_select(v: &Value) -> Result<Value> {
         keys.iter().position(|value| value.as_str() == Some(id))
     ))
 }
+fn project_summary(v: &Value) -> Result<Value> {
+    let available = v["available"].as_bool().ok_or(INVALID)?;
+    let matched = v["identityMatches"].as_bool().ok_or(INVALID)?;
+    let reference = v["readOnly"].as_bool().ok_or(INVALID)?;
+    let reference_exists = v["referenceExists"].as_bool().ok_or(INVALID)?;
+    let status = if !available {
+        "unavailable"
+    } else if !matched {
+        "replaced"
+    } else if reference {
+        if reference_exists {
+            "reference"
+        } else {
+            "unavailable"
+        }
+    } else {
+        "available"
+    };
+    Ok(json!({"status":status,"contextId":format!("project:{}",str_field(v,"projectId")?)}))
+}
+fn tree_order(v: &Value) -> Result<Value> {
+    let items = v["items"].as_array().ok_or(INVALID)?;
+    let mut rows = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        rows.push((
+            item["directory"].as_bool().ok_or(INVALID)?,
+            str_field(item, "sortKey")?,
+            index,
+        ))
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    Ok(json!(
+        rows.into_iter().map(|(_, _, i)| i).collect::<Vec<_>>()
+    ))
+}
+fn portal_catalog(v: &Value) -> Result<Value> {
+    let registered = v["registered"].as_array().ok_or(INVALID)?;
+    let candidates = v["candidates"].as_array().ok_or(INVALID)?;
+    let installed = v["installed"].as_array().ok_or(INVALID)?;
+    let known_sources: BTreeSet<&str> = v["sourceIds"]
+        .as_array()
+        .ok_or(INVALID)?
+        .iter()
+        .map(|x| x.as_str().ok_or(INVALID))
+        .collect::<Result<_>>()?;
+    let mut roots = BTreeSet::new();
+    let mut module_ids = BTreeSet::new();
+    let mut local = Vec::new();
+    for (index, row) in registered.iter().enumerate() {
+        roots.insert(str_field(row, "rootKey")?);
+        if let Some(mid) = row["moduleId"].as_str().filter(|s| !s.is_empty()) {
+            module_ids.insert(mid);
+        }
+        local.push((
+            "registered",
+            index,
+            str_field(row, "lastOpened")?,
+            str_field(row, "nameKey")?,
+        ));
+    }
+    for (index, row) in candidates.iter().enumerate() {
+        let root = str_field(row, "rootKey")?;
+        let mid = str_field(row, "moduleId")?;
+        if roots.contains(root) || known_sources.contains(mid) {
+            continue;
+        }
+        roots.insert(root);
+        module_ids.insert(mid);
+        local.push((
+            "candidate",
+            index,
+            str_field(row, "lastOpened")?,
+            str_field(row, "nameKey")?,
+        ));
+    }
+    local.sort_by(|a, b| b.2.cmp(a.2).then(b.3.cmp(a.3)));
+    let mut external = Vec::new();
+    for (index, row) in installed.iter().enumerate() {
+        if !module_ids.contains(str_field(row, "moduleId")?) {
+            external.push((str_field(row, "nameKey")?, index));
+        }
+    }
+    external.sort_by(|a, b| a.0.cmp(b.0));
+    Ok(
+        json!({"local":local.into_iter().map(|(kind,index,_,_)|json!({"kind":kind,"index":index})).collect::<Vec<_>>(),
+              "external":external.into_iter().map(|(_,index)|index).collect::<Vec<_>>()}),
+    )
+}
 pub fn decode_source(bytes: &[u8]) -> Result<&str> {
     let raw = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
     let text = std::str::from_utf8(raw).map_err(|_| "binary_resource")?;
@@ -354,12 +442,15 @@ pub fn operation(op: u32, input: &[u8]) -> Result<Value> {
         8 => checkpoint_order(&v),
         9 => checkpoint_select(&v),
         10 => history_select(&v),
+        12 => project_summary(&v),
+        13 => tree_order(&v),
+        14 => portal_catalog(&v),
         _ => Err(INVALID),
     }
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn talyx_developer_documents_abi() -> u32 {
-    2
+    3
 }
 /// Safety: caller retains readable input (or null for zero bytes) until return.
 /// Returned allocation belongs to this library and must be freed exactly once

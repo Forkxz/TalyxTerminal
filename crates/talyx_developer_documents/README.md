@@ -17,6 +17,10 @@ called by the original Developer worker:
   keep-BOM decode.
 - Canonical checkpoint source ordering / duplicate rejection and exact subset
   selection. Opaque snapshots and original canonical digest stay in Python.
+- Project status projection and directory-first tree ordering from original
+  filesystem/identity facts and original Python Unicode casefold keys.
+- Developer portal registered/candidate/external classification, duplicate
+  root/module handling and stable ordering of original discovered metadata.
 
 The original Python `DocumentService` and `ProjectService` remain the only
 authorities for project ACL, path identity, original lock lifetimes, public
@@ -44,7 +48,7 @@ TALYX_DEVELOPER_DOCUMENTS_NATIVE_SHA256=<exact verified built artifact SHA256>
 
 Build in this crate with `cargo build --locked`. The library path and digest
 are process deployment settings, not user document data, not public actions
-and not a per-call choice. ABI 2, an absolute artifact path and an exact
+and not a per-call choice. ABI 3, an absolute artifact path and an exact
 SHA-256 are checked before loading; an explicitly misconfigured opt-in fails
 closed rather than silently switching during writes. The adapter does not
 read any file selected by an editor. This isolated Linux build and worker-mode
@@ -75,12 +79,14 @@ PYTHONPATH=.:sdk python -B crates/talyx_developer_documents/tests/differential.p
 PYTHONPATH=.:sdk python -B crates/talyx_developer_documents/tests/real_worker.py /absolute/path/to/libtalyx_developer_documents.so
 PYTHONPATH=.:sdk python -B crates/talyx_developer_documents/tests/metadata.py /absolute/path/to/libtalyx_developer_documents.so
 PYTHONPATH=.:sdk python -B crates/talyx_developer_documents/tests/real_metadata_worker.py /absolute/path/to/libtalyx_developer_documents.so
+PYTHONPATH=.:sdk python -B crates/talyx_developer_documents/tests/project_portal.py /absolute/path/to/libtalyx_developer_documents.so
+PYTHONPATH=.:sdk python -B crates/talyx_developer_documents/tests/real_project_worker.py /absolute/path/to/libtalyx_developer_documents.so
 ```
 
 The pure oracle tests compare against the existing Python implementation:
 2,500 synthetic line-edit cases, 507 UTF-8/BOM/binary cases, 2,700 transition
 cases (each covers reload, snapshot, edit and save patches), wrong pinned
-artifact refused. Five Rust semantic tests also pass. The actual matched
+artifact refused. Six Rust semantic tests also pass. The actual matched
 worker fixture starts original default and native-enabled Host/Developer,
 then separately restarts each, compares 16 actual receipts/bytes and verifies
 the original native loader startup log, actual Unicode/CRLF line editing and
@@ -93,8 +99,9 @@ The UI crate `talyx_developer_native` is separate; its authenticated fixture
 workflows can be rerun with the same opt-in environment variables to exercise
 the existing original worker with the native pure-domain implementation.
 
-ABI 2 adds the history/checkpoint metadata operations; an obsolete ABI 1
-artifact is rejected during opt-in initialization. The original/default
+ABI 2 added the history/checkpoint metadata operations; ABI 3 adds project
+and portal metadata. Obsolete ABI 1/2 artifacts are rejected during opt-in
+initialization. The original/default
 mode continues to use the Python retention oracle and original checkpoint
 implementation.
 
@@ -111,3 +118,20 @@ latest and oldest retained texts ("value-51" and "value-02"), initial
 revision evicted; captures two actual documents and reads identical selected
 texts via the original checkpoint authority. No synthetic lowered threshold
 was used in that actual worker path.
+
+Project/portal verification covers 16 availability/reference combinations,
+500 directory-order cases (including Unicode casefold collisions), 1,800
+registered/candidate/external classification cases including duplicates and
+stable ties. The actual original and native-enabled Host/Developer workers
+each accepted nine public calls and returned identical directory-first
+Unicode tree order, actual available/unavailable/replaced project states,
+reference read-only behavior, registered external module in local project
+list, an unregistered developer folder in local list, and a catalogued
+external module only in external list. The original Host supplies a fallback
+local source for every catalogued module; the unregistered local fixture is
+created after catalog discovery, not installed or launched. Only the
+original Developer process runs in the fixture. Python still performs all
+project ID/path/identity checks and authorized manifest reads, retrieves
+original Host state and module sources, formats original opaque metadata,
+and owns project registration/storage. Native catalog output is a checked
+position plan, not paths, installation actions or runtime commands.

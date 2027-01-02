@@ -38,7 +38,7 @@ class NativeDocuments:
         library = ctypes.CDLL(str(path))
         library.talyx_developer_documents_abi.argtypes = []
         library.talyx_developer_documents_abi.restype = ctypes.c_uint32
-        if library.talyx_developer_documents_abi() != 2:
+        if library.talyx_developer_documents_abi() != 3:
             raise RuntimeError("Unsupported Developer document domain ABI")
         self._call = library.talyx_developer_documents_call
         self._call.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t]
@@ -48,7 +48,7 @@ class NativeDocuments:
         self._free.restype = None
         # Keep library alive as long as the function addresses are held.
         self._library = library
-        logging.getLogger(__name__).info("Native Developer document domain loaded ABI 2")
+        logging.getLogger(__name__).info("Native Developer document domain loaded ABI 3")
 
     def _decode(self, code: int, payload: bytes):
         ptr = self._call(code, payload, len(payload))
@@ -148,6 +148,33 @@ class NativeDocuments:
         if type(selected) is not int or not 0 <= selected < len(revision_ids) or revision_ids[selected] != revision_id:
             raise RuntimeError("Native Developer history selection was invalid")
         return selected
+
+    def project_summary(self, project_id, available, identity_matches, read_only, reference_exists):
+        return self._json(12, {"projectId": project_id, "available": available,
+                               "identityMatches": identity_matches, "readOnly": read_only,
+                               "referenceExists": reference_exists})
+
+    def tree_order(self, items):
+        result = self._positions(self._json(13, {"items": items}), len(items), sorted_order=False)
+        if len(result) != len(items):
+            raise RuntimeError("Native Developer tree order was incomplete")
+        return result
+
+    def portal_catalog(self, registered, candidates, installed, source_ids):
+        plan = self._json(14, {"registered": registered, "candidates": candidates, "installed": installed, "sourceIds": source_ids})
+        local = plan.get("local") if isinstance(plan, dict) else None
+        if not isinstance(local, list):
+            raise RuntimeError("Native Developer portal returned invalid local inventory")
+        selected = set()
+        for item in local:
+            kind, index = item.get("kind"), item.get("index")
+            size = len(registered) if kind == "registered" else len(candidates) if kind == "candidate" else -1
+            if type(index) is not int or not 0 <= index < size or (kind,index) in selected:
+                raise RuntimeError("Native Developer portal returned invalid local position")
+            selected.add((kind,index))
+        if any(("registered",i) not in selected for i in range(len(registered))):
+            raise RuntimeError("Native Developer portal dropped a registered project")
+        return {"local":local,"external":self._positions(plan.get("external"),len(installed),sorted_order=False)}
 
     def decode_source(self, data: bytes, *, keep_bom=False):
         return self._decode(11 if keep_bom else 6, data)

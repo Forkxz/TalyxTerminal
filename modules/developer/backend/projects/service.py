@@ -89,6 +89,13 @@ class ProjectService:
     def summary(self, project):
         root = Path(project["root"])
         available = root.is_dir()
+        native = native_domain()
+        if native is not None:
+            matched = available and project.get("rootIdentity") == identity(root)
+            read_only = bool(project.get("readOnly"))
+            reference_exists = bool(matched and read_only and (root / project["referenceFile"]).is_file())
+            patch = native.project_summary(project["projectId"], available, matched, read_only, reference_exists)
+            return {**project, "rootUri": canonical_uri(root), "status": patch["status"], "contextId": patch["contextId"]}
         status = "available" if available else "unavailable"
         if available and project.get("rootIdentity") != identity(root):
             status = "replaced"
@@ -316,6 +323,10 @@ class ProjectService:
                 entries.append(self.stat(project_id, name))
             except (OSError, ContractError):
                 entries.append({"path": name, "kind": "unavailable", "exists": True, "version": None, "size": 0, "uri": child.as_uri()})
+        native = native_domain()
+        if native is not None:
+            order = native.tree_order([{"directory": entry["kind"] == "directory", "sortKey": entry["path"].casefold()} for entry in entries])
+            return [entries[i] for i in order]
         return sorted(entries, key=lambda entry: (entry["kind"] != "directory", entry["path"].casefold()))
 
     def read(self, project_id: str, relative: str):

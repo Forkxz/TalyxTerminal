@@ -112,4 +112,4 @@ if __name__=="__main__":
         old=mode(Path(tmp)/"old");new=mode(Path(tmp)/"new",lib)
         assert old==new
     native_domain.cache_clear()
-    print(json.dumps({"actualOriginalStoreMatched":True,"historyCaptures":len(old[0]),"sharedBlobEvictionExact":True,"checkpointBytesExact":True,"sourceUntouched":True,"abi":2}))
+    print(json.dumps({"actualOriginalStoreMatched":True,"historyCaptures":len(old[0]),"sharedBlobEvictionExact":True,"checkpointBytesExact":True,"sourceUntouched":True,"abi":3}))
