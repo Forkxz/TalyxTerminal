@@ -52,6 +52,15 @@ implementation or replacement Host.
   revoke/access data is native. Defaults read/write preserves original
   validation/merging. Existing Shell bounded read-only list_metadata is
   identical and does not read other journal tables.
+* The selected native execution coordinator actually owns the original
+  service's in-memory runner/task registry and stopping ledger, per-turn pass
+  admission and graph outcome/terminal receipt, callback retirement and next
+  scheduling decision. It uses exact non-reused generation, current asyncio
+  Task identity and original committed turn ID/workspace/conversation receipt.
+  Original async graph/provider/execution/permissions and Host effects stay
+  behind the original adapter. Original accepted-business completion inbox
+  and continuation decisions migrate under the same transaction. See
+  `EXECUTION_MIGRATION.md` for precise boundary and remaining layers.
 * Rust neither issues a tool call nor replays/executes an approval. A returned
   decision is durable data interpreted only by the existing execution bridge;
   original service checks remain authoritative.
@@ -81,6 +90,8 @@ TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
 python crates/talyx_agent_store_native/tests/child_differential.py "$CARGO_TARGET_DIR/python"
 TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
 python crates/talyx_agent_store_native/tests/settings_differential.py "$CARGO_TARGET_DIR/python"
+TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
+python crates/talyx_agent_store_native/tests/execution_differential.py "$CARGO_TARGET_DIR/python"
 ```
 
 The oracle drives isolated original and native databases with deterministic
@@ -101,7 +112,14 @@ The settings oracle drives model and usage records, original scope/version/
 site/identity refusals, Decimal pricing and budget admission, synthetic
 knowledge grants, reference lookup, original metadata projection under
 SQLite read-only authorizer, and exact raw DB rows; no real credentials,
-provider requests, external rate fetch or user files.
+provider requests, external rate fetch or user files. The execution oracle
+drives the actual original AgentService async task loop and real original
+durable records using only inert scripted graph receipts; checks exact
+approval/queue/supplement/business/error/stop lifecycle and current-task,
+generation, commit receipt identity. The official worker example
+`../talyx_agent_native/tests/live_execution_coordinator.py` uses the actual
+original DeepAgents graph with a local scripted model adapter in a temporary
+copied Worker (never a real provider/key/tool/network).
 
 The existing native UI actual Host fixture can use the extension through the
 official worker in its temporary module root; the exact extension import and
@@ -120,7 +138,10 @@ state machines, and original private routes are exercised with all external
 network denied by the worker fixture audit. No provider credentials, actual
 tools or real user data are used.
 
-Actual migration status is conversation, Bot durable-record/scheduling, child journal, and settings/catalog/accounting/knowledge data domains only. Remaining Python
+Actual migration status includes the conversation execution coordinator and
+original accepted-business continuation boundary, plus conversation, Bot
+durable-record/scheduling, child journal, and settings/catalog/accounting/
+knowledge data domains. Remaining Python
 execution, provider engines and original Host/SDK are intentionally retained and
 no performance improvement or whole Agent rewrite is claimed. macOS and
 Windows packaging/runtime qualification remains to be done.

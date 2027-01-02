@@ -1,14 +1,51 @@
 # Remaining native Agent execution boundary
 
-This is the next functional migration boundary, not a performance plan or a
-claim that the Python engine has been replaced. The native durable records
-already retain original identity, approval state, queued-wake, request usage,
-child record and event semantics under the original transaction owner.
+This is the remaining execution migration design and the first implemented
+coordinator boundary, not a performance claim or a complete replacement of
+the Python engine. The native durable records retain original identity,
+approval state, queued-wake, request usage, child record and event semantics
+under the original transaction owner.
+
+## Implemented coordinator boundary
+
+With the explicit disposable native flag, the original `AgentService` uses
+`ExecutionCoordinator` as its sole runner registry (no parallel Python runner
+map or stopping set). The original asyncio activity creates the actual task;
+Rust reserves the non-reused conversation generation, adopts the exact task,
+validates current-task/turn/workspace owner and gives the graph pass its own
+receipt token. An original Reviews result remains the authority for a
+waiting-approval resume. The native coordinator accepts one graph result,
+prepares an exact pause/terminal/error/cancel disposition and acknowledges
+the original store's committed turn receipt (same owner, ID and state).
+A stale, foreign, duplicate or premature task/receipt cannot retire another
+runner. Cancellation versus interruption follows the selected original stop
+ledger, and original post-completion observation failures do not replace a
+committed terminal state. Ambiguous unacknowledged durable outcomes are not
+retried via Python. Original done-callback failure classification remains
+visible as unknown execution/effects.
+
+Native `GraphAttempt` owns the original engine's resume/continuation rebuild
+state, with rebuild permitted only on the original ModelSelectionChanged
+exception. Original graph construction, checkpoint/interrupt semantics,
+model/tool/provider authority and callbacks stay in the original adapter.
+Original accepted-business completion pending, idempotent terminal receipt
+insert, waiting->queued continuation, scoped interrupted/child inbox query
+and stable consumed IDs are native data operations under the original store
+transaction; Python still observes/polls/cancels original tasks and constructs
+the original HumanMessage frames. No native capability dispatch.
+
+The selected original Python default path is preserved. The native worker
+path uses the original SDK/asyncio task owner; the official worker fixture
+injects only an entirely local scripted model *in a temporary copied module*
+with no provider transport/credentials. The separate scheduler oracle uses
+an inert synthetic graph receipt adapter, not fabricated production results.
+
 
 ## Native coordinator, original capability authority
 
-Start by moving the conversation's engine coordination state, not provider SDK
-transport or the Host security boundary. Represent a session as explicit
+Continue by moving the still-Python graph stage coordination state and
+checkpoint/interrupt adapter, not provider SDK transport or the Host security
+boundary. Represent a session as explicit
 conversation, workspace, turn and graph generation with one outstanding
 logical model request, checkpoint, tool proposal, usage receipt, or interrupt
 identified by exact original durable IDs. Keep the original Host and Agent
@@ -20,9 +57,10 @@ return structured outcome receipts under their original scope. No second
 checkpoint or event writer, no speculative success, no automatic retry when a
 transport result is ambiguous.
 
-The implementation should first move a complete selected ordinary chat
-lifecycle (queued -> running -> response/error/interrupt -> terminal),
-then child/business continuity and Bot wake coordination with the same
+The ordinary chat runner/pass lifecycle and accepted-business completion
+domain now have a genuine selected native coordinator. Continue the
+within-graph model/tool interrupt checkpoint boundary, then independent
+child execution and Bot asynchronous wake coordination with the same
 durable/Host lifecycle. For every domain boundary, preserve cancellation,
 current generation, original usage attribution, original authorization
 scope, one-time consumptions, pause/expiry/restart and explicit failure

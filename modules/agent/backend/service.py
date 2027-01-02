@@ -82,9 +82,10 @@ class AgentService:
         self.skills = SkillsService(self.user_root / "skills")
         self.knowledge = AgentKnowledge(self)
         self.references = References(self.store)
-        self.runners, self.observers, self.steps = {}, {}, {}
+        self.execution = self.store._native_core.ExecutionCoordinator() if self.store._native_core is not None else None
+        self.runners, self.observers, self.steps = (self.execution if self.execution is not None else {}), {}, {}
         self.focused_views = set()
-        self.stopping = set()
+        self.stopping = None if self.execution is not None else set()
         self.output_reserves = {}
         self.checkpoint_connection = None
         self.engine = None
@@ -550,14 +551,42 @@ class AgentService:
         if conversation_id in self.runners:
             return
         conversation = self.store.conversation(conversation_id)
-        task = self.background(conversation["workspaceId"], conversation["title"], self._run(conversation_id, resume=resume))
-        self.runners[conversation_id] = task
+        generation = None
+        if self.execution is not None:
+            generation = self.execution.reserve(conversation_id, conversation["workspaceId"], resume)
+            if generation is None:
+                return
+        coroutine = self._run(conversation_id, resume=resume, generation=generation)
+        try:
+            task = self.background(conversation["workspaceId"], conversation["title"], coroutine)
+        except BaseException:
+            if self.execution is not None:
+                self.execution.abandon_reservation(conversation_id, generation)
+                coroutine.close()
+            raise
+        if self.execution is not None:
+            self.execution.attach(conversation_id, generation, task)
+        else:
+            self.runners[conversation_id] = task
+        def schedule_next(pending, cancelled):
+            if self.execution is not None:
+                review_ready = bool(pending and pending["state"] != "queued" and not cancelled
+                                    and pending["interrupts"] and Reviews.decisions(self.store, pending))
+                next_resume = self.execution.next_after_retire(cancelled, pending["state"] if pending else None, review_ready)
+                if next_resume is not None:
+                    self.schedule(conversation_id, resume=next_resume)
+            elif pending is not None and pending["state"] == "queued":
+                self.schedule(conversation_id)
+            elif not cancelled and pending is not None and pending["interrupts"] and Reviews.decisions(self.store, pending):
+                self.schedule(conversation_id, resume=True)
         def finished(completed):
-            self.runners.pop(conversation_id, None)
+            if self.execution is not None:
+                if not self.execution.retire(conversation_id, generation, completed):
+                    return
+            else:
+                self.runners.pop(conversation_id, None)
             if completed.cancelled():
-                pending = self.store.active(conversation_id)
-                if pending is not None and pending["state"] == "queued":
-                    self.schedule(conversation_id)
+                schedule_next(self.store.active(conversation_id), True)
                 return
             error = completed.exception()
             if error is not None:
@@ -568,11 +597,7 @@ class AgentService:
                     self.store.state(turn["id"], "failed", error=failure)
                     self.store.card(conversation_id, turn["id"], {"id": "error_" + turn["id"], "type": "error", **failure})
                 asyncio.get_running_loop().call_exception_handler({"message": "Agent graph failed", "exception": error, "task": completed})  # i18n: ignore (log)
-            pending = self.store.active(conversation_id)
-            if pending is not None and pending["state"] == "queued":
-                self.schedule(conversation_id)
-            elif pending is not None and pending["interrupts"] and Reviews.decisions(self.store, pending):
-                self.schedule(conversation_id, resume=True)
+            schedule_next(self.store.active(conversation_id), False)
         task.add_done_callback(finished)
 
     def run_steps(self, turn):
@@ -593,10 +618,41 @@ class AgentService:
         activity = self.ctx.activity(workspace, title, origin="ai")
         return activity.add_task(asyncio.get_running_loop().create_task(coroutine))
 
-    async def _run(self, conversation_id, *, resume):
+    async def _run(self, conversation_id, *, resume, generation=None):
         while (turn := self.store.active(conversation_id)) is not None:
-            if turn["state"] == "waiting_approval" and not (resume and Reviews.decisions(self.store, turn)):
+            token = None
+            if self.execution is not None:
+                review_ready = bool(turn["state"] == "waiting_approval" and resume and Reviews.decisions(self.store, turn))
+                admitted = self.execution.begin_pass(conversation_id, generation, turn, review_ready, asyncio.current_task())
+                if admitted is None:
+                    return
+                token, resume = admitted
+            elif turn["state"] == "waiting_approval" and not (resume and Reviews.decisions(self.store, turn)):
                 return
+            def settle(kind, fallback, error=None):
+                if self.execution is None:
+                    if fallback != "pause":
+                        self.store.state(turn["id"], fallback, error=error)
+                    return
+                requested = self.execution.prepare_outcome(conversation_id, generation, token, turn["id"], kind)
+                try:
+                    receipt = self.store.turn(turn["id"]) if requested == "pause" else self.store.state(turn["id"], requested, error=error)
+                except BaseException:
+                    # Original post-commit event delivery can fail after SQLite
+                    # durably accepted a terminal state. Observe that exact
+                    # receipt without writing/retrying, then preserve the
+                    # original callback failure for its existing handler.
+                    if requested != "pause":
+                        try:
+                            observed = self.store.turn(turn["id"])
+                            if observed["state"] in {"completed", "failed", "cancelled", "interrupted", "budget_exceeded"}:
+                                self.execution.acknowledge(conversation_id, generation, token, turn["id"], requested, observed)
+                        except BaseException:
+                            # Ambiguous durable outcome remains unacknowledged.
+                            # Native prepare will refuse a second mutation.
+                            pass
+                    raise
+                self.execution.acknowledge(conversation_id, generation, token, turn["id"], requested, receipt)
             self.store.state(turn["id"], "running")
             try:
                 minutes = self.store.defaults(turn["workspaceId"], kind="bot")["botRunMinutes"] if turn["unattended"] else 0
@@ -610,11 +666,14 @@ class AgentService:
                         with self.store.transaction():
                             current = self.store.turn(turn["id"])
                             self.store.save_turn({**current, "activeSeconds": used_seconds + time.monotonic() - started})
+                if self.execution is not None:
+                    completed = self.execution.engine_result(conversation_id, generation, token, turn["id"], bool(completed))
                 if not completed:
                     self.changes.card(turn)
+                    settle("pause", "pause")
                     return
                 self.changes.card(turn)
-                self.store.state(turn["id"], "completed")
+                settle("complete", "completed")
                 await self.notify_finished(turn)
                 await self.refresh_business(turn)
                 current = self.store.conversation(conversation_id)
@@ -627,20 +686,22 @@ class AgentService:
             except TimeoutError:
                 self.store.invalidate_approvals(turn["id"], "This turn timed out; its approval is no longer valid")
                 error = {"code": "run_timeout", "message": t("This background run reached its working time limit.")}
-                self.store.state(turn["id"], "failed", error=error)
+                settle("timeout", "failed", error)
                 self.runtime_card(turn, {"id": "error_" + turn["id"], "type": "error", **error})
                 self.changes.card(turn)
             except ContextOverflowError:
                 failure = {"code": "context_window_exceeded", "message": t("The request and selected tools do not fit this model's context window. Reduce the input or choose a larger window.")}
-                self.store.state(turn["id"], "failed", error=failure)
+                settle("context", "failed", failure)
                 self.store.card(conversation_id, turn["id"], {"id": "error_" + turn["id"], "type": "error", **failure})
                 self.changes.card(turn)
             except asyncio.CancelledError:
-                self.store.state(turn["id"], "cancelled" if turn["id"] in self.stopping else "interrupted")
+                fallback = "cancelled" if self.execution is None and turn["id"] in self.stopping else "interrupted"
+                settle("cancel", fallback)
                 self.changes.card(turn)
                 raise
             except ContractError as error:
-                self.store.state(turn["id"], "budget_exceeded" if error.code == "budget_exceeded" else "failed", error=error.to_dict())
+                settle("budget" if error.code == "budget_exceeded" else "contract",
+                       "budget_exceeded" if error.code == "budget_exceeded" else "failed", error.to_dict())
                 self.store.card(conversation_id, turn["id"], {"id": "error_" + turn["id"], "type": "error", "code": error.code,
                     "message": error.message, "details": error.details})
                 self.changes.card(turn)
@@ -652,19 +713,22 @@ class AgentService:
                         LOG.warning("Spending limit toast notification failed: %s", exc)
             except PROVIDER_ERRORS as error:
                 failure = provider_error(error)
-                self.store.state(turn["id"], "failed", error=failure)
+                settle("provider", "failed", failure)
                 self.store.card(conversation_id, turn["id"], {"id": "error_" + turn["id"], "type": "error", **failure})
                 self.changes.card(turn)
             except GraphRecursionError:
                 failure = {"code": "step_limit", "message": t("The agent reached its turn step limit; review its completed work before continuing")}
-                self.store.state(turn["id"], "failed", error=failure)
+                settle("recursion", "failed", failure)
                 self.store.card(conversation_id, turn["id"], {"id": "error_" + turn["id"], "type": "error", **failure})
                 self.changes.card(turn)
             finally:
                 # What this pass of the run kept in memory; a later pass reads its steps back from the card.
                 self.steps.pop(turn["id"], None)
                 self.output_reserves.pop(turn["id"], None)
-                self.stopping.discard(turn["id"])
+                if self.execution is not None:
+                    self.execution.end_pass(conversation_id, generation, token, turn["id"])
+                else:
+                    self.stopping.discard(turn["id"])
             resume = False
 
     async def notify_finished(self, turn):
@@ -697,7 +761,10 @@ class AgentService:
         self.store.conversation(conversation_id, workspace)
         turns = [json.loads(row[0]) for row in self.store.db.execute("SELECT value FROM turns WHERE conversation=? AND state IN ('queued','running','waiting_approval','waiting_business','stopping') ORDER BY created", (conversation_id,))]
         for turn in turns:
-            self.stopping.add(turn["id"])
+            if self.execution is not None:
+                self.execution.mark_stopping(turn["id"])
+            else:
+                self.stopping.add(turn["id"])
             self.store.state(turn["id"], "stopping")
         for row in self.store.db.execute("SELECT id FROM child_runs WHERE conversation=? AND json_extract(value,'$.state') NOT IN ('completed','failed','cancelled','interrupted')", (conversation_id,)).fetchall():
             await self.children.stop(row[0], workspace, conversation_id, resume_parent=False)

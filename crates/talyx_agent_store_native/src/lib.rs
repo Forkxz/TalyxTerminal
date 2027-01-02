@@ -6,9 +6,11 @@ use pyo3::{
 };
 mod bot;
 mod child;
+mod execution;
 mod settings_domain;
 use bot::*;
 use child::*;
+use execution::*;
 use settings_domain::*;
 type O<'p> = Bound<'p, PyAny>;
 type D<'p> = Bound<'p, PyDict>;
@@ -737,6 +739,8 @@ fn delete(s: &O<'_>, id: &O<'_>) -> PyResult<()> {
 }
 #[pymodule]
 fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<ExecutionCoordinator>()?;
+    m.add_class::<GraphAttempt>()?;
     macro_rules! add{($($f:ident),*)=>{$(m.add_function(wrap_pyfunction!($f,m)?)?;)*};}
     add!(
         conversation,
@@ -817,7 +821,11 @@ fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         prefs_overrides,
         prefs_global,
         prefs_write_override,
-        prefs_write_global
+        prefs_write_global,
+        completion_pending,
+        completion_record,
+        completion_groups,
+        completion_consume
     );
     Ok(())
 }

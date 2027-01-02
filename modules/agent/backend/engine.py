@@ -59,11 +59,21 @@ class ConversationEngine:
 
     async def run(self, turn, *, resume=False):
         continuation = turn["businessContinuation"]
+        native = self.service.store._native_core
+        attempt = native.GraphAttempt(resume, continuation) if native is not None else None
         while True:
+            if attempt is not None:
+                resume, continuation = attempt.start()
             try:
-                return await self._invoke(turn, resume=resume, continuation=continuation)
+                result = await self._invoke(turn, resume=resume, continuation=continuation)
+                if attempt is not None:
+                    attempt.finish()
+                return result
             except ModelSelectionChanged:
-                continuation, resume = True, False
+                if attempt is not None:
+                    attempt.selection_changed()
+                else:
+                    continuation, resume = True, False
             except NodeCancelledError as error:
                 raise asyncio.CancelledError from error
 

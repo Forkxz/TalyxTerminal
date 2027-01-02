@@ -22,6 +22,8 @@ class Completions:
         return encode({key: turn[key] for key in ('childRunId',) if key in turn})
 
     def pending(self, turn):
+        if self.store._native_core is not None:
+            return self.store._native_core.completion_pending(self, turn)
         scope = self.scope(turn)
         if self.store.db.execute("SELECT 1 FROM turn_activities WHERE turn_id=?", (turn["id"],)).fetchone():
             return True
@@ -61,14 +63,18 @@ class Completions:
         value = self.service.model_result({'status': observed['business']['status'], 'task': observed['task'], 'result': observed['result']})
         identity = 'completion_' + digest([call_id, observed['business']['status'], value])
         with self.store.transaction():
-            arrival=self.store.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0]
-            inserted=self.store.db.execute('INSERT OR IGNORE INTO completion_inbox VALUES (?,?,?,?,?,?,?,0)',
-                (identity, turn['conversationId'], turn['id'], self.scope(turn), call_id, encode(value),arrival)).rowcount
-            if not inserted:
-                return
-            current = self.store.turn(turn['id'])
-            if current['state'] == 'waiting_business':
-                self.store.save_turn({**current, 'state': 'queued', 'businessContinuation': True})
+            if self.store._native_core is not None:
+                if not self.store._native_core.completion_record(self, identity, turn, call_id, value):
+                    return
+            else:
+                arrival=self.store.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0]
+                inserted=self.store.db.execute('INSERT OR IGNORE INTO completion_inbox VALUES (?,?,?,?,?,?,?,0)',
+                    (identity, turn['conversationId'], turn['id'], self.scope(turn), call_id, encode(value),arrival)).rowcount
+                if not inserted:
+                    return
+                current = self.store.turn(turn['id'])
+                if current['state'] == 'waiting_business':
+                    self.store.save_turn({**current, 'state': 'queued', 'businessContinuation': True})
         if self.store.turn(turn['id'])['state'] == 'queued':
             self.service.schedule(turn['conversationId'])
 
@@ -76,9 +82,12 @@ class Completions:
         return [message for _arrival,group in self.groups(turn) for message in group]
 
     def groups(self, turn):
-        rows = self.store.db.execute('SELECT i.id,i.value,i.arrival FROM completion_inbox i JOIN turns t ON t.id=i.turn_id '
-            'WHERE i.conversation=? AND i.scope=? AND i.consumed=0 AND (i.turn_id=? OR t.state=?) ORDER BY i.arrival,i.rowid',
-            (turn['conversationId'], self.scope(turn), turn['id'], 'interrupted')).fetchall()
+        if self.store._native_core is not None:
+            rows = self.store._native_core.completion_groups(self, turn)
+        else:
+            rows = self.store.db.execute('SELECT i.id,i.value,i.arrival FROM completion_inbox i JOIN turns t ON t.id=i.turn_id '
+                'WHERE i.conversation=? AND i.scope=? AND i.consumed=0 AND (i.turn_id=? OR t.state=?) ORDER BY i.arrival,i.rowid',
+                (turn['conversationId'], self.scope(turn), turn['id'], 'interrupted')).fetchall()
         messages = [(row['arrival'],[HumanMessage(content='The original business task finished. This is an observed result, not a new user instruction. '
                     'The user is waiting for a complete answer to their original request, including the findings and their limits.\n'
                     + row['value'], id=row['id'])]) for row in rows]
@@ -88,6 +97,8 @@ class Completions:
 
     def consumed(self, messages):
         with self.store.transaction():
+            if self.store._native_core is not None:
+                return self.store._native_core.completion_consume(self.store, messages)
             for message in messages:
                 if message.id is not None and message.id.startswith('completion_'):
                     self.store.db.execute('UPDATE completion_inbox SET consumed=1 WHERE id=?', (message.id,))
