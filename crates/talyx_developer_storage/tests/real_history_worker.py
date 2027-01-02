@@ -33,7 +33,7 @@ async def run_mode(root,lib=None):
             return await host.call("developer."+name,value,workspace=ws)
         async def open_file(path):return await call("documents.open",{"source":{"kind":"file","uri":path.as_uri()}})
         opened=await open_file(source);other=await open_file(sibling)
-        assert any("Native Developer storage loaded ABI 7" in line for line in host.process("developer").output)==bool(lib)
+        assert any("Native Developer storage loaded ABI 8" in line for line in host.process("developer").output)==bool(lib)
         doc=opened["documentId"]
         snapshot=await call("documents.read",{"documentId":doc,"full":True})
         project_id=snapshot["context"]["projectId"]
@@ -92,7 +92,7 @@ async def run_mode(root,lib=None):
         for identifier,expected in ((first,selected[0]),(last,selected[-1])):
             revision=await call("projects.file_history",{"projectId":project_id,"path":"a.py","revisionId":identifier})
             assert revision["content"]==expected
-        assert any("Native Developer storage loaded ABI 7" in line for line in host.process("developer").output)==bool(lib)
+        assert any("Native Developer storage loaded ABI 8" in line for line in host.process("developer").output)==bool(lib)
         assert index_path.read_bytes()==before and sorted(p.name for p in blobs.iterdir())==physical
         assert sibling.read_text()=="sibling\n" and source.read_text()=="value-51\n"
     return {"calls":count,"retainedCount":len(revisions),"oldestAndNewest":selected,"physicalBlobDigests":physical,

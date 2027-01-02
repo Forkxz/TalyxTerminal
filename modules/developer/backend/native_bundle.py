@@ -25,7 +25,7 @@ DOMAINS = {
     "documents": (3, "ctypes"),
     "journal": (1, "pyo3"),
     "packaging": (2, "pyo3"),
-    "storage": (7, "pyo3"),
+    "storage": (8, "pyo3"),
     "language": (2, "pyo3"),
 }
 MANIFEST_ENV = "TALYX_DEVELOPER_NATIVE_BUNDLE"

@@ -43,7 +43,7 @@ def observed(host, manifest, expected):
         value=json.loads(manifest.read_text())
         assert f"source={value['source']['commit']}" in output
         assert f"manifest={expected}" in output
-        assert "domains=documents:3,journal:1,packaging:2,storage:7,language:2" in output
+        assert "domains=documents:3,journal:1,packaging:2,storage:8,language:2" in output
 
 async def exercise(root,manifest=None,expected=None):
     root.mkdir();mode(manifest,expected)

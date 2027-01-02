@@ -35,7 +35,7 @@ def native_storage():
         raise RuntimeError("Native Developer storage artifact is not a compatible Python extension")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    if module.abi_version() != 7:
+    if module.abi_version() != 8:
         raise RuntimeError("Unsupported native Developer storage ABI")
-    logging.getLogger(__name__).info("Native Developer storage loaded ABI 7")
+    logging.getLogger(__name__).info("Native Developer storage loaded ABI 8")
     return module

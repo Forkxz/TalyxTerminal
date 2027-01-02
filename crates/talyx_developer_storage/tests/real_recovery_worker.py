@@ -35,7 +35,7 @@ async def run_mode(root,lib=None):
             raise AssertionError(expected)
         opened=await call("documents.open",{"source":{"kind":"file","uri":source.as_uri()}})
         id=opened["documentId"]
-        assert any("Native Developer storage loaded ABI 7" in line for line in host.process("developer").output)==bool(lib)
+        assert any("Native Developer storage loaded ABI 8" in line for line in host.process("developer").output)==bool(lib)
         clean=await call("documents.save",{"documentId":id,"expectedVersion":opened["version"]})
         assert clean["status"]=="clean"
         draft=await call("documents.edit",{"documentId":id,"expectedVersion":opened["version"],"content":"mine\r\n"})
@@ -66,7 +66,7 @@ async def run_mode(root,lib=None):
             calls+=1
             return await host.call("developer."+action,payload,workspace=workspace)
         resumed=await call("documents.read",{"documentId":id,"full":True})
-        assert any("Native Developer storage loaded ABI 7" in line for line in host.process("developer").output)==bool(lib)
+        assert any("Native Developer storage loaded ABI 8" in line for line in host.process("developer").output)==bool(lib)
         assert resumed["documentId"]==id and resumed["version"]==draft["version"]
         assert resumed["content"]=="pending after restart" and resumed["dirty"] and recovery.read_bytes()==pending
         source.write_bytes(b"external after restart\r\n")

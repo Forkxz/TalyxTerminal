@@ -34,7 +34,7 @@ async def run_mode(root,lib=None):
         changed=await call("documents.edit",{"documentId":id,"expectedVersion":opened["version"],"content":"新😀\r\n"})
         saved=await call("documents.save",{"documentId":id,"expectedVersion":changed["version"]})
         assert saved["status"]=="saved" and source.read_bytes()=="新😀\r\n".encode()
-        assert any("Native Developer storage loaded ABI 7" in line for line in host.process("developer").output)==bool(lib)
+        assert any("Native Developer storage loaded ABI 8" in line for line in host.process("developer").output)==bool(lib)
         state=await call("documents.read",{"documentId":id,"full":True})
         assert state["sourceVersion"]==hashlib.sha256(source.read_bytes()).hexdigest()
         steps.append((state["version"],state["sourceVersion"],state["content"],source.read_bytes().hex()))
@@ -79,7 +79,7 @@ async def run_mode(root,lib=None):
         edited=await call("documents.edit",{"documentId":fresh["documentId"],"expectedVersion":state["version"],"content":"after restart\n"})
         saved=await call("documents.save",{"documentId":fresh["documentId"],"expectedVersion":edited["version"]})
         assert saved["status"]=="saved" and source.read_bytes()==b"after restart\n"
-        assert any("Native Developer storage loaded ABI 7" in line for line in host.process("developer").output)==bool(lib)
+        assert any("Native Developer storage loaded ABI 8" in line for line in host.process("developer").output)==bool(lib)
         again=await call("documents.create_checkpoint",{"submissionId":"after-restart","documents":[{"documentId":fresh["documentId"],"expectedVersion":saved["version"]}]})
         fixed=await call("documents.read_checkpoint",{"checkpoint":again["checkpoint"],"sourceKey":again["documents"][0]["sourceKey"]})
         assert fixed["content"]=="after restart\n"

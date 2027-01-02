@@ -13,6 +13,7 @@ from talyx_sdk.i18n import t
 
 from .checkpoints import digest
 from .service import origin
+from ..native_storage import native_storage
 
 # An answer stays under the platform's limit for what one call returns to AI.
 PAGE_BYTES = 18000
@@ -115,6 +116,9 @@ async def create_checkpoint(documents, value):
     if previous:
         return previous
     async with documents.lock:
+        storage = native_storage()
+        if storage is not None:
+            return storage.checkpoint_capture(documents, value["submissionId"], request)
         captured = []
         for selection in request:
             record = documents.record(selection["documentId"])
@@ -135,28 +139,32 @@ async def restore_checkpoint(documents, value, call):
             document_id = (await documents.open({"source": saved["source"]}, call))["documentId"]
             result["documentId"] = document_id
             async with documents.lock:
-                record = copy.deepcopy(documents.record(document_id))
-                result.update(version=record["version"], sourceVersion=record["baseVersion"])
-                resolution = resolutions.get(saved["sourceKey"])
-                matches = record["baseVersion"] == saved["sourceVersion"]
-                accepted = (record["version"] == resolution["expectedVersion"] and record["baseVersion"] == resolution["expectedSourceVersion"]) \
-                    if resolution else matches and not record["conflict"] and (
-                        record["documentId"] == saved["capturedDocumentId"] and record["version"] == saved["version"]
-                        or record["content"] == record["baseContent"] == saved["baseContent"])
-                if record["readOnly"]:
-                    result.update(status="read_only", message=t("This source is read-only."))
-                elif record["content"] == saved["content"] and not record["conflict"] and record["externalState"] == "present":
-                    result["status"] = "unchanged"
-                elif not accepted:
-                    result.update(status="conflict", message=t("Current input and the saved version are both kept. Compare before replacing."))
+                storage = native_storage()
+                if storage is not None:
+                    storage.checkpoint_restore_apply(documents, document_id, saved, resolutions, result, call, origin, t)
                 else:
-                    if resolution:
-                        preserved = {"capturedDocumentId": document_id, "source": record["source"], "name": record["name"],
-                                     "content": record["content"], "version": record["version"], "baseContent": record["baseContent"],
-                                     "sourceVersion": record["baseVersion"]}
-                        result["preservedCheckpoint"] = documents.checkpoints.create("restore:" + uuid4().hex, [], [preserved])["checkpoint"]
-                    restored = documents.set_content(record, saved["content"], origin(call))
-                    result.update(status="restored", version=restored["version"])
+                    record = copy.deepcopy(documents.record(document_id))
+                    result.update(version=record["version"], sourceVersion=record["baseVersion"])
+                    resolution = resolutions.get(saved["sourceKey"])
+                    matches = record["baseVersion"] == saved["sourceVersion"]
+                    accepted = (record["version"] == resolution["expectedVersion"] and record["baseVersion"] == resolution["expectedSourceVersion"]) \
+                        if resolution else matches and not record["conflict"] and (
+                            record["documentId"] == saved["capturedDocumentId"] and record["version"] == saved["version"]
+                            or record["content"] == record["baseContent"] == saved["baseContent"])
+                    if record["readOnly"]:
+                        result.update(status="read_only", message=t("This source is read-only."))
+                    elif record["content"] == saved["content"] and not record["conflict"] and record["externalState"] == "present":
+                        result["status"] = "unchanged"
+                    elif not accepted:
+                        result.update(status="conflict", message=t("Current input and the saved version are both kept. Compare before replacing."))
+                    else:
+                        if resolution:
+                            preserved = {"capturedDocumentId": document_id, "source": record["source"], "name": record["name"],
+                                         "content": record["content"], "version": record["version"], "baseContent": record["baseContent"],
+                                         "sourceVersion": record["baseVersion"]}
+                            result["preservedCheckpoint"] = documents.checkpoints.create("restore:" + uuid4().hex, [], [preserved])["checkpoint"]
+                        restored = documents.set_content(record, saved["content"], origin(call))
+                        result.update(status="restored", version=restored["version"])
         except ContractError as exc:
             result.update(status="conflict" if exc.code == "conflict" else "unavailable", message=exc.message)
         results.append(result)

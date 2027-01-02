@@ -8,6 +8,8 @@ use pyo3::{
 };
 type O<'p> = Bound<'p, PyAny>;
 type D<'p> = Bound<'p, PyDict>;
+mod checkpoints;
+use checkpoints::*;
 mod recovery;
 use recovery::*;
 
@@ -44,7 +46,7 @@ fn contract(error_class: &O<'_>, translate: &O<'_>, code: &str, message: &str) -
 }
 #[pyfunction]
 fn abi_version() -> u32 {
-    7
+    8
 }
 
 /// Original caller owns ProjectService.lock across this whole operation.
@@ -1344,6 +1346,13 @@ fn talyx_developer_storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(abi_version, m)?)?;
     m.add_function(wrap_pyfunction!(project_write, m)?)?;
     m.add_function(wrap_pyfunction!(checkpoint_commit, m)?)?;
+    m.add_function(wrap_pyfunction!(checkpoint_load, m)?)?;
+    m.add_function(wrap_pyfunction!(checkpoint_summary, m)?)?;
+    m.add_function(wrap_pyfunction!(checkpoint_submission, m)?)?;
+    m.add_function(wrap_pyfunction!(checkpoint_read, m)?)?;
+    m.add_function(wrap_pyfunction!(checkpoint_release, m)?)?;
+    m.add_function(wrap_pyfunction!(checkpoint_capture, m)?)?;
+    m.add_function(wrap_pyfunction!(checkpoint_restore_apply, m)?)?;
     m.add_function(wrap_pyfunction!(batch_write, m)?)?;
     m.add_function(wrap_pyfunction!(restore_revision, m)?)?;
     m.add_function(wrap_pyfunction!(project_open, m)?)?;

@@ -48,6 +48,9 @@ class CheckpointStore:
         return hashlib.sha256(submission_id.encode("utf-8")).hexdigest()
 
     def _load(self, checkpoint_id: str):
+        storage = native_storage()
+        if storage is not None:
+            return storage.checkpoint_load(self, checkpoint_id, digest, t, ContractError)
         if not isinstance(checkpoint_id, str) or re.fullmatch(r"[0-9a-f]{64}", checkpoint_id) is None:
             raise ContractError("invalid_input", t("The saved document checkpoint reference is invalid."))
         path = self.root / (checkpoint_id + ".json")
@@ -63,6 +66,9 @@ class CheckpointStore:
 
     def submission(self, submission_id: str, request: list[dict]):
         with self.lock:
+            storage = native_storage()
+            if storage is not None:
+                return storage.checkpoint_submission(self, submission_id, request, t, ContractError)
             record = self._load(self.key(submission_id))
             if record and record["request"] != request:
                 raise ContractError("conflict", t("This checkpoint submission already captured a different document selection. Use a new submission identity."))
@@ -70,6 +76,9 @@ class CheckpointStore:
 
     @staticmethod
     def summary(record: dict):
+        storage = native_storage()
+        if storage is not None:
+            return storage.checkpoint_summary(record)
         return {"checkpoint": record["checkpoint"], "documents": [{key: value for key, value in item.items() if key not in {"content", "baseContent"}} for item in record["documents"]]}
 
     def create(self, submission_id: str, request: list[dict], documents: list[dict], *, max_bytes=MAX_BYTES):
@@ -106,6 +115,9 @@ class CheckpointStore:
 
     def read(self, checkpoint: dict, source_keys: list[str] | None = None):
         with self.lock:
+            storage = native_storage()
+            if storage is not None:
+                return storage.checkpoint_read(self, checkpoint, source_keys, t, ContractError)
             record = self._load(checkpoint.get("checkpointId"))
             if not record:
                 raise ContractError("source_unavailable", t("The saved source checkpoint is unavailable. Keep the workspace and current edits."))
@@ -122,6 +134,9 @@ class CheckpointStore:
 
     def release(self, checkpoint):
         with self.lock:
+            storage = native_storage()
+            if storage is not None:
+                return storage.checkpoint_release(self, checkpoint, t, ContractError)
             record = self._load(checkpoint["checkpointId"])
             if record is not None:
                 if record["checkpoint"] != checkpoint:
