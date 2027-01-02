@@ -4,3 +4,6 @@ _talyx_quant_rank.*.so
 _talyx_quant_rank.pyd
 _talyx_quant_rank.*.pyd
 _talyx_quant_rank.dylib
+
+# Verified local program bundle; built by the Quant-specific builder.
+_rank_bundle/

@@ -867,10 +867,14 @@ def test_quant_native_rank_backend_in_actual_signal_worker(tmp_path: Path):
         pytest.skip("build native Quant rank extension first")
     expected=metrics._rank_core.source_hash()
     abi=metrics._rank_core.abi_version()
+    from modules.quant.native.rank_core import provenance
+    expected_provenance=provenance()
     root,symbols=synthetic_market_root(tmp_path)
     async def scenario():
         async with real_modules(tmp_path,"quant",root=root) as platform:
             ws=await platform.workspace("Native rank provenance fixture")
+            worker_pid=platform.process("quant").process.pid
+            assert worker_pid>0
             for symbol in symbols:
                 cached=await platform.call("market.read_data",{"symbols":[symbol],"timeframe":"1d",
                     "start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},workspace=ws)
@@ -881,9 +885,30 @@ def test_quant_native_rank_backend_in_actual_signal_worker(tmp_path: Path):
             code=f"""import pandas as pd
 import numpy as np
 from quant.native import metrics as rank_metrics
+from quant.native.rank_core import provenance
+from quant.native.signal_engine import generators as generators
 
 def compute(data):
     assert rank_metrics.rank_backend() == "rust"
+    assert provenance() == {expected_provenance!r}
+    assert generators._combiner_core is rank_metrics._rank_core
+    # Prove this actual isolated child takes the ordinary native combiner,
+    # not only the parent extension import or original NumPy fallback.
+    f = np.arange(2*5*3,dtype=float).reshape(2,5,3)
+    ic = np.full((5,2), 0.25)
+    eligible = np.ones((5,3), dtype=bool)
+    close = np.arange(5, dtype=np.int64)
+    def deny_fallback(*args, **kwargs):
+        raise AssertionError("unexpected original combiner fallback")
+    previous = generators._python_combine_factor_domain
+    generators._python_combine_factor_domain = deny_fallback
+    try:
+        weights, values = generators._combine_factor_domain(f,ic,eligible,close,None,
+            lag=1,win=2,min_days=1,weighting="rolling_ic",negative_ic="allow_flip",cov_thresh=0.3)
+        np.testing.assert_array_equal(weights[1:],np.full((4,2),0.5))
+        np.testing.assert_array_equal(values[1:],(f[0,1:]+f[1,1:])/2)
+    finally:
+        generators._python_combine_factor_domain = previous
     assert rank_metrics._rank_core.abi_version() == {abi!r}
     assert rank_metrics._rank_core.source_hash() == {expected!r}
     original = data.close.to_numpy(dtype=float)
@@ -917,7 +942,7 @@ def compute(data):
                 assert out["feed"]["run_part"]==await route(platform,"quant","GET",f"/runs/{run_id}?part=results",ws)
                 native.frame()
                 print("QUANT_RANK_WORKER_PROOF",json.dumps({"abi":abi,"sourceHash":expected,
-                    "actualRunId":run_id,"frame":native.frames[-1],"metrics":task["result"]["metrics"]},sort_keys=True))
+                    "actualRunId":run_id,"workerPid":worker_pid,"frame":native.frames[-1],"provenance":expected_provenance,"metrics":task["result"]["metrics"]},sort_keys=True))
             finally:
                 native.close()
     run(scenario())
