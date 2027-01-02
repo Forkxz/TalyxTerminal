@@ -166,6 +166,51 @@ async def main():
                             assert s["botThread"]["id"]==bot and s["botThread"]["blocks"]
                             bot_frame=await pump({"op":"frame"})
                             assert bot_frame["shapes"]>15
+                            # Real management: only synthetic idle bots, no model, no actual execution.
+                            s=await pump({"op":"botCreate","name":"Native second bot","duty":""})
+                            other_bot=s["selectedBot"]
+                            assert other_bot and other_bot!=bot
+                            s=await pump({"op":"botRename","name":"Renamed native bot"})
+                            assert next(b for b in s["bots"]["bots"] if b["id"]==other_bot)["name"]=="Renamed native bot"
+                            s=await pump({"op":"botDuty","duty":"Offline fixture, do not execute"})
+                            assert next(b for b in s["bots"]["bots"] if b["id"]==other_bot)["duty"]=="Offline fixture, do not execute"
+                            s=await pump({"op":"botPin","value":True})
+                            assert next(b for b in s["bots"]["bots"] if b["id"]==other_bot)["pinned"]
+                            s=await pump({"op":"botHide","value":True})
+                            assert next(b for b in s["bots"]["bots"] if b["id"]==other_bot)["hidden"]
+                            s=await pump({"op":"botHide","value":False})
+                            assert not next(b for b in s["bots"]["bots"] if b["id"]==other_bot)["hidden"]
+                            # No model; existing original route rejects and sends nothing.
+                            bot_before=s["botThread"]
+                            s=await pump({"op":"botSend","text":"Offline no model refusal"},expected_refusal=True)
+                            assert refused==["model_missing","model_missing"] and s["botThread"]==bot_before
+                            # Inactive at creation; next enabled occurrence far in future, then pause/delete.
+                            # Original scheduler owns recurrence; no test run and no external provider.
+                            s=await pump({"op":"botSchedule","spec":{"name":"Fixture inactive schedule","instruction":"No model or external work",
+                                "when":"Annually on December 31 UTC","rrule":"FREQ=YEARLY;BYMONTH=12;BYMONTHDAY=31;BYHOUR=23;BYMINUTE=59","zone":"UTC","active":False}})
+                            r=next(b for b in s["bots"]["bots"] if b["id"]==other_bot)["routines"]
+                            assert len(r)==1 and not r[0]["active"]
+                            routine=r[0]["id"]
+                            s=await pump({"op":"routineEdit","id":routine,"name":"Renamed fixture routine","instruction":"Offline no-op"})
+                            r=next(b for b in s["bots"]["bots"] if b["id"]==other_bot)["routines"][0]
+                            assert r["name"]=="Renamed fixture routine" and r["instruction"]=="Offline no-op"
+                            s=await pump({"op":"routineToggle","id":routine,"active":True})
+                            assert next(b for b in s["bots"]["bots"] if b["id"]==other_bot)["routines"][0]["active"]
+                            s=await pump({"op":"routineToggle","id":routine,"active":False})
+                            assert not next(b for b in s["bots"]["bots"] if b["id"]==other_bot)["routines"][0]["active"]
+                            s=await pump({"op":"routineDelete","id":routine})
+                            assert not next(b for b in s["bots"]["bots"] if b["id"]==other_bot)["routines"]
+                            s=await pump({"op":"groupCreate","members":[bot,other_bot]})
+                            group=s["selectedBot"]
+                            assert group and set(next(g for g in s["bots"]["groups"] if g["id"]==group)["members"])=={bot,other_bot}
+                            s=await pump({"op":"botRename","name":"Native fixture group"})
+                            assert next(g for g in s["bots"]["groups"] if g["id"]==group)["name"]=="Native fixture group"
+                            s=await pump({"op":"botDelete"})
+                            assert s["selectedBot"] is None and not s["bots"]["groups"]
+                            s=await pump({"op":"selectBot","id":other_bot})
+                            s=await pump({"op":"botDelete"})
+                            assert s["selectedBot"] is None and [b["id"] for b in s["bots"]["bots"]]==[bot]
+                            s=await pump({"op":"selectBot","id":bot})
                             s=await pump({"op":"mode","mode":"chats"})
                             assert s["selected"]==created and s["state"]["botLineId"]==bot
                             # fresh panel with old saved foreign selection: original
@@ -178,10 +223,10 @@ async def main():
                             assert f"ready {p.process('agent').process.pid}" in audit.read_text().splitlines()
                             await pump({"op":"leave"})
                             proof={"authRefusal":unauth.status_code,"foreignRefusal":rejected["error"]["code"],
-                                   "listCountBefore":26,"nativeCreated":True,"originalEvent":True,"noModelRefusal":refused,
+                                   "listCountBefore":26,"nativeCreated":True,"originalEvent":True,"noModelRefusal":refused,"botManagement":True,"groupManagement":True,"scheduledRoutineLifecycle":True,
                                    "chatFrameShapes":frame["shapes"],"botFrameShapes":bot_frame["shapes"],
                                    "routeCalls":observed,"networkAudit":audit.read_text()}
-                            print("PASS original authenticated window + Host + official Agent: native list pagination, restore, rename, pin, authoritative event, model refusal, archive, create, bot thread, stale/foreign selection, egui frames")
+                            print("PASS original authenticated window + Host + official Agent: native list pagination, restore, rename, pin, authoritative event, model refusal, archive, create, bot thread/management/group/schedule, stale/foreign selection, egui frames")
                             print(json.dumps(proof,indent=2))
                         finally:
                             driver.stdin.close()

@@ -1,6 +1,7 @@
-use crate::{AgentController, Mode};
+use crate::{AgentController, Mode, ScheduledRoutine};
 use egui::{Color32, RichText, ScrollArea, TextEdit, Ui};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 /// Render only the Agent panel interior; Shell owns outer dock, typography,
 /// panel visibility, auth transport, and persistent state coordination.
@@ -15,6 +16,25 @@ pub struct AgentPane {
     selected_for_rename: Option<String>,
     confirm: Option<(String, u64)>,
     new_model: Option<String>,
+    bot_name: String,
+    bot_duty: String,
+    group_members: BTreeSet<String>,
+    show_hidden_bots: bool,
+    bot_draft: String,
+    bot_edit_name: String,
+    bot_edit_duty: String,
+    bot_editor: Option<String>,
+    bot_delete_confirm: Option<String>,
+    routine_name: String,
+    routine_instruction: String,
+    routine_when: String,
+    routine_rrule: String,
+    routine_zone: String,
+    routine_active: bool,
+    routine_delete_confirm: Option<String>,
+    routine_editor: Option<String>,
+    routine_edit_name: String,
+    routine_edit_instruction: String,
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -31,6 +51,8 @@ impl AgentPane {
     pub fn new() -> Self {
         Self {
             include_view: true,
+            routine_zone: "UTC".into(),
+            routine_rrule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0;BYSECOND=0".into(),
             ..Self::default()
         }
     }
@@ -80,7 +102,7 @@ impl AgentPane {
             Mode::Bots => self.bots(ui, c),
         }
         ui.separator();
-        ui.small("Native Agent • original execution and permissions • remaining settings, file attachments, routines and bot editing in legacy Agent");
+        ui.small("Native Agent • original execution and permissions • remaining settings, attachments, advanced event routines in legacy Agent");
     }
     fn chats(&mut self, ui: &mut Ui, c: &mut AgentController) {
         let rows = c.conversations.clone();
@@ -331,6 +353,20 @@ impl AgentPane {
                     let state = text(card, "state");
                     heading(ui, &format!("Approval · {state}"));
                     ui.label(text(card, "action"));
+                    if let Some(risks) = card
+                        .get("proposal")
+                        .and_then(|p| p.get("risks"))
+                        .and_then(Value::as_array)
+                    {
+                        ui.small(format!(
+                            "Effects: {}",
+                            risks
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
                     if let Some(input) = card.get("input") {
                         ui.monospace(serde_json::to_string_pretty(input).unwrap_or_default());
                     }
@@ -429,23 +465,87 @@ impl AgentPane {
         });
     }
     fn bots(&mut self, ui: &mut Ui, c: &mut AgentController) {
+        if let Some((line, sent)) = c.take_sent_bot_text() {
+            if c.selected_bot() == Some(&line) && self.bot_draft == sent {
+                self.bot_draft.clear();
+            }
+        }
         let data = c.bots.clone().unwrap_or(Value::Null);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(180.);
+                ui.set_width(200.);
                 heading(ui, "Bots and groups");
+                ui.collapsing("New bot", |ui| {
+                    ui.add(TextEdit::singleline(&mut self.bot_name).hint_text("Name"));
+                    ui.add(
+                        TextEdit::multiline(&mut self.bot_duty)
+                            .hint_text("Duty")
+                            .desired_rows(2),
+                    );
+                    if ui
+                        .add_enabled(
+                            !c.bot_writing() && !self.bot_name.trim().is_empty(),
+                            egui::Button::new("Create bot"),
+                        )
+                        .clicked()
+                    {
+                        c.create_bot(&self.bot_name, &self.bot_duty);
+                    }
+                });
+                ui.collapsing("New group", |ui| {
+                    if let Some(rows) = data.get("bots").and_then(Value::as_array) {
+                        let available: BTreeSet<_> = rows
+                            .iter()
+                            .filter(|r| !truth(r, "hidden"))
+                            .map(|r| text(r, "id"))
+                            .collect();
+                        self.group_members.retain(|key| available.contains(key));
+                        for bot in rows.iter().filter(|r| !truth(r, "hidden")) {
+                            let id = text(bot, "id");
+                            let mut checked = self.group_members.contains(&id);
+                            if ui.checkbox(&mut checked, text(bot, "name")).changed() {
+                                if checked {
+                                    self.group_members.insert(id);
+                                } else {
+                                    self.group_members.remove(&id);
+                                }
+                            }
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            !c.bot_writing() && self.group_members.len() >= 2,
+                            egui::Button::new("Create group"),
+                        )
+                        .clicked()
+                    {
+                        let members = self.group_members.iter().cloned().collect::<Vec<_>>();
+                        c.create_group(&members);
+                    }
+                });
+                ui.checkbox(&mut self.show_hidden_bots, "Show hidden");
                 ScrollArea::vertical()
                     .id_salt("native-bot-list")
+                    .max_height(ui.available_height().max(120.))
                     .show(ui, |ui| {
                         for key in ["bots", "groups"] {
                             if let Some(rows) = data.get(key).and_then(Value::as_array) {
                                 for row in rows {
+                                    if truth(row, "hidden") && !self.show_hidden_bots {
+                                        continue;
+                                    }
                                     let line = text(row, "id");
                                     let title = text(row, "name");
+                                    let mark = if truth(row, "pinned") { "★ " } else { "" };
+                                    let status = text(row, "state");
                                     if ui
-                                        .selectable_label(c.selected_bot() == Some(&line), title)
+                                        .selectable_label(
+                                            c.selected_bot() == Some(&line),
+                                            format!("{mark}{title} {status}"),
+                                        )
                                         .clicked()
                                     {
+                                        self.confirm = None;
                                         c.select_bot(&line);
                                     }
                                 }
@@ -455,22 +555,145 @@ impl AgentPane {
             });
             ui.separator();
             ui.vertical(|ui| {
-                let Some(thread) = c.bot_thread.clone() else {
+                ui.set_width(ui.available_width().max(100.));
+                let Some(line) = c.selected_bot().map(str::to_owned) else {
                     ui.weak("Select a bot or group.");
                     return;
                 };
-                let line = text(&thread, "id");
-                heading(ui, &format!("Bot thread · {line}"));
-                if truth(&thread, "running") {
-                    ui.label("Running");
+                let Some(entry) = c.bot_entry(&line).cloned() else {
+                    ui.weak("Awaiting bot list");
+                    return;
+                };
+                if self.bot_editor.as_deref() != Some(&line) {
+                    self.bot_editor = Some(line.clone());
+                    self.bot_edit_name = text(&entry, "name");
+                    self.bot_edit_duty = text(&entry, "duty");
+                    self.bot_draft.clear();
+                    self.bot_delete_confirm = None;
+                    self.confirm = None;
+                    self.routine_delete_confirm = None;
+                    self.routine_editor = None;
+                    self.routine_name.clear();
+                    self.routine_instruction.clear();
+                    self.routine_when.clear();
+                    self.routine_active = false;
                 }
+                heading(ui, &text(&entry, "name"));
+                ui.small(format!(
+                    "{} · {}",
+                    text(&entry, "state"),
+                    text(&entry, "permission")
+                ));
+                if let Some(reason) = entry.get("unavailableReason").and_then(Value::as_str) {
+                    ui.colored_label(Color32::YELLOW, reason);
+                }
+                ui.collapsing("Manage", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.bot_edit_name)
+                                .hint_text("Name")
+                                .desired_width(150.),
+                        );
+                        if ui
+                            .add_enabled(!c.bot_writing(), egui::Button::new("Rename"))
+                            .clicked()
+                        {
+                            c.rename_bot(&self.bot_edit_name);
+                        }
+                        let pinned = truth(&entry, "pinned");
+                        let hidden = truth(&entry, "hidden");
+                        if ui
+                            .add_enabled(
+                                !c.bot_writing(),
+                                egui::Button::new(if pinned { "Unpin" } else { "Pin" }),
+                            )
+                            .clicked()
+                        {
+                            c.set_bot_pinned(!pinned);
+                        }
+                        if ui
+                            .add_enabled(
+                                !c.bot_writing(),
+                                egui::Button::new(if hidden { "Show" } else { "Hide" }),
+                            )
+                            .clicked()
+                        {
+                            c.set_bot_hidden(!hidden);
+                        }
+                    });
+                    if entry.get("duty").is_some() {
+                        ui.add(
+                            TextEdit::multiline(&mut self.bot_edit_duty)
+                                .hint_text("Duty")
+                                .desired_rows(2),
+                        );
+                        if ui
+                            .add_enabled(!c.bot_writing(), egui::Button::new("Save duty"))
+                            .clicked()
+                        {
+                            c.change_bot_duty(&self.bot_edit_duty);
+                        }
+                    }
+                    if self.bot_delete_confirm.as_deref() == Some(&line) {
+                        ui.colored_label(Color32::YELLOW, "Delete this bot/group and its thread?");
+                        ui.horizontal(|ui| {
+                            if ui.button("Confirm delete").clicked() && c.delete_bot_entry() {
+                                self.bot_delete_confirm = None;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.bot_delete_confirm = None;
+                            }
+                        });
+                    } else if ui.button("Delete…").clicked() {
+                        self.bot_delete_confirm = Some(line.clone());
+                    }
+                });
+                if entry.get("routines").is_some() {
+                    ui.collapsing("Routines", |ui| self.routines(ui, c, &entry));
+                }
+                let Some(thread) = c.bot_thread.clone() else {
+                    ui.weak("Awaiting original thread");
+                    return;
+                };
+                if truth(&thread, "running") {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Running");
+                        if ui
+                            .add_enabled(!c.bot_writing(), egui::Button::new("Stop"))
+                            .clicked()
+                        {
+                            c.stop_bot();
+                        }
+                    });
+                }
+                for skipped in &c.skipped_bot_recipients {
+                    ui.colored_label(
+                        Color32::YELLOW,
+                        format!(
+                            "{} did not receive the last message: {}",
+                            text(skipped, "name"),
+                            text(skipped, "reason")
+                        ),
+                    );
+                }
+                let scroll_h = (ui.available_height() - 100.).max(100.);
                 ScrollArea::vertical()
                     .id_salt(("native-bot-thread", line))
+                    .max_height(scroll_h)
+                    .stick_to_bottom(true)
                     .show(ui, |ui| {
                         if let Some(blocks) = thread.get("blocks").and_then(Value::as_array) {
                             for block in blocks {
                                 ui.separator();
                                 ui.small(text(block, "at"));
+                                if let Some(wake) = block.get("wake") {
+                                    ui.small(format!(
+                                        "{} · {}",
+                                        text(wake, "kind"),
+                                        text(wake, "routine")
+                                    ));
+                                }
                                 if let Some(items) = block.get("items").and_then(Value::as_array) {
                                     for item in items {
                                         heading(ui, &text(item, "kind"));
@@ -479,21 +702,183 @@ impl AgentPane {
                                 }
                                 if let Some(s) = block.get("snapshot") {
                                     if let Some(cards) = s.get("cards").and_then(Value::as_array) {
-                                        // Bot decisions are not routed through Chat controller; no
-                                        // actionable false authority under bot mode.
                                         for card in cards {
-                                            let kind = text(card, "type");
-                                            heading(ui, &kind);
-                                            ui.label(text(card, "text"));
-                                            ui.label(text(card, "title"));
+                                            if text(card, "type") == "approval"
+                                                && text(card, "state") == "waiting"
+                                            {
+                                                let id = text(card, "id");
+                                                heading(
+                                                    ui,
+                                                    &format!("Approval · {}", text(card, "action")),
+                                                );
+                                                if let Some(risks) = card
+                                                    .get("proposal")
+                                                    .and_then(|p| p.get("risks"))
+                                                    .and_then(Value::as_array)
+                                                {
+                                                    ui.small(format!(
+                                                        "Effects: {}",
+                                                        risks
+                                                            .iter()
+                                                            .filter_map(Value::as_str)
+                                                            .collect::<Vec<_>>()
+                                                            .join(", ")
+                                                    ));
+                                                }
+                                                if let Some(input) = card.get("input") {
+                                                    ui.monospace(
+                                                        serde_json::to_string_pretty(input)
+                                                            .unwrap_or_default(),
+                                                    );
+                                                }
+                                                if let Some(version) =
+                                                    card.get("version").and_then(Value::as_u64)
+                                                {
+                                                    if self.confirm.as_ref()
+                                                        == Some(&(id.clone(), version))
+                                                    {
+                                                        ui.colored_label(
+                                                            Color32::YELLOW,
+                                                            "Allow once?",
+                                                        );
+                                                        ui.horizontal(|ui| {
+                                                            if ui.button("Confirm allow").clicked()
+                                                                && c.bot_decide(&id, version, true)
+                                                            {
+                                                                self.confirm = None;
+                                                            }
+                                                            if ui.button("Cancel").clicked() {
+                                                                self.confirm = None;
+                                                            }
+                                                        });
+                                                    } else {
+                                                        ui.horizontal(|ui| {
+                                                            if ui.button("Review allow").clicked() {
+                                                                self.confirm =
+                                                                    Some((id.clone(), version));
+                                                            }
+                                                            if ui.button("Deny").clicked() {
+                                                                c.bot_decide(&id, version, false);
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            } else {
+                                                heading(ui, &text(card, "type"));
+                                                ui.label(text(card, "text"));
+                                                ui.label(text(card, "title"));
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     });
-                ui.weak("Bot messaging, routines and settings remain in the original Agent.");
+                ui.add(
+                    TextEdit::multiline(&mut self.bot_draft)
+                        .hint_text("Message selected bot or group")
+                        .desired_rows(3)
+                        .desired_width(ui.available_width()),
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !c.bot_writing() && !self.bot_draft.trim().is_empty(),
+                            egui::Button::new("Send"),
+                        )
+                        .clicked()
+                    {
+                        c.send_bot_text(&self.bot_draft, false);
+                    }
+                    ui.small(
+                        "Original recipient/permission handling; partial delivery is reported.",
+                    );
+                });
             });
+        });
+    }
+    fn routines(&mut self, ui: &mut Ui, c: &mut AgentController, entry: &Value) {
+        if let Some(rows) = entry.get("routines").and_then(Value::as_array) {
+            for row in rows {
+                let rid = text(row, "id");
+                let name = text(row, "name");
+                let active = truth(row, "active");
+                ui.push_id(&rid, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        heading(ui, &name);
+                        let when = row
+                            .get("when")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(" · ")
+                            })
+                            .unwrap_or_default();
+                        ui.label(when);
+                        if ui
+                            .add_enabled(
+                                !c.bot_writing(),
+                                egui::Button::new(if active { "Pause" } else { "Enable" }),
+                            )
+                            .clicked()
+                        {
+                            c.toggle_bot_routine(&rid, !active);
+                        }
+                        if ui.button("Edit").clicked() {
+                            self.routine_editor = Some(rid.clone());
+                            self.routine_edit_name = name.clone();
+                            self.routine_edit_instruction = text(row, "instruction");
+                        }
+                        if ui.button("Delete…").clicked() {
+                            self.routine_delete_confirm = Some(rid.clone());
+                        }
+                    });
+                    if self.routine_editor.as_deref() == Some(&rid) {
+                        ui.add(TextEdit::singleline(&mut self.routine_edit_name).hint_text("Name"));
+                        ui.add(
+                            TextEdit::multiline(&mut self.routine_edit_instruction)
+                                .hint_text("Instruction")
+                                .desired_rows(2),
+                        );
+                        if ui
+                            .add_enabled(!c.bot_writing(), egui::Button::new("Save changes"))
+                            .clicked()
+                            && c.edit_bot_routine(
+                                &rid,
+                                &self.routine_edit_name,
+                                &self.routine_edit_instruction,
+                            )
+                        {
+                            self.routine_editor = None;
+                        }
+                    }
+                    if self.routine_delete_confirm.as_deref() == Some(&rid) {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(Color32::YELLOW, "Delete routine? Past runs remain.");
+                            if ui.button("Confirm delete").clicked() && c.delete_bot_routine(&rid) {
+                                self.routine_delete_confirm = None;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.routine_delete_confirm = None;
+                            }
+                        });
+                    }
+                });
+            }
+        }
+        ui.collapsing("New scheduled routine",|ui|{
+            ui.add(TextEdit::singleline(&mut self.routine_name).hint_text("Name"));
+            ui.add(TextEdit::multiline(&mut self.routine_instruction).hint_text("Instruction").desired_rows(2));
+            ui.add(TextEdit::singleline(&mut self.routine_when).hint_text("When, in words"));
+            ui.add(TextEdit::singleline(&mut self.routine_zone).hint_text("IANA time zone"));
+            ui.add(TextEdit::singleline(&mut self.routine_rrule).hint_text("RRULE"));
+            ui.checkbox(&mut self.routine_active,"Enable immediately");
+            if ui.add_enabled(!c.bot_writing(),egui::Button::new("Save routine")).clicked(){
+                c.save_bot_schedule(&ScheduledRoutine{name:self.routine_name.clone(),instruction:self.routine_instruction.clone(),when:self.routine_when.clone(),rrule:self.routine_rrule.clone(),zone:self.routine_zone.clone(),active:self.routine_active});
+            }
+            ui.small("Original scheduler validates recurrence; event triggers and test runs remain in legacy Agent.");
         });
     }
 }

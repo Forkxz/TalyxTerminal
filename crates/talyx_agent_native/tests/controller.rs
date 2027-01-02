@@ -161,3 +161,53 @@ fn egui_panel_mount_and_draw_actual_controller() {
     out.textures_delta.clear();
     assert!(c.take_requests().is_empty()); // rendering has no side-effect
 }
+
+#[test]
+fn bot_commands_use_authoritative_targets_and_original_partial_send_receipt() {
+    let state = serde_json::from_value(json!({"mode":"bots","botLineId":"bot"})).unwrap();
+    let mut c = AgentController::new(scope(), state).unwrap();
+    let initial = c.take_requests();
+    feed(&mut c, &find(&initial, "read"), json!({"models":[]})).unwrap();
+    let bots = json!({"bots":[{"id":"bot","name":"Fixture","routines":[{"id":"r1","active":false}]},
+        {"id":"other","name":"Other","routines":[]}],"groups":[],"sections":[]});
+    feed(&mut c, &find(&initial, "list"), bots.clone()).unwrap();
+    let r = find(&c.take_requests(), "read");
+    let mut bot_snapshot = snapshot("bot-conversation", 3);
+    bot_snapshot["cards"] = json!([{"id":"approval","type":"approval","version":2,"state":"waiting",
+        "conversationId":"bot-conversation","action":"fixture"}]);
+    let thread =
+        json!({"id":"bot","blocks":[{"id":"block","snapshot":bot_snapshot}],"running":false});
+    feed(&mut c, &r, thread.clone()).unwrap();
+    assert!(!c.toggle_bot_routine("foreign", true));
+    assert!(!c.create_group(&["bot".into(), "bot".into()]));
+    assert!(!c.bot_decide("approval", 1, true));
+    assert!(c.bot_decide("approval", 2, false));
+    let decision = find(&c.take_requests(), "decide");
+    assert_eq!(decision.route, Route::Conversation);
+    assert_eq!(
+        decision.value,
+        json!({"approvalId":"approval","version":2,"decision":"deny","reason":""})
+    );
+    feed(&mut c, &decision, Value::Null).unwrap();
+    let refreshed = find(&c.take_requests(), "list");
+    feed(&mut c, &refreshed, bots.clone()).unwrap();
+    let rethread = find(&c.take_requests(), "read");
+    feed(&mut c, &rethread, thread.clone()).unwrap();
+    assert!(c.send_bot_text("A group message", false));
+    assert!(!c.send_bot_text("No implicit resubmit", false));
+    let send = find(&c.take_requests(), "send");
+    assert_eq!(send.route, Route::Bots);
+    assert_eq!(send.value["id"], "bot");
+    feed(
+        &mut c,
+        &send,
+        json!({"skipped":[{"botId":"other","name":"Other","reason":"No model"}]}),
+    )
+    .unwrap();
+    assert_eq!(c.skipped_bot_recipients.len(), 1);
+    assert_eq!(
+        c.take_sent_bot_text(),
+        Some(("bot".into(), "A group message".into()))
+    );
+    assert_eq!(c.bot_thread.as_ref().unwrap(), &thread); // no optimistic message
+}

@@ -104,6 +104,13 @@ enum Pending {
     Settings,
     Bots,
     BotThread { line: String },
+    BotCreate,
+    BotPatch { line: String },
+    BotDelete { line: String },
+    BotSend { line: String, text: String },
+    BotStop { line: String },
+    BotRoutine { line: String },
+    BotDecision { line: String },
     Create,
     Update { chat: String, archive: bool },
     Send { chat: String, text: String },
@@ -112,6 +119,31 @@ enum Pending {
     Plan { chat: String },
     Presence,
 }
+/// The existing scheduled routine route payload. Creating or enabling a
+/// routine is an explicit user action; the original worker owns scheduling.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScheduledRoutine {
+    pub name: String,
+    pub instruction: String,
+    pub when: String,
+    pub rrule: String,
+    pub zone: String,
+    pub active: bool,
+}
+impl ScheduledRoutine {
+    fn valid(&self) -> bool {
+        [
+            &self.name,
+            &self.instruction,
+            &self.when,
+            &self.rrule,
+            &self.zone,
+        ]
+        .iter()
+        .all(|s| !s.trim().is_empty())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -197,6 +229,8 @@ pub struct AgentController {
     pub bot_thread: Option<Value>,
     pub error: Option<String>,
     sent_text: Option<(String, String)>,
+    sent_bot_text: Option<(String, String)>,
+    pub skipped_bot_recipients: Vec<Value>,
     pub visible: bool,
     pub active: bool,
 }
@@ -224,6 +258,8 @@ impl AgentController {
             bot_thread: None,
             error: None,
             sent_text: None,
+            sent_bot_text: None,
+            skipped_bot_recipients: vec![],
             visible: false,
             active: false,
         };
@@ -463,6 +499,269 @@ impl AgentController {
             "read",
             json!({"id":line}),
         );
+        true
+    }
+    pub fn bot_writing(&self) -> bool {
+        self.any(|p| {
+            matches!(
+                p,
+                Pending::BotCreate
+                    | Pending::BotPatch { .. }
+                    | Pending::BotDelete { .. }
+                    | Pending::BotSend { .. }
+                    | Pending::BotStop { .. }
+                    | Pending::BotRoutine { .. }
+                    | Pending::BotDecision { .. }
+            )
+        })
+    }
+    pub fn take_sent_bot_text(&mut self) -> Option<(String, String)> {
+        self.sent_bot_text.take()
+    }
+    pub fn bot_entry(&self, line: &str) -> Option<&Value> {
+        let data = self.bots.as_ref()?;
+        ["bots", "groups"]
+            .iter()
+            .filter_map(|k| data.get(k).and_then(Value::as_array))
+            .flatten()
+            .find(|e| id(e) == Some(line))
+    }
+    fn is_bot(&self, line: &str) -> bool {
+        self.bots
+            .as_ref()
+            .and_then(|b| b.get("bots"))
+            .and_then(Value::as_array)
+            .is_some_and(|rows| rows.iter().any(|e| id(e) == Some(line)))
+    }
+    fn bot_target(&self) -> Option<String> {
+        if self.mode() != Mode::Bots || self.bot_writing() {
+            return None;
+        }
+        let line = self.selected_bot.clone()?;
+        self.bot_entry(&line)?;
+        Some(line)
+    }
+    pub fn create_bot(&mut self, name: &str, duty: &str) -> bool {
+        if self.mode() != Mode::Bots || self.bot_writing() || name.trim().is_empty() {
+            return false;
+        }
+        self.request(
+            Pending::BotCreate,
+            Route::Bots,
+            "create",
+            json!({"name":name.trim(),"duty":duty.trim()}),
+        );
+        true
+    }
+    pub fn create_group(&mut self, members: &[String]) -> bool {
+        if self.mode() != Mode::Bots || self.bot_writing() || members.len() < 2 {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        if members.iter().any(|m| !self.is_bot(m) || !seen.insert(m)) {
+            return false;
+        }
+        self.request(
+            Pending::BotCreate,
+            Route::Bots,
+            "create_group",
+            json!({"members":members}),
+        );
+        true
+    }
+    fn patch_bot(&mut self, changes: Value) -> bool {
+        let Some(line) = self.bot_target() else {
+            return false;
+        };
+        self.request(
+            Pending::BotPatch { line: line.clone() },
+            Route::Bots,
+            "patch",
+            json!({"id":line,"changes":changes}),
+        );
+        true
+    }
+    pub fn rename_bot(&mut self, name: &str) -> bool {
+        if name.trim().is_empty() {
+            return false;
+        }
+        self.patch_bot(json!({"name":name.trim()}))
+    }
+    pub fn change_bot_duty(&mut self, duty: &str) -> bool {
+        if !self
+            .selected_bot
+            .as_deref()
+            .is_some_and(|line| self.is_bot(line))
+        {
+            return false;
+        }
+        self.patch_bot(json!({"duty":duty}))
+    }
+    pub fn set_bot_pinned(&mut self, pinned: bool) -> bool {
+        self.patch_bot(json!({"pinned":pinned}))
+    }
+    pub fn set_bot_hidden(&mut self, hidden: bool) -> bool {
+        self.patch_bot(json!({"hidden":hidden}))
+    }
+    pub fn delete_bot_entry(&mut self) -> bool {
+        let Some(line) = self.bot_target() else {
+            return false;
+        };
+        self.request(
+            Pending::BotDelete { line: line.clone() },
+            Route::Bots,
+            "delete",
+            json!({"id":line}),
+        );
+        true
+    }
+    pub fn send_bot_text(&mut self, text: &str, include_view: bool) -> bool {
+        let Some(line) = self.bot_target() else {
+            return false;
+        };
+        if text.trim().is_empty() || text.chars().count() > 30_000 || self.bot_thread.is_none() {
+            return false;
+        }
+        // Original recipient resolution handles direct/group mentions and partial refusal.
+        self.request(
+            Pending::BotSend {
+                line: line.clone(),
+                text: text.into(),
+            },
+            Route::Bots,
+            "send",
+            json!({"id":line,"text":text,"reply":null,"includeView":include_view,"attachments":{}}),
+        );
+        true
+    }
+    pub fn stop_bot(&mut self) -> bool {
+        let Some(line) = self.bot_target() else {
+            return false;
+        };
+        if !self
+            .bot_thread
+            .as_ref()
+            .is_some_and(|t| bool_at(t, "running"))
+        {
+            return false;
+        }
+        self.request(
+            Pending::BotStop { line: line.clone() },
+            Route::Bots,
+            "stop",
+            json!({"id":line}),
+        );
+        true
+    }
+    pub fn save_bot_schedule(&mut self, spec: &ScheduledRoutine) -> bool {
+        let Some(line) = self.bot_target() else {
+            return false;
+        };
+        if !self.is_bot(&line) || !spec.valid() {
+            return false;
+        }
+        let mut value = serde_json::to_value(spec).expect("typed routine");
+        value["botId"] = json!(line);
+        self.request(
+            Pending::BotRoutine { line },
+            Route::Bots,
+            "save_routine",
+            value,
+        );
+        true
+    }
+    fn own_routine(&self, line: &str, routine: &str) -> bool {
+        self.bot_entry(line)
+            .and_then(|e| e.get("routines"))
+            .and_then(Value::as_array)
+            .is_some_and(|rows| rows.iter().any(|r| id(r) == Some(routine)))
+    }
+    pub fn toggle_bot_routine(&mut self, routine: &str, active: bool) -> bool {
+        let Some(line) = self.bot_target() else {
+            return false;
+        };
+        if !self.own_routine(&line, routine) {
+            return false;
+        }
+        self.request(
+            Pending::BotRoutine { line },
+            Route::Bots,
+            "toggle_routine",
+            json!({"id":routine,"active":active}),
+        );
+        true
+    }
+    pub fn delete_bot_routine(&mut self, routine: &str) -> bool {
+        let Some(line) = self.bot_target() else {
+            return false;
+        };
+        if !self.own_routine(&line, routine) {
+            return false;
+        }
+        self.request(
+            Pending::BotRoutine { line },
+            Route::Bots,
+            "delete_routine",
+            json!({"id":routine}),
+        );
+        true
+    }
+    pub fn edit_bot_routine(&mut self, routine: &str, name: &str, instruction: &str) -> bool {
+        let Some(line) = self.bot_target() else {
+            return false;
+        };
+        if !self.own_routine(&line, routine)
+            || name.trim().is_empty()
+            || instruction.trim().is_empty()
+        {
+            return false;
+        }
+        self.request(
+            Pending::BotRoutine { line },
+            Route::Bots,
+            "save_routine",
+            json!({"id":routine,"name":name.trim(),"instruction":instruction.trim()}),
+        );
+        true
+    }
+    /// Bot approval cards contain a conversation in the thread's authoritative
+    /// snapshot. Never infer this from the bot id or allow a stale card.
+    pub fn bot_decide(&mut self, approval: &str, version: u64, allow: bool) -> bool {
+        let Some(line) = self.bot_target() else {
+            return false;
+        };
+        let current = self
+            .bot_thread
+            .as_ref()
+            .and_then(|t| t.get("blocks"))
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks.iter().filter_map(|b| b.get("snapshot")).any(|s| {
+                    let Some(conv) = s.get("conversation") else {
+                        return false;
+                    };
+                    let Some(chat) = id(conv) else {
+                        return false;
+                    };
+                    valid_owned(conv, &self.scope, Some(chat))
+                        && s.get("cards")
+                            .and_then(Value::as_array)
+                            .is_some_and(|cards| {
+                                cards.iter().any(|c| {
+                                    id(c) == Some(approval)
+                                        && str_at(c, "type") == Some("approval")
+                                        && str_at(c, "state") == Some("waiting")
+                                        && str_at(c, "conversationId") == Some(chat)
+                                        && c.get("version").and_then(Value::as_u64) == Some(version)
+                                })
+                            })
+                })
+            });
+        if !current {
+            return false;
+        }
+        self.request(Pending::BotDecision{line},Route::Conversation,"decide",
+            json!({"approvalId":approval,"version":version,"decision":if allow{"allow"}else{"deny"},"reason":""}));
         true
     }
     pub fn refresh_current(&mut self) {
@@ -895,11 +1194,55 @@ impl AgentController {
                     {
                         return Err("Foreign or malformed bot thread".into());
                     }
+                    for block in value["blocks"].as_array().expect("checked") {
+                        if let Some(raw) = block.get("snapshot") {
+                            let snapshot: Snapshot = serde_json::from_value(raw.clone())
+                                .map_err(|_| "Malformed bot conversation snapshot")?;
+                            let chat = id(&snapshot.conversation)
+                                .ok_or("Missing bot conversation identity")?;
+                            if !valid_snapshot(&snapshot, &self.scope, chat) {
+                                return Err("Foreign bot conversation snapshot".into());
+                            }
+                        }
+                    }
                     self.bot_thread = Some(value);
                 }
                 if self.bot_dirty {
                     self.refresh_bots();
                 }
+            }
+            Pending::BotCreate => {
+                let key = id(&value)
+                    .ok_or("Missing new bot or group identity")?
+                    .to_owned();
+                if self.mode() == Mode::Bots {
+                    self.state.bot_line_id = Some(key);
+                }
+                self.refresh_bots();
+            }
+            Pending::BotDelete { line } => {
+                if self.selected_bot.as_deref() == Some(&line) {
+                    self.issue_bot_presence(None);
+                    self.selected_bot = None;
+                    self.bot_thread = None;
+                    self.state.bot_line_id = None;
+                }
+                self.refresh_bots();
+            }
+            Pending::BotSend { line, text } => {
+                let skipped = value
+                    .get("skipped")
+                    .and_then(Value::as_array)
+                    .ok_or("Invalid bot send reply")?;
+                self.skipped_bot_recipients = skipped.clone();
+                self.sent_bot_text = Some((line, text));
+                self.refresh_bots();
+            }
+            Pending::BotPatch { .. }
+            | Pending::BotStop { .. }
+            | Pending::BotRoutine { .. }
+            | Pending::BotDecision { .. } => {
+                self.refresh_bots();
             }
             Pending::Create => {
                 if !valid_owned(&value, &self.scope, None) {

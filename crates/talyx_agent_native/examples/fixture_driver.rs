@@ -53,6 +53,52 @@ fn main() {
                         v["allow"].as_bool().unwrap()
                     ))
                 }
+                "botCreate" => {
+                    accepted = json!(c.create_bot(
+                        v["name"].as_str().unwrap(),
+                        v["duty"].as_str().unwrap_or("")
+                    ))
+                }
+                "groupCreate" => {
+                    accepted = json!(c.create_group(
+                        &serde_json::from_value::<Vec<String>>(v["members"].clone()).unwrap()
+                    ))
+                }
+                "botRename" => accepted = json!(c.rename_bot(v["name"].as_str().unwrap())),
+                "botDuty" => accepted = json!(c.change_bot_duty(v["duty"].as_str().unwrap())),
+                "botPin" => accepted = json!(c.set_bot_pinned(v["value"].as_bool().unwrap())),
+                "botHide" => accepted = json!(c.set_bot_hidden(v["value"].as_bool().unwrap())),
+                "botDelete" => accepted = json!(c.delete_bot_entry()),
+                "botSend" => accepted = json!(c.send_bot_text(v["text"].as_str().unwrap(), false)),
+                "botStop" => accepted = json!(c.stop_bot()),
+                "botSchedule" => {
+                    accepted = json!(
+                        c.save_bot_schedule(&serde_json::from_value(v["spec"].clone()).unwrap())
+                    )
+                }
+                "routineEdit" => {
+                    accepted = json!(c.edit_bot_routine(
+                        v["id"].as_str().unwrap(),
+                        v["name"].as_str().unwrap(),
+                        v["instruction"].as_str().unwrap()
+                    ))
+                }
+                "routineToggle" => {
+                    accepted = json!(c.toggle_bot_routine(
+                        v["id"].as_str().unwrap(),
+                        v["active"].as_bool().unwrap()
+                    ))
+                }
+                "routineDelete" => {
+                    accepted = json!(c.delete_bot_routine(v["id"].as_str().unwrap()))
+                }
+                "botDecide" => {
+                    accepted = json!(c.bot_decide(
+                        v["id"].as_str().unwrap(),
+                        v["version"].as_u64().unwrap(),
+                        v["allow"].as_bool().unwrap()
+                    ))
+                }
                 "earlier" => c.load_earlier(),
                 "event" => {
                     let scope: Scope = serde_json::from_value(v["scope"].clone()).unwrap();

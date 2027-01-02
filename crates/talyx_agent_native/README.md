@@ -55,7 +55,8 @@ Python executor, and not enabled by any production entry point yet.
 | Conversation snapshot, ordered cards, events, rewind, earlier history, activity | Native authoritative reducer; history and rewind tested in reducer; ordinary original event tested with real Host |
 | Text composer, stop, one-time allow/deny, plan accept/skip | Native typed user intents to original routes; approval version/refusal tests; no-model refusal in real worker; successful live provider/tool execution not tested |
 | Basic message/approval/tool/card rendering | Native egui view, explicit unsupported card fallback; not equivalent rich Markdown, citations/navigation, attachment previews, task/child detail rail |
-| Bots and groups list, select, original thread | Native read path tested against official worker; management, send, schedules, experience and notifications remain original UI |
+| Bots and groups list/select/thread, create, rename, duty, pin/hide, group creation and deletion | Native original-route workflow; actual real worker create/patch/group/delete and bot thread tests |
+| Bot message, stop, approval, scheduled routines | Native explicit text send with original partial delivery receipt; version-checked one-time approval; scheduled recurrence create/edit/enable/pause/delete via original worker; tested real schedule lifecycle, no-model refusal; live provider execution, event-trigger editing, attachment/group replies, experience and notifications remain original workflows |
 | Settings and models | Original settings read for real model choices. Credential management, skills/search, provider setup, budgets and memories remain original |
 | File attachments, knowledge, tool references, history editing/fork/revert, queue, plans details | Remaining original UI workflows; no fake native stubs |
 | DeepAgents/LangGraph execution, MCP and provider, worker storage/migrations | Original implementation retained, no independent backend migration yet |
@@ -63,7 +64,7 @@ Python executor, and not enabled by any production entry point yet.
 
 This is an initial functional library increment, not complete Agent parity.
 Next cohesive migration: native workflows for message attachments/history,
-bot management and routines through existing authoritative routes; settings UI
+advanced event routines and settings UI through existing authoritative routes; settings UI
 and tool execution backend as separate compatible domain steps.
 
 ## Reproduce
@@ -87,6 +88,6 @@ the original Host and official worker, establishes an authentic window
 WebSocket, uses original authorized private HTTP forwarding, subscribes to
 original conversation events, and renders actual native egui frames headlessly.
 The worker audit denies non-loopback network; no external provider or tool
-runs. A no-model send is an intentional original refusal. The test proves
+runs. A no-model send is an intentional original refusal. The expanded test also creates and edits/delete synthetic bots and group, creates an inactive annual scheduled routine, edits/enables/pauses/deletes it without a run, and verifies a no-model refusal for both chat and bot. The test proves
 this slice; OS-visible GUI, production integration, and real provider success
 remain unverified.
