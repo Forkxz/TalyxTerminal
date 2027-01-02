@@ -441,10 +441,12 @@ class DocumentService:
             record.update(content=snapshot["content"], conflict=False, version=record["version"] + 1)
             self.commit(record, "changed", "source")
 
-    async def discard(self, document_id: str) -> dict:
-        """Discard unsaved edits for a document; if its backing source is gone, purge the orphaned recovery entry."""
+    async def discard(self, document_id: str, *, expected_version: int | None = None) -> dict:
+        """Discard unsaved edits; an explicit native recovery review may supply the buffer version."""
         async with self.lock:
             record = copy.deepcopy(self.record(document_id))
+            if expected_version is not None:
+                self.check_version(record, expected_version)
             try:
                 external = await self.source_read(record["source"])
             except (ContractError, OSError):

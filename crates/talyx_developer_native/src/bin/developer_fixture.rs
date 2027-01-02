@@ -84,6 +84,62 @@ fn run(model: &mut Option<Workbench>, v: Value) -> Result<Value, String> {
         "view_events" => return Ok(json!(app.take_view_events(id()?)?)),
         "view_leave" => return Ok(json!(app.prepare_view_leave(id()?))),
         "unmount" => app.unmount_view(id()?)?,
+        "recovery" => app.refresh_recovery()?,
+        "open_recovery" => app.open_recovery(id()?)?,
+        "discard_recovery" => app.discard_recovery(
+            id()?,
+            v["version"].as_u64().ok_or("Missing reviewed version")?,
+            v["confirmed"].as_bool().unwrap_or(false),
+        )?,
+        "history" => app.history(id()?)?,
+        "compare_revision" => app.compare_revision(id()?, get(&v, "revision")?)?,
+        "restore_revision" => app.restore_revision(
+            id()?,
+            get(&v, "revision")?,
+            v["confirmed"].as_bool().unwrap_or(false),
+        )?,
+        "compare_saved" => app.compare_saved(get(&v, "sourceKey")?)?,
+        "keep_current" => app.keep_current_saved_conflict(get(&v, "sourceKey")?)?,
+        "use_saved" => app.use_saved(
+            get(&v, "sourceKey")?,
+            v["confirmed"].as_bool().unwrap_or(false),
+        )?,
+        "portal" => app.refresh_portal()?,
+        "help" => app.refresh_help()?,
+        "more_help" => app.more_help()?,
+        "open_help" => app.open_help(v["index"].as_u64().ok_or("Missing index")? as usize)?,
+        "portal_entry" => app.open_portal_entry(get(&v, "provider")?, get(&v, "entry")?)?,
+        "portal_project" => app.open_portal_project(get(&v, "root")?)?,
+        "create_module" => app.create_module(
+            get(&v, "provider")?,
+            get(&v, "template")?,
+            get(&v, "name")?.into(),
+            v["moduleId"].as_str().map(str::to_owned),
+            v["author"].as_str().map(str::to_owned),
+            v["confirmed"].as_bool().unwrap_or(false),
+        )?,
+        "module_status" => app.module_status(id()?)?,
+        "save_project" => app.save_project(id()?)?,
+        "package_module" => app.package_module(
+            id()?,
+            v["output"].as_str().map(str::to_owned),
+            v["confirmed"].as_bool().unwrap_or(false),
+        )?,
+        "forget_project" => app.forget_project(id()?, v["confirmed"].as_bool().unwrap_or(false))?,
+        "module_operation" => {
+            let op = serde_json::from_value(v["operation"].clone()).map_err(|e| e.to_string())?;
+            app.request_module_operation(id()?, op, v["confirmed"].as_bool().unwrap_or(false))?;
+        }
+        "take_handoff" => return Ok(json!(app.take_handoff())),
+        "complete_handoff" => {
+            let scope: Scope =
+                serde_json::from_value(v["scope"].clone()).map_err(|e| e.to_string())?;
+            let outcome =
+                serde_json::from_value(v["outcome"].clone()).map_err(|e| e.to_string())?;
+            return Ok(
+                json!({"accepted":app.complete_handoff(&scope,v["handoffId"].as_u64().ok_or("Missing handoff id")?,outcome)}),
+            );
+        }
         "request" => return Ok(json!({"request":app.take_request()})),
         "reply" => {
             let r: Reply = serde_json::from_value(v["reply"].clone()).map_err(|e| e.to_string())?;

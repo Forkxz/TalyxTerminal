@@ -591,7 +591,8 @@ impl Workbench {
         Ok(())
     }
     pub fn paint_view(&mut self, id: &str, ui: &mut egui::Ui) -> Result<(), String> {
-        let blocked = self.flow.is_some() || self.prepared.is_some() || self.restoring;
+        let blocked =
+            self.flow.is_some() || self.prepared.is_some() || self.restoring || self.handoff_busy();
         let view = self.embedded.get(id).ok_or("Unknown Developer view")?;
         let document = view.active.clone();
         let tabs = view.documents.clone();

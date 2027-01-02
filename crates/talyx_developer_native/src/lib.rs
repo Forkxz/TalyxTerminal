@@ -8,6 +8,12 @@ pub use text_editor::*;
 mod embeds;
 pub use embeds::*;
 use embeds::{Destination, EmbeddedView};
+mod utilities;
+pub use utilities::*;
+use utilities::{Utilities, UtilityOp};
+mod portal;
+pub use portal::*;
+use portal::{Portal, PortalOp};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -301,6 +307,8 @@ enum Op {
         external: bool,
     },
     Restore(Checkpoint),
+    Utility(UtilityOp),
+    Portal(PortalOp),
     Checkpoint {
         submission: String,
         selections: Vec<Value>,
@@ -395,6 +403,8 @@ impl Op {
                     json!({"mode": if *external {"external"} else {"mine"}, "expectedVersion":expected, "expectedSourceVersion":version}),
                 ),
             ),
+            Self::Utility(op) => op.endpoint(),
+            Self::Portal(op) => op.endpoint(),
             Self::Restore(checkpoint) => action(
                 "documents.restore_checkpoint",
                 json!({"checkpoint":checkpoint}),
@@ -408,6 +418,12 @@ impl Op {
             ),
         }
     }
+    fn writing(&self) -> bool {
+        matches!(
+            self,
+            Self::Edit { .. } | Self::Save { .. } | Self::Resolve { .. }
+        ) || matches!(self,Self::Utility(op) if op.writing())
+    }
     fn document(&self) -> Option<&str> {
         match self {
             Self::Read { document, .. }
@@ -415,6 +431,7 @@ impl Op {
             | Self::Save { document, .. }
             | Self::Resolve { document, .. }
             | Self::Compare(document) => Some(document),
+            Self::Utility(op) => op.document(),
             _ => None,
         }
     }
@@ -459,6 +476,8 @@ pub struct State {
     pub persisted_state: Value,
     pub capture_state: Value,
     pub embedded: Vec<EmbeddedState>,
+    pub utilities: UtilitiesState,
+    pub portal: PortalState,
 }
 
 /// One Developer session model, shared by multiple embedded views in a Shell
@@ -476,6 +495,8 @@ pub struct Workbench {
     expanded: BTreeSet<(String, String)>,
     embedded: BTreeMap<String, EmbeddedView>,
     view_turn: u64,
+    utilities: Utilities,
+    portal: Portal,
     queue: VecDeque<Op>,
     pending: Option<(u64, Op)>,
     next_id: u64,
@@ -539,6 +560,8 @@ impl Workbench {
             expanded: BTreeSet::new(),
             embedded: BTreeMap::new(),
             view_turn: 0,
+            utilities: Utilities::default(),
+            portal: Portal::default(),
             queue: VecDeque::new(),
             pending: None,
             next_id: 1,
@@ -574,16 +597,21 @@ impl Workbench {
             persisted_state: self.persisted.clone(),
             capture_state: self.capture_state(),
             embedded: self.embedded_states(),
+            utilities: self.utilities_state(),
+            portal: self.portal_state(),
         }
     }
     pub fn document(&self, id: &str) -> Option<&Document> {
         self.documents.get(id)
     }
     pub fn busy(&self) -> bool {
-        self.pending.is_some() || !self.queue.is_empty() || self.flow.is_some()
+        self.pending.is_some()
+            || !self.queue.is_empty()
+            || self.flow.is_some()
+            || self.handoff_busy()
     }
     fn mutable(&self) -> Result<(), String> {
-        if self.flow.is_some() || self.prepared.is_some() || self.restoring {
+        if self.flow.is_some() || self.prepared.is_some() || self.restoring || self.handoff_busy() {
             Err("Developer save/restore in progress".into())
         } else {
             Ok(())
@@ -994,6 +1022,7 @@ impl Workbench {
         self.error = Some(err);
         if self.restoring {
             self.restore_had_error = true;
+            self.utilities.other_restore_failure = true;
         }
         self.flow = None;
     }
@@ -1092,7 +1121,7 @@ impl Workbench {
         })
     }
     pub fn take_request(&mut self) -> Option<Request> {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.handoff_busy() {
             return None;
         }
         let op = self.schedule()?;
@@ -1114,7 +1143,7 @@ impl Workbench {
         match reply.outcome {
             Outcome::Ok { value } => {
                 if let Err(err) = self.apply(&op, value) {
-                    if matches!(op, Op::Edit { .. } | Op::Save { .. } | Op::Resolve { .. }) {
+                    if op.writing() {
                         if let Some(doc) = op.document().and_then(|id| self.documents.get_mut(id)) {
                             doc.uncertain = true;
                         }
@@ -1123,7 +1152,7 @@ impl Workbench {
                 }
             }
             Outcome::Error { error } => {
-                if matches!(op, Op::Edit { .. } | Op::Save { .. } | Op::Resolve { .. }) {
+                if op.writing() {
                     if let Some(doc) = op.document().and_then(|id| self.documents.get_mut(id)) {
                         doc.uncertain = true;
                         doc.comparison = None;
@@ -1344,29 +1373,9 @@ impl Workbench {
                     });
                 }
             }
-            Op::Restore(checkpoint) => {
-                let got: Checkpoint = deserialize(
-                    value
-                        .get("checkpoint")
-                        .cloned()
-                        .ok_or("Missing restore checkpoint")?,
-                )?;
-                if &got != checkpoint {
-                    return Err("Wrong checkpoint restore receipt".into());
-                }
-                let rows = value
-                    .get("documents")
-                    .and_then(Value::as_array)
-                    .ok_or("Missing checkpoint restore outcomes")?;
-                if rows.iter().any(|row| {
-                    !matches!(
-                        row.get("status").and_then(Value::as_str),
-                        Some("restored" | "unchanged")
-                    )
-                }) {
-                    return Err("Some saved workspace documents require recovery or comparison. Current edits are kept.".into());
-                }
-            }
+            Op::Restore(checkpoint) => self.initial_checkpoint(checkpoint, value)?,
+            Op::Utility(op) => self.apply_utility(op, value)?,
+            Op::Portal(op) => self.apply_portal(op, value)?,
             Op::Checkpoint {
                 submission,
                 selections,
@@ -1480,7 +1489,8 @@ impl Workbench {
     }
     /// Transport-free native egui view usable directly inside Shell's Dock.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
-        let blocked = self.flow.is_some() || self.prepared.is_some() || self.restoring;
+        let blocked =
+            self.flow.is_some() || self.prepared.is_some() || self.restoring || self.handoff_busy();
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(if self.editor { "⌂ Home" } else { "Editor" })
@@ -1526,6 +1536,8 @@ impl Workbench {
         if self.busy() {
             ui.label("Developer: waiting for original worker");
         }
+        self.paint_portal(ui);
+        self.paint_utilities(ui);
         let projects = self.projects.values().cloned().collect::<Vec<_>>();
         if !self.editor {
             ui.heading("Source projects");

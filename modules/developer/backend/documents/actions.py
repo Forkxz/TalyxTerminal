@@ -7,7 +7,7 @@ import json
 from uuid import uuid4
 
 from fastapi import APIRouter
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
@@ -163,6 +163,10 @@ async def restore_checkpoint(documents, value, call):
     return {"checkpoint": value["checkpoint"], "documents": results}
 
 
+class DiscardReview(BaseModel):
+    expectedVersion: int = Field(ge=1, strict=True)
+
+
 class Resolution(BaseModel):
     mode: str
     expectedVersion: int
@@ -194,8 +198,10 @@ def router(documents):
         return await documents.resolve(document_id, value.mode, value.expectedVersion, value.expectedSourceVersion)
 
     @routes.post("/{document_id}/discard")
-    async def discard(document_id: str):
-        return await documents.discard(document_id)
+    async def discard(document_id: str, review: DiscardReview | None = None):
+        if review is None:
+            return await documents.discard(document_id)
+        return await documents.discard(document_id, expected_version=review.expectedVersion)
 
     @routes.get("/checkpoints/{checkpoint_id}")
     async def checkpoint(checkpoint_id: str, digest: str):

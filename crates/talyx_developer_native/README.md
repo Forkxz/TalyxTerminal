@@ -2,8 +2,8 @@
 
 Independent Rust/egui migration of the Developer plugin, based on
 `4f0ef745dbf40682c6007dbd9a4f99c35f49404f` (TALYX 0.4.11).
-This is a **functional native primary panel and embedded-editor migration**, not a full product replacement. Neither the manifest nor the original Python and React/Monaco
-entries are modified. The original backend still owns project registration,
+This is a **functional native primary panel and embedded-editor migration**, not a full product replacement. The manifest and original React/Monaco entry are unchanged. The sole original
+backend extension is an optional version guard on the existing private discard route. The original backend still owns project registration,
 permissions, document source canonicalization, versioning, save and recovery.
 The Shell owns its authenticated transport and workspace transaction.
 
@@ -35,8 +35,8 @@ The Shell owns its authenticated transport and workspace transaction.
 - `prepare_leave()` conservatively vetoes dirty, unresolved, unknown,
   preparation or restore state until resolved; the Shell owns panel-close
   coordination. The workbench has one buffer per authoritative document ID.
-  The original cross-panel last-view arbitration and embedded-view participants
-  are subsequent work, not simulated here.
+  Native embedded-view participants share the original mount-group dirty guard;
+  actual cross-window arbitration and Shell connection remain subsequent work.
 
 ## Feature inventory / migration status
 
@@ -48,17 +48,17 @@ The Shell owns its authenticated transport and workspace transaction.
 | Workspace restore, checkpoint, prepare/leave | Original saved JSON preserved and actual checkpoint/restore actions, exact coordinator completion acknowledgment; local participant model only |
 | Original embedded `editor`, `project_editor` | Native shared authoritative buffer, original mount-group dirty guard, original selection and changed/opened events, read-only overlay, genuine tree navigation; exact turn rejection, position in UTF-16, marker details. Scope provided by integration; cross-window/Dock participant acceptance pending. |
 | Original embedded `text_editor` | Native controlled editor with delayed-owner-echo protection, LF normalization, keys/focus, assist request/answer and UTF-16 insertion offsets. Explicit native completion/inspect controls replace Monaco provider UI; Monaco-equivalent semantic highlighting/hover/autocomplete and native OS-window acceptance remain. |
-| Recovery listing / compare/checkpoint resolution and file history UI | Core buffer/disk conflict path and checkpoint restore migrated; full recovery/history browsing and explicit saved-version conflict resolution remain |
-| New module templates, module packaging/reload, portal and SDK reference UI | Original backend/frontend compatibility, not yet native |
-| Actual language-service session, external editor, debug operations, task/agent development support | Original authority and frontend retained; not invoked by native slice |
+| Recovery listing / compare/checkpoint resolution and file history UI | Native list, compare and explicit history restore against original saved digest, reopen recovery, exact-version orphan discard, checkpoint conflict compare/keep-current/use-saved preserving the prior current input. |
+| New module templates, module packaging/reload, portal and SDK reference UI | Native SDK/help browser, original built-in template project generation, original real ZIP export, module status, UI handoff to original platform for install/reload/external editor; original backend remains authoritative. |
+| Actual language-service session, external editor, debug operations, task/agent development support | External editor / module runtime use typed platform handoffs only; no execution by this crate. Language-session, debugging and task/agent interaction remain with original authority. |
 | Actual integrated Dock, authenticated Host routing, cross-participant commit, Electron reopen on original workspace and macOS/Windows | Shell integration and release acceptance remain unverified |
 
 The `developer_fixture` binary is a disposable JSON-line test harness, NOT a
 production transport. It emits the same model requests as the native panel;
-its Python driver forwards them to a real original Host and original Developer
+its Python drivers forward them to a real original Host and original Developer
 worker under the repository's established test harness. The driver creates
-only temporary synthetic projects and never exercises IDE/debug/task/network
-actions. No Market, Chart, Shell or cross-plugin code changes here.
+only temporary synthetic projects and never executes IDE/debug/task/network
+actions. Typed handoffs are inspected and cancelled in tests. No Market, Chart, Shell or cross-plugin code changes here.
 
 ## Reproduce
 
@@ -75,13 +75,17 @@ was used for this Linux fixture; the release target remains unchanged):
 ```sh
 PYTHONPATH=.:sdk python -B crates/talyx_developer_native/tests/real_host.py \
   /path/to/target/debug/developer_fixture
+PYTHONPATH=.:sdk python -B crates/talyx_developer_native/tests/real_utilities.py \
+  /path/to/target/debug/developer_fixture
+PYTHONPATH=.:sdk python -B crates/talyx_developer_native/tests/real_portal.py \
+  /path/to/target/debug/developer_fixture
 PYTHONPATH=.:sdk python -B -m pytest -q tests/unit/test_developer_documents.py \
   tests/unit/test_developer_checkpoints.py tests/unit/test_developer_recovery.py \
   tests/unit/test_developer_project_view.py
 ```
 
 Verified in the isolated Linux environment: Rust 1.101.0, egui 0.37.0 locked;
-17 reducer/render tests, 38 unchanged Python tests; real Host + original Developer worker (50 actual requests), then distinct restarted Host/worker (11 actual requests) restoring 3 tabs and exact contents. The actual native embedded editor/proj view shares the authoritative buffer with the workbench: edits visible across both, read-only overlay refusal, last-group protection, exact superseded source receipt rejected, initial project root and outside path rejected. The controlled text editor tests UTF-16 offsets and late/stale/surrogate-split assist results independent of providers. Tested UTF-8 and CRLF
+20 reducer/render tests, 38 original document/checkpoint/recovery/project-view Python tests; real Host + original Developer worker (50 actual requests), then distinct restarted Host/worker (11 actual requests) restoring 3 tabs and exact contents. The actual native embedded editor/proj view shares the authoritative buffer with the workbench: edits visible across both, read-only overlay refusal, last-group protection, exact superseded source receipt rejected, initial project root and outside path rejected. The controlled text editor tests UTF-16 offsets and late/stale/surrogate-split assist results independent of providers. Tested UTF-8 and CRLF
 load, actual edits and source saves, read-only references, shared ID, wrong
 scope/reply ID, a true competing writer, disk changed after comparison, a real
 successful edit with deliberately lost acknowledgment (no automatic retry),
@@ -110,3 +114,24 @@ provider answers exact request IDs; the editor does not evaluate responses,
 run code, or fetch any language service. Invalid/stale/expired UTF-16 completion
 ranges are ignored, no old owner echo overwrites newer edits. The current
 renderer is egui's code editor, not a complete Monaco/Python LSP replacement.
+
+## Recovery and portal integration
+
+History and recovery are part of the same workbench, not another document
+store. Each request and response is scoped to the owner. A history restore
+requires the exact previewed revision, buffer version and saved-file digest;
+a failed or lost mutation receipt cannot be silently retried. The orphan
+discard flow also checks the reviewed version atomically within the original
+Developer service lock through an optional private route body. The original
+React no-body invocation remains compatible. Existing checkpoint conflict
+resolution preserves the prior input through the original checkpoint store
+before selecting the saved version, and does not overwrite sibling input.
+
+The portal uses the original contribution registry, documentation and module
+template/packaging entry points. The native panel cannot invent an extension
+entry, workspace identity, or filesystem path from untrusted responses. A
+typed platform handoff is reviewed and drained once using `take_handoff()`;
+the integration must bind the original platform action and return the exact
+scope and receipt to `complete_handoff()`. Cancellation or ambiguous outcomes
+never trigger an automatic retry. No native process launch, installation,
+external editor, debugger or network activity is claimed by these tests.
