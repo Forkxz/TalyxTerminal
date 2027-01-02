@@ -40,6 +40,104 @@ sys.addaudithook(audit)
 '''
 
 
+async def check_native_settings(client, session, ws, root, workspace_folder, binary):
+    driver=await asyncio.create_subprocess_exec(str(binary),stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE)
+    observed=[]
+    scope=None
+    generation=0
+    async def command(command):
+        driver.stdin.write(json.dumps(command).encode()+b"\n");await driver.stdin.drain()
+        line=await asyncio.wait_for(driver.stdout.readline(),20)
+        assert line, "native settings driver exited"
+        return json.loads(line)
+    async def pump(command_value):
+        state=await command(command_value)
+        pending=deque(state["requests"])
+        n=0
+        while pending:
+            n+=1
+            assert n<80
+            req=pending.popleft()
+            assert req["scope"]==scope and req["operation"]!="credential"
+            headers={"x-talyx-session":session}
+            if scope["workspaceId"] is not None:headers["x-talyx-workspace"]=scope["workspaceId"]
+            response=await client.post("/m/agent/settings",headers=headers,json={"operation":req["operation"],"value":req["value"]})
+            assert response.is_success,(req["operation"],response.json())
+            observed.append((scope["view"],scope["level"],req["operation"],response.status_code))
+            state=await command({"op":"accept","response":{"id":req["id"],"scope":scope,"result":{"Ok":response.json()}}})
+            assert state["error"] is None,state["error"]
+            pending.extend(state["requests"])
+        return state
+    async def mount(view, level="global", workplace=None):
+        nonlocal scope,generation
+        generation+=1
+        scope={"view":view,"level":level,"workspaceId":workplace,"viewId":f"fixture-{generation}","generation":generation}
+        return await pump({"op":"mount","scope":scope})
+    try:
+        s=await mount("general_settings")
+        original=s["page"]["defaults"]["autoCompact"]
+        f=await pump({"op":"frame"})
+        assert f["shapes"]>15
+        s=await pump({"op":"default","key":"autoCompact","value":not original})
+        assert s["page"]["defaults"]["autoCompact"] is not original
+        s=await pump({"op":"default","key":"autoCompact","value":original})
+        assert s["page"]["defaults"]["autoCompact"] is original
+        s=await mount("chats_settings","workspace",ws)
+        original_permission=s["page"]["defaults"]["defaultPermission"]
+        s=await pump({"op":"default","key":"defaultPermission","value":"read_only"})
+        assert s["page"]["defaults"]["defaultPermission"]=="read_only"
+        s=await pump({"op":"reset","key":"defaultPermission"})
+        assert s["page"]["defaults"]["defaultPermission"]==original_permission
+        s=await mount("chats_settings")
+        assert s["page"]["defaults"]["defaultPermission"]==original_permission
+        s=await mount("bots_settings","workspace",ws)
+        s=await pump({"op":"default","key":"botRunMinutes","value":60})
+        assert s["page"]["defaults"]["botRunMinutes"]==60
+        s=await pump({"op":"reset","key":"botRunMinutes"})
+        assert "botRunMinutes" not in s["page"]["overrides"]
+        s=await mount("personalization_settings","workspace",ws)
+        text="Disposable workspace instructions only."
+        s=await pump({"op":"instructions","text":text})
+        assert s["instructions"]==text and (workspace_folder/"AGENTS.md").read_text()==text
+        s=await mount("personalization_settings")
+        assert s["instructions"]!=text
+        s=await mount("models_settings")
+        assert not s["settings"]["models"]
+        s=await mount("search_settings")
+        previous_mode=s["settings"]["search"]["mode"]
+        s=await pump({"op":"search","mode":"fixed","source":"exa"})
+        assert s["settings"]["search"]["mode"]=="fixed"
+        s=await pump({"op":"search","mode":previous_mode,"source":"exa"})
+        assert s["settings"]["search"]["mode"]==previous_mode
+        s=await mount("skills_settings","global",ws)
+        assert isinstance(s["settings"]["skills"]["items"],list)
+        s=await mount("knowledge_settings","global",ws)
+        knowledge=root/"synthetic-knowledge";knowledge.mkdir()
+        s=await pump({"op":"bindFolder","path":str(knowledge)})
+        rows=[f for f in s["folders"]["folders"] if Path(f["path"]).resolve()==knowledge.resolve()]
+        assert len(rows)==1 and rows[0]["writable"] == 0
+        kid=rows[0]["id"]
+        s=await pump({"op":"folderAccess","id":kid,"writable":True})
+        assert next(f for f in s["folders"]["folders"] if f["id"]==kid)["writable"] == 1
+        s=await pump({"op":"folderAccess","id":kid,"writable":False})
+        assert next(f for f in s["folders"]["folders"] if f["id"]==kid)["writable"] == 0
+        s=await pump({"op":"unbindFolder","id":kid})
+        assert not any(f["id"]==kid for f in s["folders"]["folders"])
+        s=await mount("usage_settings")
+        s=await pump({"op":"usage","group":"day","month":None})
+        assert isinstance(s["usage"]["groups"],list)
+        s=await mount("limit_settings")
+        original_limit=s["settings"]["usage"]["monthlyLimit"]
+        s=await pump({"op":"limit","limit":"10"})
+        assert s["settings"]["usage"]["monthlyLimit"]=="10"
+        s=await pump({"op":"limit","limit":original_limit})
+        assert s["settings"]["usage"]["monthlyLimit"]==original_limit
+        return {"views":10,"globalNoWorkspace":True,"workspaceScopedDefaults":True,"settingsFrameShapes":f["shapes"],"settingsRouteCalls":observed}
+    finally:
+        driver.stdin.close()
+        assert await asyncio.wait_for(driver.wait(),10)==0
+
+
 async def main():
     assert os.getenv("TALYX_NATIVE_DISPOSABLE_AGENT") == "yes"
     binary = Path(sys.argv[1]).resolve()
@@ -62,6 +160,9 @@ async def main():
             async with running(root, official_root=modules, wait=("agent",)) as p:
                 ws = await p.workspace("Disposable native Agent")
                 foreign = await p.workspace("Disposable separate workspace")
+                folder=Path((await p.call("platform.workspace.folder",{"workspaceId":ws}))["path"])
+                assert folder.is_relative_to(root), folder
+                (folder/"native-fixture-note.txt").write_text("Synthetic note; no user files.\n")
                 base = f"http://127.0.0.1:{p.port}"
                 scope = {"workspaceId": ws, "panelId": "native-agent", "generation": 1}
                 async with websockets.connect(f"ws://127.0.0.1:{p.port}/ws/bridge", proxy=None, origin=base, max_size=None) as bridge:
@@ -151,8 +252,25 @@ async def main():
                             assert s["snapshot"]["conversation"]["title"]=="Original route changed"
                             assert s["snapshot"]["watermark"]>=e["seq"]
                             before=s["snapshot"]["watermark"]
+                            s=await pump({"op":"searchChats","query":"No matching message fixture"})
+                            assert s["search"]==[]
+                            s=await pump({"op":"searchChats","query":""})
+                            s=await pump({"op":"findFiles","query":"native-fixture-note"})
+                            assert s["files"]==[{"place":"workspace","path":"/workspace/native-fixture-note.txt"}]
+                            s=await pump({"op":"attach","path":"/workspace/native-fixture-note.txt"})
+                            assert len(s["attachments"])==1
+                            attachment=s["attachments"][0]["id"]
+                            assert s["attachments"][0]["label"]=="native-fixture-note.txt"
+                            s=await pump({"op":"rules"})
+                            assert s["rules"]==[]
+                            s=await pump({"op":"exportChat"})
+                            exported=folder/s["lastExport"]
+                            assert exported.is_file() and exported.read_text().startswith("# Original route changed")
                             s=await pump({"op":"send","text":"No model must refuse (offline)"},expected_refusal=True)
                             assert refused==["model_missing"] and s["snapshot"]["watermark"]==before and not s["snapshot"]["cards"]
+                            assert s["attachments"][0]["id"]==attachment
+                            s=await pump({"op":"removeAttachment","id":attachment})
+                            assert not s["attachments"]
                             s=await pump({"op":"archived","value":True})
                             assert s["selected"] is None and next(r for r in s["conversations"] if r["id"]==first)["archived"]
                             s=await pump({"op":"create"})
@@ -213,6 +331,12 @@ async def main():
                             s=await pump({"op":"selectBot","id":bot})
                             s=await pump({"op":"mode","mode":"chats"})
                             assert s["selected"]==created and s["state"]["botLineId"]==bot
+                            s=await pump({"op":"create"})
+                            to_delete=s["selected"]
+                            assert to_delete!=created and len(s["conversations"])==28
+                            s=await pump({"op":"deleteChat"})
+                            assert s["selected"] is None and len(s["conversations"])==27
+                            assert not any(r["id"]==to_delete for r in s["conversations"])
                             # fresh panel with old saved foreign selection: original
                             # restore returns null; never reads another workspace.
                             await pump({"op":"leave"})
@@ -223,14 +347,20 @@ async def main():
                             assert f"ready {p.process('agent').process.pid}" in audit.read_text().splitlines()
                             await pump({"op":"leave"})
                             proof={"authRefusal":unauth.status_code,"foreignRefusal":rejected["error"]["code"],
-                                   "listCountBefore":26,"nativeCreated":True,"originalEvent":True,"noModelRefusal":refused,"botManagement":True,"groupManagement":True,"scheduledRoutineLifecycle":True,
+                                   "listCountBefore":26,"nativeCreated":True,"originalEvent":True,"noModelRefusal":refused,"botManagement":True,"groupManagement":True,"scheduledRoutineLifecycle":True,"workspaceAttachmentLifecycle":True,"exportChat":True,"deleteChat":True,
                                    "chatFrameShapes":frame["shapes"],"botFrameShapes":bot_frame["shapes"],
                                    "routeCalls":observed,"networkAudit":audit.read_text()}
                             print("PASS original authenticated window + Host + official Agent: native list pagination, restore, rename, pin, authoritative event, model refusal, archive, create, bot thread/management/group/schedule, stale/foreign selection, egui frames")
-                            print(json.dumps(proof,indent=2))
                         finally:
                             driver.stdin.close()
                             assert await asyncio.wait_for(driver.wait(),10)==0
+                        settings_binary=binary.with_name("settings_driver")
+                        assert settings_binary.is_file()
+                        proof.update(await check_native_settings(client,session,ws,root,folder,settings_binary))
+                        assert "blocked " not in audit.read_text()
+                        proof["networkAudit"]=audit.read_text()
+                        print("PASS ten real native settings views: global vs workspace defaults, personalization, search settings, skills, read-only knowledge grant + exact access change, usage, monthly limit; no model/provider credential or external network")
+                        print(json.dumps(proof,indent=2))
         finally:
             lock.close()
         if output:output.write_text(json.dumps(proof,indent=2))

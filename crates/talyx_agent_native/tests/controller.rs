@@ -211,3 +211,40 @@ fn bot_commands_use_authoritative_targets_and_original_partial_send_receipt() {
     );
     assert_eq!(c.bot_thread.as_ref().unwrap(), &thread); // no optimistic message
 }
+
+#[test]
+fn chat_files_require_authoritative_choices_and_refusal_retains_draft_attachments() {
+    let mut c = start();
+    assert!(!c.attach_file_choice("/workspace/not-authorized"));
+    assert!(c.find_files("note"));
+    let find_files = find(&c.take_requests(), "find_files");
+    feed(
+        &mut c,
+        &find_files,
+        json!([{"path":"/workspace/note.txt","place":"workspace"}]),
+    )
+    .unwrap();
+    assert!(!c.attach_file_choice("/etc/shadow")); // no local access or fabricated choice
+    assert!(c.attach_file_choice("/workspace/note.txt"));
+    let attach = find(&c.take_requests(), "attach_paths");
+    assert_eq!(attach.value["paths"], json!(["/workspace/note.txt"]));
+    feed(&mut c, &attach, json!(["attachment-1"])).unwrap();
+    assert_eq!(c.current_attachments()[0].id, "attachment-1");
+    assert!(c.send_text("", false)); // original attachment-only message
+    let send = find(&c.take_requests(), "send");
+    assert_eq!(send.value["text"], "Attached note.txt");
+    assert_eq!(send.value["attachments"], json!(["attachment-1"]));
+    assert!(
+        c.accept(Response {
+            id: send.id,
+            scope: scope(),
+            result: Err(json!({"code":"model_missing","message":"No model"}))
+        })
+        .is_err()
+    );
+    assert_eq!(c.current_attachments()[0].id, "attachment-1");
+    assert!(c.remove_attachment("attachment-1"));
+    let remove = find(&c.take_requests(), "remove_attachment");
+    feed(&mut c, &remove, Value::Null).unwrap();
+    assert!(c.current_attachments().is_empty());
+}

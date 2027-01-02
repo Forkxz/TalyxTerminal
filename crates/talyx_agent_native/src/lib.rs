@@ -4,3 +4,8 @@ pub mod controller;
 pub mod view;
 pub use controller::*;
 pub use view::AgentPane;
+pub mod settings;
+pub use settings::{
+    AgentSettingsPane, Level, SettingsController, SettingsRequest, SettingsResponse, SettingsScope,
+    SettingsView,
+};

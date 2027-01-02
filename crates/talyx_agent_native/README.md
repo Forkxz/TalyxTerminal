@@ -47,6 +47,23 @@ Python executor, and not enabled by any production entry point yet.
   changes. The original workflow remains available for features not yet
   migrated; nothing silently impersonates the user.
 
+## Native settings view integration
+
+`SettingsController::new(SettingsScope)` and `AgentSettingsPane::show(ui, controller)`
+are an independent participant for the ten original manifest settings views.
+`SettingsScope` names the exact view type, actual view instance ID, non-reused
+generation, `Level::Global|Workspace`, and optional actual workspace ID. A
+global view may have no workspace; a workspace-level view must have the actual
+workspace. Only General/Chats/Bots/Personalization declare workspace-level
+defaults. Do not substitute a fake workspace. A `SettingsRequest` uses the
+original **settings** private route with `{operation,value}` and the original
+authorized window/view scope. Preserve the original permissions and forward
+the exact matching `SettingsResponse`. Never log a request body containing
+`credential`; the value is a one-shot user-entered credential for the original
+secret authority, not native persistence. The test-only `settings_driver`
+explicitly refuses all credential requests. Settings views use authoritative
+reads and refresh after each explicit mutation, no automatic mutation retry.
+
 ## Inventory and status
 
 | Existing Agent function | This native slice |
@@ -57,15 +74,13 @@ Python executor, and not enabled by any production entry point yet.
 | Basic message/approval/tool/card rendering | Native egui view, explicit unsupported card fallback; not equivalent rich Markdown, citations/navigation, attachment previews, task/child detail rail |
 | Bots and groups list/select/thread, create, rename, duty, pin/hide, group creation and deletion | Native original-route workflow; actual real worker create/patch/group/delete and bot thread tests |
 | Bot message, stop, approval, scheduled routines | Native explicit text send with original partial delivery receipt; version-checked one-time approval; scheduled recurrence create/edit/enable/pause/delete via original worker; tested real schedule lifecycle, no-model refusal; live provider execution, event-trigger editing, attachment/group replies, experience and notifications remain original workflows |
-| Settings and models | Original settings read for real model choices. Credential management, skills/search, provider setup, budgets and memories remain original |
-| File attachments, knowledge, tool references, history editing/fork/revert, queue, plans details | Remaining original UI workflows; no fake native stubs |
+| Settings and models | Separate native settings controller/view interiors for all ten declared views. Original real global/workspace defaults and reset, instructions, revision-bound memory editing, search settings, skills list, knowledge bind/access/unbind, usage and spending limit, model list/local setup and model config, existing connection credential replacement (untested with actual key). Official/relay creation, initial Tavily setup, provider discovery/test, advanced pricing/connection edit remain original. No actual provider/key used. |
+| Chat files, history and rules | Actual original workspace/knowledge virtual file lookup, add/remove attachment, search, Markdown export, chat deletion with pre-delete focus release, rule read/revoke, exact card fork/retry and turn revert/queue intents. Attachment-only compose and refusal preserve draft. File picker/raw binary upload, history rewrite/edit, reference navigation/preview, detailed child/task rail and successful provider actions still need migration/qualification. |
 | DeepAgents/LangGraph execution, MCP and provider, worker storage/migrations | Original implementation retained, no independent backend migration yet |
 | Shell Dock/module mount, saved workspaces, real desktop app packaging | Integration not done in this branch; Shell owns this. No standalone production Electron replacement |
 
 This is an initial functional library increment, not complete Agent parity.
-Next cohesive migration: native workflows for message attachments/history,
-advanced event routines and settings UI through existing authoritative routes; settings UI
-and tool execution backend as separate compatible domain steps.
+Next coherent domain migration: Rust-backed original conversation/turn/card/event storage and approval state using the single existing SQLite transaction authority; provider/engine and original compatibility remain until migrated. Also finish remaining rich UI actions, actual Shell setting-view integration and OS-visible acceptance.
 
 ## Reproduce
 
@@ -74,7 +89,7 @@ Using Rust 1.101.0 (minimum 1.95) and the original Agent/Host dependencies:
 ```sh
 cd crates/talyx_agent_native
 cargo test --locked --all-targets
-cargo build --locked --example fixture_driver
+cargo build --locked --examples
 cd ../..
 TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
   python crates/talyx_agent_native/tests/live_original_agent.py \
@@ -88,6 +103,6 @@ the original Host and official worker, establishes an authentic window
 WebSocket, uses original authorized private HTTP forwarding, subscribes to
 original conversation events, and renders actual native egui frames headlessly.
 The worker audit denies non-loopback network; no external provider or tool
-runs. A no-model send is an intentional original refusal. The expanded test also creates and edits/delete synthetic bots and group, creates an inactive annual scheduled routine, edits/enables/pauses/deletes it without a run, and verifies a no-model refusal for both chat and bot. The test proves
+runs. A no-model send is an intentional original refusal. The combined test also creates and edits/deletes synthetic bots and groups, creates an inactive annual routine, edits/enables/pauses/deletes it without a run, verifies no-model refusal, selects/attaches/removes an original workspace file, exports a real Markdown file, deletes a disposable chat after original focus release, and exercises the ten native settings views with actual global and workspace scope, instructions, original search setting mutation, knowledge bind/read-write/read-only/unbind, usage and spending limit. No real credentials or provider actions. The test proves
 this slice; OS-visible GUI, production integration, and real provider success
 remain unverified.

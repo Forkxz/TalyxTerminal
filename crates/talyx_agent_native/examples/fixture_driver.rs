@@ -99,6 +99,17 @@ fn main() {
                         v["allow"].as_bool().unwrap()
                     ))
                 }
+                "searchChats" => c.search_chats(v["query"].as_str().unwrap()),
+                "findFiles" => accepted = json!(c.find_files(v["query"].as_str().unwrap())),
+                "attach" => accepted = json!(c.attach_file_choice(v["path"].as_str().unwrap())),
+                "removeAttachment" => {
+                    accepted = json!(c.remove_attachment(v["id"].as_str().unwrap()))
+                }
+                "rules" => accepted = json!(c.load_permission_rules()),
+                "revokeRule" => accepted = json!(c.revoke_permission(v["id"].as_str().unwrap())),
+                "deleteChat" => accepted = json!(c.delete_chat()),
+                "exportChat" => accepted = json!(c.export_chat()),
+                "forkChat" => accepted = json!(c.fork_chat(v["id"].as_str().unwrap())),
                 "earlier" => c.load_earlier(),
                 "event" => {
                     let scope: Scope = serde_json::from_value(v["scope"].clone()).unwrap();
@@ -135,7 +146,7 @@ fn main() {
         let c = controller.as_mut().unwrap();
         let output = json!({"requests":c.take_requests(),"accepted":accepted,"error":error,"shapes":shapes,
             "state":c.capture_state(),"selected":c.selected(),"selectedBot":c.selected_bot(),
-            "conversations":c.conversations,"snapshot":c.snapshot,"bots":c.bots,"botThread":c.bot_thread,"busy":c.busy()});
+            "conversations":c.conversations,"snapshot":c.snapshot,"bots":c.bots,"botThread":c.bot_thread,"busy":c.busy(),"files":c.files,"attachments":c.current_attachments(),"rules":c.permission_rules,"search":c.search_matches,"lastExport":c.last_export});
         writeln!(out, "{output}").unwrap();
         out.flush().unwrap();
     }

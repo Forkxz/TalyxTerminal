@@ -11,6 +11,11 @@ pub struct AgentPane {
     draft: String,
     include_view: bool,
     filter: String,
+    content_query: String,
+    file_query: String,
+    chat_delete_confirm: Option<String>,
+    revert_confirm: Option<(String, bool)>,
+    show_permissions: bool,
     show_archived: bool,
     rename: String,
     selected_for_rename: Option<String>,
@@ -149,6 +154,20 @@ impl AgentPane {
                         }
                     });
                 ui.add(TextEdit::singleline(&mut self.filter).hint_text("Filter titles"));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.content_query)
+                            .desired_width(100.)
+                            .hint_text("Search messages"),
+                    );
+                    if ui.button("Search").clicked() {
+                        c.search_chats(&self.content_query);
+                    }
+                    if ui.button("×").clicked() {
+                        self.content_query.clear();
+                        c.search_chats("");
+                    }
+                });
                 ScrollArea::vertical()
                     .id_salt("native-agent-list")
                     .max_height(ui.available_height().max(120.0))
@@ -217,6 +236,10 @@ impl AgentPane {
             self.rename = text(&s.conversation, "title");
             self.selected_for_rename = Some(chat_id.clone());
             self.confirm = None;
+            self.chat_delete_confirm = None;
+            self.revert_confirm = None;
+            self.file_query.clear();
+            self.show_permissions = false;
         }
         ui.horizontal_wrapped(|ui| {
             heading(ui, &text(&s.conversation, "title"));
@@ -249,7 +272,60 @@ impl AgentPane {
             {
                 c.set_archived(!archived);
             }
+            if ui.button("Export Markdown").clicked() {
+                c.export_chat();
+            }
+            if ui.button("Delete…").clicked() {
+                self.chat_delete_confirm = Some(chat_id.clone());
+            }
+            if ui.button("Permission rules").clicked() {
+                self.show_permissions = !self.show_permissions;
+                if self.show_permissions {
+                    c.load_permission_rules();
+                }
+            }
         });
+        if let Some(name) = &c.last_export {
+            ui.small(format!("Original worker exported: {name}"));
+        }
+        if self.chat_delete_confirm.as_deref() == Some(&chat_id) {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    Color32::YELLOW,
+                    "Delete this chat and its messages? Prior tool effects remain.",
+                );
+                if ui.button("Confirm delete").clicked() && c.delete_chat() {
+                    self.chat_delete_confirm = None;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.chat_delete_confirm = None;
+                }
+            });
+        }
+        if self.show_permissions {
+            ui.group(|ui| {
+                heading(ui, "Original conversation permission rules");
+                let rows = c.permission_rules.clone();
+                for rule in rows {
+                    let id = text(&rule, "id");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(text(&rule, "action"));
+                        if let Some(risks) = rule.get("risks").and_then(Value::as_array) {
+                            ui.small(
+                                risks
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            );
+                        }
+                        if ui.button("Revoke").clicked() {
+                            c.revoke_permission(&id);
+                        }
+                    });
+                }
+            });
+        }
         let activity = s.conversation.get("activity").unwrap_or(&Value::Null);
         if truth(activity, "waitingApproval") {
             ui.colored_label(Color32::YELLOW, "Approval needed");
@@ -280,6 +356,31 @@ impl AgentPane {
                 }
             });
         ui.separator();
+        ui.collapsing("Workspace and knowledge attachments",|ui|{
+            ui.horizontal(|ui|{
+                ui.add(TextEdit::singleline(&mut self.file_query).hint_text("File name"));
+                if ui.button("Find files").clicked(){c.find_files(&self.file_query);}
+            });
+            ScrollArea::vertical().id_salt("native-agent-file-choices").max_height(95.).show(ui,|ui|{
+                for f in c.files.clone(){
+                    ui.horizontal(|ui|{ui.label(&f.path);if ui.button("Attach").clicked(){c.attach_file_choice(&f.path);}});
+                }
+            });
+            for item in c.current_attachments().to_vec(){
+                ui.horizontal(|ui|{ui.label(format!("Attached: {}",item.label));if ui.button("Remove").clicked(){c.remove_attachment(&item.id);}});
+            }
+            ui.small("Files are selected and read by the original authorized Agent; no native filesystem access.");
+        });
+        if let Some(queued) = s.conversation.get("queued").and_then(Value::as_array) {
+            for (index, message) in queued.iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(format!("Queued: {}", message.as_str().unwrap_or("")));
+                    if ui.button("Remove queued").clicked() {
+                        c.remove_queued(index);
+                    }
+                });
+            }
+        }
         ui.add(
             TextEdit::multiline(&mut self.draft)
                 .hint_text("Message Agent")
@@ -295,12 +396,21 @@ impl AgentPane {
                 .is_some_and(|v| !v.is_empty());
             if ui
                 .add_enabled(
-                    model_available && !c.sending() && !self.draft.trim().is_empty(),
+                    model_available
+                        && !c.sending()
+                        && (!self.draft.trim().is_empty() || !c.current_attachments().is_empty()),
                     egui::Button::new("Send"),
                 )
                 .clicked()
             {
                 c.send_text(&self.draft, self.include_view);
+            }
+            if truth(activity, "running")
+                && c.current_attachments().is_empty()
+                && !self.draft.trim().is_empty()
+                && ui.button("Queue").clicked()
+            {
+                c.queue_chat(&self.draft);
             }
             if !model_available {
                 ui.weak("No configured model for this chat.");
@@ -316,6 +426,9 @@ impl AgentPane {
                     let role = text(card, "role");
                     heading(ui, if role == "user" { "You" } else { "Agent" });
                     ui.label(text(card, "text"));
+                    if ui.button("Fork chat from message").clicked() {
+                        c.fork_chat(&id);
+                    }
                     if let Some(files) = card.get("materials").and_then(Value::as_array) {
                         for file in files {
                             ui.small(format!("Attachment: {}", text(file, "name")));
@@ -413,6 +526,9 @@ impl AgentPane {
                 }
                 "error" => {
                     ui.colored_label(Color32::LIGHT_RED, text(card, "message"));
+                    if ui.button("Retry").clicked() {
+                        c.retry_card(&id);
+                    }
                 }
                 "todos" => {
                     heading(ui, "To do");
@@ -436,6 +552,30 @@ impl AgentPane {
                 }
                 "changes" => {
                     heading(ui, "Changes");
+                    let turn = text(card, "turnId");
+                    let redo = truth(card, "undone");
+                    if !turn.is_empty() {
+                        if self.revert_confirm.as_ref() == Some(&(turn.clone(), redo)) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(
+                                    Color32::YELLOW,
+                                    if redo {
+                                        "Redo original changes?"
+                                    } else {
+                                        "Undo original changes?"
+                                    },
+                                );
+                                if ui.button("Confirm").clicked() && c.revert_turn(&turn, redo) {
+                                    self.revert_confirm = None;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.revert_confirm = None;
+                                }
+                            });
+                        } else if ui.button(if redo { "Redo…" } else { "Undo…" }).clicked() {
+                            self.revert_confirm = Some((turn, redo));
+                        }
+                    }
                     if let Some(items) = card.get("items").and_then(Value::as_array) {
                         for item in items {
                             ui.label(format!("{} · {}", text(item, "kind"), text(item, "label")));

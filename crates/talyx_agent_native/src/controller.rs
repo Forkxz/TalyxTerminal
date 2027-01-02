@@ -97,28 +97,123 @@ pub enum Event {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Pending {
-    List { offset: u64 },
-    Restore { selected: String },
-    Read { chat: String, before: Option<f64> },
-    Events { chat: String, after: u64 },
+    List {
+        offset: u64,
+    },
+    Restore {
+        selected: String,
+    },
+    Read {
+        chat: String,
+        before: Option<f64>,
+    },
+    Events {
+        chat: String,
+        after: u64,
+    },
     Settings,
     Bots,
-    BotThread { line: String },
+    BotThread {
+        line: String,
+    },
     BotCreate,
-    BotPatch { line: String },
-    BotDelete { line: String },
-    BotSend { line: String, text: String },
-    BotStop { line: String },
-    BotRoutine { line: String },
-    BotDecision { line: String },
+    BotPatch {
+        line: String,
+    },
+    BotDelete {
+        line: String,
+    },
+    BotSend {
+        line: String,
+        text: String,
+    },
+    BotStop {
+        line: String,
+    },
+    BotRoutine {
+        line: String,
+    },
+    BotDecision {
+        line: String,
+    },
     Create,
-    Update { chat: String, archive: bool },
-    Send { chat: String, text: String },
-    Stop { chat: String },
-    Decide { chat: String },
-    Plan { chat: String },
+    Update {
+        chat: String,
+        archive: bool,
+    },
+    Send {
+        chat: String,
+        text: String,
+        attachments: Vec<String>,
+    },
+    Search {
+        query: String,
+    },
+    FindFiles {
+        chat: String,
+        query: String,
+    },
+    Attach {
+        chat: String,
+        path: String,
+    },
+    RemoveAttachment {
+        chat: String,
+        attachment_id: String,
+    },
+    PermissionRules {
+        chat: String,
+    },
+    RevokePermission {
+        chat: String,
+    },
+    ChatDeletePrepare {
+        chat: String,
+    },
+    ChatDelete {
+        chat: String,
+    },
+    ChatExport {
+        chat: String,
+    },
+    ChatFork {
+        chat: String,
+    },
+    ChatQueue {
+        chat: String,
+        text: Option<String>,
+    },
+    ChatRetry {
+        chat: String,
+    },
+    ChatRevert {
+        chat: String,
+    },
+    Stop {
+        chat: String,
+    },
+    Decide {
+        chat: String,
+    },
+    Plan {
+        chat: String,
+    },
     Presence,
 }
+/// Original server-scoped virtual paths; never open these in Rust or
+/// reinterpret them as physical host filenames.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileChoice {
+    pub path: String,
+    pub place: String,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentSelection {
+    pub id: String,
+    pub label: String,
+}
+
 /// The existing scheduled routine route payload. Creating or enabling a
 /// routine is an explicit user action; the original worker owns scheduling.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -231,6 +326,13 @@ pub struct AgentController {
     sent_text: Option<(String, String)>,
     sent_bot_text: Option<(String, String)>,
     pub skipped_bot_recipients: Vec<Value>,
+    pub search_matches: Option<Vec<String>>,
+    search_query: String,
+    pub files: Vec<FileChoice>,
+    file_query: String,
+    attachments: BTreeMap<String, Vec<AttachmentSelection>>,
+    pub permission_rules: Vec<Value>,
+    pub last_export: Option<String>,
     pub visible: bool,
     pub active: bool,
 }
@@ -260,6 +362,13 @@ impl AgentController {
             sent_text: None,
             sent_bot_text: None,
             skipped_bot_recipients: vec![],
+            search_matches: None,
+            search_query: String::new(),
+            files: vec![],
+            file_query: String::new(),
+            attachments: BTreeMap::new(),
+            permission_rules: vec![],
+            last_export: None,
             visible: false,
             active: false,
         };
@@ -400,6 +509,10 @@ impl AgentController {
             self.presence_for(old, false, false);
         }
         self.selected = chat.clone();
+        self.files.clear();
+        self.file_query.clear();
+        self.permission_rules.clear();
+        self.last_export = None;
         self.snapshot = None;
         self.sync_dirty = false;
         self.state.mode = Some(Mode::Chats);
@@ -868,19 +981,278 @@ impl AgentController {
         );
         true
     }
-    pub fn send_text(&mut self, text: &str, include_view: bool) -> bool {
+    pub fn current_attachments(&self) -> &[AttachmentSelection] {
+        self.selected
+            .as_ref()
+            .and_then(|c| self.attachments.get(c))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+    pub fn search_chats(&mut self, query: &str) {
+        self.search_query = query.trim().to_owned();
+        self.search_matches = None;
+        if !self.search_query.is_empty() {
+            self.chat_req(
+                Pending::Search {
+                    query: self.search_query.clone(),
+                },
+                "search",
+                json!({"query":self.search_query}),
+            );
+        }
+    }
+    pub fn find_files(&mut self, query: &str) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        self.file_query = query.to_owned();
+        self.files.clear();
+        self.chat_req(
+            Pending::FindFiles {
+                chat,
+                query: query.into(),
+            },
+            "find_files",
+            json!({"query":query}),
+        );
+        true
+    }
+    pub fn attach_file_choice(&mut self, path: &str) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if !self.files.iter().any(|f| f.path == path)
+            || self.any(|p| matches!(p,Pending::Attach{chat:c,path:q} if c==&chat&&q==path))
+        {
+            return false;
+        }
+        self.chat_req(
+            Pending::Attach {
+                chat: chat.clone(),
+                path: path.into(),
+            },
+            "attach_paths",
+            json!({"conversationId":chat,"paths":[path]}),
+        );
+        true
+    }
+    pub fn remove_attachment(&mut self, attachment_id: &str) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if !self.current_attachments().iter().any(|a|a.id==attachment_id) ||
+            self.any(|p|matches!(p,Pending::RemoveAttachment{chat:c,attachment_id:id} if c==&chat&&id==attachment_id)){return false;}
+        self.chat_req(
+            Pending::RemoveAttachment {
+                chat: chat.clone(),
+                attachment_id: attachment_id.into(),
+            },
+            "remove_attachment",
+            json!({"conversationId":chat,"attachmentId":attachment_id}),
+        );
+        true
+    }
+    pub fn load_permission_rules(&mut self) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if self.any(|p| matches!(p,Pending::PermissionRules{chat:c} if c==&chat)) {
+            return false;
+        }
+        self.chat_req(
+            Pending::PermissionRules { chat: chat.clone() },
+            "permission_rules",
+            json!({"conversationId":chat}),
+        );
+        true
+    }
+    pub fn revoke_permission(&mut self, rule: &str) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if !self
+            .permission_rules
+            .iter()
+            .any(|r| id(r) == Some(rule) && str_at(r, "conversationId") == Some(&chat))
+            || self.any(|p| matches!(p, Pending::RevokePermission { .. }))
+        {
+            return false;
+        }
+        self.chat_req(
+            Pending::RevokePermission { chat: chat.clone() },
+            "revoke_permission",
+            json!({"conversationId":chat,"ruleId":rule}),
+        );
+        true
+    }
+    pub fn delete_chat(&mut self) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if self.snapshot.is_none()
+            || self.any(|p| {
+                matches!(
+                    p,
+                    Pending::ChatDeletePrepare { .. } | Pending::ChatDelete { .. }
+                )
+            })
+        {
+            return false;
+        }
+        // Original presence route requires conversation existence. Release
+        // focus/visibility first and wait for its authoritative acknowledgement.
+        self.chat_req(Pending::ChatDeletePrepare{chat:chat.clone()},"presence",
+            json!({"conversationId":chat,"panelId":self.scope.panel_id,"active":false,"visible":false}));
+        true
+    }
+    pub fn export_chat(&mut self) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if self.snapshot.is_none() || self.any(|p| matches!(p, Pending::ChatExport { .. })) {
+            return false;
+        }
+        self.chat_req(
+            Pending::ChatExport { chat: chat.clone() },
+            "export",
+            json!({"conversationId":chat}),
+        );
+        true
+    }
+    pub fn fork_chat(&mut self, item: &str) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if !self.snapshot.as_ref().is_some_and(|s| {
+            s.cards
+                .iter()
+                .any(|c| id(c) == Some(item) && str_at(c, "type") == Some("answer"))
+        }) || self.any(|p| matches!(p, Pending::ChatFork { .. }))
+        {
+            return false;
+        }
+        self.chat_req(
+            Pending::ChatFork { chat: chat.clone() },
+            "fork",
+            json!({"conversationId":chat,"itemId":item}),
+        );
+        true
+    }
+    pub fn queue_chat(&mut self, text: &str) -> bool {
         let Some(chat) = self.selected.clone() else {
             return false;
         };
         if text.trim().is_empty()
-            || text.chars().count() > 30_000
-            || self.snapshot.is_none()
-            || self.any(|p| matches!(p,Pending::Send{chat:c,..} if c==&chat))
+            || text.chars().count() > 30000
+            || !self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.conversation.get("activity"))
+                .is_some_and(|a| bool_at(a, "running"))
+            || self.any(|p| matches!(p, Pending::ChatQueue { .. }))
         {
             return false;
         }
-        // Original route controls model/tool access, authorization, supplemental/queue behavior.
-        self.chat_req(Pending::Send{chat:chat.clone(), text:text.into()},"send",json!({"conversationId":chat,"text":text,"includeView":include_view,"attachments":[],"supplemental":true}));
+        self.chat_req(
+            Pending::ChatQueue {
+                chat: chat.clone(),
+                text: Some(text.into()),
+            },
+            "queue",
+            json!({"conversationId":chat,"text":text}),
+        );
+        true
+    }
+    pub fn remove_queued(&mut self, index: usize) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        let Some(mut queued) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.conversation.get("queued"))
+            .and_then(Value::as_array)
+            .cloned()
+        else {
+            return false;
+        };
+        if index >= queued.len() || self.any(|p| matches!(p, Pending::ChatQueue { .. })) {
+            return false;
+        }
+        queued.remove(index);
+        self.chat_req(
+            Pending::ChatQueue {
+                chat: chat.clone(),
+                text: None,
+            },
+            "queue",
+            json!({"conversationId":chat,"queued":queued}),
+        );
+        true
+    }
+    pub fn retry_card(&mut self, card: &str) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if !self.snapshot.as_ref().is_some_and(|s| {
+            !s.conversation
+                .get("activity")
+                .is_some_and(|a| bool_at(a, "running"))
+                && s.cards
+                    .iter()
+                    .any(|c| id(c) == Some(card) && str_at(c, "type") == Some("error"))
+        }) || self.any(|p| matches!(p, Pending::ChatRetry { .. }))
+        {
+            return false;
+        }
+        self.chat_req(
+            Pending::ChatRetry { chat: chat.clone() },
+            "retry",
+            json!({"conversationId":chat,"cardId":card}),
+        );
+        true
+    }
+    pub fn revert_turn(&mut self, turn: &str, redo: bool) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if !self.snapshot.as_ref().is_some_and(|s| {
+            s.turns.iter().any(|t| id(t) == Some(turn))
+                && s.cards.iter().any(|c| {
+                    str_at(c, "type") == Some("changes") && str_at(c, "turnId") == Some(turn)
+                })
+        }) || self.any(|p| matches!(p, Pending::ChatRevert { .. }))
+        {
+            return false;
+        }
+        self.chat_req(
+            Pending::ChatRevert { chat: chat.clone() },
+            "revert",
+            json!({"conversationId":chat,"turnId":turn,"direction":if redo{"redo"}else{"undo"}}),
+        );
+        true
+    }
+    pub fn send_text(&mut self, text: &str, include_view: bool) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        let attachments = self.current_attachments().to_vec();
+        if text.trim().is_empty()&&attachments.is_empty()||text.chars().count()>30_000||self.snapshot.is_none()
+            || self.any(|p|matches!(p,Pending::Send{chat:c,..}|Pending::Attach{chat:c,..}|Pending::RemoveAttachment{chat:c,..} if c==&chat)) { return false; }
+        let actual = if text.trim().is_empty() {
+            format!(
+                "Attached {}",
+                attachments
+                    .iter()
+                    .map(|a| a.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            text.to_owned()
+        };
+        let ids: Vec<String> = attachments.into_iter().map(|a| a.id).collect();
+        self.chat_req(Pending::Send{chat:chat.clone(),text:text.into(),attachments:ids.clone()},"send",json!({"conversationId":chat,"text":actual,"includeView":include_view,"attachments":ids,"supplemental":true}));
         true
     }
     pub fn stop(&mut self) -> bool {
@@ -965,6 +1337,13 @@ impl AgentController {
                             .and_then(Value::as_str)
                     })
                     .unwrap_or("Agent request refused");
+                if let Pending::ChatDelete { chat } = p {
+                    if self.selected.as_deref() == Some(&chat)
+                        && e.get("execution").and_then(Value::as_str) == Some("not_started")
+                    {
+                        self.presence_for(chat, self.active, self.visible);
+                    }
+                }
                 self.error = Some(message.into());
                 return Err(message.into());
             }
@@ -1266,7 +1645,137 @@ impl AgentController {
                     }
                 }
             }
-            Pending::Send { chat, text } => {
+            Pending::Search { query } => {
+                if query == self.search_query {
+                    let matches: Vec<String> =
+                        serde_json::from_value(value).map_err(|_| "Invalid search results")?;
+                    if matches.iter().any(|m| m.is_empty()) {
+                        return Err("Invalid search result identity".into());
+                    }
+                    self.search_matches = Some(matches);
+                }
+            }
+            Pending::FindFiles { chat, query } => {
+                if self.selected.as_deref() == Some(&chat) && query == self.file_query {
+                    let files: Vec<FileChoice> = serde_json::from_value(value)
+                        .map_err(|_| "Invalid original file choices")?;
+                    if files.iter().any(|f| {
+                        !(f.place == "workspace" && f.path.starts_with("/workspace/")
+                            || f.place == "knowledge" && f.path.starts_with("/knowledge/"))
+                            || f.path.split('/').any(|seg| seg == ".." || seg == ".")
+                            || f.path.contains('\0')
+                    }) {
+                        return Err("Invalid original virtual file path".into());
+                    }
+                    self.files = files;
+                }
+            }
+            Pending::Attach { chat, path } => {
+                let ids: Vec<String> = serde_json::from_value(value)
+                    .map_err(|_| "Invalid attachment identity receipt")?;
+                if ids.len() != 1 || ids[0].is_empty() {
+                    return Err("Invalid attachment identity".into());
+                }
+                let label = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                self.attachments
+                    .entry(chat)
+                    .or_default()
+                    .push(AttachmentSelection {
+                        id: ids[0].clone(),
+                        label,
+                    });
+            }
+            Pending::RemoveAttachment {
+                chat,
+                attachment_id,
+            } => {
+                if let Some(rows) = self.attachments.get_mut(&chat) {
+                    rows.retain(|a| a.id != attachment_id);
+                }
+            }
+            Pending::PermissionRules { chat } => {
+                if self.selected.as_deref() == Some(&chat) {
+                    let rows = value.as_array().ok_or("Invalid permission rules")?;
+                    if !distinct(rows)
+                        || rows
+                            .iter()
+                            .any(|r| str_at(r, "conversationId") != Some(&chat))
+                    {
+                        return Err("Foreign permission rule".into());
+                    }
+                    self.permission_rules = rows.clone();
+                }
+            }
+            Pending::RevokePermission { chat } => {
+                if self.selected.as_deref() == Some(&chat) {
+                    self.load_permission_rules();
+                }
+            }
+            Pending::ChatDeletePrepare { chat } => {
+                if self.selected.as_deref() == Some(&chat) && self.mode() == Mode::Chats {
+                    self.chat_req(
+                        Pending::ChatDelete { chat: chat.clone() },
+                        "delete",
+                        json!({"conversationId":chat}),
+                    );
+                }
+            }
+            Pending::ChatDelete { chat } => {
+                self.attachments.remove(&chat);
+                if self.selected.as_deref() == Some(&chat) {
+                    // The pre-delete presence ACK already released the old
+                    // focus. Do not issue any further request to the gone id.
+                    self.selected = None;
+                    self.snapshot = None;
+                    self.state.conversation_id = None;
+                    self.state.object_id = None;
+                    self.files.clear();
+                    self.permission_rules.clear();
+                    self.sync_dirty = false;
+                }
+                self.refresh_list();
+            }
+            Pending::ChatExport { chat } => {
+                if self.selected.as_deref() == Some(&chat) {
+                    self.last_export = Some(
+                        str_at(&value, "name")
+                            .ok_or("Invalid Markdown export receipt")?
+                            .to_owned(),
+                    );
+                }
+            }
+            Pending::ChatFork { chat } => {
+                if !valid_owned(&value, &self.scope, None) {
+                    return Err("Invalid fork receipt".into());
+                }
+                self.refresh_list();
+                if self.selected.as_deref() == Some(&chat) {
+                    self.adopt_chat(id(&value).map(str::to_owned));
+                }
+            }
+            Pending::ChatQueue { chat, text } => {
+                if let Some(text) = text {
+                    self.sent_text = Some((chat.clone(), text));
+                }
+                if self.selected.as_deref() == Some(&chat) {
+                    self.refresh_current();
+                }
+                self.refresh_list();
+            }
+            Pending::ChatRetry { chat } | Pending::ChatRevert { chat } => {
+                if self.selected.as_deref() == Some(&chat) {
+                    self.refresh_current();
+                }
+                self.refresh_list();
+            }
+            Pending::Send {
+                chat,
+                text,
+                attachments,
+            } => {
+                if let Some(rows) = self.attachments.get_mut(&chat) {
+                    rows.retain(|a| !attachments.contains(&a.id));
+                }
                 self.sent_text = Some((chat.clone(), text));
                 if self.selected.as_deref() == Some(&chat) {
                     self.refresh_current();
