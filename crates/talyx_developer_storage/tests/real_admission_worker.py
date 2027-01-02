@@ -30,7 +30,7 @@ async def run_mode(root,lib=None):
             calls+=1
             return await host.call("developer."+action,payload,workspace=ws)
         project=await call("projects.open",{"directory":str(folder)});pid=project["projectId"]
-        assert any("Native Developer storage loaded ABI 5" in line for line in host.process("developer").output)==bool(lib)
+        assert any("Native Developer storage loaded ABI 6" in line for line in host.process("developer").output)==bool(lib)
         request={"source":{"kind":"file","uri":source.as_uri(),"projectId":pid}}
         opened=await call("documents.open",request)
         read=await call("documents.read_source",{**request,"full":True})
@@ -73,7 +73,7 @@ async def run_mode(root,lib=None):
         assert restored["dirty"] and restored["conflict"] and restored["externalState"]=="deleted" and restored["content"]==dirty["content"]
         restored_ref=await call("documents.read_source",{"source":{"kind":"file","uri":reference.as_uri(),"projectId":refid},"full":True})
         assert restored_ref["source"]["projectId"]==refid and restored_ref["readOnly"] and restored_ref["content"]==ref_read["content"]
-        assert any("Native Developer storage loaded ABI 5" in line for line in host.process("developer").output)==bool(lib)
+        assert any("Native Developer storage loaded ABI 6" in line for line in host.process("developer").output)==bool(lib)
         assert len((await call("projects.list",{}))["projects"])==1
         assert reference.read_text()=="read only fixture" and sibling.read_text()=="sibling sentinel"
         assert (folder/"moved.txt").read_text()=="second"

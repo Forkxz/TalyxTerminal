@@ -182,6 +182,40 @@ source/reference sentinels preserved. Only original Developer process.
 Prior ABI5 direct storage/batch/path and genuine original Workers also
 requalified, no real user/protected files or external provider process.
 
+## FileHistory physical index, content-addressed blobs and retention (ABI6)
+
+Original FileHistory sole owner, original project-key _directory validation
+and same original RLock. Rust executes physical index load, original source
+key/setdefault, duplicate revision suppression, content digest and blob
+insertion with exact original file cap/UUID/timestamp/stable ordering.
+Original shared-read and atomic bytes writer callbacks and original portable
+Path remain the only physical I/O. Rust runs original selected retention-plan
+owner (native document-domain or original Python fallback), exact JSON index
+serialization and original atomic commit, then removes only original
+unreferenced history blobs under selected history directory, never source
+files. Original commit-before-cleanup and write-error/orphan semantics remain
+unchanged. Actual capture, newest-first list and verified revision read with
+original digest, UTF-8/BOM/binary refusal and original error policy. No
+separate writer/database, direct filesystem API or path authority. Original
+ProjectService still captures history/warnings under existing permission
+and source workflows.
+
+Actual same synthetic root-content original/native direct physical fixture
+27 outcomes byte-exact index and blobs with deterministic UUID/time,
+shared content dedup and per-file/total retention, prior index preserved
+on blob/index injected failure, original orphan semantics and commit-before-
+cleanup failure, next original capture cleanup, oversize/no-revision rule,
+binary and corruption refusal, invalid project-key refusal, source sentinel
+untouched. Prior direct storage/CAS/checkpoint/batch/path/reference fixtures
+re-passed with ABI6. Genuine original/native Host Developer Worker each118
+actions: 52 actual source saves -> exactly 50 retained revisions, newest
+value-51 / oldest value-02 and seed evicted. Actual history-index referenced
+blob digest set matched old/new, all physical bytes verified against digest;
+two checkpoint selections exact. Actual complete Host restart preserved
+revision identity and exact index bytes, same selected versions, 50 cap,
+sibling source unchanged. Original native loader verified in both worker
+generations. No real project paths or actual external programs.
+
 ## Fixture-only explicit opt-in
 
 A trusted deployment test on a disposable source can select:
@@ -195,13 +229,13 @@ TALYX_DEVELOPER_STORAGE_DISPOSABLE=yes
 The exact absolute artifact SHA and fixture gate are checked before a source
 or checkpoint write transaction. The original project registration metadata
 path is independent. No provider, document or public input can select a
-native extension. Native ABI 5 specified (obsolete ABI 1/2/3/4 rejected), wrong hash or missing disposable
+native extension. Native ABI 6 specified (obsolete ABI 1/2/3/4/5 rejected), wrong hash or missing disposable
 gate fails closed. The expected current CPython extension ABI must match
 the original worker; this Linux CPython3.12 verification is not shipped
 Python3.13, macOS or Windows packaging qualification.
 
 Built with locked offline Rust1.101 / PyO3 0.24.2, actual fixture library
-SHA-256 `67fce30e8afa988c26051ea6c3d02bd0e4b2a44c019c447d6b4bebfbd8744431`.
+SHA-256 `c1bf9ef302d913bf16bab0a5d7df458e650746bd5e4fed9e864b46b6f5b3cfcb`.
 
 ```sh
 PYO3_PYTHON=/path/to/original/python cargo build --locked
@@ -219,6 +253,8 @@ PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/path_read_store.
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_path_worker.py /absolute/path/to/libtalyx_developer_storage.so
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/locate_store.py /absolute/path/to/libtalyx_developer_storage.so
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_admission_worker.py /absolute/path/to/libtalyx_developer_storage.so
+PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/history_store.py /absolute/path/to/libtalyx_developer_storage.so
+PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_history_worker.py /absolute/path/to/libtalyx_developer_storage.so
 ```
 
 Actual original/native ProjectService results and source bytes matched

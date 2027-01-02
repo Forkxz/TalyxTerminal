@@ -4,7 +4,7 @@
 use pyo3::{
     exceptions::{PyOSError, PyUnicodeError},
     prelude::*,
-    types::{PyDict, PyList, PyString, PyTuple},
+    types::{PyDict, PyList, PySet, PyString, PyTuple},
 };
 type O<'p> = Bound<'p, PyAny>;
 type D<'p> = Bound<'p, PyDict>;
@@ -42,7 +42,7 @@ fn contract(error_class: &O<'_>, translate: &O<'_>, code: &str, message: &str) -
 }
 #[pyfunction]
 fn abi_version() -> u32 {
-    5
+    6
 }
 
 /// Original caller owns ProjectService.lock across this whole operation.
@@ -1081,6 +1081,262 @@ fn document_admit<'p>(
     )?;
     Ok(record.into_any())
 }
+/// Original FileHistory's validated project-key storage root, never source
+/// directory. Every physical read/write uses original portable callbacks.
+#[pyfunction]
+fn history_index<'p>(
+    history: &O<'p>,
+    project_id: &O<'p>,
+    read_bytes: &O<'p>,
+    loads: &O<'p>,
+) -> PyResult<O<'p>> {
+    let path = history
+        .call_method1("_directory", (project_id,))?
+        .call_method1("__truediv__", ("index.json",))?;
+    if truth(&path, "is_file")? {
+        return loads.call1((read_bytes
+            .call1((&path,))?
+            .call_method1("decode", ("utf-8",))?,));
+    }
+    let index = PyDict::new(history.py());
+    index.set_item("version", 1)?;
+    index.set_item("files", PyDict::new(history.py()))?;
+    Ok(index.into_any())
+}
+#[pyfunction]
+fn history_source<'p>(
+    index: &O<'p>,
+    relative: &O<'p>,
+    path_key: &O<'p>,
+    uuid: &O<'p>,
+) -> PyResult<O<'p>> {
+    let key = path_key.call1((relative,))?;
+    let value = PyDict::new(index.py());
+    value.set_item("sourceId", uuid.call0()?.getattr("hex")?)?;
+    value.set_item("path", relative)?;
+    value.set_item("revisions", PyList::empty(index.py()))?;
+    index
+        .get_item("files")?
+        .call_method1("setdefault", (key, value))
+}
+/// Same original length/digest/dedup rule. Original portable atomic writer
+/// writes only a content-addressed blob under the selected history directory.
+/// Preserve UUID/timestamp generation and original stable sort callback.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+fn history_append(
+    history: &O<'_>,
+    project_id: &O<'_>,
+    source: &O<'_>,
+    data: &O<'_>,
+    reason: &O<'_>,
+    max_file: usize,
+    atomic_bytes: &O<'_>,
+    uuid: &O<'_>,
+    now: &O<'_>,
+    created_key: &O<'_>,
+) -> PyResult<()> {
+    if data.len()? > max_file {
+        return Ok(());
+    }
+    let version = hash(data)?;
+    let revisions = source.get_item("revisions")?;
+    if revisions.is_truthy()? && revisions.get_item(-1)?.get_item("version")?.eq(&version)? {
+        return Ok(());
+    }
+    let blob = history
+        .call_method1("_directory", (project_id,))?
+        .call_method1("__truediv__", ("blobs",))?
+        .call_method1("__truediv__", (&version,))?;
+    if !truth(&blob, "is_file")? {
+        atomic_bytes.call1((&blob, data))?;
+    }
+    let revision = PyDict::new(history.py());
+    revision.set_item("revisionId", uuid.call0()?.getattr("hex")?)?;
+    revision.set_item("createdAt", now.call0()?)?;
+    revision.set_item("reason", reason)?;
+    revision.set_item("size", data.len()?)?;
+    revision.set_item("version", version)?;
+    revisions.call_method1("append", (revision,))?;
+    let kwargs = PyDict::new(history.py());
+    kwargs.set_item("key", created_key)?;
+    revisions.call_method("sort", (), Some(&kwargs))?;
+    Ok(())
+}
+/// Original retention plan and original JSON/atomic serializer; only after
+/// committed index write, remove unreferenced ORIGINAL history material via
+/// original portable Path. No source file references in this operation.
+#[pyfunction]
+fn history_save(
+    history: &O<'_>,
+    project_id: &O<'_>,
+    index: &O<'_>,
+    retention: &O<'_>,
+    atomic_bytes: &O<'_>,
+    dumps: &O<'_>,
+) -> PyResult<()> {
+    let files = index.get_item("files")?;
+    let sources = files
+        .call_method0("values")?
+        .try_iter()?
+        .collect::<PyResult<Vec<_>>>()?;
+    let input = PyList::empty(history.py());
+    for source in &sources {
+        input.append(source.get_item("revisions")?)?;
+    }
+    let plan = retention.call1((input,))?;
+    for (source, positions) in sources.iter().zip(plan.try_iter()?) {
+        let revisions = source.get_item("revisions")?;
+        let kept = PyList::empty(history.py());
+        for position in positions?.try_iter()? {
+            kept.append(revisions.get_item(position?)?)?;
+        }
+        source.set_item("revisions", kept)?;
+    }
+    let directory = history.call_method1("_directory", (project_id,))?;
+    let kwargs = PyDict::new(history.py());
+    kwargs.set_item("ensure_ascii", false)?;
+    let bytes = dumps
+        .call((index,), Some(&kwargs))?
+        .call_method1("__add__", ("\n",))?
+        .call_method1("encode", ("utf-8",))?;
+    atomic_bytes.call1((
+        directory.call_method1("__truediv__", ("index.json",))?,
+        bytes,
+    ))?;
+    let used = PySet::empty(history.py())?;
+    for source in files.call_method0("values")?.try_iter()? {
+        for revision in source?.get_item("revisions")?.try_iter()? {
+            used.add(revision?.get_item("version")?)?;
+        }
+    }
+    for blob in directory
+        .call_method1("__truediv__", ("blobs",))?
+        .call_method1("glob", ("*",))?
+        .try_iter()?
+    {
+        let blob = blob?;
+        if truth(&blob, "is_file")? && !used.contains(blob.getattr("name")?)? {
+            blob.call_method0("unlink")?;
+        }
+    }
+    Ok(())
+}
+/// Actual original capture flow under original FileHistory.lock. Use owner
+/// methods to preserve exact callbacks/hooks and one storage writer.
+#[pyfunction]
+fn history_capture(
+    history: &O<'_>,
+    project_id: &O<'_>,
+    relative: &O<'_>,
+    data: &O<'_>,
+    reason: &O<'_>,
+) -> PyResult<()> {
+    let index = history.call_method1("_index", (project_id,))?;
+    let source = history.call_method1("_source", (&index, relative))?;
+    let revisions = source.get_item("revisions")?;
+    if revisions.is_truthy()?
+        && revisions
+            .get_item(-1)?
+            .get_item("version")?
+            .eq(hash(data)?)?
+    {
+        return Ok(());
+    }
+    history.call_method1("_append", (project_id, source, data, reason))?;
+    history.call_method1("_save", (project_id, index))?;
+    Ok(())
+}
+#[pyfunction]
+fn history_list<'p>(history: &O<'p>, project_id: &O<'p>, relative: &O<'p>) -> PyResult<D<'p>> {
+    let source = history.call_method1(
+        "_source",
+        (history.call_method1("_index", (project_id,))?, relative),
+    )?;
+    let listed = PyList::empty(history.py());
+    for revision in source
+        .get_item("revisions")?
+        .call_method0("__reversed__")?
+        .try_iter()?
+    {
+        let row = PyDict::new(history.py());
+        for (key, value) in revision?.downcast::<PyDict>()?.iter() {
+            if !key.eq("version")? {
+                row.set_item(key, value)?;
+            }
+        }
+        listed.append(row)?;
+    }
+    let out = PyDict::new(history.py());
+    out.set_item("sourceId", source.get_item("sourceId")?)?;
+    out.set_item("path", source.get_item("path")?)?;
+    out.set_item("revisions", listed)?;
+    Ok(out)
+}
+/// Original selected revision lookup, physical shared blob read, original
+/// digest integrity and UTF-8/BOM error policy under original lock.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+fn history_read<'p>(
+    history: &O<'p>,
+    project_id: &O<'p>,
+    relative: &O<'p>,
+    revision_id: &O<'p>,
+    keep_bom: &O<'p>,
+    select: &O<'p>,
+    read_bytes: &O<'p>,
+    decode: &O<'p>,
+    translate: &O<'p>,
+    error_class: &O<'p>,
+) -> PyResult<D<'p>> {
+    let source = history.call_method1(
+        "_source",
+        (history.call_method1("_index", (project_id,))?, relative),
+    )?;
+    let item = select.call1((source.get_item("revisions")?, revision_id))?;
+    if !item.is_truthy()? {
+        return Err(contract(
+            error_class,
+            translate,
+            "source_unavailable",
+            "This file revision is no longer available.",
+        ));
+    }
+    let version = item.get_item("version")?;
+    let path = history
+        .call_method1("_directory", (project_id,))?
+        .call_method1("__truediv__", ("blobs",))?
+        .call_method1("__truediv__", (&version,))?;
+    let data = read_bytes.call1((&path,))?;
+    if !hash(&data)?.eq(&version)? {
+        return Err(contract(
+            error_class,
+            translate,
+            "invalid_material",
+            "The saved revision is damaged. The current file is unchanged.",
+        ));
+    }
+    let binary = || {
+        contract(
+            error_class,
+            translate,
+            "binary_resource",
+            "This revision is a binary resource.",
+        )
+    };
+    let content = match decode.call1((&data, keep_bom)) {
+        Ok(content) => content,
+        Err(error) if error.is_instance_of::<PyUnicodeError>(history.py()) => return Err(binary()),
+        Err(error) => return Err(error),
+    };
+    if content.contains("\0")? {
+        return Err(binary());
+    }
+    let out = PyDict::new(history.py());
+    out.set_item("content", content)?;
+    out.set_item("version", version)?;
+    Ok(out)
+}
 #[pymodule]
 fn talyx_developer_storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(abi_version, m)?)?;
@@ -1102,5 +1358,12 @@ fn talyx_developer_storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(document_provider, m)?)?;
     m.add_function(wrap_pyfunction!(document_file_context, m)?)?;
     m.add_function(wrap_pyfunction!(document_admit, m)?)?;
+    m.add_function(wrap_pyfunction!(history_index, m)?)?;
+    m.add_function(wrap_pyfunction!(history_source, m)?)?;
+    m.add_function(wrap_pyfunction!(history_append, m)?)?;
+    m.add_function(wrap_pyfunction!(history_save, m)?)?;
+    m.add_function(wrap_pyfunction!(history_capture, m)?)?;
+    m.add_function(wrap_pyfunction!(history_list, m)?)?;
+    m.add_function(wrap_pyfunction!(history_read, m)?)?;
     Ok(())
 }
