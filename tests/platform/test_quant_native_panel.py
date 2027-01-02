@@ -658,7 +658,8 @@ def test_quant_native_cached_strategy_original_rust_engine(tmp_path: Path):
 
 
 @pytest.mark.skipif(not SESSION, reason="build native Quant session example first")
-def test_quant_native_cached_allocation_original_optimizer(tmp_path: Path):
+@pytest.mark.parametrize("alignment", ["daily","weekly"])
+def test_quant_native_cached_allocation_original_optimizer(tmp_path: Path, alignment):
     """Original allocation solver and immutable report, on deterministic local data."""
     root, symbols=synthetic_market_root(tmp_path)
     async def scenario():
@@ -677,7 +678,7 @@ def test_quant_native_cached_allocation_original_optimizer(tmp_path: Path):
                 out=await native.op(platform,"submit",command=dict(type="update_object",object_id=obj["objectId"],
                     revision=revision(obj),patch={"data":{"symbols":symbols[:3],"timeframe":"1d",
                         "start":"2025-01-01","end":"2025-12-31"},
-                        "params":{"lookback":40,"frequency":"monthly","risk_free":"zero","benchmark":""}}))
+                        "params":{"lookback":40,"frequency":"monthly","risk_free":"zero","benchmark":"","align":alignment if alignment=="weekly" else "auto"}}))
                 assert not out["panelError"],out["panelError"]
                 out=await native.op(platform,"submit",command=dict(type="start_run",object_id=obj["objectId"],cache_only=True))
                 assert len(native.task_refs)==1
@@ -694,6 +695,7 @@ def test_quant_native_cached_allocation_original_optimizer(tmp_path: Path):
                 assert out["target"]["type"]=="run" and out["feed"]["run"]["runId"]==run_id
                 original=await route(platform,"quant","GET",f"/runs/{run_id}?part=results",ws)
                 assert out["feed"]["run_part"]==original
+                assert original["data"]["sections"]["summary"]["covarianceFrequency"]==alignment
                 native.frame()
                 table=await native.op(platform,"run_table",table="periods")
                 assert table["feed"]["run_table"]
@@ -858,7 +860,7 @@ def compute(data):
 
 @pytest.mark.skipif(not SESSION, reason="build native Quant session example first")
 def test_quant_native_holdings_backend_in_actual_allocation_worker(tmp_path: Path):
-    """The real isolated code-allocation child executes native holding and linked attribution."""
+    """The real isolated code-allocation child executes native holding, group attribution and weekly temporal preparation."""
     from modules.quant.native import allocation_holdings as H
     if H._hold_rows_core is None:
         pytest.skip("build native Quant rank extension first")
@@ -879,14 +881,19 @@ def test_quant_native_holdings_backend_in_actual_allocation_worker(tmp_path: Pat
 import numpy as np
 from quant.native import allocation_holdings as holding
 from quant.native import allocation_results as attribution
+from quant.native import allocation_prices as temporal
 assert holding._hold_rows_core.abi_version() == {abi!r}
 assert holding._hold_rows_core.source_hash() == {expected!r}
 assert attribution._attribution_core.abi_version() == {abi!r}
 assert attribution._attribution_core.source_hash() == {expected!r}
+assert temporal._temporal_core.abi_version() == {abi!r}
+assert temporal._temporal_core.source_hash() == {expected!r}
 def fail_fallback(*args, **kwargs):
     raise AssertionError("Unexpected Python fallback for ordinary synthetic holdings")
 holding._python_hold_rows = fail_fallback
 attribution._python_link_attribution = fail_fallback
+attribution._python_group_attribution_inputs = fail_fallback
+temporal._python_period_returns = fail_fallback
 
 def weights(returns_window, prev_weights, ctx=None):
     result = holding.hold_period([1.2,-0.3], [[0.01,0.02]], borrow_pct=10.0,
@@ -900,7 +907,7 @@ def weights(returns_window, prev_weights, ctx=None):
             obj=await platform.call("quant.create_object",{"kind":"allocation","mode":"code",
                 "name":"Native holdings child provenance","code":code,
                 "data":{"symbols":symbols[:3],"timeframe":"1d","start":"2025-01-01","end":"2025-12-31"},
-                "params":{"lookback":40,"frequency":"monthly","risk_free":"zero","benchmark":""}},workspace=ws)
+                "params":{"lookback":40,"frequency":"monthly","risk_free":"zero","benchmark":"","align":"weekly"}},workspace=ws)
             native=Native(ws,"native-holdings-provenance")
             try:
                 await native.op(platform,"mount",scope=native.scope,state={})
@@ -913,6 +920,7 @@ def weights(returns_window, prev_weights, ctx=None):
                 task=await platform.call("platform.tasks.get",{"taskId":native.task_refs[-1]},workspace=ws)
                 assert task["state"]=="completed",task
                 assert task["result"]["metrics"]
+                assert out["feed"]["run_part"]["data"]["sections"]["summary"]["covarianceFrequency"]=="weekly"
                 report=out["feed"]["run_part"]["data"]["sections"]["brinson"]
                 assert report["outOfPool"] is False and report["rows"] and report["total"]["closureError"]<1e-12
                 native.frame()

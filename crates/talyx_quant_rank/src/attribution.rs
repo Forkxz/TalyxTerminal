@@ -4,8 +4,8 @@
 //! source, optimizer, provider, account or execution state is owned here.
 use super::sum;
 use numpy::{
-    ndarray::{Array1, ArrayView1, ArrayView2},
-    IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2,
+    ndarray::{Array1, Array2, ArrayView1, ArrayView2},
+    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -219,6 +219,168 @@ pub fn link_attribution<'py>(
                 out.benchmark_total,
             )
         }),
+    )
+}
+
+/// Group identities, calendar alignment and authoritative cash totals are
+/// supplied by the existing Python wrapper. Signed asset contributions must
+/// not disappear when a group's net holding is zero.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn group_core(
+    wa: ArrayView2<'_, f64>,
+    ba: ArrayView2<'_, f64>,
+    returns: ArrayView2<'_, f64>,
+    ids: ArrayView1<'_, i64>,
+    n_groups: usize,
+    has_cash: bool,
+    p_cash: ArrayView1<'_, f64>,
+    b_cash: ArrayView1<'_, f64>,
+    p_idle: ArrayView1<'_, f64>,
+    b_idle: ArrayView1<'_, f64>,
+    cash_rate: ArrayView1<'_, f64>,
+) -> Option<(
+    Array2<f64>,
+    Array2<f64>,
+    Array2<f64>,
+    Array2<f64>,
+    Array2<f64>,
+    Array2<f64>,
+)> {
+    macro_rules! any_bad{($($a:ident),*)=>{false $(|| $a.iter().copied().any(|v| !reasonable(v)))*}}
+    if any_bad!(wa, ba, returns, p_cash, b_cash, p_idle, b_idle, cash_rate) {
+        return None;
+    }
+    let (days, assets) = wa.dim();
+    let total = n_groups.checked_add(usize::from(has_cash))?;
+    let mut counts = vec![0usize; n_groups];
+    for &id in ids.iter() {
+        counts[id as usize] += 1;
+    }
+    let mut wp = Array2::<f64>::zeros((days, total));
+    let mut wb = wp.clone();
+    let mut pc = wp.clone();
+    let mut bc = wp.clone();
+    let mut pg = wp.clone();
+    let mut bg = wp.clone();
+    let mut equal = vec![0.; n_groups];
+    // Use original asset order. The source group matrices from pandas are
+    // normally Fortran-strided and sum each row separately. Avoid fusing
+    // multiplication/accumulation.
+    let ambiguous_threshold = |w: f64| w.abs() > 5e-13 && w.abs() < 2e-12;
+    for t in 0..days {
+        equal.fill(0.);
+        for j in 0..assets {
+            let g = ids[j] as usize;
+            let p = wa[(t, j)];
+            let b = ba[(t, j)];
+            let r = returns[(t, j)];
+            wp[(t, g)] += p;
+            wb[(t, g)] += b;
+            pc[(t, g)] += p * r;
+            bc[(t, g)] += b * r;
+            equal[g] += r;
+        }
+        for g in 0..n_groups {
+            let p = wp[(t, g)];
+            let b = wb[(t, g)];
+            if ambiguous_threshold(p) || ambiguous_threshold(b) {
+                return None;
+            }
+            let ew = if counts[g] == 0 {
+                0.
+            } else {
+                equal[g] / counts[g] as f64
+            };
+            bg[(t, g)] = if b.abs() > 1e-12 { bc[(t, g)] / b } else { ew };
+            pg[(t, g)] = if p.abs() > 1e-12 {
+                pc[(t, g)] / p
+            } else {
+                bg[(t, g)]
+            };
+        }
+        if has_cash {
+            let g = n_groups;
+            let p = p_cash[t];
+            let b = b_cash[t];
+            let rf = cash_rate[t];
+            wp[(t, g)] = p;
+            wb[(t, g)] = b;
+            pc[(t, g)] = p_idle[t] * rf;
+            bc[(t, g)] = b_idle[t] * rf;
+            bg[(t, g)] = if b.abs() > 1e-12 { bc[(t, g)] / b } else { rf };
+            pg[(t, g)] = if p.abs() > 1e-12 {
+                pc[(t, g)] / p
+            } else {
+                bg[(t, g)]
+            };
+        }
+    }
+    if any_bad!(wp, wb, pc, bc, pg, bg) {
+        return None;
+    }
+    Some((wp, wb, pc, bc, pg, bg))
+}
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[pyfunction]
+pub fn group_attribution_inputs<'py>(
+    py: Python<'py>,
+    portfolio: PyReadonlyArray2<'_, f64>,
+    benchmark: PyReadonlyArray2<'_, f64>,
+    returns: PyReadonlyArray2<'_, f64>,
+    group_ids: PyReadonlyArray1<'_, i64>,
+    n_groups: usize,
+    has_cash: bool,
+    portfolio_cash: PyReadonlyArray1<'_, f64>,
+    benchmark_cash: PyReadonlyArray1<'_, f64>,
+    portfolio_idle: PyReadonlyArray1<'_, f64>,
+    benchmark_idle: PyReadonlyArray1<'_, f64>,
+    cash_rate: PyReadonlyArray1<'_, f64>,
+) -> PyResult<
+    Option<(
+        Bound<'py, PyArray2<f64>>,
+        Bound<'py, PyArray2<f64>>,
+        Bound<'py, PyArray2<f64>>,
+        Bound<'py, PyArray2<f64>>,
+        Bound<'py, PyArray2<f64>>,
+        Bound<'py, PyArray2<f64>>,
+    )>,
+> {
+    let wa = portfolio.as_array();
+    let ba = benchmark.as_array();
+    let r = returns.as_array();
+    let ids = group_ids.as_array();
+    let p = portfolio_cash.as_array();
+    let b = benchmark_cash.as_array();
+    let pi = portfolio_idle.as_array();
+    let bi = benchmark_idle.as_array();
+    let rf = cash_rate.as_array();
+    let shape = wa.dim();
+    if ba.dim() != shape
+        || r.dim() != shape
+        || ids.len() != shape.1
+        || n_groups > shape.1
+        || ids.iter().any(|&g| g < 0 || g as usize >= n_groups)
+        || [p.len(), b.len(), pi.len(), bi.len(), rf.len()]
+            .into_iter()
+            .any(|n| n != shape.0)
+    {
+        return Err(PyValueError::new_err(
+            "Attribution source matrices, original group IDs and cash arrays must align",
+        ));
+    }
+    Ok(
+        group_core(wa, ba, r, ids, n_groups, has_cash, p, b, pi, bi, rf).map(
+            |(wp, wb, pc, bc, pg, bg)| {
+                (
+                    wp.into_pyarray(py),
+                    wb.into_pyarray(py),
+                    pc.into_pyarray(py),
+                    bc.into_pyarray(py),
+                    pg.into_pyarray(py),
+                    bg.into_pyarray(py),
+                )
+            },
+        ),
     )
 }
 

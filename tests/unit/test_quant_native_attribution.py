@@ -76,6 +76,7 @@ def test_original_brinson_alignment_costs_signed_and_native_no_fallback(monkeypa
     def fail(*args,**kwargs):
         raise AssertionError("Unexpected original fallback for ordinary aligned attribution")
     monkeypatch.setattr(R,"_python_link_attribution",fail)
+    monkeypatch.setattr(R,"_python_group_attribution_inputs",fail)
     actual=R.brinson(held,returns,groups,**kwargs)
     assert actual["includesDayZero"] and actual["netOfCost"]
     for a,b in zip(expected["rows"],actual["rows"],strict=True):

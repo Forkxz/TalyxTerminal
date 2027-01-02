@@ -95,6 +95,51 @@ def _python_link_attribution(wp, wb, p_contrib, b_contrib, rp_g, rb_g, rp_net_t,
     return alloc, selec, inter, linked_borrow_drag, linked_margin_drag, linked_cost_drag, rp_net_total, rb_total
 
 
+def _python_group_attribution_inputs(wp_assets, wb_assets, r, columns, groups, all_entries, p_cash, b_cash, p_idle_cash, b_idle_cash, cash_rf_common):
+    """Original pandas/numpy signed group preparation for exact fallback."""
+    n_days = len(wp_assets)
+    n_groups = len(all_entries)
+    wp = np.zeros((n_days, n_groups), dtype=np.float64)
+    wb = np.zeros((n_days, n_groups), dtype=np.float64)
+    p_contrib = np.zeros((n_days, n_groups), dtype=np.float64)
+    b_contrib = np.zeros((n_days, n_groups), dtype=np.float64)
+    rp_g = np.zeros((n_days, n_groups), dtype=np.float64)
+    rb_g = np.zeros((n_days, n_groups), dtype=np.float64)
+
+    for j, (g, is_uninvested_cash) in enumerate(all_entries):
+        if is_uninvested_cash:
+            wp[:, j] = p_cash
+            wb[:, j] = b_cash
+            p_c = p_idle_cash * cash_rf_common
+            b_c = b_idle_cash * cash_rf_common
+            p_contrib[:, j] = p_c
+            b_contrib[:, j] = b_c
+            has_wb_c = np.abs(b_cash) > 1e-12
+            has_wp_c = np.abs(p_cash) > 1e-12
+            rb_g[:, j] = np.where(has_wb_c, b_c / np.where(has_wb_c, b_cash, 1.0), cash_rf_common)
+            rp_g[:, j] = np.where(has_wp_c, p_c / np.where(has_wp_c, p_cash, 1.0), rb_g[:, j])
+            continue
+        members = [a for a in columns if groups.get(a, "Other") == g]
+        wp_m = wp_assets[members].to_numpy(dtype=np.float64)
+        wb_m = wb_assets[members].to_numpy(dtype=np.float64)
+        r_m = r[members].to_numpy(dtype=np.float64)
+        wp_sum = wp_m.sum(axis=1)
+        wb_sum = wb_m.sum(axis=1)
+        wp[:, j] = wp_sum
+        wb[:, j] = wb_sum
+        b_c = (wb_m * r_m).sum(axis=1)
+        p_c = (wp_m * r_m).sum(axis=1)
+        b_contrib[:, j] = b_c
+        p_contrib[:, j] = p_c
+        ew_r = r_m.mean(axis=1) if len(members) else np.zeros(n_days, dtype=np.float64)
+        has_wb = np.abs(wb_sum) > 1e-12
+        has_wp = np.abs(wp_sum) > 1e-12
+        rb_g[:, j] = np.where(has_wb, b_c / np.where(has_wb, wb_sum, 1.0), ew_r)
+        rp_g[:, j] = np.where(has_wp, p_c / np.where(has_wp, wp_sum, 1.0), rb_g[:, j])
+
+    return wp, wb, p_contrib, b_contrib, rp_g, rb_g
+
+
 def brinson(
     held,
     returns,
@@ -240,47 +285,21 @@ def brinson(
     all_entries = [(g, False) for g in group_names] + ([(cash_label, True)] if has_cash else [])
 
     n_days = len(common)
-    n_groups = len(all_entries)
-    wp = np.zeros((n_days, n_groups), dtype=np.float64)
-    wb = np.zeros((n_days, n_groups), dtype=np.float64)
-    p_contrib = np.zeros((n_days, n_groups), dtype=np.float64)
-    b_contrib = np.zeros((n_days, n_groups), dtype=np.float64)
-    rp_g = np.zeros((n_days, n_groups), dtype=np.float64)
-    rb_g = np.zeros((n_days, n_groups), dtype=np.float64)
-
     cash_rf_common = _cash_rate_array(cash_rate, common, n_days).copy()
     if n_days > 0 and float(np.abs(wp_arr_common[0]).sum()) <= 1e-12:
         cash_rf_common[0] = 0.0
-    for j, (g, is_uninvested_cash) in enumerate(all_entries):
-        if is_uninvested_cash:
-            wp[:, j] = p_cash
-            wb[:, j] = b_cash
-            p_c = p_idle_cash * cash_rf_common
-            b_c = b_idle_cash * cash_rf_common
-            p_contrib[:, j] = p_c
-            b_contrib[:, j] = b_c
-            has_wb_c = np.abs(b_cash) > 1e-12
-            has_wp_c = np.abs(p_cash) > 1e-12
-            rb_g[:, j] = np.where(has_wb_c, b_c / np.where(has_wb_c, b_cash, 1.0), cash_rf_common)
-            rp_g[:, j] = np.where(has_wp_c, p_c / np.where(has_wp_c, p_cash, 1.0), rb_g[:, j])
-            continue
-        members = [a for a in returns.columns if groups.get(a, "Other") == g]
-        wp_m = wp_assets[members].to_numpy(dtype=np.float64)
-        wb_m = wb_assets[members].to_numpy(dtype=np.float64)
-        r_m = r[members].to_numpy(dtype=np.float64)
-        wp_sum = wp_m.sum(axis=1)
-        wb_sum = wb_m.sum(axis=1)
-        wp[:, j] = wp_sum
-        wb[:, j] = wb_sum
-        b_c = (wb_m * r_m).sum(axis=1)
-        p_c = (wp_m * r_m).sum(axis=1)
-        b_contrib[:, j] = b_c
-        p_contrib[:, j] = p_c
-        ew_r = r_m.mean(axis=1) if len(members) else np.zeros(n_days, dtype=np.float64)
-        has_wb = np.abs(wb_sum) > 1e-12
-        has_wp = np.abs(wp_sum) > 1e-12
-        rb_g[:, j] = np.where(has_wb, b_c / np.where(has_wb, wb_sum, 1.0), ew_r)
-        rp_g[:, j] = np.where(has_wp, p_c / np.where(has_wp, wp_sum, 1.0), rb_g[:, j])
+    grouped = None
+    if (_attribution_core is not None and returns.columns.is_unique and returns.index.is_unique
+            and wp_assets.index.is_unique and r.shape == wp_arr_common.shape == wb_arr_common.shape):
+        group_index = {g: i for i, g in enumerate(group_names)}
+        ids = np.array([group_index[groups.get(a, "Other")] for a in returns.columns], dtype=np.int64)
+        grouped = _attribution_core.group_attribution_inputs(wp_arr_common, wb_arr_common,
+            r.to_numpy(dtype=np.float64), ids, len(group_names), has_cash,
+            p_cash, b_cash, p_idle_cash, b_idle_cash, cash_rf_common)
+    if grouped is None:
+        grouped = _python_group_attribution_inputs(wp_assets, wb_assets, r, returns.columns, groups,
+            all_entries, p_cash, b_cash, p_idle_cash, b_idle_cash, cash_rf_common)
+    wp, wb, p_contrib, b_contrib, rp_g, rb_g = grouped
 
     rp_gross_t = p_contrib.sum(axis=1)
     rb_gross_t = b_contrib.sum(axis=1)

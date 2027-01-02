@@ -19,6 +19,8 @@ from .allocation_calendar import close_stamps, primary_dates
 from .allocation_holdings import is_perpetual_instrument
 from .i18n import t
 from .market_facts import released_indices
+from .rank_core import load as _load_rank_core
+_temporal_core = _load_rank_core()
 
 
 def money(code) -> str:
@@ -121,17 +123,43 @@ def adjusted_bar_close(ordered: pd.DataFrame) -> pd.Series:
     return pd.Series(close_s.to_numpy(dtype=float) * scale, index=ordered.index, dtype=float)
 
 
+def _python_period_returns(closes, periods, last_dates):
+    """Original pandas numerical period aggregation retained for unusual dtypes."""
+    grouped = closes.groupby(periods).last().iloc[:len(last_dates)]
+    grouped.index = pd.DatetimeIndex(last_dates.to_numpy(), name=closes.index.name)
+    return (grouped / grouped.ffill().shift(1) - 1.0).iloc[1:]
+
+
+def _complete_period_returns(closes, periods, last_dates):
+    completed = len(last_dates)
+    if completed < 2:
+        return pd.DataFrame(columns=closes.columns, dtype=float)
+    # Original calendar membership and final observed timestamps come from
+    # pandas; Rust only reduces the aligned numerical close values.
+    # Original pandas last/division produces C-order numerical buffers for
+    # a single float block; preserve that layout at the original optimizer
+    # boundary (BLAS may otherwise change the last bit of fitted weights).
+    # Fragmented/unknown pandas storage retains the original path.
+    single_float_block = getattr(getattr(closes, "_mgr", None), "nblocks", None) == 1
+    if (_temporal_core is not None and single_float_block and closes.columns.is_unique
+            and all(d == np.dtype("float64") for d in closes.dtypes) and not periods.hasnans):
+        labels = np.unique(periods.asi8)
+        codes = np.searchsorted(labels, periods.asi8).astype(np.int64, copy=False)
+        values = closes.to_numpy(dtype=np.float64)
+        if not np.isinf(values).any():
+            numeric = _temporal_core.period_close_returns(values, codes, completed)
+            index = pd.DatetimeIndex(last_dates.to_numpy(), name=closes.index.name)
+            return pd.DataFrame(numeric, index=index[1:], columns=closes.columns, copy=False)
+    return _python_period_returns(closes, periods, last_dates)
+
+
 def complete_weekly_returns(
     union_closes: pd.DataFrame,
     traded_mask: pd.DataFrame | None = None,
     *,
     as_of: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
-    """Compute complete ``W-FRI`` weekly close-to-close returns with strictly zero lookahead.
-
-    - Truncates strictly at ``<= as_of`` when provided.
-    - Drops any incomplete trailing week whose last observed date precedes that week's Friday.
-    """
+    """Compute complete W-FRI weekly returns, strictly truncated at as_of."""
     _ = traded_mask
     closes = union_closes.loc[:as_of] if as_of is not None else union_closes
     if closes.empty:
@@ -139,24 +167,12 @@ def complete_weekly_returns(
     idx: Any = pd.DatetimeIndex(closes.index)
     idx_naive = idx.tz_convert("UTC").tz_localize(None) if idx.tz is not None else idx
     periods = idx_naive.to_period("W-FRI")
-    weekly = closes.groupby(periods).last()
     last_dates = pd.Series(idx_naive, index=idx_naive).groupby(periods).max()
-
-    # Drop incomplete trailing week whenever the last observed bar is strictly before Friday.
-    if len(weekly) >= 1:
-        tail_period = weekly.index[-1]
-        tail_last_obs = last_dates.iloc[-1]
-        tail_friday = tail_period.end_time.normalize()
-        if tail_last_obs < tail_friday:
-            weekly = weekly.iloc[:-1]
+    if len(last_dates) >= 1:
+        tail_friday = last_dates.index[-1].end_time.normalize()
+        if last_dates.iloc[-1] < tail_friday:
             last_dates = last_dates.iloc[:-1]
-
-    weekly.index = pd.DatetimeIndex(last_dates.to_numpy(), name=closes.index.name)
-    if len(weekly) < 2:
-        return pd.DataFrame(columns=closes.columns, dtype=float)
-    # Forward-fill across single-market holiday weeks inside active life, then pct_change.
-    rets = weekly / weekly.ffill().shift(1) - 1.0
-    return rets.iloc[1:]
+    return _complete_period_returns(closes, periods, last_dates)
 
 
 def complete_monthly_returns(
@@ -164,34 +180,20 @@ def complete_monthly_returns(
     *,
     as_of: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
-    """Compute complete calendar-month close-to-close returns with strictly zero lookahead.
-
-    Truncates strictly at ``<= as_of`` when provided and drops an incomplete trailing month
-    whose last observed bar precedes that month's final weekday.
-    """
+    """Compute complete month returns, strictly truncated at as_of."""
     closes = union_closes.loc[:as_of] if as_of is not None else union_closes
     if closes.empty:
         return pd.DataFrame(columns=closes.columns, dtype=float)
     idx: Any = pd.DatetimeIndex(closes.index)
     idx_naive = idx.tz_convert("UTC").tz_localize(None) if idx.tz is not None else idx
     periods = idx_naive.to_period("M")
-    monthly = closes.groupby(periods).last()
     last_dates = pd.Series(idx_naive, index=idx_naive).groupby(periods).max()
-
-    if len(monthly) >= 1:
-        tail_period = monthly.index[-1]
-        tail_last_obs = last_dates.iloc[-1]
-        tail_end = tail_period.end_time.normalize()
+    if len(last_dates) >= 1:
+        tail_end = last_dates.index[-1].end_time.normalize()
         last_bday = tail_end - pd.Timedelta(days=max(0, tail_end.weekday() - 4))
-        if tail_last_obs < last_bday:
-            monthly = monthly.iloc[:-1]
+        if last_dates.iloc[-1] < last_bday:
             last_dates = last_dates.iloc[:-1]
-
-    monthly.index = pd.DatetimeIndex(last_dates.to_numpy(), name=closes.index.name)
-    if len(monthly) < 2:
-        return pd.DataFrame(columns=closes.columns, dtype=float)
-    rets = monthly / monthly.ffill().shift(1) - 1.0
-    return rets.iloc[1:]
+    return _complete_period_returns(closes, periods, last_dates)
 
 
 def aligned_lookback(settings: dict[str, Any], *, cov_freq: str | None = None) -> int:
@@ -209,6 +211,17 @@ def _utc_day_end_ms(dates: pd.DatetimeIndex) -> np.ndarray:
     """UTC end-of-day timestamp in ms for each normalized date (d + 1 day)."""
     naive = dates.tz_convert("UTC").tz_localize(None) if dates.tz is not None else dates
     return (naive.normalize() + pd.Timedelta(days=1)).as_unit("ms").asi8
+
+
+def _python_funding_intervals(col_ms, ev_times, ev_rates):
+    """Original right-side search and prefix subtraction (no native extension)."""
+    prefix = np.concatenate(([0.0], np.cumsum(ev_rates)))
+    col_ms = np.maximum.accumulate(col_ms)
+    prev_ms = col_ms[:-1]
+    cur_ms = col_ms[1:]
+    lo_idx = np.searchsorted(ev_times, prev_ms, side="right")
+    hi_idx = np.maximum(lo_idx, np.searchsorted(ev_times, cur_ms, side="right"))
+    return prefix[hi_idx] - prefix[lo_idx]
 
 
 def aggregate_daily_funding(
@@ -263,8 +276,6 @@ def aggregate_daily_funding(
         pairs.sort(key=lambda item: item[0])
         ev_times = np.array([item[0] for item in pairs], dtype=np.int64)
         ev_rates = np.array([item[1] for item in pairs], dtype=np.float64)
-        prefix = np.concatenate(([0.0], np.cumsum(ev_rates)))
-
         base_ms = fb_arr if fb_arr is not None else default_close
         col_timing = (close_ms_by_col or {}).get(col)
         if col_timing is not None:
@@ -272,13 +283,10 @@ def aggregate_daily_funding(
             col_ms = np.where(np.isfinite(aligned), aligned, base_ms.astype(np.float64)).astype(np.int64)
         else:
             col_ms = base_ms.copy()
-        col_ms = np.maximum.accumulate(col_ms)
-
-        prev_ms = col_ms[:-1]
-        cur_ms = col_ms[1:]
-        lo_idx = np.searchsorted(ev_times, prev_ms, side="right")
-        hi_idx = np.maximum(lo_idx, np.searchsorted(ev_times, cur_ms, side="right"))
-        out[col] = prefix[hi_idx] - prefix[lo_idx]
+        if _temporal_core is not None:
+            out[col] = _temporal_core.funding_intervals(col_ms, ev_times, ev_rates)
+        else:
+            out[col] = _python_funding_intervals(col_ms, ev_times, ev_rates)
 
     return out, missing_perps
 
