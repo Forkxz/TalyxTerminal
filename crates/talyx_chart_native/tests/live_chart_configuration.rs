@@ -66,9 +66,9 @@ fn original_volume(w: &Worker, f: &mut Feed, s: &mut ChartScene) {
                 && f.indicators.get("volume").is_some_and(|d| {
                     !d.meta.is_empty()
                         && d.rows.plots.values().any(|rows| {
-                            f.closed().iter().all(|bar| {
-                                rows.get(&bar.time).copied().flatten() == bar.volume
-                            })
+                            f.closed()
+                                .iter()
+                                .all(|bar| rows.get(&bar.time).copied().flatten() == bar.volume)
                         })
                 }))
     });
