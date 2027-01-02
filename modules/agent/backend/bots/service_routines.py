@@ -17,6 +17,8 @@ from .schedules import due_run, next_due
 
 def build_directory(bots, ws, owner=None, id=None):
     def routines(bot):
+        if bots.store._native_core is not None:
+            return bots.store._native_core.bot_routines(bots, ws, bot)
         return [
             json.loads(row[0])
             for row in bots.db.execute(
@@ -285,7 +287,11 @@ def resume_routine(bots, ws, routine):
             "cursor": None,
             "subscriptionVersion": routine.get("subscriptionVersion", 0) + 1,
         }
-    cause, next_time = due_run(routine, now, True, True)
+    cause, next_time = (
+        bots.store._native_core.bot_due_run(routine, now, True, True, next_due)
+        if bots.store._native_core is not None
+        else due_run(routine, now, True, True)
+    )
     if cause:
         cause["kind"] = "schedule"
         bots.worker.queue(
@@ -321,12 +327,15 @@ def toggle_routine(bots, ws, key, active):
 
 def list_schedules(bots, ws):
     result = []
-    for r in decode_rows(
-        bots.db.execute(
+    schedules = (
+        bots.store._native_core.bot_schedules(bots, ws)
+        if bots.store._native_core is not None
+        else decode_rows(bots.db.execute(
             "SELECT value FROM bot_routines WHERE workspace=? AND bot IS NULL ORDER BY rowid",
             (ws,),
-        )
-    ):
+        ))
+    )
+    for r in schedules:
         due = (
             datetime.fromtimestamp(r["nextDue"], ZoneInfo(r["zone"])).strftime("%Y-%m-%d %H:%M")
             + " "

@@ -19,7 +19,7 @@ from .records import (
     recipients,
     stamp,
 )
-from .schedules import due_run
+from .schedules import due_run, next_due
 
 log = logging.getLogger(__name__)
 PRIORITY = {"you": 0, "event": 1, "mention": 2, "schedule": 3, "catchup": 4, "resumed": 4}
@@ -653,6 +653,11 @@ class BotWorker:
                 _merge_omitted_seq_range(cause, dropped)
             else:
                 cause = {**cause, "events": incoming}
+        if self.store._native_core is not None:
+            return self.store._native_core.bot_queue(
+                self, ws, bot, line, conversation, cause, text, now, skipped, key,
+                identity, _merge_omitted_seq_range, MAX_BACKLOG_EVENTS,
+            )
         routine = cause.get("routineId")
         if routine and not skipped:
             kinds = ("schedule", "catchup") if cause["kind"] in {"schedule", "catchup"} else (cause["kind"],)
@@ -711,12 +716,13 @@ class BotWorker:
                 if routine["kind"] != "schedule":
                     continue
                 bot = routine["botId"]
-                cause, next_time = due_run(
-                    routine,
-                    now,
-                    returning,
-                    not routine["active"] or bool(bot and entries[bot]["paused"]),
-                )
+                paused = not routine["active"] or bool(bot and entries[bot]["paused"])
+                if self.store._native_core is not None:
+                    cause, next_time = self.store._native_core.bot_due_run(
+                        routine, now, returning, paused, next_due
+                    )
+                else:
+                    cause, next_time = due_run(routine, now, returning, paused)
                 if not cause:
                     continue
                 skipped = cause["kind"] == "skipped"
@@ -1187,9 +1193,11 @@ class BotWorker:
         for target in recipients(group["members"], mentions, None, user=False):
             if target == bot:
                 continue
-            allowed, notify = group_handoff(
-                group, self.store.defaults(ws, kind="bot")["botRoundLimit"]
-            )
+            limit = self.store.defaults(ws, kind="bot")["botRoundLimit"]
+            if self.store._native_core is not None:
+                allowed, notify = self.store._native_core.bot_group_handoff(group, limit)
+            else:
+                allowed, notify = group_handoff(group, limit)
             if notify:
                 notice = (
                     "needsYou",

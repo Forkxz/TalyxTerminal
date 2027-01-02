@@ -62,6 +62,8 @@ class Bots:
         )
 
     def entries(self, ws):
+        if self.store._native_core is not None:
+            return self.store._native_core.bot_entries(self, ws)
         return decode_rows(
             self.db.execute(
                 "SELECT value FROM bot_entries WHERE workspace=? ORDER BY rowid DESC", (ws,)
@@ -69,6 +71,8 @@ class Bots:
         )
 
     def entry(self, ws, key, kind=None):
+        if self.store._native_core is not None:
+            return self.store._native_core.bot_entry(self, ws, key, kind)
         row = self.db.execute(
             "SELECT value,kind FROM bot_entries WHERE id=? AND workspace=?", (key, ws)
         ).fetchone()
@@ -77,6 +81,8 @@ class Bots:
         return json.loads(row["value"])
 
     def put(self, ws, kind, data):
+        if self.store._native_core is not None:
+            return self.store._native_core.bot_put(self, ws, kind, data)
         self.db.execute(
             "INSERT INTO bot_entries VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
             (data["id"], ws, kind, encode(data)),
@@ -93,20 +99,27 @@ class Bots:
         return service_messaging.build_system_context(self, conversation)
 
     def line(self, ws, bot, line):
-        row = self.db.execute(
-            "SELECT conversation FROM bot_lines WHERE bot=? AND line=?", (bot["id"], line)
-        ).fetchone()
-        if row:
-            return row[0]
+        if self.store._native_core is not None:
+            existing = self.store._native_core.bot_line(self, bot["id"], line)
+        else:
+            row = self.db.execute(
+                "SELECT conversation FROM bot_lines WHERE bot=? AND line=?", (bot["id"], line)
+            ).fetchone()
+            existing = row[0] if row else None
+        if existing is not None:
+            return existing
         kind = "bot" if line == bot["id"] else "group"
         if kind == "group" and bot["id"] not in self.entry(ws, line, "group")["members"]:
             raise ContractError("invalid_input", t("Choose a member of this group"))
         conversation = self.store.create(
             ws, kind=kind, title=bot["name"], model=bot["model"], bot_id=bot["id"], line_id=line
         )
-        self.db.execute(
-            "INSERT INTO bot_lines VALUES(?,?,?)", (bot["id"], line, conversation["id"])
-        )
+        if self.store._native_core is not None:
+            self.store._native_core.bot_record_line(self, bot["id"], line, conversation["id"])
+        else:
+            self.db.execute(
+                "INSERT INTO bot_lines VALUES(?,?,?)", (bot["id"], line, conversation["id"])
+            )
         self.apply_preferences(ws, conversation["id"], bot)
         return conversation["id"]
 
@@ -134,6 +147,8 @@ class Bots:
         return service_config.make_group(self, ws, members, key=key)
 
     def message(self, ws, line, speaker, text, *, mentions=(), reply=None, turn=None):
+        if self.store._native_core is not None:
+            return self.store._native_core.bot_message(self, ws, line, speaker, text, mentions, reply, turn, stamp)
         now = time.time()
         self.db.execute(
             "INSERT INTO bot_messages(workspace,line,speaker,at,text,mentions,reply,turn_id) VALUES(?,?,?,?,?,?,?,?)",
@@ -177,6 +192,8 @@ class Bots:
         return service_messaging.build_public_context(self, conversation, turn)
 
     def routine(self, ws, key):
+        if self.store._native_core is not None:
+            return self.store._native_core.bot_routine(self, ws, key)
         row = self.db.execute(
             "SELECT value FROM bot_routines WHERE workspace=? AND id=?", (ws, key)
         ).fetchone()
@@ -185,6 +202,8 @@ class Bots:
         return json.loads(row[0])
 
     def write_routine(self, ws, value):
+        if self.store._native_core is not None:
+            return self.store._native_core.bot_write_routine(self, ws, value)
         self.db.execute(
             "INSERT INTO bot_routines VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET bot=excluded.bot,"
             "conversation=excluded.conversation,value=excluded.value",

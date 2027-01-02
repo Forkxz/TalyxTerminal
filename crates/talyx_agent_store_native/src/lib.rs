@@ -4,6 +4,8 @@ use pyo3::{
     prelude::*,
     types::{PyDict, PyList, PyTuple},
 };
+mod bot;
+use bot::*;
 type O<'p> = Bound<'p, PyAny>;
 type D<'p> = Bound<'p, PyDict>;
 fn sql<'p, P: IntoPyObject<'p>>(s: &O<'p>, query: &str, params: P) -> PyResult<O<'p>> {
@@ -759,7 +761,21 @@ fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         consume_approval,
         request_approval,
         invalidate_approvals,
-        delete
+        delete,
+        bot_entries,
+        bot_entry,
+        bot_put,
+        bot_line,
+        bot_record_line,
+        bot_routine,
+        bot_write_routine,
+        bot_schedules,
+        bot_routines,
+        bot_recent_posts,
+        bot_message,
+        bot_due_run,
+        bot_group_handoff,
+        bot_queue
     );
     Ok(())
 }

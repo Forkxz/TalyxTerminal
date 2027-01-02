@@ -161,6 +161,8 @@ async def send_message(bots, ws, args):
 
 
 def recent_posts(bots, ws, line, bot, before, excluding=None):
+    if bots.store._native_core is not None:
+        return bots.store._native_core.bot_recent_posts(bots, ws, line, bot, before, excluding)
     last = (
         bots.db.execute(
             "SELECT MAX(queued) FROM bot_wakes WHERE bot=? AND line=? AND queued<? AND turn_id IS NOT NULL AND turn_id IS NOT ?",

@@ -2,7 +2,7 @@
 
 This independent PyO3 extension implements the existing Agent conversation/turn/card
 and approval journal read and mutation operations, including call receipts and
-send-request idempotency. It is not a model, provider, policy engine, MCP
+send-request idempotency, plus Bot/group durable directory, lines, messages, routines and queued-wake domain. It is not a model, provider, policy engine, MCP
 implementation or replacement Host.
 
 ## Ownership and compatibility
@@ -23,6 +23,16 @@ implementation or replacement Host.
   transitions (including running process steps), approval lookups/request/decision/
   one-time consumption/invalidation, recorded calls, send-id conflicts/receipt reuse,
   and deletion after the original ownership/active checks.
+* Native Bot operations retain exact original workspace/entry-kind lookups,
+  row ordering, line mapping, message last/unread state, routine storage and
+  list, recent-post filtering, due-plan coalescing, round-limit decisions,
+  and queued-wake persistence/merge. The original Python calendar adapter
+  still interprets IANA time zones and RRULEs; the original event input
+  truncation/omitted-sequence summary remains the compatibility callback.
+  Original worker open-workspace/paused state, admission, dispatch, event
+  subscriptions, asynchronous model execution, notification and permission
+  ownership are unchanged. Native code only computes/persists the selected
+  record transitions. It never schedules a timer or starts a worker.
 * Rust neither issues a tool call nor replays/executes an approval. A returned
   decision is durable data interpreted only by the existing execution bridge;
   original service checks remain authoritative.
@@ -46,6 +56,8 @@ mkdir -p "$CARGO_TARGET_DIR/python"
 cp "$CARGO_TARGET_DIR/debug/libtalyx_agent_store_native.so" "$CARGO_TARGET_DIR/python/talyx_agent_store_native.so"
 TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
 python crates/talyx_agent_store_native/tests/differential.py "$CARGO_TARGET_DIR/python"
+TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
+python crates/talyx_agent_store_native/tests/bot_differential.py "$CARGO_TARGET_DIR/python"
 ```
 
 The oracle drives isolated original and native databases with deterministic
@@ -53,7 +65,11 @@ clocks/IDs: exact returned values + refusal metadata, committed event order,
 raw SQLite rows (including JSON ordering), cross-workspace refusal, stale/
 consumed/expired approval, terminal-step handling, caller receipt/idempotency,
 attachment material, whole-turn pagination, rollback and opposite-mode
-restart recovery. No execution of any tool/provider in this fixture.
+restart recovery. No execution of any tool/provider in this fixture. The Bot oracle uses actual
+original Bot methods + BotWorker.tick without ever starting/dispatching a
+worker. It compares original/native explicit scoped records and exact SQLite
+rows, calendar DST/pause/catch-up, round limits, group message unread, synthetic
+bounded event coalescing and skipped wakes. No queued row is assigned a turn.
 
 The existing native UI actual Host fixture can use the extension through the
 official worker in its temporary module root; the exact extension import and
@@ -72,7 +88,7 @@ state machines, and original private routes are exercised with all external
 network denied by the worker fixture audit. No provider credentials, actual
 tools or real user data are used.
 
-Actual migration status is journal/storage domain only. Remaining Python
+Actual migration status is journal and Bot durable-record/scheduling domain only. Remaining Python
 execution, provider engines and original Host/SDK are intentionally retained and
 no performance improvement or whole Agent rewrite is claimed. macOS and
 Windows packaging/runtime qualification remains to be done.
