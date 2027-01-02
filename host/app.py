@@ -132,6 +132,7 @@ class HostConfig:
     native_catalog_binary: Path | None = None     # explicit local, read-only Rust catalog opt-in
     native_catalog_sha256: str | None = None
     native_catalog_persistent: bool = False        # separate private Linux helper opt-in
+    native_host_settings: Any = field(default=None, repr=False)  # exact private product owner only
     native_workspace_repository: Any = field(default=None, repr=False)  # exact private product owner only
     native_worker_fixture: NativeWorkerFixture | None = field(default=None, repr=False)  # in-process disposable Linux only
 
@@ -431,6 +432,7 @@ class Host:
             data / "platform" / "settings.json",
             self.setting_declarations,
             self.workspaces.knows,
+            storage=self.config.native_host_settings,
         )
         self.settings.validators.append(self._validate_settings_write)
         self.settings.observers.append(self.settings_changed)

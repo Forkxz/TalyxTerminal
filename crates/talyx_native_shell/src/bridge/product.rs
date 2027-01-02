@@ -119,6 +119,25 @@ pub struct Request {
     pub generation: u64,
     pub operation: Operation,
 }
+#[derive(Clone, Copy)]
+pub enum HostSettingOperation {
+    ReadGlobal,
+    ReadWorkspace,
+    WriteGlobal(bool),
+    WriteWorkspace(bool),
+    ResetWorkspace,
+}
+impl HostSettingOperation {
+    pub fn global(self) -> bool {
+        matches!(self, Self::ReadGlobal | Self::WriteGlobal(_))
+    }
+    pub fn writes(self) -> bool {
+        matches!(
+            self,
+            Self::WriteGlobal(_) | Self::WriteWorkspace(_) | Self::ResetWorkspace
+        )
+    }
+}
 pub enum Event {
     Ready {
         session: String,
@@ -129,6 +148,12 @@ pub enum Event {
         generation: u64,
         result: Result<Value, Value>,
     },
+    HostSettingReply {
+        id: u64,
+        generation: u64,
+        result: Result<Value, Value>,
+    },
+    HostSettingsChanged,
     DeveloperHandoffReply {
         id: u64,
         generation: u64,
@@ -147,8 +172,18 @@ pub enum Event {
 }
 enum Command {
     Invoke(Request),
-    Shown { unsaved: bool },
-    Save { finish: bool, body: Value },
+    Setting {
+        id: u64,
+        generation: u64,
+        operation: HostSettingOperation,
+    },
+    Shown {
+        unsaved: bool,
+    },
+    Save {
+        finish: bool,
+        body: Value,
+    },
     Stop,
 }
 pub struct Worker {
@@ -197,7 +232,17 @@ impl Wire {
             Some("item") => {
                 let sub = head["sub"].as_str().unwrap_or("");
                 if let Some((module, name)) = self.streams.get(sub) {
-                    if module.is_none() {
+                    if module.is_none() && name == "platform.settings.changes" {
+                        if body["module"] == "platform"
+                            && (body["workspaceId"] == "global"
+                                || body["workspaceId"] == self.scope())
+                            && body["keys"]
+                                .as_array()
+                                .is_some_and(|keys| keys.iter().any(|k| k == "themePreset"))
+                        {
+                            let _ = self.events.send(Event::HostSettingsChanged);
+                        }
+                    } else if module.is_none() {
                         let rows = body["workspaces"]
                             .as_array()
                             .ok_or_else(|| unavailable("Invalid original window inventory"))?;
@@ -534,6 +579,40 @@ impl Wire {
             }
         });
     }
+    fn dispatch_setting(&mut self, id: u64, generation: u64, operation: HostSettingOperation) {
+        let result = if !self.owner || generation != self.binding.generation {
+            Err(unavailable(
+                "Original appearance scope retired before request",
+            ))
+        } else {
+            let scope = if operation.global() {
+                "global".to_owned()
+            } else {
+                self.scope().to_owned()
+            };
+            let (cap, body) = match operation {
+                HostSettingOperation::ReadGlobal | HostSettingOperation::ReadWorkspace => (
+                    "platform.settings.read",
+                    json!({"module":"platform","workspaceId":scope,"keys":["themePreset"]}),
+                ),
+                HostSettingOperation::WriteGlobal(light)
+                | HostSettingOperation::WriteWorkspace(light) => (
+                    "platform.settings.write",
+                    json!({"module":"platform","workspaceId":scope,"values":{"themePreset":if light{"light"}else{"dark"}}}),
+                ),
+                HostSettingOperation::ResetWorkspace => (
+                    "platform.settings.reset",
+                    json!({"module":"platform","workspaceId":scope,"keys":["themePreset"]}),
+                ),
+            };
+            self.call(cap, body)
+        };
+        let _ = self.events.send(Event::HostSettingReply {
+            id,
+            generation,
+            result,
+        });
+    }
     fn poll(&mut self) -> Result<(), Value> {
         match self.bridge.ws.read() {
             Ok(Message::Binary(bytes)) => {
@@ -598,6 +677,7 @@ impl Worker {
                     return Err(unavailable("Native presentation retired before showing"));
                 }
                 wire.shown(unsaved)?;
+                wire.subscribe(None, "platform.settings.changes")?;
                 for (module, names) in [
                     (
                         ModuleKey::Agent,
@@ -669,6 +749,23 @@ impl Worker {
                                 break;
                             }
                         }
+                        Ok(Command::Setting {
+                            id,
+                            generation,
+                            operation,
+                        }) => {
+                            wire.bridge
+                                .ws
+                                .get_mut()
+                                .set_read_timeout(Some(Duration::from_secs(5)))
+                                .ok();
+                            wire.dispatch_setting(id, generation, operation);
+                            wire.bridge
+                                .ws
+                                .get_mut()
+                                .set_read_timeout(Some(Duration::from_millis(100)))
+                                .ok();
+                        }
                         Ok(Command::Invoke(request)) => {
                             wire.bridge
                                 .ws
@@ -708,6 +805,17 @@ impl Worker {
         if let Ok(mut last) = self.heartbeat.lock() {
             *last = Instant::now();
         }
+    }
+    pub fn setting(&self, id: u64, generation: u64, operation: HostSettingOperation) -> bool {
+        self.alive.load(Ordering::Acquire)
+            && self
+                .tx
+                .try_send(Command::Setting {
+                    id,
+                    generation,
+                    operation,
+                })
+                .is_ok()
     }
     pub fn send(&self, r: Request) -> Result<(), Request> {
         if !self.alive.load(Ordering::Acquire) {

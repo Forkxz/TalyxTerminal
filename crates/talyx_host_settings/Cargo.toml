@@ -1,0 +1,15 @@
+[package]
+name = "talyx-host-settings"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Owner-bound native Host settings overlay and fixed persistent repository"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = "=0.2.192"
+serde_json = { version = "=1.0.158", features = ["preserve_order", "float_roundtrip"] }
+talyx-workspace-recovery = { path = "../talyx_workspace_recovery" }

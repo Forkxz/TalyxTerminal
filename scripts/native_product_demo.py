@@ -117,6 +117,22 @@ class ProductGuard:
         if module=="platform":
             if cap in ("platform.tasks.get","platform.tasks.cancel"):
                 return
+            # Actual mounted native appearance settings, not generic
+            # settings writes or property injection. Original platform
+            # authorization, declarations and observer stream still execute.
+            if cap=="platform.settings.changes" and kind=="sub" and json.loads(body)=={}:return
+            if cap in ("platform.settings.read","platform.settings.write","platform.settings.reset") and kind=="call":
+                try:value=json.loads(body)
+                except (TypeError,ValueError) as exc:raise invalid("Invalid native appearance setting") from exc
+                if (not isinstance(value,dict) or value.get("module")!="platform"
+                    or value.get("workspaceId") not in ("global",ws)):
+                    raise invalid("Foreign original native appearance scope")
+                if (cap=="platform.settings.read" and set(value)=={"module","workspaceId","keys"}
+                    and value["keys"]==["themePreset"]):return
+                if (cap=="platform.settings.write" and set(value)=={"module","workspaceId","values"}
+                    and value["values"] in ({"themePreset":"dark"},{"themePreset":"light"})):return
+                if (cap=="platform.settings.reset" and value=={"module":"platform","workspaceId":ws,"keys":["themePreset"]}):return
+                raise invalid("Only exact reviewed appearance setting is selected")
             # Explicit typed Developer reference/log action handoffs only.
             # The original user-window caller, platform route and its
             # original schema/redaction/permission checks still execute.

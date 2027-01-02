@@ -29,16 +29,34 @@ GLOBAL = "global"
 
 class Settings:
     def __init__(self, path: Path, declarations: Callable[[str], tuple[dict, dict]],
-                 workspace_exists: Callable[[str], bool]):
+                 workspace_exists: Callable[[str], bool], *, storage=None):
         """``declarations(module) -> (settings, $defs)`` from the module's contract."""
         self.path, self.declarations, self.workspace_exists = path, declarations, workspace_exists
-        self.values: dict = orjson.loads(path.read_bytes()) if path.exists() else {"global": {}, "workspaces": {}}
+        self.storage=storage.bind(path) if storage is not None else None
+        self._values: dict = (orjson.loads(path.read_bytes()) if path.exists() else {"global": {}, "workspaces": {}}) if self.storage is None else {}
         self.listeners: set[asyncio.Queue] = set()
         # The Host's own reactions to a change, ``(module, workspace_id, keys)``, run before the change is announced.
         self.observers: list[Callable[[str, str, list[str]], None]] = []
         # Optional cross-key validators, ``(module, workspace_id, values)``, invoked before any write mutates state.
         self.validators: list[Callable[[str, str, dict], None]] = []
         self.saving = asyncio.Lock()
+
+    @property
+    def values(self) -> dict:
+        # Original public implementation retains its mutable dict. Selected
+        # native state is authoritative; compatibility readers get a fresh
+        # projection, not a second independently mutable settings store.
+        return self.storage.snapshot() if self.storage is not None else self._values
+
+    async def _save_native(self,seq) -> None:
+        # Original event-loop ordering and cancellation semantics. A cancelled
+        # waiter abandons only its prepared disk image, never rolls back the
+        # immediately visible in-memory original operation or later changes.
+        try:
+            async with self.saving:
+                await finish_before_cancel(asyncio.to_thread(self.storage.commit,seq))
+        finally:
+            self.storage.abandon(seq)
 
     async def _save(self) -> None:
         """The values as they are now, written off the event loop; a later save always lands after an earlier one."""
@@ -61,6 +79,9 @@ class Settings:
     def read(self, module: str, workspace_id: str, keys: list[str] | None = None) -> dict:
         self._scope(workspace_id)
         declared, _ = self._declared(module, keys)
+        if self.storage is not None:
+            specs=[{"key":key,"default":declared[key]["default"],"globalOnly":declared[key]["globalOnly"]} for key in keys or declared]
+            return self.storage.read(module,workspace_id,specs)
         own = self.values["global"].get(module, {})
         local = self.values["workspaces"].get(workspace_id, {}).get(module, {}) if workspace_id != GLOBAL else {}
         result = {}
@@ -90,11 +111,14 @@ class Settings:
 
     async def write(self, module: str, workspace_id: str, values: dict) -> dict:
         self.validate_write(module, workspace_id, values)
-        if workspace_id == GLOBAL:
-            self.values["global"].setdefault(module, {}).update(values)
+        if self.storage is not None:
+            await self._save_native(self.storage.write(module,workspace_id,values))
         else:
-            self.values["workspaces"].setdefault(workspace_id, {}).setdefault(module, {}).update(values)
-        await self._save()
+            if workspace_id == GLOBAL:
+                self.values["global"].setdefault(module, {}).update(values)
+            else:
+                self.values["workspaces"].setdefault(workspace_id, {}).setdefault(module, {}).update(values)
+            await self._save()
         self._changed(module, workspace_id, list(values))
         return self.read(module, workspace_id, list(values))
 
@@ -103,21 +127,30 @@ class Settings:
         self._declared(module, keys)
         if workspace_id == GLOBAL:
             raise ContractError("invalid_input", t("Resetting to global applies to a workspace"))
-        local = self.values["workspaces"].get(workspace_id, {}).get(module, {})
-        for key in keys:
-            local.pop(key, None)
-        await self._save()
+        if self.storage is not None:
+            await self._save_native(self.storage.reset(module,workspace_id,keys))
+        else:
+            local = self.values["workspaces"].get(workspace_id, {}).get(module, {})
+            for key in keys:
+                local.pop(key, None)
+            await self._save()
         self._changed(module, workspace_id, keys)
         return self.read(module, workspace_id, keys)
 
     async def copy_workspace(self, source: str, copy: str) -> None:
-        if source in self.values["workspaces"]:
+        if self.storage is not None:
+            seq=self.storage.copy(source,copy)
+            if seq is not None:await self._save_native(seq)
+        elif source in self.values["workspaces"]:
             self.values["workspaces"][copy] = orjson.loads(orjson.dumps(self.values["workspaces"][source]))
             await self._save()
 
     async def delete_workspace(self, workspace_id: str) -> None:
-        self.values["workspaces"].pop(workspace_id, None)
-        await self._save()
+        if self.storage is not None:
+            await self._save_native(self.storage.delete(workspace_id))
+        else:
+            self.values["workspaces"].pop(workspace_id, None)
+            await self._save()
 
     def _changed(self, module: str, workspace_id: str, keys: list[str]) -> None:
         for observer in self.observers:

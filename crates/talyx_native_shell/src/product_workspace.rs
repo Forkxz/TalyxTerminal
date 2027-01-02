@@ -5,11 +5,15 @@ use crate::{
     bridge::fixture_editor::{MarketReady, digest, market_state},
     bridge::{
         Endpoint,
-        product::{Binding, Event, ModuleKey, Operation, Request, Worker, unavailable},
+        product::{
+            Binding, Event, HostSettingOperation, ModuleKey, Operation, Request, Worker,
+            unavailable,
+        },
     },
     chart_canvas::{Canvas, CanvasRequest},
     fixture_workspace::show_market_panel,
     model::{Catalog, NativeWorkspace, PanelInfo},
+    theme::Theme,
 };
 use eframe::egui;
 use serde_json::{Value, json};
@@ -69,6 +73,21 @@ struct Mount {
     last_unsaved: bool,
     pending: BTreeSet<(ModuleKey, u64)>,
     developer_handoffs: BTreeSet<u64>,
+    appearance: HostAppearance,
+    error: Option<String>,
+}
+#[derive(Clone)]
+struct ThemeReceipt {
+    theme: Theme,
+    source: String,
+}
+#[derive(Default)]
+struct HostAppearance {
+    global: Option<ThemeReceipt>,
+    workspace: Option<ThemeReceipt>,
+    pending: BTreeMap<u64, HostSettingOperation>,
+    next: u64,
+    dirty: bool,
     error: Option<String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -220,6 +239,10 @@ impl Mount {
             last_unsaved: false,
             pending: BTreeSet::new(),
             developer_handoffs: BTreeSet::new(),
+            appearance: HostAppearance {
+                dirty: true,
+                ..Default::default()
+            },
             error: None,
         })
     }
@@ -336,10 +359,90 @@ impl Mount {
             )),
         );
     }
+    fn issue_appearance(&mut self, operation: HostSettingOperation) -> bool {
+        let Some(id) = self.appearance.next.checked_add(1) else {
+            return false;
+        };
+        self.appearance.next = id;
+        if self.ready
+            && self
+                .worker
+                .as_ref()
+                .is_some_and(|w| w.setting(id, self.binding.generation, operation))
+        {
+            self.appearance.pending.insert(id, operation);
+            true
+        } else {
+            self.appearance.error = Some("Original appearance request not sent".into());
+            false
+        }
+    }
+    fn sync_appearance(&mut self) {
+        if self.appearance.dirty
+            && self.appearance.pending.is_empty()
+            && self.save_flow.is_none()
+            && self.save_terminal.is_none()
+        {
+            self.appearance.dirty = false;
+            self.issue_appearance(HostSettingOperation::ReadGlobal);
+            self.issue_appearance(HostSettingOperation::ReadWorkspace);
+        }
+    }
+    fn appearance_reply(&mut self, id: u64, result: Result<Value, Value>) {
+        let Some(operation) = self.appearance.pending.remove(&id) else {
+            return;
+        };
+        if operation.writes() {
+            self.appearance.dirty = true;
+        }
+        let value = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.appearance.error =
+                    Some(error_field(&e, "message", "Original appearance request refused").into());
+                return;
+            }
+        };
+        let scope = if operation.global() {
+            "global"
+        } else {
+            &self.binding.info.workspace_id
+        };
+        let entry = &value["values"]["themePreset"];
+        let theme = match entry["value"].as_str() {
+            Some("dark") => Theme::Dark,
+            Some("light") => Theme::Light,
+            _ => {
+                self.appearance.error = Some("Original theme receipt invalid".into());
+                return;
+            }
+        };
+        let source = entry["source"].as_str().unwrap_or("");
+        if value["module"] != "platform"
+            || value["workspaceId"] != scope
+            || value["values"].as_object().is_none_or(|v| v.len() != 1)
+            || entry["globalOnly"] != false
+            || !matches!(source, "default" | "global" | "workspace")
+            || operation.global() && source == "workspace"
+        {
+            self.appearance.error = Some("Foreign original appearance receipt".into());
+            return;
+        }
+        let slot = ThemeReceipt {
+            theme,
+            source: source.into(),
+        };
+        if operation.global() {
+            self.appearance.global = Some(slot);
+        } else {
+            self.appearance.workspace = Some(slot);
+        }
+    }
     fn requests(&mut self) {
         if !self.ready {
             return;
         }
+        self.sync_appearance();
         for r in self.agent.take_requests() {
             if r.scope != *self.agent.scope() {
                 continue;
@@ -622,6 +725,12 @@ impl Mount {
                 {
                     self.reply(module, id, result)
                 }
+                Event::HostSettingReply {
+                    id,
+                    generation,
+                    result,
+                } if generation == self.binding.generation => self.appearance_reply(id, result),
+                Event::HostSettingsChanged => self.appearance.dirty = true,
                 Event::DeveloperHandoffReply {
                     id,
                     generation,
@@ -650,6 +759,7 @@ impl Mount {
             || self.discard_sent
             || self.discard_complete
             || (!self.pending.is_empty() || !self.developer_handoffs.is_empty())
+            || !self.appearance.pending.is_empty()
             || self.agent.busy()
         {
             return;
@@ -693,6 +803,11 @@ impl Mount {
     }
     fn retire_scope(&mut self, error: String) {
         self.ready = false;
+        self.appearance.pending.clear();
+        self.appearance.global = None;
+        self.appearance.workspace = None;
+        self.appearance.dirty = false;
+        self.appearance.error = Some("Original appearance scope retired".into());
         if self.discard_requested || self.discard_sent {
             self.discard_receipt(Err(unavailable(
                 "Original discard window retired; inspect original state",
@@ -832,6 +947,7 @@ impl Mount {
             && self.save_terminal.is_none()
             && self.pending.is_empty()
             && self.developer_handoffs.is_empty()
+            && self.appearance.pending.is_empty()
             && !self.agent.busy()
             && !self.developer.state().busy
             && matches!(
@@ -956,7 +1072,11 @@ impl Mount {
             }
             SaveStage::DeveloperPost => {
                 let state = self.developer.state();
-                if !state.busy && self.pending.is_empty() && self.developer_handoffs.is_empty() {
+                if !state.busy
+                    && self.pending.is_empty()
+                    && self.developer_handoffs.is_empty()
+                    && self.appearance.pending.is_empty()
+                {
                     let Some(receipt) = &flow.intermediate else {
                         self.save_failure("Missing original saved receipt".into(), flow);
                         return;
@@ -1153,6 +1273,7 @@ impl Mount {
         if self.save_terminal.is_some() {
             return self.pending.is_empty()
                 && self.developer_handoffs.is_empty()
+                && self.appearance.pending.is_empty()
                 && !self.agent.busy();
         }
         self.chart_inflight.is_none()
@@ -1168,6 +1289,7 @@ impl Mount {
             && matches!(self.developer.prepare_leave(), developer::Leave::Allow)
             && self.pending.is_empty()
             && self.developer_handoffs.is_empty()
+            && self.appearance.pending.is_empty()
     }
 }
 impl ProductWorkspace {
@@ -1205,6 +1327,7 @@ impl ProductWorkspace {
             if self.leaving
                 && m.pending.is_empty()
                 && m.developer_handoffs.is_empty()
+                && m.appearance.pending.is_empty()
                 && !m.agent.busy()
             {
                 m.worker = None;
@@ -1439,6 +1562,70 @@ impl ProductWorkspace {
                 unsaved,
             ));
         }
+    }
+    pub fn effective_theme(&self) -> Option<Theme> {
+        let m = self.mount.as_ref()?;
+        if self.retired || !m.ready || m.appearance.dirty || !m.appearance.pending.is_empty() {
+            return None;
+        }
+        m.appearance.workspace.as_ref().map(|v| v.theme)
+    }
+    pub fn host_appearance_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Original Host appearance");
+        let Some(m) = self.mount.as_mut() else {
+            ui.label("Waiting for original workspace");
+            return;
+        };
+        if self.retired || !m.ready {
+            ui.label("Original workspace settings unavailable");
+            return;
+        }
+        let pending = !m.appearance.pending.is_empty() || m.appearance.dirty;
+        if pending {
+            ui.label("Waiting for original settings receipt");
+        }
+        if let Some(message) = &m.appearance.error {
+            ui.colored_label(egui::Color32::LIGHT_RED, message);
+        }
+        if let Some(v) = &m.appearance.global {
+            ui.label(format!("Global theme: {:?} ({})", v.theme, v.source));
+        }
+        if let Some(v) = &m.appearance.workspace {
+            ui.label(format!("Workspace theme: {:?} ({})", v.theme, v.source));
+        }
+        let enabled =
+            !pending && m.save_flow.is_none() && m.save_terminal.is_none() && !self.leaving;
+        let mut selected = None;
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Global Dark").clicked() {
+                    selected = Some(HostSettingOperation::WriteGlobal(false));
+                }
+                if ui.button("Global Light").clicked() {
+                    selected = Some(HostSettingOperation::WriteGlobal(true));
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Workspace Dark").clicked() {
+                    selected = Some(HostSettingOperation::WriteWorkspace(false));
+                }
+                if ui.button("Workspace Light").clicked() {
+                    selected = Some(HostSettingOperation::WriteWorkspace(true));
+                }
+            });
+            if ui.button("Follow global").clicked() {
+                selected = Some(HostSettingOperation::ResetWorkspace);
+            }
+            if ui.button("Read Host theme").clicked() {
+                m.appearance.dirty = true;
+                m.appearance.error = None;
+            }
+        });
+        if let Some(operation) = selected {
+            m.appearance.error = None;
+            m.issue_appearance(operation);
+        }
+        ui.label("Applied only after verified original Host receipt.");
     }
     pub fn can_depart(&self) -> bool {
         self.mount.as_ref().is_none_or(|m| m.can_depart())

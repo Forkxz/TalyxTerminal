@@ -800,3 +800,57 @@ passed without any weakening of authority. Original Electron/default
 Python behavior, real user profiles/providers, signed package and
 Mac/Windows acceptance remain unchanged/unqualified. No performance
 comparison or general external IDE/language/attachment/network claim.
+
+## Gate 10: original Host settings owned by Rust
+
+The explicit composed Linux product adds `--native-host-settings` to
+the existing selected native workspace repository, Runtime and ASGI
+transport. `crates/talyx_host_settings` owns the fixed physical
+Host settings.json record, ordered global/workspace/default overlay
+state, write/reset/copy/delete transitions and staged exact raw-byte CAS
+(file and parent-directory sync); it is scoped to the original
+HostInstance lock and disposable profile. No generic filesystem ABI or
+new plugin storage. Original Python settings declarations, JSON Schema
+and cross-field validation, localization, scope/permissions and
+observer/copy/delete invocation remain authoritative; original default
+Python path is unchanged. Selected limits are 8 MiB and 128 prepared
+images. This is not a cross-store atomicity or power-loss qualification.
+
+* Genuine authenticated original Host lifecycle: exact defaults,
+  global/workspace override/reset, original schema and globalOnly
+  rejection; three ordered actual settings change notices; original
+  workspace copy and delete; acknowledged commit followed by actual Host
+  SIGKILL. Original Python default and fresh native Host reopened the
+  same settings bytes; exact existing lock contention and cleanup.
+* Actual native five-pane product: physical original settings window
+  dark default, Global Light, Workspace Dark, Follow global; another
+  authenticated original window changed global appearance dark and light
+  and the actual native presentation followed the original stream
+  without a manual refresh. Real reviewed workspace save and verified
+  original callbacks, different original window session after Reopen,
+  exact persisted snapshot and settings SHA256
+  `1b55cb880d1b833808ef7e6992be5dbaafc7ab32bbf6318db7fabfa76a71ae8c`;
+  original business assets unchanged. Native settings receipt counters
+  40 reads, 4 writes, 1 reset, 5 commits; zero pending, closed.
+  All 23 tracked process owners exited and private profile removed.
+* Rust settings ABI1 binary SHA256
+  `8417d8f6dc40a9b9ee263b817c2ba02950d548ccf6956bc2f804b9656ea0f3a8`
+  and lock SHA256
+  `0a61d43e97e45b3ec5f146e93db3bb95a4d908e45dead587d20dcde9c6b8217a`;
+  real native Shell binary SHA256
+  `82e8fbd4cfc1cd92971e43fa55e6821cac1c8897d761320449494ca8c0baa515`.
+  Same Gate 9 module/source/artifact pins, no Market changes.
+* Original settings, workspace repository and Chart workspace lifecycle
+  regression: 29 passed. The first GUI run established all settings
+  changes and observer delivery; a test-only modal close coordinate
+  failed. Final physical run verified save/reopen and complete cleanup
+  with corrected observed locator. No authority was weakened.
+
+The native UI integrates original global/workspace themePreset only,
+not every original general/module settings editor. The original
+Electron and Python defaults, other plugin-owned settings and existing
+provider interfaces remain unchanged. This is genuine Linux/Xvfb
+synthetic product acceptance, not actual Mac/Windows or production
+rollout. Remaining shared Host task/run/record lifecycle and packaged
+native product launch must be assessed separately while preserving
+original business and authority contracts.

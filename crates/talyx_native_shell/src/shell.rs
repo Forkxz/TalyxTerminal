@@ -938,6 +938,17 @@ impl Shell {
             worker.drain(&mut self.registry);
         }
         let ctx = ui.ctx().clone();
+        #[cfg(feature = "fixture-native-plugins")]
+        if let Some(theme) = self
+            .product_preview
+            .as_ref()
+            .and_then(|p| p.effective_theme())
+        {
+            if theme != self.theme {
+                self.theme = theme;
+                theme.apply(&ctx);
+            }
+        }
         // Clock and asynchronous response polling. No high-frequency shader repaint.
         ctx.request_repaint_after(if self.fetching || self.loading_workspace {
             Duration::from_millis(100)
@@ -995,6 +1006,11 @@ impl Shell {
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .default_width(310.0)
                 .show(&ctx, |ui| {
+                    #[cfg(feature = "fixture-native-plugins")]
+                    if let Some(product) = &mut self.product_preview {
+                        product.host_appearance_ui(ui);
+                        return;
+                    }
                     ui.label("Appearance");
                     ui.horizontal(|ui| {
                         let mut theme = self.theme;
