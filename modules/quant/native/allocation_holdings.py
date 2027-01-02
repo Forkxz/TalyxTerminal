@@ -6,6 +6,9 @@ import numpy as np
 import pandas as pd
 
 from .i18n import t
+from .rank_core import load as _load_rank_core
+
+_hold_rows_core = _load_rank_core()
 
 _PERP_SETTLE_SUFFIXES: tuple[str, ...] = (":USDT", ":USD", ":USDC", ":BUSD", ":BTC", ":ETH")
 _PERP_MARKERS: tuple[str, ...] = ("-SWAP", "_SWAP", "-PERP", "_PERP", ".PERP", "_SWAP_")
@@ -145,6 +148,30 @@ def hold_period(
         else np.asarray(borrow_eligible, dtype=np.float64)
     )
     yf = _year_frac_array(year_frac, idx, len(rows), annual=annual) if (rate_ann > 0.0 or margin_ann > 0.0) else None
+    # Preserve the original API's Pandas alignment/broadcast behavior before
+    # dispatching only the normal aligned one-dimensional portfolio input.
+    result = None
+    if (_hold_rows_core is not None and held.ndim == 1 and rows.ndim == 2
+            and rows.shape[1] == len(held) and eligible.shape == held.shape
+            and rf.shape == (len(rows),) and (yf is None or yf.shape == (len(rows),))):
+        years = np.zeros(len(rows), dtype=np.float64) if yf is None else yf
+        result = _hold_rows_core.hold_rows(held, rows, rf, rate_ann, margin_ann, eligible, years)
+    if result is None:
+        result = _python_hold_rows(held, rows, rf, rate_ann, margin_ann, eligible, yf)
+    opening, gross, held, borrow, margin = result
+    if rows.flags.f_contiguous and not rows.flags.c_contiguous:
+        opening = np.asfortranarray(opening)
+    if return_borrow and return_margin:
+        return opening, gross, held, borrow, margin
+    if return_margin:
+        return opening, gross, held, margin
+    if return_borrow:
+        return opening, gross, held, borrow
+    return opening, gross, held
+
+
+def _python_hold_rows(held, rows, rf, rate_ann, margin_ann, eligible, yf):
+    """Original numpy holding recurrence, including exhaustion/extreme input semantics."""
     opening = np.empty_like(rows)
     gross = np.empty(len(rows))
     borrow = np.zeros(len(rows), dtype=np.float64)
@@ -168,13 +195,7 @@ def hold_period(
         gross[i] = float(held @ row) + idle_cash_w * float(rf[i]) - b_fee - m_fee
         if 1 + gross[i] != 0:
             held = held * (1 + row) / (1 + gross[i])
-    if return_borrow and return_margin:
-        return opening, gross, held, borrow, margin
-    if return_margin:
-        return opening, gross, held, margin
-    if return_borrow:
-        return opening, gross, held, borrow
-    return opening, gross, held
+    return opening, gross, held, borrow, margin
 
 
 def groups_of(settings):

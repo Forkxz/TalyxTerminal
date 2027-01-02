@@ -657,6 +657,7 @@ def test_quant_native_cached_allocation_original_optimizer(tmp_path: Path):
                 table=await native.op(platform,"run_table",table="periods")
                 assert table["feed"]["run_table"]
                 native.frame()
+                (tmp_path/"allocation-numeric-projection.json").write_text(json.dumps({"metrics":actual["result"]["metrics"],"sections":original["data"].get("sections",{}),"periods":table["feed"]["run_table"]},sort_keys=True))
                 print("QUANT_CACHED_ALLOCATION_REPORT",json.dumps({"run":run_id,"task":task_id,
                     "calls":native.counts,"metrics":actual["result"]["metrics"],"frames":native.frames},sort_keys=True))
             finally:
@@ -810,6 +811,64 @@ def compute(data):
                 native.frame()
                 print("QUANT_RANK_WORKER_PROOF",json.dumps({"abi":abi,"sourceHash":expected,
                     "actualRunId":run_id,"frame":native.frames[-1],"metrics":task["result"]["metrics"]},sort_keys=True))
+            finally:
+                native.close()
+    run(scenario())
+
+@pytest.mark.skipif(not SESSION, reason="build native Quant session example first")
+def test_quant_native_holdings_backend_in_actual_allocation_worker(tmp_path: Path):
+    """The real isolated code-allocation child executes the native holding recurrence."""
+    from modules.quant.native import allocation_holdings as H
+    if H._hold_rows_core is None:
+        pytest.skip("build native Quant rank extension first")
+    expected=H._hold_rows_core.source_hash()
+    abi=H._hold_rows_core.abi_version()
+    root,symbols=synthetic_market_root(tmp_path)
+    async def scenario():
+        async with real_modules(tmp_path,"quant",root=root) as platform:
+            ws=await platform.workspace("Native holding provenance fixture")
+            for symbol in symbols[:3]:
+                cached=await platform.call("market.read_data",{"symbols":[symbol],"timeframe":"1d",
+                    "start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},workspace=ws)
+                assert len(cached["rows"])>100
+            # Harmless synthetic code fixture inside the original code worker.
+            # Reject Python fallback in every normal book update after loading
+            # the original module. No file/network effects or isolation changes.
+            code=f"""import pandas as pd
+import numpy as np
+from quant.native import allocation_holdings as holding
+assert holding._hold_rows_core.abi_version() == {abi!r}
+assert holding._hold_rows_core.source_hash() == {expected!r}
+def fail_fallback(*args, **kwargs):
+    raise AssertionError("Unexpected Python fallback for ordinary synthetic holdings")
+holding._python_hold_rows = fail_fallback
+
+def weights(returns_window, prev_weights, ctx=None):
+    result = holding.hold_period([1.2,-0.3], [[0.01,0.02]], borrow_pct=10.0,
+        margin_interest_pct=20.0, year_frac=.01, return_borrow=True, return_margin=True)
+    np.testing.assert_allclose(result[1], [0.0053], atol=1e-14)
+    np.testing.assert_allclose(result[3], [0.0003], atol=1e-14)
+    np.testing.assert_allclose(result[4], [0.0004], atol=1e-14)
+    return pd.Series(1/len(returns_window.columns), index=returns_window.columns)
+"""
+            obj=await platform.call("quant.create_object",{"kind":"allocation","mode":"code",
+                "name":"Native holdings child provenance","code":code,
+                "data":{"symbols":symbols[:3],"timeframe":"1d","start":"2025-01-01","end":"2025-12-31"},
+                "params":{"lookback":40,"frequency":"monthly","risk_free":"zero","benchmark":""}},workspace=ws)
+            native=Native(ws,"native-holdings-provenance")
+            try:
+                await native.op(platform,"mount",scope=native.scope,state={})
+                await native.op(platform,"navigate",target="object:"+obj["objectId"])
+                out=await native.op(platform,"submit",command=dict(type="start_run",object_id=obj["objectId"],cache_only=True))
+                for _ in range(400):
+                    if out["activeTask"] is None: break
+                    await asyncio.sleep(.1);out=await native.op(platform,"poll_task")
+                assert out["activeTask"] is None
+                task=await platform.call("platform.tasks.get",{"taskId":native.task_refs[-1]},workspace=ws)
+                assert task["state"]=="completed",task
+                assert task["result"]["metrics"]
+                native.frame()
+                print("QUANT_NATIVE_HOLDINGS_CHILD",json.dumps(dict(abi=abi,source=expected,run=task["result"]["runId"],metrics=task["result"]["metrics"],frame=native.frames[-1]),sort_keys=True))
             finally:
                 native.close()
     run(scenario())
