@@ -43,6 +43,9 @@ fn main() {
                 "read_part" => p.read_part(
                     serde_json::from_value(v["part"].clone()).map_err(|e| e.to_string())?,
                 ),
+                "select_sweep_cell" => {
+                    p.select_sweep_cell(v["cell"].as_u64().ok_or("Missing cell")?)
+                }
                 "run_part" => p.read_run_part(
                     serde_json::from_value(v["part"].clone()).map_err(|e| e.to_string())?,
                 ),

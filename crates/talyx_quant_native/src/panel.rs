@@ -771,6 +771,37 @@ impl QuantPanel {
             cursor,
         })
     }
+    pub fn select_sweep_cell(&mut self, cell: u64) -> Result<(), String> {
+        let Target::Run {
+            run_id,
+            cell: None,
+            compare_to,
+        } = self.target.clone()
+        else {
+            return Err("Open the sweep parent grid first".into());
+        };
+        if !self.feed.run.as_ref().is_some_and(|r| {
+            field(r, "runId") == run_id
+                && field(r, "runKind") == "sweep"
+                && field(r, "state") == "completed"
+        }) || !self.feed.run_part.as_ref().is_some_and(|p| {
+            field(p, "runId") == run_id
+                && field(p, "part") == "sweep"
+                && p["data"]["cells"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|r| {
+                        r["index"].as_u64().or_else(|| r["cell"].as_u64()) == Some(cell)
+                            && field(r, "state") == "completed"
+                    })
+                })
+        }) {
+            return Err("Select an authoritative completed sweep cell".into());
+        }
+        self.navigate(Target::Run {
+            run_id,
+            cell: Some(cell),
+            compare_to,
+        })
+    }
     pub fn read_run_part(&mut self, part: RunPart) -> Result<(), String> {
         let Target::Run {
             run_id,
@@ -872,6 +903,10 @@ impl QuantPanel {
                     .as_ref()
                     .is_some_and(|v| field(v, "runId") == id)
         };
+        let is_sweep = matches!(
+            &command,
+            Command::StartSweep { .. } | Command::ValidateSweep { .. }
+        );
         match &mut command {
             Command::CreateObject {
                 copy_of,
@@ -953,13 +988,31 @@ impl QuantPanel {
                 if current_id != Some(object_id)
                     || self.draft_dirty
                     || !current.is_some_and(|o| {
-                        o.kind == Kind::Strategy && o.workspace_id == self.scope.workspace_id
+                        (o.kind == Kind::Strategy || (o.kind == Kind::Allocation && is_sweep))
+                            && o.workspace_id == self.scope.workspace_id
                     })
                     || axes.is_empty()
                     || axes.iter().any(|a| a.name.trim().is_empty())
                 {
                     return Err(
                         "Require saved strategy in this workspace and named sweep axes.".into(),
+                    );
+                }
+            }
+            Command::ExpandCell { run_id, cell } => {
+                if !is_selected_run(run_id)
+                    || !matches!(&self.target,Target::Run{cell:Some(c),..} if c==cell)
+                    || !self.feed.run.as_ref().is_some_and(|r| {
+                        field(r, "workspaceId") == self.scope.workspace_id
+                            && field(r, "objectKind") == "strategy"
+                            && field(r, "runKind") == "sweep"
+                            && field(r, "state") == "completed"
+                            && r["cell"].as_u64() == Some(*cell)
+                            && r["reportBuilt"] == false
+                    })
+                {
+                    return Err(
+                        "Select exact completed strategy sweep cell with no expanded report".into(),
                     );
                 }
             }
@@ -1393,13 +1446,24 @@ impl QuantPanel {
                         return Err("Open this report in the workspace that ran it.".into());
                     }
                     self.ui.run_note = text(&v, "note").unwrap_or_default();
+                    let next = if field(&v, "state") != "completed" {
+                        None
+                    } else if field(&v, "runKind") == "sweep" && cell.is_none() {
+                        Some(RunPart::Sweep)
+                    } else if field(&v, "runKind") == "walk_forward" {
+                        Some(RunPart::WalkForward)
+                    } else {
+                        Some(RunPart::Results)
+                    };
                     self.feed.run = Some(v);
-                    self.enqueue(Command::ReadRun {
-                        run_id: run_id.clone(),
-                        part: RunPart::Results,
-                        cell: *cell,
-                        compare_to: compare_to.clone(),
-                    })?;
+                    if let Some(part) = next {
+                        self.enqueue(Command::ReadRun {
+                            run_id: run_id.clone(),
+                            part,
+                            cell: *cell,
+                            compare_to: compare_to.clone(),
+                        })?;
+                    }
                 } else {
                     if v.get("part") != Some(&serde_json::to_value(part).unwrap()) {
                         return Err("Report section identity mismatch".into());
@@ -1545,6 +1609,7 @@ impl QuantPanel {
                         cell_id: None,
                         publication_run: None,
                         publication_kind: None,
+                        expansion: None,
                         object_id: object_id.clone(),
                         origin_request: request_id,
                         progress: Value::Null,
@@ -1557,6 +1622,36 @@ impl QuantPanel {
                 } else {
                     self.finish_run(object_id, v)?;
                 }
+            }
+            ExpandCell { run_id, cell } => {
+                let task_id = text(&v, "taskId")
+                    .filter(|id| id.starts_with("t_"))
+                    .ok_or("Missing original expansion TaskRef")?;
+                let run = self
+                    .feed
+                    .run
+                    .as_ref()
+                    .filter(|r| field(r, "runId") == run_id && r["cell"].as_u64() == Some(*cell))
+                    .ok_or("Sweep cell changed")?;
+                if self.active_task.is_some() {
+                    return Err("Duplicate expansion task".into());
+                }
+                self.active_task = Some(ActiveTask {
+                    task_id,
+                    action: "quant.analyze_run".into(),
+                    cell_id: None,
+                    publication_run: None,
+                    publication_kind: None,
+                    expansion: Some((run_id.clone(), *cell)),
+                    object_id: field(run, "objectId").into(),
+                    origin_request: request_id,
+                    progress: Value::Null,
+                    cancel_attempted: false,
+                    cancel_uncertain: false,
+                    status_unavailable: false,
+                });
+                self.feed.last_task = None;
+                self.poll_task()?;
             }
             PublishRun { run_id, .. } => {
                 let task_id = text(&v, "taskId")
@@ -1583,6 +1678,7 @@ impl QuantPanel {
                     cell_id: None,
                     publication_run: Some(run_id.clone()),
                     publication_kind: Some(kind.into()),
+                    expansion: None,
                     object_id: field(run, "objectId").into(),
                     origin_request: request_id,
                     progress: Value::Null,
@@ -1609,6 +1705,7 @@ impl QuantPanel {
                     cell_id: Some(cell_id.clone()),
                     publication_run: None,
                     publication_kind: None,
+                    expansion: None,
                     object_id: object_id.clone(),
                     origin_request: request_id,
                     progress: Value::Null,
@@ -1726,6 +1823,7 @@ impl QuantPanel {
         let cell_id = active.cell_id.clone();
         let publication_run = active.publication_run.clone();
         let publication_kind = active.publication_kind.clone();
+        let expansion = active.expansion.clone();
         let progress = active.progress.clone();
         match field(&v, "state") {
             "completed" | "failed" | "cancelled" => {
@@ -1739,7 +1837,21 @@ impl QuantPanel {
                 self.unknown = None;
                 if field(&v, "state") == "completed" {
                     let result = v.get("result").cloned().ok_or("Missing task result")?;
-                    if let Some(run) = publication_run {
+                    if let Some((run, cell)) = expansion {
+                        if field(&result, "runId") != run
+                            || field(&result, "kind") != "expand_cell"
+                            || result["cell"].as_u64() != Some(cell)
+                            || result["data"]["cell"].as_u64() != Some(cell)
+                            || result["data"]["reportBuilt"] != true
+                            || !matches!(&self.target,Target::Run{run_id,cell:Some(c),..} if run_id==&run && c==&cell)
+                        {
+                            return Err(
+                                "Expanded cell receipt mismatch; inspect original run".into()
+                            );
+                        }
+                        self.feed.last_task = Some(v);
+                        self.refresh()?;
+                    } else if let Some(run) = publication_run {
                         if field(&result, "runId") != run
                             || text(&result, "sourceRunId").is_some_and(|s| s != run)
                             || text(&result, "kind") != publication_kind

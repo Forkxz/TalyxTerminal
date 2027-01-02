@@ -55,7 +55,7 @@ class Native:
                 self.counts[name] = self.counts.get(name, 0) + 1
                 try:
                     value = await platform.call(name, wire["input"], workspace=self.workspace)
-                    if name in ("quant.start_run","quant.run_cell","quant.publish_snapshot"):
+                    if name in ("quant.start_run","quant.run_cell","quant.publish_snapshot","quant.analyze_run"):
                         assert isinstance(value.get("taskId"), str) and value["taskId"].startswith("t_")
                         self.task_refs.append(value["taskId"])
                     outcome = dict(status="ok", value=value)
@@ -472,6 +472,72 @@ def test_quant_native_cached_strategy_original_rust_engine(tmp_path: Path):
                     "engineBuildId":engine.engine_build_id(),"sourceHash":engine.source_hash(),
                     "calls":native.counts,"metrics":actual["result"]["metrics"],
                     "frames":native.frames},sort_keys=True))
+                # Actual original strategy parameter grid and lazy cell expansion.
+                out=await native.op(platform,"navigate",target="object:"+obj["objectId"])
+                axes=[{"name":"fast","values":[5,10]}]
+                checked=await native.op(platform,"submit",command=dict(type="validate_sweep",object_id=obj["objectId"],axes=axes))
+                assert checked["feed"]["validation"]["valid"] is True
+                out=await native.op(platform,"submit",command=dict(type="start_sweep",object_id=obj["objectId"],
+                    axes=axes,metric="sharpe",cache_only=True))
+                assert len(native.task_refs)==2
+                sweep_task=native.task_refs[-1]
+                for _ in range(500):
+                    if out["activeTask"] is None: break
+                    await asyncio.sleep(0.1);out=await native.op(platform,"poll_task")
+                assert out["activeTask"] is None
+                actual_sweep=await platform.call("platform.tasks.get",{"taskId":sweep_task},workspace=ws)
+                print("QUANT_SWEEP_TASK",json.dumps({k:actual_sweep.get(k) for k in ("taskId","state","error","progress")},sort_keys=True))
+                assert actual_sweep["state"]=="completed",actual_sweep
+                sweep_id=actual_sweep["result"]["runId"]
+                sweep_grid=await route(platform,"quant","GET",f"/runs/{sweep_id}?part=sweep",ws)
+                assert out["feed"]["run_part"]==sweep_grid
+                cells=sweep_grid["data"]["cells"]
+                assert len(cells)==2 and all(c["state"]=="completed" for c in cells)
+                invalid=native.exchange("select_sweep_cell",cell=1000)
+                assert not invalid["ok"] and not invalid["requests"]
+                native.frame()
+                chosen=cells[0]["index"]
+                out=await native.op(platform,"select_sweep_cell",cell=chosen)
+                assert out["target"]["cell"]==chosen
+                assert out["feed"]["run"]["reportBuilt"] is False
+                out=await native.op(platform,"submit",command=dict(type="expand_cell",run_id=sweep_id,cell=chosen))
+                assert len(native.task_refs)==3
+                expand_task=native.task_refs[-1]
+                for _ in range(500):
+                    if out["activeTask"] is None: break
+                    await asyncio.sleep(0.1);out=await native.op(platform,"poll_task")
+                assert out["activeTask"] is None
+                actual_expand=await platform.call("platform.tasks.get",{"taskId":expand_task},workspace=ws)
+                print("QUANT_SWEEP_EXPAND_TASK",json.dumps({k:actual_expand.get(k) for k in ("taskId","state","error","progress")},sort_keys=True))
+                assert actual_expand["action"]=="quant.analyze_run" and actual_expand["state"]=="completed",actual_expand
+                assert actual_expand["result"]["runId"]==sweep_id and actual_expand["result"]["cell"]==chosen
+                assert out["feed"]["run"]["reportBuilt"] is True
+                original_cell=await route(platform,"quant","GET",f"/runs/{sweep_id}?part=results&cell={chosen}",ws)
+                assert out["feed"]["run_part"]==original_cell
+                native.frame()
+                print("QUANT_SWEEP_WORKFLOW",json.dumps({"run":sweep_id,"cell":chosen,
+                    "states":[c["state"] for c in cells],"metrics":[c["metrics"] for c in cells],
+                    "frames":native.frames,"calls":native.counts},sort_keys=True))
+                out=await native.op(platform,"navigate",target="object:"+obj["objectId"])
+                window={"windowType":"rolling","unit":"month","trainLength":3,"testLength":2}
+                valid=await native.op(platform,"submit",command=dict(type="validate_walk",object_id=obj["objectId"],axes=axes,window=window))
+                assert valid["feed"]["validation"]["valid"] is True,valid["panelError"]
+                out=await native.op(platform,"submit",command=dict(type="start_walk",object_id=obj["objectId"],
+                    axes=axes,window=window,pick_by="sharpe",cache_only=True))
+                wf_task=native.task_refs[-1]
+                for _ in range(600):
+                    if out["activeTask"] is None: break
+                    await asyncio.sleep(0.1);out=await native.op(platform,"poll_task")
+                assert out["activeTask"] is None
+                actual_wf=await platform.call("platform.tasks.get",{"taskId":wf_task},workspace=ws)
+                print("QUANT_WALK_TASK",json.dumps({k:actual_wf.get(k) for k in ("taskId","state","error","progress")},sort_keys=True))
+                assert actual_wf["state"]=="completed",actual_wf
+                wf_id=actual_wf["result"]["runId"]
+                wf=await route(platform,"quant","GET",f"/runs/{wf_id}?part=walk_forward",ws)
+                assert out["feed"]["run_part"]==wf and len(wf["data"]["windows"])>=2 and len(wf["data"]["stitched"])>0
+                native.frame()
+                print("QUANT_WALK_WORKFLOW",json.dumps({"run":wf_id,"windows":len(wf["data"]["windows"]),
+                    "stitchedPoints":len(wf["data"]["stitched"]),"frame":native.frames[-1]},sort_keys=True))
             finally:
                 native.close()
     run(scenario())

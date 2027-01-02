@@ -717,6 +717,37 @@ fn allocation_figures(value: &Value) -> Vec<Value> {
     out
 }
 
+fn walk_forward_figures(value: &Value) -> Vec<Value> {
+    if value["part"] != "walk_forward" {
+        return Vec::new();
+    }
+    let Some(points) = value["data"]["stitched"].as_array() else {
+        return Vec::new();
+    };
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let mut x = Vec::with_capacity(points.len());
+    let mut y = Vec::with_capacity(points.len());
+    for p in points {
+        let Some(t) = p
+            .get(0)
+            .and_then(Value::as_i64)
+            .and_then(DateTime::from_timestamp_millis)
+        else {
+            return Vec::new();
+        };
+        let Some(eq) = p.get(1).filter(|v| v.is_number() || v.is_null()) else {
+            return Vec::new();
+        };
+        x.push(t.to_rfc3339());
+        y.push(eq.clone());
+    }
+    vec![
+        serde_json::json!({"data":[{"type":"scatter","mode":"lines","name":"Out of sample equity","meta":{"role":"main","key":"stitched"},"x":x,"y":y}],"layout":{"meta":{"key":"strategy.walk_forward.stitched"},"xaxis":{"type":"date"},"yaxis":{"tickformat":".2f"}}}),
+    ]
+}
+
 /// Each real figure is shown from its original projection. Unsupported figures
 /// carry a visible limitation rather than a misleading approximation.
 pub(crate) fn render_figures(ui: &mut Ui, value: &Value, kind: Option<&str>) -> usize {
@@ -747,6 +778,7 @@ pub(crate) fn render_figures(ui: &mut Ui, value: &Value, kind: Option<&str>) -> 
     let derived = match kind {
         Some("signal") => signal_figures(value),
         Some("allocation") => allocation_figures(value),
+        Some("strategy") => walk_forward_figures(value),
         _ => Vec::new(),
     };
     let mut figures = Vec::new();

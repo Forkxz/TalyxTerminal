@@ -296,6 +296,7 @@ pub struct ActiveTask {
     pub cell_id: Option<String>,
     pub publication_run: Option<String>,
     pub publication_kind: Option<String>,
+    pub expansion: Option<(String, u64)>,
     pub object_id: String,
     pub origin_request: u64,
     pub progress: Value,
@@ -434,6 +435,10 @@ pub enum Command {
     CancelTask {
         task_id: String,
     },
+    ExpandCell {
+        run_id: String,
+        cell: u64,
+    },
     CancelRun {
         run_id: String,
     },
@@ -542,6 +547,7 @@ impl Command {
                 | Self::StartSweep { .. }
                 | Self::StartWalk { .. }
                 | Self::CancelTask { .. }
+                | Self::ExpandCell { .. }
                 | Self::CancelRun { .. }
                 | Self::AnnotateRun { .. }
                 | Self::PublishRun { .. }
@@ -793,6 +799,10 @@ impl Command {
                 name: "platform.tasks.cancel".into(),
                 input: json!({"taskId":task_id}),
             },
+            ExpandCell { run_id, cell } => action(
+                "analyze_run",
+                json!({"runId":run_id,"kind":"expand_cell","cell":cell,"cacheOnly":true,"autoFillTicks":false,"autoFillFinancials":false}),
+            ),
             CancelRun { run_id } => action("manage_run", json!({"op":"cancel","runId":run_id})),
             AnnotateRun {
                 run_id,

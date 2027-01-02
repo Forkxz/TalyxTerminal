@@ -157,6 +157,7 @@ impl QuantPanel {
                     ui.strong("Review action");ui.label(match &command {
                         Command::DeleteObject{..}=>"Delete this research object and its project, using original Quant’s undo backup.",
                         Command::DeleteCell{..}=>"Delete this notebook cell.",
+                        Command::ExpandCell{..}=>"Generate the selected completed sweep cell report from its original frozen inputs. No automatic data fills or purchases.",
                         Command::PublishRun{..}=>"Publish the completed research result as an original global immutable Quant Library snapshot. Only the selected run/cell is used.",
                         Command::RunCell{..}=>"Execute the current saved Python cell in the original notebook kernel. It can change variables and produce files; unsaved drafts are not executed. No automatic retry.",
                         Command::ControlKernel{op:KernelOp::Restart|KernelOp::Stop,..}=>"Stop or restart this exact original notebook kernel. Its in-memory variables will be discarded.",
@@ -550,8 +551,10 @@ impl QuantPanel {
                 }
             });
         });
-        if row.kind == Kind::Strategy && row.workspace_id == self.scope().workspace_id {
-            self.run_modes_ui(ui, id);
+        if matches!(row.kind, Kind::Strategy | Kind::Allocation)
+            && row.workspace_id == self.scope().workspace_id
+        {
+            self.run_modes_ui(ui, id, row.kind);
         }
         if let Some(v) = self.feed().validation.as_ref() {
             if v.get("valid").and_then(Value::as_bool) == Some(true) {
@@ -612,7 +615,7 @@ impl QuantPanel {
             }
         }
     }
-    fn run_modes_ui(&mut self, ui: &mut Ui, id: &str) {
+    fn run_modes_ui(&mut self, ui: &mut Ui, id: &str, kind: Kind) {
         egui::CollapsingHeader::new("Strategy validation and run modes").show(ui,|ui|{
             ui.label("Parameter sweep and walk-forward use the original Quant engine and its own validation rules.");
             ui.add_enabled_ui(!self.busy()&&!self.draft_dirty(),|ui|{
@@ -635,13 +638,15 @@ impl QuantPanel {
                     let res=self.submit(Command::ValidateSweep{object_id:id.into(),axes:self.ui.run_axes.clone()});self.report(res);
                 }
                 if ui.add_enabled(!self.ui.run_axes.is_empty(),egui::Button::new("Run cached sweep…")).clicked(){
-                    self.ui.confirm=Some(Command::StartSweep{object_id:id.into(),axes:self.ui.run_axes.clone(),metric:Some("dailySharpe".into()),cache_only:true});
+                    self.ui.confirm=Some(Command::StartSweep{object_id:id.into(),axes:self.ui.run_axes.clone(),metric:Some("sharpe".into()),cache_only:true});
                 }
+                if kind==Kind::Strategy{
                 if self.ui.walk_train==0{self.ui.walk_train=12;}if self.ui.walk_test==0{self.ui.walk_test=3;}
                 ui.horizontal(|ui|{ui.label("Train (months)");ui.add(egui::DragValue::new(&mut self.ui.walk_train).range(1..=600));ui.label("Test (months)");ui.add(egui::DragValue::new(&mut self.ui.walk_test).range(1..=600));});
                 let window=WalkWindow{window_type:WindowType::Rolling,unit:WindowUnit::Month,train_length:self.ui.walk_train,test_length:self.ui.walk_test,warmup_bars:None,warmup_duration:None};
                 if ui.add_enabled(!self.ui.run_axes.is_empty(),egui::Button::new("Validate rolling walk-forward")).clicked(){let res=self.submit(Command::ValidateWalk{object_id:id.into(),axes:self.ui.run_axes.clone(),window:window.clone()});self.report(res);}
                 if ui.add_enabled(!self.ui.run_axes.is_empty(),egui::Button::new("Run cached rolling walk-forward…")).clicked(){self.ui.confirm=Some(Command::StartWalk{object_id:id.into(),axes:self.ui.run_axes.clone(),window,pick_by:PickBy::Sharpe,cache_only:true});}
+                }
             });
         });
     }
@@ -951,6 +956,8 @@ impl QuantPanel {
                 });
         }
         if run["state"] == "completed"
+            && (run["runKind"] != "sweep"
+                || (run["cell"].is_number() && run["reportBuilt"] == true))
             && matches!(
                 run["objectKind"].as_str(),
                 Some("signal" | "strategy" | "allocation")
@@ -983,6 +990,85 @@ impl QuantPanel {
                     });
                 }
             });
+        }
+        if run["runKind"] == "sweep" {
+            if let Target::Run {
+                cell: Some(cell),
+                compare_to,
+                ..
+            } = self.target().clone()
+            {
+                ui.horizontal(|ui| {
+                    if ui.button("Back to sweep grid").clicked() {
+                        let r = self.navigate(Target::Run {
+                            run_id: id.into(),
+                            cell: None,
+                            compare_to,
+                        });
+                        self.report(r);
+                    }
+                    ui.label(format!("Cell {cell}"));
+                    if run["objectKind"] == "strategy"
+                        && run["reportBuilt"] == false
+                        && ui
+                            .add_enabled(
+                                !self.busy(),
+                                egui::Button::new("Generate full cell report…"),
+                            )
+                            .clicked()
+                    {
+                        self.ui.confirm = Some(Command::ExpandCell {
+                            run_id: id.into(),
+                            cell,
+                        });
+                    }
+                });
+                json_display(ui, "Cell summary", &run["cellSummary"]);
+            } else if let Some(proj) = self
+                .feed()
+                .run_part
+                .clone()
+                .filter(|p| p["part"] == "sweep")
+            {
+                ui.heading("Parameter sweep");
+                if let Some(best) = proj["data"].get("best") {
+                    json_display(ui, "Original best case", best);
+                }
+                if let Some(cells) = proj["data"]["cells"].as_array() {
+                    for row in cells {
+                        let n = row["index"].as_u64().or_else(|| row["cell"].as_u64());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!(
+                                "Cell {} · {}",
+                                n.map(|n| n.to_string()).unwrap_or_default(),
+                                string(row, "state")
+                            ));
+                            ui.label(compact(&row["params"]));
+                            ui.label(compact(&row["metrics"]));
+                            if row["state"] == "completed"
+                                && n.is_some()
+                                && ui.small_button("Open case").clicked()
+                            {
+                                let r = self.select_sweep_cell(n.unwrap());
+                                self.report(r);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        if run["runKind"] == "walk_forward" {
+            if let Some(proj) = self
+                .feed()
+                .run_part
+                .clone()
+                .filter(|p| p["part"] == "walk_forward")
+            {
+                ui.heading("Out of sample windows");
+                if let Some(w) = proj["data"]["windows"].as_array() {
+                    data_table(ui, &serde_json::json!({"rows":w}));
+                }
+            }
         }
         json_display(ui, "Run summary", &run);
         ui.horizontal_wrapped(|ui| {

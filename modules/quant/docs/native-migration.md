@@ -15,7 +15,7 @@ worker; do not create a second order matcher/backtest engine.
 | QuantShell / Home, workspace-scoped directory, search, kind/folder filters, presets, creation and navigation | Native controller and egui view; original authoritative public actions and private home/adopt routes |
 | Versioned project object operations (rename, move, copy, delete, formula, data/parameter settings) | Native using expectedVersion + expectedProjectDigest; unchanged worker/validation/store; unsupported complex editors use original compatibility |
 | Signal / Allocation / Strategy setup, underlying data/material plan, formula/code validation | Native shared editing and formula validation; native single/sweep/walk-forward setup and original validations; dedicated data source selectors, code editor, publish and advanced analyses still require parity |
-| Single run, histories, representative run, immutable result/report projections, run table, note/star/cancel | Native request/control/history, original scoped task polling/cancel, section/table reads, notes and stars, genuine successful cache-only Signal/Allocation/Strategy runs; core result charts are native; remaining advanced visualizations, full sweep/walk-forward report workflows, comparison and analyses require parity |
+| Single run, histories, representative run, immutable result/report projections, run table, note/star/cancel | Native request/control/history, original scoped task polling/cancel, section/table reads, notes and stars, genuine successful cache-only Signal/Allocation/Strategy runs; core result charts are native; original strategy sweep grid, selected cell and lazy expansion, rolling walk-forward report/stitched plot native with actual original execution; remaining advanced visualizations, comparison and analyses require parity |
 | Notebook persisted cells and saved execution | Native version/digest-based read/edit, explicit original saved-cell task, exact kernel status/session controls and authoritative output display. Genuine task admission tested; successful kernel execution is environment-blocked in the restricted Linux fixture. Live private socket, stdin, streaming display/completion, execution queue and extraction still require parity |
 | Immutable snapshot Library | Native browse exact item/version metadata, completed-run publication via original scoped task and immutable point-in-time values with explicit date/as-of and bound cursor; import/rerun, code/report/refs, compare and archive remain original |
 | Package settings | Native status; install/uninstall, original optional packages, environment ownership stay original |
@@ -177,3 +177,23 @@ fixture publishes 1,380 synthetic score rows and reads March 2025 126 values
 as-of 2025-03-31T23:59:59Z in 100+26 rows; both pages compare exactly with
 the original worker response. Import/rerun and destructive historical reference
 changes remain original compatibility, not falsely migrated.
+
+
+### Original sweep and walk-forward
+
+The native parent sweep uses the original uncompacted `part=sweep` before
+any cell report exists; completed grid rows retain exact original index,
+parameters, metrics, and state. A foreign/non-completed cell is refused.
+Opening a selected cell queries its original exact cell summary, and
+`quant.analyze_run(kind=expand_cell,cacheOnly=true)` builds the original lazy
+report from immutable frozen inputs. Only the terminal task with matching
+run/cell/kind/reportBuilt refreshes this cell. The same native results
+projection/plots are used. The actual original Rust strategy engine fixture
+executed two cases (fast 5 and 10), built cell 0, and native complete grid and
+selected report JSON match original private route responses. Rolling
+walk-forward (3 months train, 2 months test) executed five original windows
+with 189 actual stitched equity points; exact original walk report and native
+date-aware stitched plot/window table. Allocation sweep setup is enabled
+through its original validation/run action; the full Allocation grid workflow
+still needs genuine parity qualification. Advanced verification-on-ticks,
+apply/restoration and multi-run comparisons remain original.
