@@ -7,6 +7,8 @@ use pyo3::{
 mod bot;
 mod child;
 mod execution;
+mod graph;
+use graph::*;
 mod settings_domain;
 use bot::*;
 use child::*;
@@ -741,6 +743,8 @@ fn delete(s: &O<'_>, id: &O<'_>) -> PyResult<()> {
 fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ExecutionCoordinator>()?;
     m.add_class::<GraphAttempt>()?;
+    m.add_class::<GraphStream>()?;
+    m.add_class::<ModelProjection>()?;
     macro_rules! add{($($f:ident),*)=>{$(m.add_function(wrap_pyfunction!($f,m)?)?;)*};}
     add!(
         conversation,
@@ -825,7 +829,13 @@ fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         completion_pending,
         completion_record,
         completion_groups,
-        completion_consume
+        completion_consume,
+        review_sync,
+        review_decisions,
+        previous_call,
+        model_process_card,
+        model_thinking_card,
+        reviewed_receipt
     );
     Ok(())
 }

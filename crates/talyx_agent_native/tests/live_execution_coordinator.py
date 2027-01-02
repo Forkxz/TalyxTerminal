@@ -34,6 +34,19 @@ class Model(FakeMessagesListChatModel):
         if self.invocations == 2:
             mark("scripted_wait")
             await asyncio.Event().wait()
+        if self.invocations == 4:
+            # Harmless denied proposal: original read_only/approval middleware
+            # must intercept this before any filesystem operation. Never allow.
+            mark("scripted_denied_proposal")
+            self.responses = [AIMessage(content="",id="fixture-denied-proposal",tool_calls=[{"name":"write_file","args":{"file_path":"/workspace/fixture-denied.txt","content":"NEVER WRITE"},"id":"fixture-denied-call","type":"tool_call"}])]
+            self.i=0
+            return await super()._agenerate(messages,**kwargs)
+        if self.invocations == 5:
+            tool_results=[m for m in messages if m.type=="tool" and m.tool_call_id=="fixture-denied-call"]
+            assert tool_results and json.loads(tool_results[-1].content)["approval"]["decision"]=="deny"
+            mark("scripted_denied_receipt")
+            self.responses=[AIMessage(content="Synthetic denial acknowledged",id="fixture-denial-answer")]
+            self.i=0
         return await super()._agenerate(messages,**kwargs)
 class Runtime:
     def __init__(self,catalogue):
@@ -55,6 +68,12 @@ def install():
         mark("scripted_adapter")
         if self.execution is not None:mark("native_execution_coordinator")
     AgentService.__init__=scripted_init
+    from agent.backend.projection import ProviderProjection
+    previous_projection=ProviderProjection.__init__
+    def scripted_projection(self,*args,**kw):
+        previous_projection(self,*args,**kw)
+        if self._native is not None:mark("native_model_projection")
+    ProviderProjection.__init__=scripted_projection
 '''
 def seed(data):
     from agent.backend.providers.catalog import ProviderCatalog
@@ -65,7 +84,7 @@ def seed(data):
     catalog.put_model({"id":"fixture-model","connectionId":"fixture-local","model":"synthetic-receipt","contextWindow":8192,"tools":True})
     catalog.update_profiles({},version="synthetic-offline",refreshed=time.time())
     catalog.close()
-    store=ConversationStore(data);store.configure_defaults({"chatNotification":"never"});store.close()
+    store=ConversationStore(data);store.configure_defaults({"chatNotification":"never","defaultPermission":"read_only"});store.close()
     (data/"exchange_rates.json").write_text(json.dumps({"date":"synthetic-offline","fetchedAt":time.time(),"perEuro":{"EUR":"1"}}))
 
 async def main():
@@ -131,21 +150,49 @@ async def main():
                         assert t["state"]=="completed",t
                         assert [v["state"] for v in s["turns"]]==["completed","cancelled","completed"],s["turns"]
                         assert sum(c.get("role")=="assistant" and c.get("text")=="Synthetic worker response" for c in s["cards"])==2
+                        model_cards=[c for c in s["cards"] if c.get("type")=="process_group" and c["id"].startswith("model_")]
+                        completed_projections=[c for c in model_cards if any(step.get("state")=="completed" and step.get("details",{}).get("text")=="Synthetic worker response" for step in c["steps"])]
+                        assert len(completed_projections)==2,model_cards
+                        # Actual original graph interrupt/resume of a strictly
+                        # denied synthetic write proposal (no tool execution).
+                        pending=await route("send",{"conversationId":chat,"text":"Synthetic approval refusal fixture","includeView":False})
+                        async with asyncio.timeout(30):
+                            while True:
+                                s=await snapshot()
+                                approvals=[v for v in s["cards"] if v.get("type")=="approval" and v.get("turnId")==pending["id"]]
+                                state=next(v for v in s["turns"] if v["id"]==pending["id"])["state"]
+                                if approvals and state=="waiting_approval":break
+                                assert state not in {"completed","failed","cancelled","interrupted","budget_exceeded"},(state,s)
+                                await asyncio.sleep(.03)
+                        assert len(approvals)==1 and approvals[0]["state"]=="waiting" and approvals[0]["proposal"]["risks"]==["write"]
+                        approval=approvals[0]
+                        assert (await route("decide",{"approvalId":approval["id"],"version":approval["version"],"decision":"deny","reason":"Fixture denial"},other,True))["error"]["code"]=="target_gone"
+                        assert (await route("decide",{"approvalId":approval["id"],"version":approval["version"]+1,"decision":"deny","reason":"Fixture denial"},ws,True))["error"]["code"]=="conflict"
+                        await route("decide",{"approvalId":approval["id"],"version":approval["version"],"decision":"deny","reason":"Fixture denial"})
+                        s,t=await settled(pending["id"]);assert t["state"]=="completed"
+                        assert any(v.get("id")==approval["id"] and v.get("state")=="denied" for v in s["cards"])
+                        assert any(v.get("role")=="assistant" and v.get("text")=="Synthetic denial acknowledged" for v in s["cards"])
+                        workspace_path=Path((await p.call("platform.workspace.folder",{"workspaceId":ws}))["path"])
+                        assert workspace_path.is_relative_to(root)
+                        assert not (workspace_path/"fixture-denied.txt").exists()
+                        assert [v["state"] for v in s["turns"]]==["completed","cancelled","completed","completed"]
                         meta=await p.call("agent.chat",{"operation":{"op":"list_metadata","offset":0}},workspace=ws)
                         assert len(meta["result"]["items"])==1 and set(meta["result"]["items"][0])=={"id","workspaceId","title","kind","pinned","archived","updatedAt"}
                         assert await p.call("agent.chat",{"operation":{"op":"list_metadata"}},workspace=other)=={"result":{"items":[],"nextOffset":None}}
                 trace=audit.read_text().splitlines()
                 assert "blocked " not in audit.read_text()
                 assert f"scripted_adapter {pid}" in trace
-                assert trace.count(f"scripted_model {pid}")==3,trace
+                assert trace.count(f"scripted_model {pid}")==5,trace
+                assert f"scripted_denied_proposal {pid}" in trace and f"scripted_denied_receipt {pid}" in trace
                 if native_path:
                     assert f"native_store {pid} {native_path}" in trace and f"native_execution_coordinator {pid}" in trace
+                    assert f"native_model_projection {pid}" in trace
                 else:
-                    assert f"native_execution_coordinator {pid}" not in trace
+                    assert f"native_execution_coordinator {pid}" not in trace and f"native_model_projection {pid}" not in trace
                 proof={"nativeExecution":bool(native_path),"terminalStates":[v["state"] for v in s["turns"]],
-                       "actualSyntheticModelReceipts":3,"exactAssistantAnswers":2,"foreignWorkspaceRefusal":"target_gone",
+                       "actualSyntheticModelReceipts":5,"exactAssistantAnswers":3,"projectionProcessReceipts":len(completed_projections),"deniedApprovalNoFileEffect":True,"foreignWorkspaceRefusal":"target_gone",
                        "metadataCompatibility":True,"originalRoutes":calls,"audit":trace}
-                out.write_text(json.dumps(proof,indent=2));print("PASS actual original Host/SDK/Agent graph, local scripted model three receipts, complete/stop/restart, exact scope, metadata; no live provider/tool/network")
+                out.write_text(json.dumps(proof,indent=2));print("PASS actual original Host/SDK/Agent graph, local scripted five receipts, complete/stop/restart and actual denied approval interrupt/resume, exact scope, no file effect; no live provider/tool/network")
                 print(json.dumps(proof,indent=2))
         finally:lock.close()
 if __name__=="__main__":asyncio.run(main())

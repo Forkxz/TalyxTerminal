@@ -163,8 +163,18 @@ class ConversationEngine:
                 if value and not continuation and (skill := re.match(r"^/([\w-]+)(?:\s|$)", turn["text"])):
                     if skill[1] not in {"compact", "plan"}:
                         value["pinned_skills"] = [skill[1]]
+            native = service.store._native_core
             while True:
                 async def invoke_graph():
+                    if native is not None:
+                        stream = native.GraphStream()
+                        async for mode, chunk in graph.astream(value, config, stream_mode=["values", "messages"]):
+                            if mode == "values":
+                                todos = stream.push(mode, chunk)
+                                if todos is not None:
+                                    service.runtime_card(turn, {"id": "todos_" + conversation["id"], "type": "todos",
+                                                                "items": todos})
+                        return stream.finish(), stream
                     result, interruptions = {}, {}
                     displayed_todos = None
                     async for mode, chunk in graph.astream(value, config, stream_mode=["values", "messages"]):
@@ -179,18 +189,28 @@ class ConversationEngine:
                             else:
                                 result = chunk
                     return {**result, **({"__interrupt__": tuple(interruptions.values())} if interruptions else {})}
-                result = await lease.guard(invoke_graph)
-                if service.store.turn(turn['id'])['state'] == 'stopping':
+                receipt = await lease.guard(invoke_graph)
+                stopping = service.store.turn(turn['id'])['state'] == 'stopping'
+                if native is not None:
+                    result, stream = receipt
+                    next_action = stream.after_graph(stopping)
+                else:
+                    result = receipt
+                    next_action = "cancel" if stopping else "interrupt" if "__interrupt__" in result else "drain"
+                if next_action == "cancel":
                     raise asyncio.CancelledError
-                if "__interrupt__" in result:
+                if next_action == "interrupt":
                     snapshot = await graph.aget_state(config)
                     review.sync(snapshot.interrupts)
                     return False
                 messages = await service.drain_messages(turn)
-                if messages:
+                have_messages = stream.after_drain(bool(messages)) if native is not None else bool(messages)
+                if have_messages:
                     value = {"messages": messages, "waiting_business": False}
                     continue
-                if service.completions.pending(turn):
+                pending = service.completions.pending(turn)
+                have_business = stream.after_business(pending) if native is not None else pending
+                if have_business:
                     service.store.state(turn["id"], "waiting_business")
                     return False
                 break

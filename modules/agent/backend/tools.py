@@ -97,6 +97,15 @@ class ToolExecutor:
                 "task": observed["task"], "result": observed["result"]}
 
     async def _perform(self, action, arguments, tool_call):
+        if self.store._native_core is not None:
+            previous = self.store._native_core.previous_call(self.store, self.turn["id"], tool_call, action, arguments)
+            if previous is not None:
+                if previous["state"] == "completed":
+                    return await self._current(previous["response"])
+                if previous["error"] is None:
+                    return {"status": "unknown", "callId": previous["callId"], "message": t("The previous call was dispatched; inspect its original status before retrying")}
+                return {"error": previous["error"], "callId": previous["callId"]}
+            return await self._dispatch(action, arguments, tool_call)
         for previous in reversed(self.store.calls(self.turn["id"])):
             if previous["toolCallId"] == tool_call and previous["action"] == action and previous["input"] == arguments:
                 if previous["state"] == "completed":

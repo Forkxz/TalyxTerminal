@@ -26,9 +26,22 @@ visible as unknown execution/effects.
 
 Native `GraphAttempt` owns the original engine's resume/continuation rebuild
 state, with rebuild permitted only on the original ModelSelectionChanged
-exception. Original graph construction, checkpoint/interrupt semantics,
-model/tool/provider authority and callbacks stay in the original adapter.
-Original accepted-business completion pending, idempotent terminal receipt
+exception. Native `GraphStream` now consumes original values chunks,
+deduplicates the original interrupt IDs in insertion order, selects original
+todo updates and final result, and validates the single stop/interrupt/drain/
+business branch. The original stream, graph checkpoint and snapshot remain
+the authority; callbacks execute only in the original adapter. Native
+`review_sync`, `review_decisions` and `reviewed_receipt` preserve exact
+original durable approval IDs, consumed/denied/expired/interrupted message
+projection and workspace checks, invoking the original operation/schema and
+proposal/approval authority. They do not decide which actions require
+approval or grant a permission. Native `ModelProjection` owns model callback
+run records, text/reasoning accumulation, original emission timestamps and
+process/thinking/complete payload construction; original provider message
+interpretation and authenticated runtime-card/usage attribution remain the
+adapter. Native prior-call selection only finds the exact original durable
+receipt; the original ToolExecutor decides replay/unknown/error or its
+unchanged authorized dispatch fallback. Original accepted-business completion pending, idempotent terminal receipt
 insert, waiting->queued continuation, scoped interrupted/child inbox query
 and stable consumed IDs are native data operations under the original store
 transaction; Python still observes/polls/cancels original tasks and constructs
@@ -37,7 +50,10 @@ the original HumanMessage frames. No native capability dispatch.
 The selected original Python default path is preserved. The native worker
 path uses the original SDK/asyncio task owner; the official worker fixture
 injects only an entirely local scripted model *in a temporary copied module*
-with no provider transport/credentials. The separate scheduler oracle uses
+with no provider transport/credentials. Its real original read_only graph
+interrupt is exercised with a synthetic write proposal explicitly denied
+through original authority after foreign/stale decisions are refused;
+the proposed file remains absent and no tool dispatch occurs. The separate scheduler oracle uses
 an inert synthetic graph receipt adapter, not fabricated production results.
 
 
@@ -58,9 +74,11 @@ checkpoint or event writer, no speculative success, no automatic retry when a
 transport result is ambiguous.
 
 The ordinary chat runner/pass lifecycle and accepted-business completion
-domain now have a genuine selected native coordinator. Continue the
-within-graph model/tool interrupt checkpoint boundary, then independent
-child execution and Bot asynchronous wake coordination with the same
+domain now have a genuine selected native coordinator. The within-graph streamed values/todo/result/interrupt control, original review
+mapping/receipt projection, model callback projection and known prior receipt
+selection are now selected native domains too. Continue the original
+checkpoint/graph state adapter and independent child execution and Bot
+asynchronous wake coordination with the same
 durable/Host lifecycle. For every domain boundary, preserve cancellation,
 current generation, original usage attribution, original authorization
 scope, one-time consumptions, pause/expiry/restart and explicit failure

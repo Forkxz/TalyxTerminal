@@ -169,6 +169,9 @@ class ReviewedCalls(HumanInTheLoopMiddleware):
         card = self.store.approval_for(self.turn_id, request.tool_call["id"])
         if card is None or not isinstance(result, ToolMessage):
             return result
+        if self.store._native_core is not None:
+            content = self.store._native_core.reviewed_receipt(card, result.content)
+            return result.model_copy(update={"content": content})
         outcome = {"allowed": "The tool paused for approval. The user approved this call before it ran.",
                    "consumed": "The tool paused for approval. The user approved this call before it ran.",
                    "denied": "The tool paused for approval. The user declined this call; it did not run.",
@@ -238,6 +241,8 @@ class Reviews:
     def sync(self, interrupts):
         store, turn = self.service.store, self.turn
         with store.transaction():
+            if store._native_core is not None:
+                return store._native_core.review_sync(self, interrupts, proposal)
             mapping = {}
             for item in interrupts:
                 value = item.value
@@ -254,6 +259,8 @@ class Reviews:
 
     @staticmethod
     def decisions(store, turn):
+        if store._native_core is not None:
+            return store._native_core.review_decisions(store, turn)
         result = {}
         consumed = {}
         for interrupt, identity in turn["interrupts"].items():

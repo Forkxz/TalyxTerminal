@@ -61,6 +61,14 @@ implementation or replacement Host.
   behind the original adapter. Original accepted-business completion inbox
   and continuation decisions migrate under the same transaction. See
   `EXECUTION_MIGRATION.md` for precise boundary and remaining layers.
+  The within-graph native accumulator preserves original streamed values,
+  todo equality, ordered interruption identities and the one graph receipt
+  disposition. Native review mapping and receipt projection invoke original
+  operation/schema and approval authority; model callback state and
+  process/thinking card projection use original provider interpretation and
+  store event delivery. Original prior-call identity lookup has a native
+  equivalent; the original authorized tool dispatch and replay observation
+  adapters remain unchanged.
 * Rust neither issues a tool call nor replays/executes an approval. A returned
   decision is durable data interpreted only by the existing execution bridge;
   original service checks remain authoritative.
@@ -92,6 +100,8 @@ TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
 python crates/talyx_agent_store_native/tests/settings_differential.py "$CARGO_TARGET_DIR/python"
 TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
 python crates/talyx_agent_store_native/tests/execution_differential.py "$CARGO_TARGET_DIR/python"
+TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
+python crates/talyx_agent_store_native/tests/graph_differential.py "$CARGO_TARGET_DIR/python"
 ```
 
 The oracle drives isolated original and native databases with deterministic
@@ -119,7 +129,15 @@ approval/queue/supplement/business/error/stop lifecycle and current-task,
 generation, commit receipt identity. The official worker example
 `../talyx_agent_native/tests/live_execution_coordinator.py` uses the actual
 original DeepAgents graph with a local scripted model adapter in a temporary
-copied Worker (never a real provider/key/tool/network).
+copied Worker (never a real provider/key/tool/network). The graph oracle
+exercises exact synthetic streamed values/todos/interruption IDs, original
+Review and ReviewedCalls mappings with actual durable approvals, model
+callback records and exact replay receipts; missing receipts hit a rejecting
+stub rather than dispatch. The actual official-graph fixture additionally
+interrupts an original read-only synthetic write proposal, refuses foreign
+and stale approval decisions, denies the exact proposal, verifies the
+original denial receipt returns to the model, and checks the proposed
+fixture file is absent.
 
 The existing native UI actual Host fixture can use the extension through the
 official worker in its temporary module root; the exact extension import and
