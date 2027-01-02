@@ -80,6 +80,17 @@ struct MixedFixture {
     departed: bool,
 }
 pub struct Shell {
+    integrated_preview: bool,
+    #[cfg(feature = "fixture-workspace-preview")]
+    focusing_original: bool,
+    #[cfg(feature = "fixture-workspace-preview")]
+    layout_ticket: Option<String>,
+    #[cfg(feature = "fixture-workspace-preview")]
+    layout_review: Option<serde_json::Value>,
+    #[cfg(feature = "fixture-workspace-preview")]
+    layout_pending: bool,
+    #[cfg(feature = "fixture-workspace-preview")]
+    layout_started: Option<Instant>,
     endpoint: Option<Endpoint>,
     source: &'static str,
     catalog: Catalog,
@@ -198,6 +209,25 @@ impl Shell {
         ));
         shell
     }
+    #[cfg(feature = "fixture-workspace-preview")]
+    pub fn live_open_workspace_preview(
+        endpoint: Endpoint,
+        snapshot: String,
+        ticket: String,
+    ) -> Self {
+        let mut shell = Self::live_open_mixed_preview(endpoint, snapshot.clone());
+        shell.integrated_preview = true;
+        shell.layout_ticket = Some(ticket);
+        shell.quant_preview = Some(crate::fixture_quant_preview::QuantPreview::new(
+            snapshot.clone(),
+        ));
+        shell.agent_preview = Some(crate::fixture_agent_preview::AgentPreview::new(
+            snapshot.clone(),
+        ));
+        shell.developer_preview =
+            Some(crate::fixture_developer_preview::DeveloperPreview::compatibility(snapshot));
+        shell
+    }
     fn fixture_mode(&self) -> bool {
         #[cfg(feature = "fixture-native-editor")]
         let mixed = self.mixed_fixture.is_some() || self.market_preview.is_some();
@@ -267,8 +297,21 @@ impl Shell {
             .iter()
             .find(|w| Some(&w.id) == self.active.as_ref())?;
         let info = w.info.as_ref()?;
-        let [panel] = w.panels.as_slice() else {
-            return None;
+        let panel = if self.integrated_preview {
+            let mut matches = w
+                .panels
+                .iter()
+                .filter(|p| p.kind == kind && p.panel_type() == Some(panel_type));
+            let panel = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            panel
+        } else {
+            let [panel] = w.panels.as_slice() else {
+                return None;
+            };
+            panel
         };
         if info.snapshot_id != snapshot
             || panel.kind != kind
@@ -279,7 +322,20 @@ impl Shell {
         }
         let grid = w.grid()?;
         let groups = grid.groups();
-        if groups.len() != 1 || groups[0].active != panel.id || groups[0].tabs != [panel.id.clone()]
+        if self.integrated_preview {
+            // Exactly one actual visible singleton group for this exact
+            // saved module, independent of the other visible Dock groups.
+            if groups
+                .iter()
+                .filter(|g| g.active == panel.id && g.tabs == [panel.id.clone()])
+                .count()
+                != 1
+            {
+                return None;
+            }
+        } else if groups.len() != 1
+            || groups[0].active != panel.id
+            || groups[0].tabs != [panel.id.clone()]
         {
             return None;
         }
@@ -306,7 +362,16 @@ impl Shell {
             .workspaces
             .iter()
             .find(|w| Some(&w.id) == self.active.as_ref())?;
-        let panel = w.panels.first()?.clone();
+        let panel = if self.integrated_preview {
+            let mut matches = w.panels.iter().filter(|panel| panel.module() == module_id);
+            let panel = matches.next()?.clone();
+            if matches.next().is_some() {
+                return None;
+            }
+            panel
+        } else {
+            w.panels.first()?.clone()
+        };
         let module = self
             .catalog
             .modules
@@ -382,6 +447,17 @@ impl Shell {
         let (tx, rx) = mpsc::channel();
         let worker = endpoint.as_ref().map(|e| ReadWorker::start(e.clone()));
         Self {
+            integrated_preview: false,
+            #[cfg(feature = "fixture-workspace-preview")]
+            focusing_original: false,
+            #[cfg(feature = "fixture-workspace-preview")]
+            layout_ticket: None,
+            #[cfg(feature = "fixture-workspace-preview")]
+            layout_review: None,
+            #[cfg(feature = "fixture-workspace-preview")]
+            layout_pending: false,
+            #[cfg(feature = "fixture-workspace-preview")]
+            layout_started: None,
             endpoint,
             source,
             catalog: Catalog::default(),
@@ -457,7 +533,137 @@ impl Shell {
         }
     }
 
+    #[cfg(feature = "fixture-workspace-preview")]
+    fn reset_compatibility_adapters(&mut self, snapshot: &str) {
+        self.market_preview = Some(crate::fixture_market_preview::MarketPreview::new(
+            snapshot.to_owned(),
+        ));
+        self.quant_preview = Some(crate::fixture_quant_preview::QuantPreview::new(
+            snapshot.to_owned(),
+        ));
+        self.agent_preview = Some(crate::fixture_agent_preview::AgentPreview::new(
+            snapshot.to_owned(),
+        ));
+        self.developer_preview = Some(
+            crate::fixture_developer_preview::DeveloperPreview::compatibility(snapshot.to_owned()),
+        );
+    }
+    #[cfg(feature = "fixture-workspace-preview")]
+    fn review_layout(&mut self, ctx: &egui::Context) {
+        let Some(geometry) = self.layout_review.take() else {
+            return;
+        };
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Confirm Dock layout only").collapsible(false).resizable(false)
+            .anchor(Align2::CENTER_CENTER,Vec2::ZERO).default_width(460.).show(ctx,|ui|{
+            ui.label("Save only divider geometry to the exact original saved workspace. All five original module states remain unchanged. This is not a module flush, Chart edit or Developer document save.");
+            ui.horizontal(|ui|{
+                if ui.button("Confirm layout save").clicked(){confirm=true;}
+                if ui.button("Cancel").clicked(){cancel=true;}
+            });
+        });
+        if confirm {
+            if let (Some((_, owner)), Some(ticket)) =
+                (&self.native_owner, self.layout_ticket.take())
+            {
+                match owner.request_layout_save(ticket, geometry) {
+                    Ok(()) => {
+                        self.layout_pending = true;
+                        self.layout_started = Some(Instant::now());
+                        self.notice = Some("Saving original Dock geometry…".into());
+                    }
+                    Err(error) => {
+                        self.notice = None;
+                        self.status = Some(error);
+                    }
+                }
+            }
+        } else if !cancel {
+            self.layout_review = Some(geometry);
+        }
+    }
+    #[cfg(feature = "fixture-workspace-preview")]
+    fn poll_layout_save(&mut self) {
+        if !self.layout_pending {
+            return;
+        }
+        let result = self
+            .native_owner
+            .as_ref()
+            .and_then(|(_, owner)| owner.take_layout_save());
+        let timed_out = self
+            .layout_started
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(15));
+        let Some(result) = result.or_else(|| {
+            timed_out.then(|| {
+                Err("Layout save outcome unknown; reopen original saved state; no retry".into())
+            })
+        }) else {
+            return;
+        };
+        self.layout_pending = false;
+        self.layout_started = None;
+        self.registry.dispose_all();
+        self.native_owner = None;
+        match result {
+            Ok(receipt) => {
+                let snapshot = receipt.loaded.info.snapshot_id.clone();
+                match NativeWorkspace::from_loaded(receipt.loaded) {
+                    Ok(workspace) => {
+                        self.active = Some(workspace.id.clone());
+                        if let Some(old) = self.workspaces.iter_mut().find(|w| w.id == workspace.id)
+                        {
+                            *old = workspace;
+                        } else {
+                            self.workspaces.push(workspace);
+                        }
+                        self.reset_compatibility_adapters(&snapshot);
+                        self.layout_ticket = Some(receipt.ticket);
+                        self.notice = Some(
+                            "Dock layout saved and original five module states verified unchanged"
+                                .into(),
+                        );
+                    }
+                    Err(error) => {
+                        self.notice = None;
+                        self.status = Some(format!("Saved layout could not reopen: {error}"))
+                    }
+                }
+            }
+            Err(error) => {
+                self.notice = None;
+                self.status = Some(error);
+            }
+        }
+        self.catalog_valid = false;
+        self.refresh_catalog(true);
+    }
     fn open_saved(&mut self, info: &SavedInfo) {
+        #[cfg(feature = "fixture-workspace-preview")]
+        if self.integrated_preview
+            && self.screen != Screen::Workspace
+            && self
+                .market_preview
+                .as_ref()
+                .is_some_and(|p| p.snapshot == info.snapshot_id)
+        {
+            self.market_preview = Some(crate::fixture_market_preview::MarketPreview::new(
+                info.snapshot_id.clone(),
+            ));
+            self.quant_preview = Some(crate::fixture_quant_preview::QuantPreview::new(
+                info.snapshot_id.clone(),
+            ));
+            self.agent_preview = Some(crate::fixture_agent_preview::AgentPreview::new(
+                info.snapshot_id.clone(),
+            ));
+            self.developer_preview = Some(
+                crate::fixture_developer_preview::DeveloperPreview::compatibility(
+                    info.snapshot_id.clone(),
+                ),
+            );
+        }
+
         #[cfg(feature = "fixture-quant-preview")]
         if self
             .quant_preview
@@ -631,6 +837,26 @@ impl Shell {
                             self.catalog_valid = false;
                             self.registry.dispose_all();
                             self.refresh_catalog(true);
+                        }
+                    }
+                }
+                #[cfg(feature = "fixture-workspace-preview")]
+                Reply::Focused(result) => {
+                    self.focusing_original = false;
+                    match result {
+                        Ok(()) => {
+                            self.status = Some(
+                                "Original TALYX window mounted; native preview retired".into(),
+                            );
+                            self.registry.dispose_all();
+                            self.native_owner = None;
+                            self.screen = Screen::Workspaces;
+                            self.refresh_catalog(true);
+                        }
+                        Err(error) => {
+                            self.notice = None;
+                            self.status =
+                                Some(format!("Original TALYX window unavailable: {error}"));
                         }
                     }
                 }
@@ -826,6 +1052,13 @@ impl Shell {
 
     #[cfg(feature = "fixture-native-editor")]
     fn request_departure(&mut self, target: DepartureTarget, ctx: &egui::Context) -> bool {
+        #[cfg(feature = "fixture-workspace-preview")]
+        if self.layout_pending {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.notice = Some("Wait for the exact layout save result before leaving".into());
+            return true;
+        }
+
         use crate::fixture_workspace::DepartureState;
         let Some(fixture) = self.mixed_fixture.as_mut() else {
             return false;
@@ -1926,7 +2159,9 @@ impl Shell {
         ui.horizontal(|ui| {
             ui.heading(&w.title);
             ui.label(
-                RichText::new(if editor_mode {
+                RichText::new(if self.integrated_preview {
+                    "Integrated saved workspace · compatibility preview"
+                } else if editor_mode {
                     "Explicit disposable mixed editor"
                 } else if quant_mode {
                     "Explicit saved Quant preview · read-only"
@@ -1963,6 +2198,24 @@ impl Shell {
                     name: w.title.clone(),
                     error: None,
                 });
+            }
+            #[cfg(feature = "fixture-workspace-preview")]
+            if self.integrated_preview && let (Some(info),Some(endpoint))=(&w.info,&self.endpoint) {
+                let ready=self.native_owner.as_ref().is_some_and(|(old,owner)|old==info&&owner.is_ready());
+                if ui.add_enabled(!self.layout_pending && self.layout_ticket.is_some() && self.layout_review.is_none()
+                    && ready && matches!(preview_state,PreviewState::Current{ordinary_busy:false}),
+                    egui::Button::new("Save Dock layout")).on_hover_text("Only divider geometry; module state unchanged").clicked() {
+                    self.layout_review=w.grid().map(|grid|grid.encode());
+                }
+                if ui.add_enabled(!self.focusing_original && !self.layout_pending && self.layout_review.is_none() && self.catalog_valid
+                    && matches!(preview_state,PreviewState::Current{..}),
+                    egui::Button::new("Open in original TALYX"))
+                    .on_hover_text("Use the existing actual TALYX shell window and its original business-module UI")
+                    .clicked()
+                {
+                    self.focusing_original=true;
+                    bridge::focus_original(endpoint.clone(),info.clone(),self.tx.clone());
+                }
             }
             if let Some(info) = &w.info && !fixture_mode {
                 if ui
@@ -2217,7 +2470,8 @@ Worker digest {}",proof.boot,proof.presentation,proof.module_generation,proof.wo
                     "Another Host window or unsaved session is active · saved layout only",
                 );
             }
-            ui.label(RichText::new(if quant_mode {"Saved v6 Dock · exact Quant scope · read-only local selection"}
+            ui.label(RichText::new(if self.integrated_preview {"Saved v6 Dock · five original module scopes · divider geometry only"}
+                else if quant_mode {"Saved v6 Dock · exact Quant scope · read-only local selection"}
                 else if agent_mode {"Saved v6 Dock · exact Agent metadata scope · no conversation content"}
                 else if developer_mode {"Saved v6 Dock · exact Developer reference scope · no source access"}
                 else if fixture_mode {"Saved v6 Dock · exact Chart + Market fixture · local divider resize only"}
@@ -2402,7 +2656,9 @@ Worker digest {}",proof.boot,proof.presentation,proof.module_generation,proof.wo
             let content = Rect::from_min_max(bar.left_bottom(), r.max);
             if let Some(panel) = w.panels.iter().find(|p| p.id == g.active) {
                 #[cfg(feature = "fixture-quant-preview")]
-                if let Some(preview) = &mut self.quant_preview {
+                if let Some(preview) = &mut self.quant_preview
+                    && (!self.integrated_preview || panel.kind == "module:quant")
+                {
                     let rect = content.shrink(12.);
                     ui.scope_builder(
                         egui::UiBuilder::new()
@@ -2420,7 +2676,9 @@ Worker digest {}",proof.boot,proof.presentation,proof.module_generation,proof.wo
                     continue; // no Chart registry/owner or mixed editor
                 }
                 #[cfg(feature = "fixture-agent-preview")]
-                if let Some(preview) = &mut self.agent_preview {
+                if let Some(preview) = &mut self.agent_preview
+                    && (!self.integrated_preview || panel.kind == "module:agent")
+                {
                     let rect = content.shrink(12.);
                     ui.scope_builder(
                         egui::UiBuilder::new()
@@ -2438,7 +2696,9 @@ Worker digest {}",proof.boot,proof.presentation,proof.module_generation,proof.wo
                     continue; // no Chart registry/owner or mixed editor
                 }
                 #[cfg(feature = "fixture-developer-preview")]
-                if let Some(preview) = &mut self.developer_preview {
+                if let Some(preview) = &mut self.developer_preview
+                    && (!self.integrated_preview || panel.kind == "module:developer")
+                {
                     let rect = content.shrink(12.);
                     ui.scope_builder(
                         egui::UiBuilder::new()
@@ -2711,6 +2971,8 @@ Worker digest {}",proof.boot,proof.presentation,proof.module_generation,proof.wo
 
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(feature = "fixture-workspace-preview")]
+        self.poll_layout_save();
         // Only actual native windows poll the existing read-only catalog.
         // No background/pseudo-window mounts or Host writes are performed.
         #[cfg(feature = "fixture-native-editor")]
@@ -2720,6 +2982,8 @@ impl eframe::App for Shell {
             .is_some_and(|f| f.editor.busy_save());
         #[cfg(not(feature = "fixture-native-editor"))]
         let saving = false;
+        #[cfg(feature = "fixture-workspace-preview")]
+        let saving = saving || self.layout_pending;
         if !saving
             && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false))
             && !self.loading_workspace
@@ -2754,12 +3018,33 @@ impl eframe::App for Shell {
         }
         #[cfg(feature = "fixture-native-editor")]
         if self.market_preview.is_some() {
-            let claim = self.mixed_scope().and_then(|scope| {
+            #[cfg(feature = "fixture-workspace-preview")]
+            let market_scope = if self.integrated_preview {
+                self.single_metadata_scope(
+                    &self.market_preview.as_ref().unwrap().snapshot,
+                    "module:market",
+                    "market.main",
+                )
+            } else {
+                self.mixed_scope()
+            };
+            #[cfg(not(feature = "fixture-workspace-preview"))]
+            let market_scope = self.mixed_scope();
+            let claim = market_scope.and_then(|scope| {
                 let w = self
                     .workspaces
                     .iter()
                     .find(|w| Some(&w.id) == self.active.as_ref())?;
-                let panel = w.panels.get(1)?.clone();
+                let panel = if self.integrated_preview {
+                    let mut rows = w.panels.iter().filter(|p| p.module() == "market");
+                    let panel = rows.next()?.clone();
+                    if rows.next().is_some() {
+                        return None;
+                    }
+                    panel
+                } else {
+                    w.panels.get(1)?.clone()
+                };
                 let module = self
                     .catalog
                     .modules
@@ -2828,6 +3113,8 @@ impl eframe::App for Shell {
             self.request_departure(DepartureTarget::CloseWindow, ui.ctx());
         }
         self.render(ui);
+        #[cfg(feature = "fixture-workspace-preview")]
+        self.review_layout(ui.ctx());
         #[cfg(feature = "fixture-native-editor")]
         self.show_departure(ui.ctx());
         #[cfg(feature = "fixture-quant-preview")]
@@ -2837,9 +3124,11 @@ impl eframe::App for Shell {
             if !valid && preview.mounted() {
                 preview.retire();
             }
-            self.registry.dispose_all();
-            self.native_owner = None;
-            return;
+            if !self.integrated_preview {
+                self.registry.dispose_all();
+                self.native_owner = None;
+                return;
+            }
         }
         #[cfg(feature = "fixture-agent-preview")]
         if self.agent_preview.is_some() {
@@ -2848,9 +3137,11 @@ impl eframe::App for Shell {
             if !valid && preview.mounted() {
                 preview.retire();
             }
-            self.registry.dispose_all();
-            self.native_owner = None;
-            return;
+            if !self.integrated_preview {
+                self.registry.dispose_all();
+                self.native_owner = None;
+                return;
+            }
         }
         #[cfg(feature = "fixture-developer-preview")]
         if self.developer_preview.is_some() {
@@ -2859,12 +3150,30 @@ impl eframe::App for Shell {
             if !valid && preview.mounted() {
                 preview.retire();
             }
-            self.registry.dispose_all();
-            self.native_owner = None;
-            return;
+            if !self.integrated_preview {
+                self.registry.dispose_all();
+                self.native_owner = None;
+                return;
+            }
         }
         #[cfg(feature = "fixture-native-editor")]
-        if self.market_preview.is_some() && self.mixed_scope().is_none() {
+        #[cfg(all(
+            feature = "fixture-native-editor",
+            feature = "fixture-workspace-preview"
+        ))]
+        if self.integrated_preview
+            && self.market_preview.as_ref().is_some_and(|p| {
+                p.mounted.is_some()
+                    && self
+                        .single_metadata_scope(&p.snapshot, "module:market", "market.main")
+                        .is_none()
+            })
+        {
+            self.market_preview.as_mut().unwrap().retire();
+        }
+        #[cfg(feature = "fixture-native-editor")]
+        if self.market_preview.is_some() && !self.integrated_preview && self.mixed_scope().is_none()
+        {
             let preview = self.market_preview.as_mut().unwrap();
             if preview.mounted.is_some() {
                 preview.retire();
@@ -2917,6 +3226,14 @@ impl eframe::App for Shell {
             .is_some_and(|review| Some(&review.info) != scope.as_ref())
         {
             self.inventory_review = None;
+        }
+        #[cfg(feature = "fixture-workspace-preview")]
+        if self.layout_pending {
+            if let Some((_, worker)) = &self.native_owner {
+                worker.presented();
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            return;
         }
         if self.native_owner.as_ref().map(|(info, _)| info) != scope.as_ref() {
             self.native_owner = None;

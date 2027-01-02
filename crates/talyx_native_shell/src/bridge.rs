@@ -402,6 +402,104 @@ impl NativeOwnerSession {
     }
 }
 
+#[cfg(feature = "fixture-workspace-preview")]
+pub struct LayoutSaveReceipt {
+    pub loaded: LoadedWorkspace,
+    pub ticket: String,
+}
+#[cfg(feature = "fixture-workspace-preview")]
+impl NativeOwnerSession {
+    fn save_geometry(
+        &mut self,
+        endpoint: &Endpoint,
+        info: &SavedInfo,
+        ticket: String,
+        geometry: Value,
+    ) -> Result<LayoutSaveReceipt, String> {
+        self.check()?;
+        let before = self._bridge.load(&info.snapshot_id)?;
+        if before.info != *info {
+            return Err("Saved layout changed before sending".into());
+        }
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(8)))
+            .build()
+            .into();
+        let response = agent
+            .post(format!(
+                "http://{}/_disposable/native-layout-save",
+                endpoint.socket
+            ))
+            .header("x-talyx-session", &self._bridge.stamp.session_id)
+            .send_json(
+                json!({"ticket":ticket,"generation":self.generation,"snapshot":info.snapshot_id,
+                "revision":info.revision,"geometry":geometry}),
+            );
+        let mut response = response.map_err(|_|"Layout save did not return a verified receipt; inspect original saved state; no retry".to_owned())?;
+        let code = response.status().as_u16();
+        if matches!(code, 400 | 403 | 409) {
+            let failure: Value = response
+                .body_mut()
+                .read_json()
+                .map_err(|_| "Layout refusal receipt unreadable; no retry".to_owned())?;
+            let verified = self._bridge.load(&info.snapshot_id)?;
+            if verified.info == *info {
+                return Err(if failure["error"] == "layout_rolled_back" {
+                    "Layout save rolled back; original snapshot verified unchanged".into()
+                } else {
+                    format!("Layout not saved (Host {code}); original snapshot verified unchanged")
+                });
+            }
+            return Err(
+                "Layout request refused but saved scope changed; reopen original state".into(),
+            );
+        }
+        if code != 200 {
+            return Err(
+                "Layout save outcome unknown; inspect original saved state; no retry".into(),
+            );
+        }
+        let receipt: Value = response
+            .body_mut()
+            .read_json()
+            .map_err(|_| "Layout reply unreadable; no retry".to_owned())?;
+        let next = receipt["ticket"]
+            .as_str()
+            .filter(|x| x.len() == 64 && x.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("Layout receipt missing next private authority")?
+            .to_owned();
+        let after = self._bridge.load(&info.snapshot_id)?;
+        if receipt.as_object().is_none_or(|v| v.len() != 4)
+            || receipt["workspaceId"] != info.workspace_id
+            || receipt["snapshotId"] != info.snapshot_id
+            || receipt["revision"] != after.info.revision
+            || after.info.revision == info.revision
+            || after.workspace.panels.len() != before.workspace.panels.len()
+            || after
+                .workspace
+                .panels
+                .iter()
+                .zip(&before.workspace.panels)
+                .any(|(a, b)| {
+                    a.id != b.id
+                        || a.kind != b.kind
+                        || a.title != b.title
+                        || a.opaque_state != b.opaque_state
+                })
+        {
+            return Err(
+                "Layout-only save receipt or original module state mismatch; no retry".into(),
+            );
+        }
+        Ok(LayoutSaveReceipt {
+            loaded: after,
+            ticket: next,
+        })
+    }
+}
 impl Drop for NativeOwnerSession {
     fn drop(&mut self) {
         let _ = self.ws.close(None);
@@ -472,6 +570,11 @@ impl Drop for MountedReadHandle {
 }
 
 enum OwnerRequest {
+    #[cfg(feature = "fixture-workspace-preview")]
+    LayoutSave {
+        ticket: String,
+        geometry: Value,
+    },
     Preflight,
     Inventory(Vec<ChartRevision>),
     Mount {
@@ -482,6 +585,8 @@ enum OwnerRequest {
     },
 }
 enum OwnerOutcome {
+    #[cfg(feature = "fixture-workspace-preview")]
+    LayoutSave(Result<LayoutSaveReceipt, String>),
     Preflight(Result<ReadOnlyPreflight, String>),
     Inventory(Result<Vec<ChartRevision>, String>),
 }
@@ -530,6 +635,13 @@ impl NativeOwnerWorker {
                         // Uses the SAME actual presentation, no new owner,
                         // observer, or write. Explicit UI one-shot read request.
                         let outcome = match request {
+                            #[cfg(feature = "fixture-workspace-preview")]
+                            OwnerRequest::LayoutSave { ticket, geometry } => {
+                                OwnerOutcome::LayoutSave(
+                                    owner.save_geometry(&endpoint, &info, ticket, geometry),
+                                )
+                            }
+
                             OwnerRequest::Preflight => OwnerOutcome::Preflight(
                                 run_read_only_preflight(&endpoint, &info, &mut owner, &live),
                             ),
@@ -610,10 +722,28 @@ impl NativeOwnerWorker {
             .try_send(OwnerRequest::Preflight)
             .map_err(|_| "Read-only diagnostic request unavailable".into())
     }
+    #[cfg(feature = "fixture-workspace-preview")]
+    pub fn request_layout_save(&self, ticket: String, geometry: Value) -> Result<(), String> {
+        if !self.is_ready() {
+            return Err("Actual native presentation not verified".into());
+        }
+        self.request
+            .try_send(OwnerRequest::LayoutSave { ticket, geometry })
+            .map_err(|_| "Layout save request unavailable".into())
+    }
+    #[cfg(feature = "fixture-workspace-preview")]
+    pub fn take_layout_save(&self) -> Option<Result<LayoutSaveReceipt, String>> {
+        match self.result.try_recv().ok()? {
+            OwnerOutcome::LayoutSave(result) => Some(result),
+            _ => Some(Err("Unexpected layout save receipt".into())),
+        }
+    }
     pub fn take_preflight(&self) -> Option<Result<ReadOnlyPreflight, String>> {
         match self.result.try_recv().ok()? {
             OwnerOutcome::Preflight(result) => Some(result),
             OwnerOutcome::Inventory(_) => Some(Err("Mismatched native diagnostic result".into())),
+            #[cfg(feature = "fixture-workspace-preview")]
+            OwnerOutcome::LayoutSave(_) => Some(Err("Mismatched native diagnostic result".into())),
         }
     }
     pub(crate) fn request_inventory(&self, expected: Vec<ChartRevision>) -> Result<(), String> {
@@ -648,6 +778,8 @@ impl NativeOwnerWorker {
         match self.result.try_recv().ok()? {
             OwnerOutcome::Inventory(result) => Some(result),
             OwnerOutcome::Preflight(_) => Some(Err("Mismatched native diagnostic result".into())),
+            #[cfg(feature = "fixture-workspace-preview")]
+            OwnerOutcome::LayoutSave(_) => Some(Err("Mismatched native diagnostic result".into())),
         }
     }
 }
@@ -1080,6 +1212,8 @@ enum Query {
     Open,
     Load(String),
     OpenSaved(String),
+    #[cfg(feature = "fixture-workspace-preview")]
+    FocusOriginal(String),
     OpenNew {
         workspace: String,
         name: String,
@@ -1103,6 +1237,11 @@ impl Query {
             Self::Definition(module) => ("platform.modules.definitions", json!({"module":module})),
             Self::Open => ("platform.workspace.list_open", json!({})),
             Self::Load(id) => ("platform.workspace.load", json!({"snapshotId":id})),
+            #[cfg(feature = "fixture-workspace-preview")]
+            Self::FocusOriginal(workspace) => (
+                "platform.workspace.focus",
+                json!({"workspaceId":workspace,"newWindow":false}),
+            ),
             Self::OpenSaved(id) => (
                 "platform.workspace.open",
                 json!({"snapshotId":id,"show":false}),
@@ -1441,6 +1580,27 @@ impl Bridge {
         Ok(fresh)
     }
 
+    /// Original Host's actual shell/window focus contract. Never impersonate
+    /// an Electron shell, launch a new process, or infer a mount from a click.
+    /// The original endpoint must return only after workspace.shown.
+    #[cfg(feature = "fixture-workspace-preview")]
+    pub fn focus_original(&mut self, expected: &SavedInfo) -> Result<(), String> {
+        let loaded = self.load(&expected.snapshot_id)?;
+        if loaded.info != *expected {
+            return Err("Saved workspace changed; refresh before opening original".into());
+        }
+        self.verify_scope(expected)?;
+        let response: Value = self.query(Query::FocusOriginal(expected.workspace_id.clone()))?;
+        if response["workspaceId"] != expected.workspace_id || response["hasWindow"] != true {
+            return Err("Original window focus not verified".into());
+        }
+        let shown = self.verify_scope(expected)?;
+        if !shown.has_window {
+            return Err("Original window not mounted".into());
+        }
+        Ok(())
+    }
+
     pub fn rename_saved(
         &mut self,
         info: &SavedInfo,
@@ -1580,6 +1740,8 @@ pub enum Reply {
     Loaded(Result<LoadedWorkspace, String>),
     Saved(Result<LoadedWorkspace, String>),
     Renamed(Result<LoadedWorkspace, String>),
+    #[cfg(feature = "fixture-workspace-preview")]
+    Focused(Result<(), String>),
     Capabilities(u64, CapabilityScope, Result<ModuleCapabilities, String>),
 }
 
@@ -1588,6 +1750,17 @@ pub fn fetch_catalog(endpoint: Endpoint, sender: mpsc::Sender<Reply>) {
     thread::spawn(move || {
         let _ = sender.send(Reply::Catalog(
             endpoint.connect().and_then(|mut b| b.catalog()),
+        ));
+    });
+}
+
+#[cfg(feature = "fixture-workspace-preview")]
+pub fn focus_original(endpoint: Endpoint, expected: SavedInfo, sender: mpsc::Sender<Reply>) {
+    thread::spawn(move || {
+        let _ = sender.send(Reply::Focused(
+            endpoint
+                .connect()
+                .and_then(|mut b| b.focus_original(&expected)),
         ));
     });
 }

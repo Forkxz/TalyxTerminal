@@ -57,6 +57,20 @@ fn route(panel: &PanelInfo) -> Result<Route, String> {
             .filter(|rows| rows.len() <= 32)
             .ok_or("Bounded saved document reference inventory required")?,
     };
+    if sources.iter().any(|source| {
+        source.as_object().is_none_or(|row| row.len() != 3)
+            || source["kind"] != "file"
+            || source["projectId"] != project_reference
+            || source["uri"]
+                .as_str()
+                .is_none_or(|uri| !uri.starts_with("file:") || uri.len() <= 5 || uri.len() > 4096)
+    }) || sources
+        .iter()
+        .enumerate()
+        .any(|(i, row)| sources[..i].contains(row))
+    {
+        return Err("Unsupported saved reference inventory".into());
+    }
     // The original worker validates literal source shape and scope. Here we
     // only bind its result to the already-authorized saved state's counts;
     // no file URI is parsed, opened, displayed or put in any request.
@@ -134,13 +148,90 @@ fn load(endpoint: Endpoint, identity: Identity, route: Route) -> Result<Data, St
     projection(data.data, &identity.scope, &route)
 }
 
+/// Compatibility for a mixed workspace: the original Developer narrow
+/// worker route permits only a single active saved panel. Do not broaden
+/// it, invent a successful worker reply or consult the global project list.
+/// Read the exact original Host saved snapshot and project only already
+/// present references, leaving full Developer behavior with its plugin.
+#[cfg(feature = "fixture-workspace-preview")]
+fn load_compatibility(
+    endpoint: Endpoint,
+    identity: Identity,
+    expected: Route,
+) -> Result<Data, String> {
+    let mut bridge = endpoint.connect()?;
+    if bridge.stamp().boot_id != identity.boot {
+        return Err("Host boot changed".into());
+    }
+    let verify = |bridge: &mut crate::bridge::Bridge| -> Result<(), String> {
+        let catalog = bridge.catalog()?;
+        if catalog.boot_id != identity.boot
+            || !catalog
+                .workspaces
+                .saved
+                .iter()
+                .any(|r| r == &identity.scope)
+            || !catalog.open.iter().any(|r| {
+                r.workspace_id == identity.scope.workspace_id
+                    && r.snapshot_id.as_deref() == Some(&identity.scope.snapshot_id)
+                    && !r.has_window
+                    && r.unsaved != Some(true)
+            })
+            || !catalog.modules.iter().any(|m| {
+                m.id == "developer"
+                    && m.source == "official"
+                    && m.enabled
+                    && m.state == "ready"
+                    && m.pid == Some(identity.pid)
+                    && m.digest == identity.digest
+            })
+        {
+            return Err("Mixed Developer compatibility scope retired".into());
+        }
+        Ok(())
+    };
+    verify(&mut bridge)?;
+    let loaded = bridge.load(&identity.scope.snapshot_id)?;
+    if loaded.info != identity.scope {
+        return Err("Original workspace revision changed".into());
+    }
+    let panel = loaded
+        .workspace
+        .panels
+        .iter()
+        .find(|p| p.id == expected.panel_id)
+        .ok_or("Original saved Developer panel missing")?;
+    if route(panel)? != expected {
+        return Err("Exact saved Developer reference changed".into());
+    }
+    verify(&mut bridge)?;
+    Ok(Data {
+        workspace_id: identity.scope.workspace_id,
+        snapshot_id: identity.scope.snapshot_id,
+        revision: identity.scope.revision,
+        panel_id: expected.panel_id,
+        project_reference: expected.project_reference,
+        document_references: expected.count,
+        active_document_index: expected.active,
+        reference_only: true,
+    })
+}
 pub struct DeveloperPreview {
     inner: ScopedPreview<Data>,
+    compatibility: bool,
 }
 impl DeveloperPreview {
     pub fn new(snapshot: String) -> Self {
         Self {
             inner: ScopedPreview::new(snapshot),
+            compatibility: false,
+        }
+    }
+    #[cfg(feature = "fixture-workspace-preview")]
+    pub fn compatibility(snapshot: String) -> Self {
+        Self {
+            inner: ScopedPreview::new(snapshot),
+            compatibility: true,
         }
     }
     pub fn snapshot(&self) -> &str {
@@ -160,6 +251,21 @@ impl DeveloperPreview {
         panel: &PanelInfo,
         module: &Module,
     ) {
+        #[cfg(feature = "fixture-workspace-preview")]
+        if self.compatibility {
+            self.inner.present(
+                endpoint,
+                scope,
+                boot,
+                panel,
+                module,
+                "developer",
+                "main",
+                route,
+                load_compatibility,
+            );
+            return;
+        }
         self.inner.present(
             endpoint,
             scope,
@@ -174,7 +280,11 @@ impl DeveloperPreview {
     }
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Developer · saved workbench metadata");
-        ui.small("Original official Developer worker · read-only snapshot reference · no editor or file access");
+        if self.compatibility {
+            ui.small("Original Host saved reference · Developer worker ready · full editor remains in original UI");
+        } else {
+            ui.small("Original official Developer worker · read-only snapshot reference · no editor or file access");
+        }
         if let Some(error) = &self.inner.error {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
             return;

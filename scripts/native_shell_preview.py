@@ -16,6 +16,7 @@ import select
 import shutil
 import re
 import signal
+import secrets
 import socket
 import subprocess
 import sys
@@ -91,12 +92,24 @@ def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None
                     if extra is not None: payload.update(extra)
                     identity.write(json.dumps(payload).encode()+b"\n")
             if mode:
+                app=create_app(host)
+                layout_authority=None
+                if mode=="workspace":
+                    from native_layout_demo import install
+                    layout_authority={"ticket":secrets.token_hex(32)}
+                    rollback_probe=(profile/"layout-rollback-probe.txt") if os.environ.get("TALYX_NATIVE_LAYOUT_ROLLBACK_TEST")=="yes" else None
+                    install(app,host,layout_authority,rollback_probe=rollback_probe)
                 class DemoServer(HostServer):
                     seeded=False
                     async def main_loop(self):
                         try:
                             result=await seed(host,profile,data,mode)
-                            write_identity({"demo":mode,**result})
+                            if layout_authority is not None:
+                                saved=await host.workspaces.load(result["snapshot"])
+                                layout_authority["scope"]={"snapshot":result["snapshot"],"revision":result["revision"],
+                                    "workspace":saved["workspaceId"],"name":saved["name"]}
+                                write_identity({"demo":mode,**result,"layoutTicket":layout_authority["ticket"]})
+                            else:write_identity({"demo":mode,**result})
                             self.seeded=True
                         except Exception as exc:
                             # The caller gets no ready identity. Keep only a
@@ -104,7 +117,7 @@ def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None
                             print(f"Disposable demo setup failed: {type(exc).__name__}: {str(exc)[:500]}",flush=True)
                             self.should_exit=True
                         await super().main_loop()
-                server=DemoServer(create_app(host),port,origin)
+                server=DemoServer(app,port,origin)
             else:
                 server=HostServer(create_app(host),port,origin)
             # Parent death/close is fail-closed for the Host even if the
@@ -230,6 +243,9 @@ def read_identity(fd: int, child: subprocess.Popen, deadline: float, mode: str |
     identity = json.loads(data)
     expected={"pid","instance","port"}
     if mode: expected|={"demo","snapshot","revision","workers"}
+    if mode=="workspace":expected|={"layoutTicket"}
+    if mode=="workspace" and not re.fullmatch(r"[0-9a-f]{64}",str(identity.get("layoutTicket",""))):
+        raise RuntimeError("Invalid private layout authority")
     if set(identity)!=expected or identity["pid"]!=child.pid:
         raise RuntimeError("Private Host identity mismatch")
     if mode and (identity["demo"]!=mode
@@ -294,7 +310,7 @@ def run_preview(args, report: dict) -> int:
                       build="cargo build --release --locked --offline --no-default-features --bin talyx-native-shell")
         if args.demo:
             report["build"] += f" --features {MODES[args.demo][1]} --jobs 1"
-        prefix="talyx-native-market-preview-" if args.demo in ("chart-market","quant") else "talyx-native-preview-"
+        prefix="talyx-native-market-preview-" if args.demo in ("chart-market","quant","workspace") else "talyx-native-preview-"
         with tempfile.TemporaryDirectory(prefix=prefix) as folder:
             profile=Path(folder)
             if args.demo:
@@ -307,6 +323,8 @@ def run_preview(args, report: dict) -> int:
                 binary=frozen
             report["profile"] = str(profile)
             env = child_environment(profile)
+            if args.test_layout_rollback:
+                env["TALYX_NATIVE_LAYOUT_ROLLBACK_TEST"]="yes"
             host = shell = None
             workers = None
             if args.demo:
@@ -328,6 +346,7 @@ def run_preview(args, report: dict) -> int:
                     reserved.close()
                     deadline = time.monotonic() + args.startup_timeout
                     identity=read_identity(read_fd,host,deadline,args.demo)
+                    layout_ticket=identity.pop("layoutTicket",None)
                     if args.demo:
                         report["demoIdentity"]={k:identity[k] for k in ("demo","snapshot","revision","workers")}
                         if not workers.verified(identity["workers"].values()):
@@ -352,7 +371,11 @@ def run_preview(args, report: dict) -> int:
                     if args.demo:
                         launch.extend(["--open-snapshot",identity["snapshot"],MODES[args.demo][2]])
                     shell=subprocess.Popen(launch, cwd=ROOT, env=env,
-                                             stdin=subprocess.DEVNULL, start_new_session=True)
+                                             stdin=subprocess.PIPE if layout_ticket else subprocess.DEVNULL, start_new_session=True)
+                    if layout_ticket:
+                        shell.stdin.write(layout_ticket.encode()+b"\n");shell.stdin.close()
+                        shell.stdin=None
+                        layout_ticket=None
                     report["shellPid"] = shell.pid
                     print(f"Native preview ready on loopback port {port}; close its window to stop.", flush=True)
                     while True:
@@ -375,6 +398,9 @@ def run_preview(args, report: dict) -> int:
                     if not report["ownedWorkerCleanup"]["allExited"]:
                         raise RuntimeError("An owned disposable worker did not exit")
                 if args.demo:
+                    rollback_probe=profile/"layout-rollback-probe.txt"
+                    if args.test_layout_rollback and rollback_probe.exists():
+                        report["layoutRollbackProbeWrittenRevision"]=rollback_probe.read_text().strip()
                     audit=profile/"worker-audit.log"
                     if audit.exists():
                         lines=audit.read_text().splitlines()
@@ -396,8 +422,11 @@ def main() -> int:
     parser.add_argument("--startup-timeout",type=float,default=None)
     parser.add_argument("--demo",choices=tuple(MODES),help="Explicit synthetic read-only module demo; default is catalog only")
     parser.add_argument("--check-only", action="store_true", help="Read-only native catalog probe, then stop")
+    parser.add_argument("--test-layout-rollback", action="store_true",help=argparse.SUPPRESS)
     parser.add_argument("--report", type=Path, help="Optional new JSON evidence file (refuses overwrite)")
     args = parser.parse_args()
+    if args.test_layout_rollback and (args.demo!="workspace" or args.check_only or os.environ.get("TALYX_NATIVE_DISPOSABLE_LAUNCHER_TEST")!="yes"):
+        parser.error("Layout rollback probe requires explicit isolated acceptance test")
     if args.startup_timeout is None:args.startup_timeout=75 if args.demo else 30
     if args.demo:
         if not hasattr(os,"pidfd_open") or not hasattr(signal,"pidfd_send_signal"):

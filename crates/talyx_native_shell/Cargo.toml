@@ -21,6 +21,8 @@ fixture-quant-preview = []
 fixture-agent-preview = []
 # Explicit read-only original Developer saved-reference fixture; default off.
 fixture-developer-preview = []
+# Integrated original-worker workspace compatibility preview, never a writer.
+fixture-workspace-preview = ["fixture-native-editor", "fixture-quant-preview", "fixture-agent-preview", "fixture-developer-preview"]
 
 [dependencies]
 talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "693e876c82f1b8c85438c0e3f62ab059f747f140", default-features = false }

@@ -19,6 +19,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "crates/talyx_native_shell/tests"
 MODES = {
+    "workspace": (("market", "chart", "quant", "agent", "developer"), "fixture-workspace-preview", "--disposable-workspace-preview", "TALYX_NATIVE_DISPOSABLE_WORKSPACE"),
     "chart-market": (("market", "chart"), "fixture-native-editor", "--disposable-mixed-preview", "TALYX_NATIVE_DISPOSABLE_EDITOR"),
     "quant": (("market", "quant"), "fixture-quant-preview", "--disposable-quant-preview", "TALYX_NATIVE_DISPOSABLE_QUANT"),
     "agent": (("agent",), "fixture-agent-preview", "--disposable-agent-preview", "TALYX_NATIVE_DISPOSABLE_AGENT"),
@@ -78,11 +79,11 @@ def prepare(profile: Path, data: Path, mode: str) -> Path:
         # with the existing deterministic local-only MockBook fixture.
         shutil.copyfile(FIXTURES / "native_market_fixture_worker.py", official / "market/backend/entry.py")
         os.environ["TALYX_RECORDED_DOM_FIXTURE"] = "yes"
-    if mode == "agent":
+    if "agent" in modules:
         cache = data / "modules/agent/exchange_rates.json"
         cache.parent.mkdir(parents=True)
         cache.write_text(json.dumps({"date":"synthetic-offline","fetchedAt":time.time(),"perEuro":{"EUR":"1"}}))
-    if mode == "developer":
+    if "developer" in modules:
         project = profile / "fixture-project"
         project.mkdir(mode=0o700)
         (project / "first.txt").touch()
@@ -127,26 +128,27 @@ async def seed(host, profile: Path, data: Path, mode: str):
     async def call(cap,body):
         return await host.internal.call(caller(ws),cap,body)
 
-    if mode=="quant":
+    all_panels=[]
+    if mode in ("quant","workspace"):
         first=await call("quant.create_object",{"kind":"signal","name":"Demo Momentum"})
         first=await call("quant.update_object",{"objectId":first["objectId"],"expectedVersion":first["version"],"name":"Demo Momentum v2"})
         await call("quant.create_object",{"kind":"strategy","preset":"strategy_ma_cross","name":"Demo Crossover"})
-        layout=saved_layout(panel("quant-panel","quant","quant.workspace",
+        all_panels.append(panel("quant-panel","quant","quant.workspace",
             {"objectId":first["objectId"],"view":"work","side":"none"},"Quant"))
-    elif mode=="agent":
+    if mode in ("agent","workspace"):
         first=(await call("agent.chat",{"operation":{"op":"create","title":"Demo Research"}}))["result"]
         await call("agent.chat",{"operation":{"op":"update","conversationId":first["id"],"changes":{"pinned":True}}})
         other=(await call("agent.chat",{"operation":{"op":"create","title":"Demo Review"}}))["result"]
         await call("agent.chat",{"operation":{"op":"update","conversationId":other["id"],"changes":{"archived":True}}})
-        layout=saved_layout(panel("agent-panel","agent","agent.chat",{"mode":"chats","conversationId":first["id"]},"Agent"))
-    elif mode=="developer":
+        all_panels.append(panel("agent-panel","agent","agent.chat",{"mode":"chats","conversationId":first["id"]},"Agent"))
+    if mode in ("developer","workspace"):
         project=profile/"fixture-project"
         ref=await call("developer.projects.open",{"directory":str(project),"name":"Synthetic project"})
         pid=ref["projectId"]
         sources=[{"kind":"file","uri":p.as_uri(),"projectId":pid} for p in (project/"first.txt",project/"second.txt")]
-        layout=saved_layout(panel("developer-panel","developer","developer.main",
+        all_panels.append(panel("developer-panel","developer","developer.main",
             {"view":"editor","activeProjectId":pid,"sources":sources,"activeSource":sources[1],"treeWidth":240},"Developer"))
-    else:
+    if mode in ("chart-market","workspace"):
         symbol=json.loads((data/"modules/market/native-market-fixture-scope.json").read_text())["instrumentId"]
         await call("market.write_watchlist",{"operation":{"op":"create","name":"Demo BTC",
             "sections":[{"name":"Local","symbols":[symbol]}]}})
@@ -165,10 +167,23 @@ async def seed(host, profile: Path, data: Path, mode: str):
                 headers={"x-talyx-route-secret":routes["secret"],"x-talyx-workspace":ws})
             if response.status_code!=200:
                 raise RuntimeError("Original Chart synthetic initial save failed")
-        layout=saved_layout(panel("chart-panel","chart","chart.main",
+        all_panels[0:0]=[panel("chart-panel","chart","chart.main",
             {"version":1,"layout":{"charts":[cid],"active":cid},"revisions":{cid:rev}},"Chart"),
             panel("market-panel","market","market.main",{"area":"watchlists","market":"a-shares","page":"overview",
-                "list":"mine","mode":"conditions","data":"sources","getTab":"history"},"Market"))
+                "list":"mine","mode":"conditions","data":"sources","getTab":"history"},"Market")]
+    layout=saved_layout(*all_panels)
+    if mode=="workspace":
+        # Real Dockview v6 nested grid: left 55% Chart, right 45% Market/
+        # Quant and Agent/Developer stacked. Every group has its own actual
+        # visible module; Developer's persisted active scope exact.
+        chart_leaf,market_leaf,quant_leaf,agent_leaf,developer_leaf=layout["layout"]["grid"]["root"]["data"]
+        chart_leaf["size"]=550
+        for leaf in (market_leaf,quant_leaf,agent_leaf,developer_leaf):leaf["size"]=500
+        layout["layout"]["grid"]["root"]["data"]=[chart_leaf,{
+            "type":"branch","size":450,"data":[
+                {"type":"branch","size":500,"data":[market_leaf,quant_leaf]},
+                {"type":"branch","size":500,"data":[agent_leaf,developer_leaf]}]}]
+        layout["activePanelId"]="developer-panel"
     saved=await host.workspaces.save({"name":"Synthetic "+mode+" preview","workspace":layout},ws)
     loaded=await host.workspaces.load(saved["snapshotId"])
     if loaded["workspaceId"]!=ws or loaded["revision"]!=saved["revision"] or loaded["workspace"]!=layout:

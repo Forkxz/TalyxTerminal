@@ -5,6 +5,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut host = None;
     let mut check_host = false;
+    #[cfg(feature = "fixture-workspace-preview")]
+    let mut disposable_workspace = false;
     #[cfg(feature = "fixture-quant-preview")]
     let mut disposable_quant = false;
     #[cfg(feature = "fixture-agent-preview")]
@@ -20,6 +22,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--check-host" => check_host = true,
+            #[cfg(feature = "fixture-workspace-preview")]
+            "--disposable-workspace-preview" => disposable_workspace = true,
             #[cfg(feature = "fixture-quant-preview")]
             "--disposable-quant-preview" => disposable_quant = true,
             #[cfg(feature = "fixture-agent-preview")]
@@ -123,6 +127,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if disposable_developer && (disposable_editor.is_some() || disposable_preview) {
         return Err("Developer and mixed editor fixture modes are mutually exclusive".into());
     }
+    #[cfg(feature = "fixture-workspace-preview")]
+    if disposable_workspace
+        && (check_host
+            || host.is_none()
+            || snapshot.is_none()
+            || disposable_editor.is_some()
+            || disposable_preview
+            || disposable_quant
+            || disposable_agent
+            || disposable_developer
+            || std::env::var("TALYX_NATIVE_DISPOSABLE_WORKSPACE").as_deref() != Ok("yes"))
+    {
+        return Err("Explicit integrated disposable workspace requires exact Host, snapshot and private opt-in".into());
+    }
     if check_host {
         let host = host.ok_or("--check-host requires --host")?;
         let mut bridge = Endpoint::new(&host, &origin)?.connect()?;
@@ -198,6 +216,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         fixture
     };
+    #[cfg(feature = "fixture-workspace-preview")]
+    let fixture = if disposable_workspace {
+        use std::io::BufRead;
+        let mut ticket = String::new();
+        std::io::stdin().lock().read_line(&mut ticket)?;
+        let ticket = ticket.trim().to_owned();
+        if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Private layout ticket refused".into());
+        }
+        Some(Shell::live_open_workspace_preview(
+            Endpoint::new(host.as_deref().unwrap(), &origin)?,
+            snapshot.clone().unwrap(),
+            ticket,
+        ))
+    } else {
+        fixture
+    };
     let shell = if let Some(fixture) = fixture {
         fixture
     } else {
@@ -208,9 +243,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (None, None) => Shell::offline(),
         }
     };
+    #[cfg(feature = "fixture-workspace-preview")]
+    let initial_size = if disposable_workspace {
+        [1720.0, 980.0]
+    } else {
+        [1180.0, 760.0]
+    };
+    #[cfg(not(feature = "fixture-workspace-preview"))]
+    let initial_size = [1180.0, 760.0];
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 760.0])
+            .with_inner_size(initial_size)
             .with_min_inner_size([540.0, 530.0]),
         ..Default::default()
     };

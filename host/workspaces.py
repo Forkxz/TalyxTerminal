@@ -570,7 +570,7 @@ class Workspaces:
                 for item in sorted(saved, key=lambda item: item["savedAt"], reverse=True)]
         return {"saved": summaries, "unreadable": unreadable}
 
-    async def save(self, args: dict, workspace_id: str | None) -> dict:
+    async def save(self, args: dict, workspace_id: str | None, *, layout_only: Callable[[dict], dict] | None = None, layout_verify: Callable[[dict], None] | None = None) -> dict:
         """Save a workspace's state under its name: a new snapshot, or (``snapshotId`` with ``expectedRevision``)
         over an existing one. Names are unique. The snapshot is the workspace's and the workspace opens from it. A
         workspace has one saved state."""
@@ -601,13 +601,56 @@ class Workspaces:
                 raise ContractError("already_exists", t("A workspace is being copied as {name}", name=name))
             if same_name:
                 raise ContractError("already_exists", t("A saved workspace is already called {name}", name=same_name[0]['name']))
+            if layout_only is not None:
+                # Private internal disposable geometry-only adapter, not a
+                # public action/body field. Retain exact original snapshot
+                # identity and original lock. No module state supplied by UI.
+                if previous is None or snapshot_id is None:
+                    raise ContractError("invalid_target", "Layout-only save requires exact saved snapshot")
+                args = {**args, **layout_only(previous)}
+                if len(orjson.dumps(args["workspace"])) > SNAPSHOT_BYTES:
+                    raise ContractError("too_large", "Saved layout too large")
             record = {"snapshotId": snapshot_id or uuid4().hex, "workspaceId": workspace_id,
                       "name": name, "savedAt": datetime.now(UTC).isoformat(), "summary": args.get("summary"),
                       "workspace": args["workspace"]}
             record["revision"] = hashlib.sha256(orjson.dumps(
                 {key: record[key] for key in ("name", "summary", "workspace")}, option=orjson.OPT_SORT_KEYS)).hexdigest()
             previous_open_name = self.opened[workspace_id]["name"] if workspace_id in self.opened else None
-            await finish_before_cancel(self._write_snapshot(record))
+            if layout_only is None:
+                await finish_before_cancel(self._write_snapshot(record))
+            else:
+                # The selected bounded layout-only guard has already checked
+                # ordinary ownership. Atomic file replacement has no await
+                # between that guard and the actual filesystem linearization.
+                path = self._snapshot_path(record["snapshotId"])
+                old_bytes = path.read_bytes()
+                if orjson.loads(old_bytes) != previous:
+                    raise ContractError("conflict", "Exact original layout changed before replacement")
+                new_bytes = orjson.dumps(record)
+                self.revoke_native_chart_preview(workspace_id, "Saved layout revision changed")
+                try:
+                    write_json(path, record)
+                    if path.read_bytes() != new_bytes:
+                        raise RuntimeError("Exact saved layout replacement mismatch")
+                    if layout_verify is not None:
+                        layout_verify(record)
+                except Exception as error:
+                    # Before publication and while still under the original
+                    # lock, compensate only our exact replacement: no await
+                    # or ordinary Host callback can interleave here. Never
+                    # overwrite bytes that match neither exact image.
+                    observed = path.read_bytes()
+                    restored = observed == new_bytes
+                    if restored:
+                        write_atomic(path, old_bytes)
+                    elif observed != old_bytes:
+                        raise RuntimeError("Unknown saved layout image; no rollback") from error
+                    if path.read_bytes() != old_bytes:
+                        raise RuntimeError("Layout rollback not verified") from error
+                    if restored:
+                        raise ContractError("layout_rolled_back", "Layout save rolled back; original bytes restored") from error
+                    raise ContractError("layout_not_written", "Layout save failed before replacement; original bytes unchanged") from error
+                await finish_before_cancel(self.publish_saved_snapshot_metadata(record))
             self._rollback_history[record["snapshotId"]] = (record["revision"], previous, workspace_id, previous_open_name)
         return {key: record[key] for key in ("snapshotId", "workspaceId", "name", "savedAt", "revision")}
 
