@@ -1797,3 +1797,50 @@ and the original local geometry; no unknown/rejected/stale/altered geometry
 is deleted. The owner separately reports any remaining local drafts, so
 clearing one exact local drawing is not a workspace save-ready assertion.
 No Host route or production writer changed.
+
+### Native indicator catalog and reviewed instance settings
+
+The standalone native Chart exposes an **Indicators** window backed by the
+original authenticated `/indicators/catalog`. It groups built-ins, displays
+user entries, searches title/short name/description and ID, and keeps preview
+favorites locally. An unavailable/error entry is not runnable. The
+original Market capability table is respected conservatively with coverage
+unknown; Market-only/derived/signal-channel entries and user-script execution
+remain outside this migration gate. The original Python Chart/PyneCore
+worker remains responsible for calculation, definitions and output metadata.
+
+For a supported built-in, the Chart-owned shared `indicator_editor` prepares
+an exact revision-bound `indicator.add` with the original scalar defaults and
+overlay/new pane placement. The instance editor accepts typed params and
+authoritative output metadata for style overrides, visibility and a separately
+reviewed defaults reset. It never modifies the Feed as an optimistic result.
+Cancel discards the local draft; unlike the original web frontend's immediate
+settings edits, native edits intentionally use an explicit reviewed commit.
+Time params use UTC milliseconds and unsupported input forms are not guessed.
+Existing records/panes/drawings are checked; an indicator-update that would
+prune an unrelated unoccupied pane is refused. Both HTTP and the matching
+authoritative next document revision are required to confirm. Unknown/lost
+acknowledgements and disconnects block repetition in that editor scope.
+Original chart document and workspace persistence remain distinct.
+
+Embeddings may use `Catalog`, `SettingsDraft`, `Review`, `Sent` and the shared
+`Editor` presenter. The caller supplies actual owner readiness, serializes
+one typed `ReadIndicatorCatalog` or `CommitIndicator` action using the existing
+Chart transport, calls `sent` only after successful admission and `receive`
+only with the original receipt, and must call `interrupt` when scope is
+retired. No new Host endpoints, session/permission logic, Market routes or
+Shell ownership are introduced; Shell integration is a separate exact pin
+and lifecycle gate.
+
+Tests (disposable synthetic Market and original Chart/Host):
+```sh
+cargo test --locked --test indicator_editor
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_chart_native/tests/verify_live_indicator_editor.py
+# optional actual isolated native screenshot (requires the compiled binary and Xvfb):
+PYTHONPATH="$PWD/sdk:$PWD" python crates/talyx_chart_native/tests/verify_live_indicator_editor.py --capture indicator-settings.png
+```
+
+No claim is made for complete user-script editing/source file operations,
+live provider capability selection, external signal setup, persisted panel
+favorites, generalized multi-chart indicator changes, or all platform input
+and accessibility behavior.
