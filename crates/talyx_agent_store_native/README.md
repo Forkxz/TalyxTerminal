@@ -224,3 +224,48 @@ disposable extension directory and real temporary AsyncSqliteSaver. It
 checks source/destination raw rows, child ancestry, exact original pending
 writes, foreign receipts and failure/cancellation cleanup using only inert
 synthetic checkpoint contents.
+
+## Module-specific build and original Worker integration
+
+Use the same CPython executable as the original Host Worker and pre-cached
+Cargo dependencies. Build into an otherwise new staging directory; never
+build in a running Worker or user data directory.
+
+```sh
+python crates/talyx_agent_store_native/build_bundle.py \
+  --target-dir /path/to/isolated-agent-target \
+  --output /path/to/staged-agent-store
+```
+
+Build is locked/offline, single-lane, remaps local build paths, checks the
+ordered Rust source digest and verifies the CPython ABI and every native
+domain export by isolated import. The output is a platform/CPython-specific
+extension and manifest, not a universal binary, full installer or signature.
+A trusted packaging step can stage this artifact at the original module's
+relative path `modules/agent/native/store`; it must never replace user
+storage. Do not redistribute unverified third-party binaries.
+
+The original Agent Worker owns one selected module object shared by
+ConversationStore, ProviderCatalog, UsageLedger, BotRuntime, execution and
+other migrated domains. Default remains original Python even if the bundle
+is staged. Disposable native qualification requires all three explicit
+flags: `TALYX_AGENT_NATIVE_STORE=1`, `TALYX_AGENT_NATIVE_BUNDLE=1`,
+`TALYX_NATIVE_DISPOSABLE_AGENT=yes`. Selected bundle verification failure
+refuses before opening local native stores; no partial activation, arbitrary
+extension path or silent fallback. Existing direct extension fixtures use
+the original isolated guard, not the bundle path.
+
+Actual original Host/Worker qualification stages the artifact only inside
+a temporary copied official module. With the original flags as above plus
+`TALYX_AGENT_NATIVE_BUNDLE_FIXTURE=/path/to/staged-agent-store` in the test
+launcher, run `crates/talyx_agent_native/tests/live_original_agent.py` and
+`crates/talyx_agent_native/tests/live_execution_coordinator.py` (see each
+fixture arguments). Run the same tests with `TALYX_AGENT_NATIVE_STORE=0`
+and staged artifact still present for a default comparison.
+`tests/bundle_loader.py /path/to/staged-agent-store` checks actual module-
+local same-owner selection and invalid bundle/guard refusals in temp roots.
+No external provider, key, tool action or network access is part of these tests.
+
+The independent native egui UI remains the existing pinned shared crate
+(`talyx-agent-native` at 029d00df); Shell owns actual window/picker/transport
+and product installer. No duplicate runtime installer or Host bridge here.

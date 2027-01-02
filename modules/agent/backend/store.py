@@ -51,6 +51,9 @@ def native_core():
         return None
     if os.environ.get("TALYX_NATIVE_DISPOSABLE_AGENT") != "yes":
         raise RuntimeError("Native Agent store requires a disposable fixture")
+    if os.environ.get("TALYX_AGENT_NATIVE_BUNDLE") == "1":
+        from .native_bundle import load_original_worker_bundle
+        return load_original_worker_bundle()
     import talyx_agent_store_native
     return talyx_agent_store_native
 

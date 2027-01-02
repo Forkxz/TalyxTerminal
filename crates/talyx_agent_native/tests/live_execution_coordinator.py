@@ -7,7 +7,7 @@ import asyncio,json,os,shutil,sys,tempfile,time
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[3]
 sys.path[:0]=[str(ROOT),str(ROOT/"sdk"),str(ROOT/"modules")]
-from live_original_agent import AUDIT
+from live_original_agent import AUDIT, prepare_native_fixture
 from tests.platform.harness import prepare,running
 from host.instance import HostInstance
 import httpx,websockets
@@ -63,6 +63,12 @@ def install():
     previous=AgentService.__init__
     def scripted_init(self,*args,**kw):
         previous(self,*args,**kw)
+        native=self.store._native_core
+        if native is not None:
+            assert self.catalogue._native_core is native and self.usage._native_core is native
+            assert self.model_runtime._native is native and isinstance(self.model_runtime.leases,native.ProviderLeases)
+            assert isinstance(self.bots.worker.runtime,native.BotRuntime) and isinstance(self.execution,native.ExecutionCoordinator)
+            mark("native_all_local_domains")
         self.model_runtime=Runtime(self.catalogue)
         self.providers.runtime=self.model_runtime
         mark("scripted_adapter")
@@ -93,10 +99,7 @@ async def main():
     with tempfile.TemporaryDirectory(prefix="talyx-native-execution-live-") as td:
         root=Path(td);modules=prepare(root/"modules",())
         shutil.copytree(ROOT/"modules/agent",modules/"agent",ignore=shutil.ignore_patterns("__pycache__"))
-        native_path=None
-        if os.getenv("TALYX_AGENT_NATIVE_STORE")=="1":
-            native_path=modules/"talyx_agent_store_native.so"
-            shutil.copyfile(Path(os.environ["TALYX_AGENT_NATIVE_STORE_EXTENSION"]).resolve(),native_path)
+        native_path=prepare_native_fixture(modules)
         # Audit installed before importing the fixture adapter. It refuses
         # all non-loopback network in the actual official worker.
         script=AUDIT+"\nfrom fixture_execution_runtime import install\ninstall()\n"
@@ -105,7 +108,16 @@ async def main():
         (modules/"sitecustomize.py").write_text(script)
         (modules/"fixture_execution_runtime.py").write_text(SCRIPTED_RUNTIME)
         audit=root/"audit.log";os.environ["TALYX_AGENT_NATIVE_AUDIT"]=str(audit)
-        data=root/"data/modules/agent";seed(data)
+        data=root/"data/modules/agent"
+        # Seed original-compatible fixture data without selecting an extension in
+        # the test launcher. The genuine Worker alone selects the staged bundle.
+        selected=os.environ.get("TALYX_AGENT_NATIVE_STORE")
+        try:
+            os.environ["TALYX_AGENT_NATIVE_STORE"]="0"
+            seed(data)
+        finally:
+            if selected is None:os.environ.pop("TALYX_AGENT_NATIVE_STORE",None)
+            else:os.environ["TALYX_AGENT_NATIVE_STORE"]=selected
         lock=HostInstance(root/"data");lock.acquire({"fixture":"native-execution-coordinator"})
         try:
             async with running(root,official_root=modules,wait=("agent",)) as p:
@@ -186,9 +198,9 @@ async def main():
                 assert f"scripted_denied_proposal {pid}" in trace and f"scripted_denied_receipt {pid}" in trace
                 if native_path:
                     assert f"native_store {pid} {native_path}" in trace and f"native_execution_coordinator {pid}" in trace
-                    assert f"native_model_projection {pid}" in trace
+                    assert f"native_model_projection {pid}" in trace and f"native_all_local_domains {pid}" in trace
                 else:
-                    assert f"native_execution_coordinator {pid}" not in trace and f"native_model_projection {pid}" not in trace
+                    assert f"native_execution_coordinator {pid}" not in trace and f"native_model_projection {pid}" not in trace and f"native_all_local_domains {pid}" not in trace
                 proof={"nativeExecution":bool(native_path),"terminalStates":[v["state"] for v in s["turns"]],
                        "actualSyntheticModelReceipts":5,"exactAssistantAnswers":3,"projectionProcessReceipts":len(completed_projections),"deniedApprovalNoFileEffect":True,"foreignWorkspaceRefusal":"target_gone",
                        "metadataCompatibility":True,"originalRoutes":calls,"audit":trace}

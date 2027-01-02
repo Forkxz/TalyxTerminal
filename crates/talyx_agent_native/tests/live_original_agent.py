@@ -15,7 +15,7 @@ import time
 from collections import deque
 
 ROOT = Path(__file__).resolve().parents[3]
-sys.path[:0] = [str(ROOT), str(ROOT / "sdk")]
+sys.path[:0] = [str(ROOT), str(ROOT / "sdk"), str(ROOT / "modules")]
 import httpx
 import websockets
 from tests.platform.harness import prepare, running
@@ -40,6 +40,27 @@ def audit(event,args):
         raise PermissionError("Disposable Agent fixture forbids non-loopback network")
 sys.addaudithook(audit)
 '''
+
+
+def prepare_native_fixture(modules):
+    """Stage a verified module artifact only in a disposable original Worker."""
+    source = os.environ.get("TALYX_AGENT_NATIVE_BUNDLE_FIXTURE")
+    enabled = os.getenv("TALYX_AGENT_NATIVE_STORE") == "1"
+    if source:
+        from agent.backend.native_bundle import verify_manifest
+        binary, _ = verify_manifest(Path(source))
+        target = modules / "agent" / "native" / "store"
+        shutil.copytree(binary.parent, target)
+        if enabled:
+            assert os.getenv("TALYX_AGENT_NATIVE_BUNDLE") == "1"
+            return target / binary.name
+        return None  # Default Worker sees the artifact but never activates it.
+    if enabled:
+        assert os.getenv("TALYX_AGENT_NATIVE_BUNDLE") != "1"
+        target = modules / "talyx_agent_store_native.so"
+        shutil.copyfile(Path(os.environ["TALYX_AGENT_NATIVE_STORE_EXTENSION"]).resolve(), target)
+        return target
+    return None
 
 
 async def check_native_settings(client, session, ws, root, workspace_folder, binary):
@@ -149,12 +170,7 @@ async def main():
         root = Path(td)
         modules = prepare(root / "modules", ())
         shutil.copytree(ROOT / "modules/agent", modules / "agent", ignore=shutil.ignore_patterns("__pycache__"))
-        native_store_path = None
-        if os.getenv("TALYX_AGENT_NATIVE_STORE") == "1":
-            extension = Path(os.environ["TALYX_AGENT_NATIVE_STORE_EXTENSION"]).resolve()
-            assert extension.is_file()
-            native_store_path = modules / "talyx_agent_store_native.so"
-            shutil.copyfile(extension, native_store_path)
+        native_store_path = prepare_native_fixture(modules)
         compile(AUDIT, "sitecustomize.py", "exec")
         (modules / "sitecustomize.py").write_text(AUDIT)
         audit = root / "worker-network-audit.log"

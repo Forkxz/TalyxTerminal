@@ -144,3 +144,21 @@ Remaining original dependencies include the actual LangGraph saver codec and
 database transport, graph engine/middleware, official provider SDK clients,
 and original ToolExecutor/Host capability authority. This is not an all-Rust
 execution engine or a replacement for the provider SDKs.
+
+## Product boundary and remaining work
+The explicit module-local artifact path is a single CPython extension,
+verified source and binary digest plus complete native export manifest. All
+local selected native domains share the same original Worker-loaded module;
+the original Python default and disposable guard remain. This is a
+reproducible module build/staging and a verified original Worker integration,
+not a production installer or a universally enabled Rust backend.
+Remaining internal work: finish Shell-owned real OS picker/presentation
+integration, original module/Host start/stop and packaging across supported
+desktop OSes, and qualify native selection for non-disposable usage only with
+full product acceptance. Remaining external/interop authority: the actual
+DeepAgents/LangGraph graph engine, checkpoint codec/async SQLite saver,
+provider SDK/network callbacks, asyncio dispatch and original
+ToolExecutor/Host authorization/capability interfaces. Their replacement
+requires a deliberate compatibility migration, not a speculative second
+executor or a removal of original approval checks. UI/native local domain
+migration and integration qualification precede any unified optimization.

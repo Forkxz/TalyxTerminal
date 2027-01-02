@@ -753,6 +753,8 @@ fn delete(s: &O<'_>, id: &O<'_>) -> PyResult<()> {
 }
 #[pymodule]
 fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("BUNDLE_ABI", 1)?;
+    m.add("BUNDLE_SOURCE_SHA256", option_env!("TALYX_AGENT_BUNDLE_SOURCE_SHA256"))?;
     m.add_class::<ExecutionCoordinator>()?;
     m.add_class::<ChildExecution>()?;
     m.add_class::<ScopedBotMap>()?;
