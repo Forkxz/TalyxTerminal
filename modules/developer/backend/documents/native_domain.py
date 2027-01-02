@@ -11,10 +11,11 @@ import ctypes
 import hashlib
 import json
 import logging
-import os
 import re
 from functools import lru_cache
 from pathlib import Path
+
+from ..native_bundle import domain_settings
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
@@ -182,8 +183,7 @@ class NativeDocuments:
 
 @lru_cache(maxsize=1)
 def native_domain():
-    path = os.environ.get("TALYX_DEVELOPER_DOCUMENTS_NATIVE")
-    expected = os.environ.get("TALYX_DEVELOPER_DOCUMENTS_NATIVE_SHA256")
+    path, expected, _ = domain_settings("documents")
     if path is None and expected is None:
         return None
     if not path or not expected:

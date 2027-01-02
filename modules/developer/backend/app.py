@@ -14,6 +14,7 @@ from talyx_sdk.process import Context
 
 from . import packaging, sdk_sources, templates, vscode
 from .portal_metadata import catalog_plan
+from .native_bundle import qualify_native_bundle
 from .documents.actions import page, read_chars
 from .documents.actions import router as document_routes
 from .documents.service import DocumentService
@@ -36,6 +37,7 @@ class NewModule(BaseModel):
 
 class Developer:
     def __init__(self, ctx: Context, directories: dict):
+        qualify_native_bundle()  # All-or-none bundle verification before original project/recovery IO.
         self.ctx = ctx
         data = Path(directories["dataDir"])
         self.modules_dir = Path(directories["modulesDir"])

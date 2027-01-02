@@ -4,19 +4,19 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import logging
-import os
 import re
 from functools import lru_cache
 from pathlib import Path
 
+from ..native_bundle import domain_settings
+
 
 @lru_cache(maxsize=1)
 def native_language():
-    path = os.environ.get("TALYX_DEVELOPER_LANGUAGE_NATIVE")
-    expected = os.environ.get("TALYX_DEVELOPER_LANGUAGE_NATIVE_SHA256")
+    path, expected, disposable = domain_settings("language")
     if path is None and expected is None:
         return None
-    if os.environ.get("TALYX_DEVELOPER_LANGUAGE_DISPOSABLE") != "yes":
+    if disposable != "yes":
         raise RuntimeError("Native Developer language currently requires a disposable fixture")
     if not path or not Path(path).is_absolute() or not expected or not re.fullmatch(r"[0-9a-f]{64}", expected):
         raise RuntimeError("Native Developer language requires an absolute artifact and exact SHA-256")
