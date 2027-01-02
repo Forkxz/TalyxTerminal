@@ -3,6 +3,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+mod text_editor;
+pub use text_editor::*;
+mod embeds;
+pub use embeds::*;
+use embeds::{Destination, EmbeddedView};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -256,7 +261,8 @@ pub struct DocumentChanged {
 
 #[derive(Clone, Debug)]
 enum ReadReason {
-    Open(DocumentReceipt),
+    Open(DocumentReceipt, Destination),
+    Embedded(Destination),
     Refresh { explicit: bool },
     Saved { ok: bool, message: String },
 }
@@ -272,6 +278,7 @@ enum Op {
     Open {
         source: Source,
         reference: bool,
+        destination: Destination,
     },
     Read {
         document: String,
@@ -348,7 +355,9 @@ impl Op {
                 ),
                 None,
             ),
-            Self::Open { source, reference } => action(
+            Self::Open {
+                source, reference, ..
+            } => action(
                 "documents.open",
                 json!({"source":source,"reference":reference}),
             ),
@@ -449,6 +458,7 @@ pub struct State {
     pub leave: Leave,
     pub persisted_state: Value,
     pub capture_state: Value,
+    pub embedded: Vec<EmbeddedState>,
 }
 
 /// One Developer session model, shared by multiple embedded views in a Shell
@@ -464,11 +474,14 @@ pub struct Workbench {
     active: Option<String>,
     tree: BTreeMap<(String, String), Vec<FileEntry>>,
     expanded: BTreeSet<(String, String)>,
+    embedded: BTreeMap<String, EmbeddedView>,
+    view_turn: u64,
     queue: VecDeque<Op>,
     pending: Option<(u64, Op)>,
     next_id: u64,
     flow: Option<SaveFlow>,
     prepared: Option<PreparedSave>,
+    post_saved: Option<String>,
     error: Option<String>,
     folder_input: String,
     editor: bool,
@@ -524,11 +537,14 @@ impl Workbench {
             active: None,
             tree: BTreeMap::new(),
             expanded: BTreeSet::new(),
+            embedded: BTreeMap::new(),
+            view_turn: 0,
             queue: VecDeque::new(),
             pending: None,
             next_id: 1,
             flow: None,
             prepared: None,
+            post_saved: None,
             error: None,
             folder_input: String::new(),
             editor,
@@ -557,6 +573,7 @@ impl Workbench {
             leave: self.prepare_leave(),
             persisted_state: self.persisted.clone(),
             capture_state: self.capture_state(),
+            embedded: self.embedded_states(),
         }
     }
     pub fn document(&self, id: &str) -> Option<&Document> {
@@ -605,6 +622,7 @@ impl Workbench {
                 ops.push_back(Op::Open {
                     source,
                     reference: false,
+                    destination: Destination::Main,
                 });
             }
         }
@@ -612,6 +630,7 @@ impl Workbench {
             ops.push_back(Op::Open {
                 source: deserialize(active.clone())?,
                 reference: false,
+                destination: Destination::Main,
             });
         }
         self.restoring = true;
@@ -674,7 +693,11 @@ impl Workbench {
     /// authoritative about this source and any project registration.
     pub fn open_source(&mut self, source: Source, reference: bool) -> Result<(), String> {
         self.mutable()?;
-        self.queue.push_back(Op::Open { source, reference });
+        self.queue.push_back(Op::Open {
+            source,
+            reference,
+            destination: Destination::Main,
+        });
         Ok(())
     }
     pub fn accept_target(&mut self, target: &str) -> Result<bool, String> {
@@ -714,6 +737,7 @@ impl Workbench {
         }
         // Keep the exact local string; Egui is not a filesystem writer.
         doc.text = text;
+        self.sync_view_events();
         Ok(())
     }
     pub fn reread(&mut self, id: &str) -> Result<(), String> {
@@ -844,7 +868,7 @@ impl Workbench {
         if submission_id.is_empty() {
             return Err("A unique Host submission id is required".into());
         }
-        self.start_flow(self.tabs.clone(), Some(submission_id), None)
+        self.start_flow(self.shown_documents(), Some(submission_id), None)
     }
     /// The coordinator must call only for the exact preparation and verified
     /// workspace persistence result. Rejecting it leaves the old layout state;
@@ -867,9 +891,21 @@ impl Workbench {
         }
         if accepted {
             self.persisted = prepared.state.clone();
+            self.post_saved = Some(submission.into());
+        } else {
+            self.post_saved = None;
         }
         self.prepared = None;
         Ok(())
+    }
+    /// Corresponds to the original onSaved callback: only for a fully
+    /// confirmed original workspace save and one exact submission.
+    pub fn workspace_on_saved(&mut self, scope: &Scope, submission: &str) -> Result<(), String> {
+        if scope != &self.scope || self.post_saved.as_deref() != Some(submission) {
+            return Err("No matching verified workspace save".into());
+        }
+        self.post_saved = None;
+        self.start_flow(self.shown_documents(), None, None)
     }
     pub fn capture_state(&self) -> Value {
         if !self.restored || self.restore_had_error {
@@ -920,12 +956,13 @@ impl Workbench {
     pub fn request_close_tab(&mut self, id: &str) -> Result<bool, String> {
         self.mutable()?;
         let doc = self.documents.get(id).ok_or("Unknown document")?;
-        if doc.dirty()
-            || doc.review()
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|(_, op)| op.document() == Some(id))
+        if !self.shown_in_embedded(id)
+            && (doc.dirty()
+                || doc.review()
+                || self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(_, op)| op.document() == Some(id)))
         {
             self.close_request = Some(id.into());
             Ok(false)
@@ -961,8 +998,18 @@ impl Workbench {
         self.flow = None;
     }
     fn schedule(&mut self) -> Option<Op> {
-        if let Some(op) = self.queue.pop_front() {
-            return Some(op);
+        while let Some(op) = self.queue.pop_front() {
+            let destination = match &op {
+                Op::Open { destination, .. } => Some(destination),
+                Op::Read {
+                    reason: ReadReason::Open(_, destination) | ReadReason::Embedded(destination),
+                    ..
+                } => Some(destination),
+                _ => None,
+            };
+            if destination.is_none_or(|d| self.destination_valid(d)) {
+                return Some(op);
+            }
         }
         if self.restoring {
             self.restored = true;
@@ -1031,7 +1078,7 @@ impl Workbench {
             return None;
         }
         // Like the original shared model, only one edit is in flight at a time.
-        self.tabs.iter().find_map(|id| {
+        self.shown_documents().iter().find_map(|id| {
             let doc = self.documents.get(id)?;
             if !doc.review() && !doc.snapshot.read_only && doc.text != doc.snapshot.content {
                 Some(Op::Edit {
@@ -1085,6 +1132,7 @@ impl Workbench {
                 self.error(format!("{}: {}", error.code, error.message));
             }
         }
+        self.sync_view_events();
         true
     }
     fn apply(&mut self, op: &Op, value: Value) -> Result<(), String> {
@@ -1138,7 +1186,10 @@ impl Workbench {
                 }
                 self.tree.insert((project.clone(), path.clone()), rows);
             }
-            Op::Open { .. } => {
+            Op::Open { destination, .. } => {
+                if !self.destination_valid(destination) {
+                    return Ok(());
+                }
                 let receipt: DocumentReceipt = deserialize(value)?;
                 if receipt.document_id.is_empty() || receipt.uri.is_empty() || receipt.version == 0
                 {
@@ -1146,7 +1197,7 @@ impl Workbench {
                 }
                 self.queue.push_front(Op::Read {
                     document: receipt.document_id.clone(),
-                    reason: ReadReason::Open(receipt),
+                    reason: ReadReason::Open(receipt, destination.clone()),
                 });
             }
             Op::Read { document, reason } => {
@@ -1155,7 +1206,19 @@ impl Workbench {
                 if snapshot.document_id != *document {
                     return Err("Foreign document snapshot".into());
                 }
-                if let ReadReason::Open(receipt) = reason {
+                let destination = match reason {
+                    ReadReason::Open(_, destination) | ReadReason::Embedded(destination) => {
+                        Some(destination)
+                    }
+                    _ => None,
+                };
+                if destination.is_some_and(|destination| !self.destination_valid(destination)) {
+                    return Ok(());
+                }
+                if let Some(destination) = destination {
+                    self.validate_destination_snapshot(destination, &snapshot)?;
+                }
+                if let ReadReason::Open(receipt, _) = reason {
                     if snapshot.uri != receipt.uri || snapshot.version < receipt.version {
                         return Err("Invalid open/text identity".into());
                     }
@@ -1180,8 +1243,8 @@ impl Workbench {
                         },
                     );
                 }
-                if matches!(reason, ReadReason::Open(_)) {
-                    self.show(document);
+                if let Some(destination) = destination {
+                    self.bind_destination(destination, document);
                 }
                 if let ReadReason::Saved { ok, message } = reason {
                     let doc = &self.documents[document];
@@ -1330,7 +1393,7 @@ impl Workbench {
                 {
                     return Err("Invalid checkpoint selection receipt".into());
                 }
-                if self.tabs.iter().any(|id| {
+                if self.shown_documents().iter().any(|id| {
                     self.documents
                         .get(id)
                         .is_none_or(|d| d.dirty() || d.review())
@@ -1361,6 +1424,17 @@ impl Workbench {
         Ok(())
     }
     fn tree_rows(&self) -> Vec<FileEntry> {
+        self.active_project
+            .as_deref()
+            .map_or_else(Vec::new, |project| {
+                Self::rows_for_tree(&self.tree, &self.expanded, project)
+            })
+    }
+    fn rows_for_tree(
+        tree: &BTreeMap<(String, String), Vec<FileEntry>>,
+        expanded: &BTreeSet<(String, String)>,
+        project: &str,
+    ) -> Vec<FileEntry> {
         fn visit(
             out: &mut Vec<FileEntry>,
             tree: &BTreeMap<(String, String), Vec<FileEntry>>,
@@ -1396,9 +1470,7 @@ impl Workbench {
             }
         }
         let mut out = Vec::new();
-        if let Some(project) = &self.active_project {
-            visit(&mut out, &self.tree, &self.expanded, project, "", 0);
-        }
+        visit(&mut out, tree, expanded, project, "", 0);
         out
     }
     fn show_error(&mut self, result: Result<(), String>) {

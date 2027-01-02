@@ -2,7 +2,9 @@
 //! and local UI state. It never executes an action or opens a backend directly.
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
-use talyx_developer_native::{DocumentChanged, Reply, Scope, Source, Workbench};
+use talyx_developer_native::{
+    DocumentChanged, DocumentViewProps, ProjectViewProps, Reply, Scope, Source, Workbench,
+};
 fn get<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     v.get(key)
         .and_then(Value::as_str)
@@ -50,6 +52,38 @@ fn run(model: &mut Option<Workbench>, v: Value) -> Result<Value, String> {
                 v["accepted"].as_bool().ok_or("Missing accepted")?,
             )?;
         }
+        "on_saved" => {
+            let scope: Scope =
+                serde_json::from_value(v["scope"].clone()).map_err(|e| e.to_string())?;
+            app.workspace_on_saved(&scope, get(&v, "submission")?)?;
+        }
+        "mount_editor" => {
+            let props: DocumentViewProps =
+                serde_json::from_value(v["props"].clone()).map_err(|e| e.to_string())?;
+            app.mount_document_view(id()?.into(), get(&v, "group")?.into(), props)?;
+        }
+        "update_editor" => {
+            let props: DocumentViewProps =
+                serde_json::from_value(v["props"].clone()).map_err(|e| e.to_string())?;
+            app.update_document_view(id()?, props)?;
+        }
+        "mount_project_view" => {
+            let props: ProjectViewProps =
+                serde_json::from_value(v["props"].clone()).map_err(|e| e.to_string())?;
+            app.mount_project_view(id()?.into(), get(&v, "group")?.into(), props)?;
+        }
+        "update_project_view" => {
+            let props: ProjectViewProps =
+                serde_json::from_value(v["props"].clone()).map_err(|e| e.to_string())?;
+            app.update_project_view(id()?, props)?;
+        }
+        "view_open_file" => app.view_open_file(id()?, get(&v, "uri")?)?,
+        "view_select" => app.view_select(id()?, get(&v, "document")?)?,
+        "view_edit" => app.view_edit(id()?, get(&v, "text")?.into())?,
+        "view_save" => app.view_save(id()?)?,
+        "view_events" => return Ok(json!(app.take_view_events(id()?)?)),
+        "view_leave" => return Ok(json!(app.prepare_view_leave(id()?))),
+        "unmount" => app.unmount_view(id()?)?,
         "request" => return Ok(json!({"request":app.take_request()})),
         "reply" => {
             let r: Reply = serde_json::from_value(v["reply"].clone()).map_err(|e| e.to_string())?;
@@ -68,7 +102,7 @@ fn run(model: &mut Option<Workbench>, v: Value) -> Result<Value, String> {
             return Ok(json!({"accepted":app.projects_changed(&scope)}));
         }
         "state" => return Ok(json!(app.state())),
-        "paint" => {
+        "paint" | "paint_view" => {
             let ctx = egui::Context::default();
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -77,12 +111,24 @@ fn run(model: &mut Option<Workbench>, v: Value) -> Result<Value, String> {
                 )),
                 ..Default::default()
             };
+            let mut error = None;
             let mut out = ctx.run_ui(input, |ui| {
-                egui::CentralPanel::default().show(ui, |ui| app.ui(ui));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    if op == "paint_view" {
+                        if let Err(e) = app.paint_view(id().unwrap_or(""), ui) {
+                            error = Some(e);
+                        }
+                    } else {
+                        app.ui(ui);
+                    }
+                });
             });
             let shapes = out.shapes.len();
             let primitives = ctx.tessellate(out.shapes, out.pixels_per_point).len();
             out.textures_delta.clear();
+            if let Some(error) = error {
+                return Err(error);
+            }
             return Ok(json!({"shapes":shapes,"primitives":primitives}));
         }
         _ => return Err("Unknown fixture intent".into()),

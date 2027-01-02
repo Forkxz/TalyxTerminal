@@ -2,8 +2,7 @@
 
 Independent Rust/egui migration of the Developer plugin, based on
 `4f0ef745dbf40682c6007dbd9a4f99c35f49404f` (TALYX 0.4.11).
-This is a **functional native primary-panel slice**, not a full product
-replacement. Neither the manifest nor the original Python and React/Monaco
+This is a **functional native primary panel and embedded-editor migration**, not a full product replacement. Neither the manifest nor the original Python and React/Monaco
 entries are modified. The original backend still owns project registration,
 permissions, document source canonicalization, versioning, save and recovery.
 The Shell owns its authenticated transport and workspace transaction.
@@ -47,7 +46,8 @@ The Shell owns its authenticated transport and workspace transaction.
 | Primary editor/tab/shared document buffer and original open target | Native multiline text editor, one buffer per authoritative document ID, deduplicated tabs; current text editing, source reference read-only, Ctrl/Cmd-S |
 | Shared-document editing, conflict and save | Real `documents.edit` using expected version, exact receipt, no auto replay of ambiguous writes, disk and concurrent buffer comparison using original APIs; real file save/read-back; fail-closed dirty guard |
 | Workspace restore, checkpoint, prepare/leave | Original saved JSON preserved and actual checkpoint/restore actions, exact coordinator completion acknowledgment; local participant model only |
-| Original embedded `editor`, `text_editor`, `project_editor`, Monaco assistance/markers/syntax and cursor persistence | Not yet migrated; original module remains the compatibility implementation |
+| Original embedded `editor`, `project_editor` | Native shared authoritative buffer, original mount-group dirty guard, original selection and changed/opened events, read-only overlay, genuine tree navigation; exact turn rejection, position in UTF-16, marker details. Scope provided by integration; cross-window/Dock participant acceptance pending. |
+| Original embedded `text_editor` | Native controlled editor with delayed-owner-echo protection, LF normalization, keys/focus, assist request/answer and UTF-16 insertion offsets. Explicit native completion/inspect controls replace Monaco provider UI; Monaco-equivalent semantic highlighting/hover/autocomplete and native OS-window acceptance remain. |
 | Recovery listing / compare/checkpoint resolution and file history UI | Core buffer/disk conflict path and checkpoint restore migrated; full recovery/history browsing and explicit saved-version conflict resolution remain |
 | New module templates, module packaging/reload, portal and SDK reference UI | Original backend/frontend compatibility, not yet native |
 | Actual language-service session, external editor, debug operations, task/agent development support | Original authority and frontend retained; not invoked by native slice |
@@ -81,12 +81,32 @@ PYTHONPATH=.:sdk python -B -m pytest -q tests/unit/test_developer_documents.py \
 ```
 
 Verified in the isolated Linux environment: Rust 1.101.0, egui 0.37.0 locked;
-8 reducer/render tests, 38 unchanged Python tests; real Host + original
-Developer worker (37 actual requests), then distinct restarted Host/worker
-(11 actual requests) restoring 3 tabs and exact contents. Tested UTF-8 and CRLF
+17 reducer/render tests, 38 unchanged Python tests; real Host + original Developer worker (50 actual requests), then distinct restarted Host/worker (11 actual requests) restoring 3 tabs and exact contents. The actual native embedded editor/proj view shares the authoritative buffer with the workbench: edits visible across both, read-only overlay refusal, last-group protection, exact superseded source receipt rejected, initial project root and outside path rejected. The controlled text editor tests UTF-16 offsets and late/stale/surrogate-split assist results independent of providers. Tested UTF-8 and CRLF
 load, actual edits and source saves, read-only references, shared ID, wrong
 scope/reply ID, a true competing writer, disk changed after comparison, a real
 successful edit with deliberately lost acknowledgment (no automatic retry),
 original checkpoint and failed outer state acknowledgment. Actual egui shapes
-and tessellation were exercised headless (53/48 shapes in the end-to-end test);
+and tessellation were exercised headless in the primary and embedded views;
 no claim of interactive desktop or complete feature parity.
+
+## Native embedded view mounting
+
+For views authorized within the same Developer owner scope, the Shell calls
+`mount_document_view(view_id, mount_group, DocumentViewProps)` or
+`mount_project_view(view_id, mount_group, ProjectViewProps)`, draws
+`paint_view(view_id, ui)` and drains `take_view_events(view_id)`. Property
+updates use `update_document_view` / `update_project_view`; a late previous
+open/read receipt cannot substitute another view's source. `prepare_view_leave`
+and `unmount_view` keep last-owner dirty documents, and `prepare_group_leave`
+checks the original shared mount group. `begin_prepare_save` flushes documents
+shown by the primary and embedded views, but captures only the primary
+workbench's original checkpoint/tab refs as before. In production the Shell
+must maintain the exact mount scope and handle failed close/prepare outcomes.
+
+For an owner-controlled string (no Developer document/Host state), construct
+`TextEditor` from the original `TextEditorProps`, call `ui`, update
+controlled props, and drain `TextEditorEvent`. The owner's original assist
+provider answers exact request IDs; the editor does not evaluate responses,
+run code, or fetch any language service. Invalid/stale/expired UTF-16 completion
+ranges are ignored, no old owner echo overwrites newer edits. The current
+renderer is egui's code editor, not a complete Monaco/Python LSP replacement.

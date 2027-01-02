@@ -149,6 +149,55 @@ async def exercise(binary: str, root: Path):
             state = await fixture.drain()
             assert state["documents"][doc]["snapshot"]["dirty"] is False
             assert a.read_text(encoding="utf8") == "second\n变量\n"
+            # Two embedded editors and an actual project_editor share the
+            # primary workbench's exact buffer, not a copied private editor.
+            project_uri = state["projects"][0]["rootUri"]
+            fixture.intent("mount_editor", id="embed-a", group="embed-panel-a",
+                           props={"documentId": doc, "position": {"line": 2, "column": 1},
+                                  "positionRequestId": "goto-1", "markers": [{"line": 2, "severity": "warning", "message": "fixture mark"}]})
+            fixture.intent("mount_editor", id="embed-b", group="embed-panel-b", props={"documentId": doc, "readOnly": True})
+            fixture.intent("mount_project_view", id="project-view", group="embed-project",
+                           props={"projectId": project, "rootUri": project_uri, "file": a.as_uri(), "tree": True,
+                                  "markers": [{"uri":a.as_uri(), "line": 1, "severity": "information", "message": "project mark"}]})
+            state = await fixture.drain()
+            assert all(view["activeDocumentId"] == doc for view in state["embedded"])
+            embedded_shapes = fixture.intent("paint_view", id="embed-a")["shapes"]
+            project_shapes = fixture.intent("paint_view", id="project-view")["shapes"]
+            assert embedded_shapes > 0 and project_shapes > 0
+            assert fixture.intent("view_events", id="embed-a")[-1]["documentId"] == doc
+            assert fixture.intent("view_events", id="project-view")[0] == {"event":"opened","uri":a.as_uri()}
+            fixture.intent("view_edit", id="embed-b", text="forbidden", expect=False)
+            fixture.intent("view_edit", id="embed-a", text="shared embed edit\n")
+            state = await fixture.drain()
+            assert state["documents"][doc]["text"] == "shared embed edit\n"
+            assert any(ev["dirty"] for ev in fixture.intent("view_events", id="embed-b"))
+            # Closing the workbench tab is allowed while another editor shows
+            # it, but the last remaining group cannot leave with dirty text.
+            assert fixture.intent("close", id=doc)["closed"]
+            assert fixture.intent("view_leave", id="embed-a")["decision"] == "allow"
+            fixture.intent("unmount", id="embed-b")
+            fixture.intent("unmount", id="project-view")
+            assert fixture.intent("view_leave", id="embed-a")["decision"] == "confirm"
+            fixture.intent("unmount", id="embed-a", expect=False)
+            fixture.intent("view_save", id="embed-a")
+            await fixture.drain()
+            assert a.read_text(encoding="utf8") == "shared embed edit\n"
+            fixture.intent("unmount", id="embed-a")
+            fixture.intent("open_file", project=project, uri=a.as_uri())
+            state=await fixture.drain()
+            assert state["activeDocumentId"] == doc
+            # Real old in-flight open followed by updated view source. Its
+            # receipt cannot bind the superseded mount turn.
+            fixture.intent("mount_editor", id="turn", group="turn-panel", props={"source":{"kind":"file","uri":b.as_uri(),"projectId":project}})
+            old_open=fixture.request()
+            response=await fixture.result(old_open)
+            fixture.intent("update_editor", id="turn", props={"source":{"kind":"file","uri":a.as_uri(),"projectId":project}})
+            fixture.reply(old_open,response)
+            state=await fixture.drain()
+            assert state["embedded"][0]["activeDocumentId"] == doc
+            fixture.intent("unmount", id="turn")
+            fixture.intent("mount_project_view", id="bad-project", group="bad", props={"projectId":project,"rootUri":reference.parent.as_uri()}, expect=False)
+            fixture.intent("mount_project_view", id="bad-file", group="bad", props={"projectId":project,"rootUri":project_uri,"file":project_uri+"/%2e%2e/ref.txt"}, expect=False)
             # Workspace prepare really saves all open buffers and generates the
             # original checkpoint. A failed layout commit preserves old opaque state.
             fixture.intent("edit", id=second, text="beta saved\n")
@@ -168,6 +217,9 @@ async def exercise(binary: str, root: Path):
             persisted = state["prepared"]["state"]
             fixture.intent("finish", scope=fixture.scope, submission="developer-native:fixture:second", accepted=True)
             assert fixture.state()["persistedState"] == persisted
+            fixture.intent("on_saved", scope=fixture.scope, submission="developer-native:fixture:second")
+            await fixture.drain()
+            fixture.intent("on_saved", scope=fixture.scope, submission="developer-native:fixture:second", expect=False)
             assert (await host.call("developer.documents.read_checkpoint", {"checkpoint": persisted["checkpoint"]}, workspace=workspace))["documents"]
             # Actual competing buffer writer: the backend rejects native stale CAS.
             native_before = fixture.state()["documents"][doc]["snapshot"]["version"]
@@ -242,7 +294,8 @@ async def exercise(binary: str, root: Path):
             assert fixture.state()["leave"]["decision"] == "allow"
             print(json.dumps({"firstHost": {"requests": len(fixture.requests), "actualBackendErrors": fixture.errors,
                                           "tabs": len(state["tabs"]), "checkpointId": persisted["checkpoint"]["checkpointId"],
-                                          "paintShapes": fixture.intent("paint")["shapes"], "sourceIntegrity": True}}))
+                                          "paintShapes": fixture.intent("paint")["shapes"], "embeddedShapes": embedded_shapes,
+                                          "projectViewShapes": project_shapes, "sourceIntegrity": True}}))
         finally:
             fixture.close()
     async with running(root, official_root=REPO / "modules", only={"developer"}, wait=("developer",), data_dir=data, user_dir=user) as host:
