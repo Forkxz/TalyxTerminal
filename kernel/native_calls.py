@@ -103,33 +103,41 @@ class NativeCalls:
         return next((r.request for r in self.records.values()
                      if r.call.origin is origin and r.call.origin_id==request),None) or next(self.tokens)
 
-    def add(self,host_id,call):
+    def candidate(self,host_id,call):
         self._thread()
         if self.registry is not None:
             from .native_registry import RegistryUnavailable
             try:
                 self.registry.admit(call.origin)
                 self.registry.admit(call.provider,provider=True)
-            except RegistryUnavailable:return False
+            except RegistryUnavailable:return None
         if (self.poisoned or not self.handle or type(host_id) is not str or host_id in self.used_host_ids
                 or len(self.used_host_ids)>=_USED_LIMIT
                 or any(x is call.origin or x is call.provider for x in self.closing)):
-            return False
+            return None
+        self._validate()
+        origin=self._key(call.origin)
+        provider=origin if call.provider is call.origin else self._key(call.provider)
+        request=self._request(call.origin,call.origin_id)
+        ticket=next(self.tokens)
+        if ticket>=2**63:raise CallUnavailable()
+        return Entry(host_id,call,ticket,provider,origin,request)
+
+    def install(self,row):
+        self.used_host_ids.add(row.host_id)
+        self.records[row.host_id]=row;self.mirror[row.host_id]=row.call
+
+    def add(self,host_id,call):
+        self._thread()
         try:
-            self._validate()
-            origin=self._key(call.origin)
-            provider=origin if call.provider is call.origin else self._key(call.provider)
-            request=self._request(call.origin,call.origin_id)
-            ticket=next(self.tokens)
-            if ticket>=2**63:raise CallUnavailable()
-            row=Entry(host_id,call,ticket,provider,origin,request)
-            result=self._invoke(1,ticket=ticket,provider=provider,origin=origin,request=request)
+            row=self.candidate(host_id,call)
+            if row is None:return False
+            result=self._invoke(1,ticket=row.ticket,provider=row.provider,origin=row.origin,request=row.request)
             if result is None and len(self.records)==_LIMIT:
                 self._snapshot(r.ticket for r in self.records.values());return False
             if result!=[] or len(self.records)>=_LIMIT:raise CallUnavailable()
-            self._snapshot([*(r.ticket for r in self.records.values()),ticket])
-            self.used_host_ids.add(host_id)
-            self.records[host_id]=row;self.mirror[host_id]=call
+            self._snapshot([*(r.ticket for r in self.records.values()),row.ticket])
+            self.install(row)
             return True
         except Exception:
             self.poison();return False

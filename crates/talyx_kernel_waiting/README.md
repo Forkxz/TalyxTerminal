@@ -376,3 +376,56 @@ At one new connection/minute lifetime is about 45.5 days; 10/minute about
 4.55 days; stable slots and module restarts also consume the bound.
 No production qualification or automatic restart policy. No Market,
 providers, Chart, user profile or non-Linux changes.
+
+### Stage 76: selected atomic native waiting-to-active promotion
+
+Explicit fixture-only `promotion=True` requires Stage75 unified runtime,
+Stage74 coordinated retirement, shared registry and native socket. On
+actual original provider-ready barrier, read-only native FIFO preview
+uses the existing waiting provider selector on a clone. Unlike the
+previous selected path, pending rows stay native-owned until their
+individual original authorized action closure is promoted; reentrant
+cancel/unsubscribe/endpoint close can retire a later exact row before its
+turn. A per-slot ready-batch fence refuses unexpected reentrant pending
+admission; direct authorized calls still use original current route.
+Original permission, caller and route resolution, body/cursor, callback
+and actual delivery stay Python.
+
+Native one-owner promotion prepare checks first exact pending ticket in
+logical provider slot, full opaque waiting record (kind/origin/request/
+deadline), original current authenticated ready generation and active
+origin. Existing native target call/stream add selector runs on a clone
+and exact waiting removal on a clone. Admission commits both states;
+FULL/DUPLICATE/EXPIRED commits waiting only and produces a not_started
+terminal, never target delivery. One-shot full pre-state compare and
+fresh registry/monotonic deadline check before any swap (including
+target ticket high-water ABA). No fallible allocation or callback between
+native state swaps. Independent Python exact tickets/status, object
+mirrors and post snapshots verified, internally owned plan freed, both
+mirrors installed/removed before any original body dispatch. If expiry
+crosses after nonmutating prepare but before commit, release exact unused
+plan then use original native expiry selector. Wrong/hidden preflight
+plan number allows only exact unused owner-plan abandonment, not replay.
+Malformed or ambiguous actual commit/release quarantines waiting and
+implicated target ledger together before callbacks, unsent queued
+not_started and prior admitted operations unknown; unrelated domains
+remain independent. No automatic retry, fallback or optimistic dispatch.
+No unbounded native admission or new permission checks. Existing 65,536
+registry lifetime cap/nonreuse and Stage75 genuine pressure qualification
+unchanged. Selected in-process Linux fixture; no production/Mac claim.
+
+`tests/live_promotion.py`: genuine original mixed FIFO call/stream with
+synchronous original delivery hook reentrant authenticated cancel/unsub,
+duplicate sub refusal, true original stop/reload before ready and only
+fresh SDK receives fresh request, real original 30-second monotonic
+deadline crossing between prepare/commit, actual foreign generation
+preflight, hidden plan ID and true commit with lost ACK, independently
+healthy SDK stream after quarantined call domain. Actual full call
+capacity (4,096 authorized parked original SDK calls) and full stream
+capacity (4,092 authorized parked SDK streams plus 4 existing=4,096)
+both refusals remove only exact queued ticket and never dispatch target;
+ordinary unsubscribe/disconnect clears source and fresh real call/stream
+works. Reuse prior actual original registry/call/stream/event fixtures
+under promotion mode. Locked native tests prove FIFO, exact
+generation/cancel/expiry, capacity/duplicate, full active version
+comparison and one-shot/unused plan semantics.

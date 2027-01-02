@@ -16,17 +16,18 @@ use std::{
     ptr::null_mut,
     sync::atomic::{AtomicU64, Ordering},
 };
-static NEXT_PLAN: AtomicU64 = AtomicU64::new(1);
+pub(super) static NEXT_PLAN: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
-struct Runtime {
-    registry: Box<Registry>,
-    waiting: Box<Waiting>,
-    calls: Box<Calls>,
-    streams: Box<Streams>,
-    events: Box<Events>,
-    plan: *mut c_void,
+pub(super) struct Runtime {
+    pub(super) registry: Box<Registry>,
+    pub(super) waiting: Box<Waiting>,
+    pub(super) calls: Box<Calls>,
+    pub(super) streams: Box<Streams>,
+    pub(super) events: Box<Events>,
+    pub(super) plan: *mut c_void,
     plan_id: u64,
     plan_mask: u32,
+    pub(super) promotion: Option<super::promotion::Promotion>,
 }
 impl Runtime {
     fn handles(&mut self, mask: u32) -> [*mut c_void; 4] {
@@ -219,7 +220,7 @@ pub unsafe extern "C" fn talyx_runtime_retire_prepare(
     out: *mut Output,
 ) -> u64 {
     with_runtime!(h, r, 0, {
-        if !r.plan.is_null() {
+        if !r.plan.is_null() || r.promotion.as_ref().is_some_and(|p| !p.used) {
             return 0;
         }
         let Ok(next) =

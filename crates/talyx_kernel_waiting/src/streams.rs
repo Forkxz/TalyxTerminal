@@ -17,6 +17,26 @@ pub(super) struct Streams {
     high: u64,
 }
 impl Streams {
+    pub(super) fn promote_existing(
+        &mut self,
+        ticket: u64,
+        provider: u64,
+        origin: u64,
+        request: u64,
+    ) -> i32 {
+        let mut out = [0; LIMIT];
+        self.apply(
+            1,
+            Fact {
+                ticket,
+                provider,
+                origin,
+                subscription: request,
+            },
+            &mut out,
+        )
+    }
+
     pub(super) fn retire_existing(&mut self, endpoint: u64, out: &mut [u64; LIMIT]) -> i32 {
         self.apply(
             5,

@@ -106,34 +106,45 @@ class NativeStreams:
         return next((r.subscription for r in self.records.values()
                      if r.stream.origin is origin and r.stream.origin_id==subscription),None) or next(self.tokens)
 
-    def add(self,host_id,stream):
+    def candidate(self,host_id,stream):
         self._thread()
         if self.registry is not None:
             from .native_registry import RegistryUnavailable
             try:
                 self.registry.admit(stream.origin)
                 self.registry.admit(stream.provider,provider=True)
-            except RegistryUnavailable:return False
+            except RegistryUnavailable:return None
         if (self.poisoned or not self.handle or type(host_id) is not str or host_id in self.used_host_ids
                 or len(self.used_host_ids)>=_USED_LIMIT or host_id in self.mirror or stream.event
                 or stream.provider is None or any(x is stream.origin or x is stream.provider for x in self.closing)):
-            return False
+            return None
+        self._validate()
+        origin=self._key(stream.origin)
+        provider=origin if stream.provider is stream.origin else self._key(stream.provider)
+        subscription=self._subkey(stream.origin,stream.origin_id)
+        ticket=next(self.tokens)
+        if ticket>=2**63:raise StreamUnavailable()
+        return Entry(host_id,stream,ticket,provider,origin,subscription)
+
+    def duplicate(self,row):
+        return any(r.stream.origin is row.stream.origin and r.stream.origin_id==row.stream.origin_id for r in self.records.values())
+
+    def install(self,row):
+        self.used_host_ids.add(row.host_id)
+        self.records[row.host_id]=row;self.mirror[row.host_id]=row.stream
+
+    def add(self,host_id,stream):
+        self._thread()
         try:
-            self._validate()
-            origin=self._key(stream.origin)
-            provider=origin if stream.provider is stream.origin else self._key(stream.provider)
-            subscription=self._subkey(stream.origin,stream.origin_id)
-            duplicate=any(r.stream.origin is stream.origin and r.stream.origin_id==stream.origin_id for r in self.records.values())
-            ticket=next(self.tokens)
-            if ticket>=2**63:raise StreamUnavailable()
-            row=Entry(host_id,stream,ticket,provider,origin,subscription)
-            result=self._invoke(1,ticket=ticket,provider=provider,origin=origin,subscription=subscription)
+            row=self.candidate(host_id,stream)
+            if row is None:return False
+            duplicate=self.duplicate(row)
+            result=self._invoke(1,ticket=row.ticket,provider=row.provider,origin=row.origin,subscription=row.subscription)
             if (result=="duplicate" and duplicate) or (result=="full" and not duplicate and len(self.records)==_LIMIT):
                 self._snapshot(r.ticket for r in self.records.values());return False
             if result!=[] or duplicate or len(self.records)>=_LIMIT:raise StreamUnavailable()
-            self._snapshot([*(r.ticket for r in self.records.values()),ticket])
-            self.used_host_ids.add(host_id)
-            self.records[host_id]=row;self.mirror[host_id]=stream
+            self._snapshot([*(r.ticket for r in self.records.values()),row.ticket])
+            self.install(row)
             return True
         except Exception:
             self.poison();return False

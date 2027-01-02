@@ -22,6 +22,16 @@ pub(super) struct Registry {
     retired: BTreeMap<u64, u64>,
 }
 impl Registry {
+    pub(super) fn active_exact(&self, key: u64) -> bool {
+        self.endpoints.contains_key(&key)
+    }
+    pub(super) fn ready_exact(&self, slot: u64, key: u64) -> bool {
+        self.current.get(&slot) == Some(&key)
+            && self
+                .endpoints
+                .get(&key)
+                .is_some_and(|r| r.slot == slot && r.ready)
+    }
     pub(super) fn inventory(&self) -> [u64; 4] {
         [
             self.high,

@@ -78,6 +78,7 @@ class _Waiting:
     origin: Endpoint
     origin_id: str
     kind: str
+    promote: Callable | None = None
 
 
 @dataclass
@@ -113,6 +114,7 @@ class Router:
         self.ready: dict[str, Endpoint] = {}
         self.native_registry=native_registry
         self.native_retirement=None
+        self.native_promotion=None
         if native_registry is not None:
             if any(ledger is None for ledger in (native_waiting,native_calls,native_streams,native_events)):
                 raise ValueError("Selected shared registry requires all four ledgers")
@@ -120,6 +122,9 @@ class Router:
             if getattr(native_registry,"coordinated",False):
                 from .native_retirement import NativeRetirement
                 self.native_retirement=NativeRetirement(self)
+            if getattr(native_registry,'promotion',False):
+                from .native_promotion import NativePromotion
+                self.native_promotion=NativePromotion(self)
 
     def next_id(self) -> str:
         return f"{self.instance}-{next(self.ids)}"
@@ -129,6 +134,9 @@ class Router:
     def provider_ready(self, module: str, endpoint: Endpoint) -> None:
         if self.native_registry is not None:self.native_registry.ready(module,endpoint)
         self.ready[module] = endpoint
+        if self.native_promotion is not None:
+            self.native_promotion.dispatch(module,endpoint)
+            return
         if self.native_waiting is not None:
             from .native_waiting import QueueUnavailable
             def dispatch(item):
@@ -355,10 +363,12 @@ class Router:
                 on_end(None, exc.to_dict())
             return
 
-        def send(endpoint: Endpoint) -> None:
+        def send(endpoint: Endpoint,promotion=None) -> None:
             call=_Call(origin,origin_id,endpoint,capability,caller,route.effects,on_end)
             if self.native_calls is not None:
-                if not self.native_calls.add(host_id,call):
+                if promotion is not None:
+                    if not self.native_promotion.admit(self.native_calls,host_id,call,promotion):return
+                elif not self.native_calls.add(host_id,call):
                     from .native_calls import CallUnavailable
                     self._native_failure(host_id,call,CallUnavailable(False))
                     return
@@ -392,6 +402,7 @@ class Router:
         loop = asyncio.get_running_loop()
         item = _Waiting(route.module, lambda: action(self.ready[route.module]), loop.time() + QUEUE_SECONDS, fail,
                         origin, origin_id, kind)
+        if self.native_promotion is not None:item.promote=lambda endpoint,row:action(endpoint,promotion=row)
         if self.native_waiting is not None:
             from .native_waiting import QueueUnavailable
             result=self.native_waiting.append(item)
@@ -498,7 +509,7 @@ class Router:
                 origin.deliver({"t":"result","id":envelope.get("id",origin_id)},b"null")
             return
 
-        def send(endpoint: Endpoint) -> None:
+        def send(endpoint: Endpoint,promotion=None) -> None:
             if origin_id is None:
                 return
             subscription=_Subscription(origin,origin_id,endpoint,capability,caller,request_id=envelope.get("id",origin_id))
@@ -507,7 +518,9 @@ class Router:
                 forwarded["cursor"] = envelope["cursor"]
             if self.native_streams is not None:
                 from .native_streams import StreamUnavailable
-                if not self._native_stream_current(endpoint) or not self.native_streams.add(host_id,subscription):
+                if promotion is not None:
+                    if not self.native_promotion.admit(self.native_streams,host_id,subscription,promotion):return
+                elif not self._native_stream_current(endpoint) or not self.native_streams.add(host_id,subscription):
                     self._native_stream_failure(host_id,subscription,StreamUnavailable(False))
                     return
                 try:

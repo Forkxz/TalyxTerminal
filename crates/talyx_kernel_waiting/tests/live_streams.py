@@ -48,8 +48,8 @@ if os.environ.get("TALYX_MODULE")=="echo":
         return raw
     wire.frame=_duplicate_stream_end
 """
-def fixture(selected,registry=False,coordinated=False,unified=False):
-    f=NativeWorkerFixture(BINARY,SHA,**(({"waiting_binary":LIB,"waiting_digest":DIGEST,"inflight":True,"streams":True} if selected else {}) | ({'native_socket':True,'registry':True,'coordinated':coordinated,'unified':unified,'inflight':True,'streams':True,'events':True} if registry else {})))
+def fixture(selected,registry=False,coordinated=False,unified=False,promotion=False):
+    f=NativeWorkerFixture(BINARY,SHA,**(({"waiting_binary":LIB,"waiting_digest":DIGEST,"inflight":True,"streams":True} if selected else {}) | ({'native_socket':True,'registry':True,'coordinated':coordinated,'unified':unified,'promotion':promotion,'inflight':True,'streams':True,'events':True} if registry else {})))
     setup(f);entry=f.official/"echo/backend/entry.py";entry.write_text(entry.read_text()+EXTRA);write_contract(f.official/"echo")
     prepare(f.official,("late",));late=f.official/"late/backend/entry.py"
     late.write_text(late.read_text().replace("import time","import time\nfrom pathlib import Path\nfrom collections.abc import AsyncIterator").replace(
@@ -93,8 +93,8 @@ async def repeated(ws,req,client,n,cursor,base):
     await sub(ws,req,client,n,cursor);await ack(ws,req)
     await item(ws,client,n,1,cursor);await item(ws,client,n,1,cursor)
     assert json.loads((base/f"begin-{n}").read_text())=={"cursor":cursor,"caller":"user"}
-async def actual_cases(selected,registry=False,coordinated=False,unified=False):
-    f,base=fixture(selected,registry=registry,coordinated=coordinated,unified=unified);mode="native" if selected else "default"
+async def actual_cases(selected,registry=False,coordinated=False,unified=False,promotion=False):
+    f,base=fixture(selected,registry=registry,coordinated=coordinated,unified=unified,promotion=promotion);mode="native" if selected else "default"
     try:
         async with actual(f,selected) as p:
             q=p.host.router.native_streams

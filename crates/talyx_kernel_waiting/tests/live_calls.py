@@ -42,8 +42,8 @@ if os.environ.get("TALYX_MODULE")=="echo":
         return raw
     wire.frame=_native_fixture_frame
 """
-def fixture(selected,registry=False,coordinated=False,unified=False):
-    f=NativeWorkerFixture(BINARY,SHA,**(({"waiting_binary":LIB,"waiting_digest":DIGEST,"inflight":True} if selected else {}) | ({'native_socket':True,'registry':True,'coordinated':coordinated,'unified':unified,'inflight':True,'streams':True,'events':True} if registry else {})))
+def fixture(selected,registry=False,coordinated=False,unified=False,promotion=False):
+    f=NativeWorkerFixture(BINARY,SHA,**(({"waiting_binary":LIB,"waiting_digest":DIGEST,"inflight":True} if selected else {}) | ({'native_socket':True,'registry':True,'coordinated':coordinated,'unified':unified,'promotion':promotion,'inflight':True,'streams':True,'events':True} if registry else {})))
     setup(f);entry=f.official/"echo/backend/entry.py";entry.write_text(entry.read_text()+EXTRA);write_contract(f.official/"echo")
     consumer=f.official/"consumer/backend/entry.py"
     consumer.write_text(consumer.read_text()+"""
@@ -93,8 +93,8 @@ def watch(p,req,terminal,cap="echo.native_hold"):
         if prev:prev(body,error)
     call.on_end=ended
     return host_id,call
-async def actual_cases(selected,registry=False,coordinated=False,unified=False):
-    f,base=fixture(selected,registry=registry,coordinated=coordinated,unified=unified);mode="native" if selected else "default";terminal=[]
+async def actual_cases(selected,registry=False,coordinated=False,unified=False,promotion=False):
+    f,base=fixture(selected,registry=registry,coordinated=coordinated,unified=unified,promotion=promotion);mode="native" if selected else "default";terminal=[]
     try:
         async with actual(f,selected) as p:
             q=p.host.router.native_calls

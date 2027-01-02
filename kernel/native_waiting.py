@@ -84,6 +84,7 @@ class NativeWaiting:
         self.tokens=itertools.count(1)
         self.poisoned=False
         self.busy=False
+        self.promotion_slots=set()
         self.operations=0
 
     def __iter__(self):
@@ -142,7 +143,7 @@ class NativeWaiting:
             from .native_registry import RegistryUnavailable
             try:
                 provider=self.registry.slot(item.module)
-                if provider in self.registry.closing_slots:return False
+                if provider in self.registry.closing_slots or provider in self.promotion_slots:return False
                 origin=self.registry.admit(item.origin)
             except RegistryUnavailable:return False
         else:
@@ -193,6 +194,12 @@ class NativeWaiting:
         row=matches[0]
         return self._take(3,[r.ticket for r in matches],origin=row.origin,
                           request=0 if request is None else row.request,kind=0 if request is None else row.kind)
+
+    def remove_exact(self,row):
+        # Only selected unified promotion uses the full-record selector.
+        if self.records.get(row.ticket) is not row:return []
+        return self._take(6,[row.ticket],ticket=row.ticket,provider=row.provider,origin=row.origin,
+                          request=row.request,kind=row.kind,deadline=row.deadline)
 
     def expire(self,item,now):
         row=next((r for r in self.records.values() if r.item is item),None)

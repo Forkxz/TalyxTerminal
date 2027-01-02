@@ -292,7 +292,7 @@ class NativeWorkerFixture:
     No CLI/environment/remote option, generic executable or arguments,
     or production Market/Chart/provider worker path.
     """
-    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False, native_socket=False, registry=False, coordinated=False, unified=False):
+    def __init__(self, binary: Path, digest: str, *, restart_binary=None, restart_digest=None, waiting_binary=None, waiting_digest=None, inflight=False, streams=False, events=False, framing=False, native_socket=False, registry=False, coordinated=False, unified=False, promotion=False):
         self._binary=_verified_binary(binary,digest)
         if (waiting_binary is None)!=(waiting_digest is None):raise NativeWorkerUnavailable()
         self._waiting_raw=_verified_binary(waiting_binary,waiting_digest) if waiting_binary is not None else None
@@ -314,6 +314,8 @@ class NativeWorkerFixture:
             raise NativeWorkerUnavailable()
         if type(coordinated) is not bool or (coordinated and not registry):raise NativeWorkerUnavailable()
         if type(unified) is not bool or (unified and not coordinated):raise NativeWorkerUnavailable()
+        if type(promotion) is not bool or (promotion and not unified):raise NativeWorkerUnavailable()
+        self._promotion_enabled=promotion
         self._unified_enabled=unified
         self._runtime=None
         self._coordinated_enabled=coordinated
@@ -426,6 +428,7 @@ class NativeWorkerFixture:
         from kernel.native_registry import NativeRegistry
         self._registry=NativeRegistry(self._waiting.lib,runtime=self._runtime)
         self._registry.coordinated=self._coordinated_enabled
+        self._registry.promotion=self._promotion_enabled
         return self._registry
 
     def close_waiting(self):

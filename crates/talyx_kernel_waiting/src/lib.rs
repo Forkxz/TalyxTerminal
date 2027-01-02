@@ -67,6 +67,16 @@ impl Waiting {
                 });
                 n as i32
             }
+            6 => {
+                // Exact full waiting record removal; used only after a
+                // selected promotion refusal. Never select by ticket alone.
+                if let Some(i) = self.rows.iter().position(|r| *r == key) {
+                    out[0] = self.rows.remove(i).ticket;
+                    1
+                } else {
+                    0
+                }
+            }
             5 => {
                 for (x, row) in out.iter_mut().zip(&self.rows) {
                     *x = row.ticket;
@@ -211,3 +221,5 @@ mod registry;
 mod retirement;
 
 mod runtime;
+
+mod promotion;

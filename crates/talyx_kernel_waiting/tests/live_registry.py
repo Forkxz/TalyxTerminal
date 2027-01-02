@@ -6,8 +6,8 @@ from live_events import event_sub,event_item
 from tests.platform.harness import write_contract
 from kernel.native_registry import RegistryUnavailable,UNKNOWN
 from talyx_sdk.errors import ContractError
-async def integrated(coordinated=False,unified=False):
-    f,base=fixture(True,registry=True,coordinated=coordinated,unified=unified)
+async def integrated(coordinated=False,unified=False,promotion=False):
+    f,base=fixture(True,registry=True,coordinated=coordinated,unified=unified,promotion=promotion)
     entry=base/"entry.py";entry.write_text(entry.read_text()+STREAM_EXTRA);write_contract(f.official/"echo")
     try:
         async with actual(f,True) as p:
@@ -105,8 +105,8 @@ async def integrated(coordinated=False,unified=False):
             await until(lambda:not reg.known(eb))
         assert reg.handle is None
     finally:f.close()
-async def readiness_fault(coordinated=False,unified=False):
-    f,base=fixture(True,registry=True,coordinated=coordinated,unified=unified)
+async def readiness_fault(coordinated=False,unified=False,promotion=False):
+    f,base=fixture(True,registry=True,coordinated=coordinated,unified=unified,promotion=promotion)
     try:
         async with actual(f,True) as p:
             r=p.host.router;reg=r.native_registry
