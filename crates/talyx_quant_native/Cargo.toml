@@ -1,0 +1,27 @@
+[package]
+name = "talyx-quant-native"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Transport-free native egui Quant workspace"
+
+[dependencies]
+egui = { version = "=0.37.0", default-features = false, features = ["default_fonts"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+default = []
+desktop-preview = ["dep:eframe"]
+
+[dependencies.eframe]
+version = "=0.37.0"
+optional = true
+default-features = false
+features = ["default_fonts", "glow", "x11", "wayland"]
+
+[[bin]]
+name = "quant-preview"
+path = "src/bin/preview.rs"
+required-features = ["desktop-preview"]

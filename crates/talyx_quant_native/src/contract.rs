@@ -1,0 +1,763 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+/// The embedding Shell must establish this identity from its authorized context.
+/// This is a correlation key, never an authentication credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scope {
+    pub workspace_id: String,
+    pub panel_id: String,
+    pub generation: u64,
+}
+impl Scope {
+    pub fn valid(&self) -> bool {
+        !self.workspace_id.is_empty() && !self.panel_id.is_empty() && self.generation > 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Signal,
+    Allocation,
+    Strategy,
+    Notebook,
+}
+impl Kind {
+    pub const ALL: [Self; 4] = [
+        Self::Signal,
+        Self::Allocation,
+        Self::Strategy,
+        Self::Notebook,
+    ];
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Signal => "signal",
+            Self::Allocation => "allocation",
+            Self::Strategy => "strategy",
+            Self::Notebook => "notebook",
+        }
+    }
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Signal => "Signal",
+            Self::Allocation => "Allocation",
+            Self::Strategy => "Strategy",
+            Self::Notebook => "Notebook",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Target {
+    Home,
+    Objects,
+    Packages,
+    Library {
+        item_id: Option<String>,
+        version_id: Option<String>,
+    },
+    Object {
+        object_id: String,
+    },
+    Run {
+        run_id: String,
+        cell: Option<u64>,
+        compare_to: Option<String>,
+    },
+}
+impl Target {
+    pub fn parse(target: &str) -> Self {
+        match target {
+            "" | "home" | "research" => Self::Home,
+            "objects" => Self::Objects,
+            "packages" => Self::Packages,
+            "library" => Self::Library {
+                item_id: None,
+                version_id: None,
+            },
+            t if t.starts_with("library:") => {
+                let rest = &t[8..];
+                let (item, version) = rest.split_once(':').unwrap_or((rest, ""));
+                Self::Library {
+                    item_id: nonempty(item),
+                    version_id: nonempty(version),
+                }
+            }
+            t if t.starts_with("run:") => Self::Run {
+                run_id: t[4..].into(),
+                cell: None,
+                compare_to: None,
+            },
+            t if t.starts_with("object:") => Self::Object {
+                object_id: t[7..].into(),
+            },
+            t => Self::Object {
+                object_id: t.into(),
+            },
+        }
+    }
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Object { object_id } => !object_id.is_empty(),
+            Self::Run { run_id, .. } => !run_id.is_empty(),
+            Self::Library {
+                item_id,
+                version_id,
+            } => {
+                item_id.as_ref().is_none_or(|i| !i.is_empty())
+                    && version_id.as_ref().is_none_or(|i| !i.is_empty())
+            }
+            _ => true,
+        }
+    }
+}
+fn nonempty(s: &str) -> Option<String> {
+    (!s.is_empty()).then(|| s.into())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectPart {
+    Summary,
+    Options,
+    Code,
+    Notebook,
+    Kernel,
+    DataDefaults,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunPart {
+    Summary,
+    Work,
+    Results,
+    Equity,
+    Settings,
+    Trades,
+    Orders,
+    Sweep,
+    WalkForward,
+    Weights,
+    Risk,
+    Ic,
+    Returns,
+    Rolling,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourcePart {
+    Presets,
+    Packages,
+    ResearchLists,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidateMode {
+    Formula,
+    Code,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunTable {
+    Trades,
+    Orders,
+    Fills,
+    Ledger,
+    Daily,
+    Rebalances,
+    Log,
+    Cells,
+    Windows,
+    Values,
+    Periods,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CellKind {
+    Code,
+    Markdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Revision {
+    #[serde(rename = "expectedVersion")]
+    pub version: u64,
+    #[serde(rename = "expectedProjectDigest")]
+    pub project_digest: String,
+}
+impl Revision {
+    pub fn valid(&self) -> bool {
+        self.version > 0 && !self.project_digest.is_empty()
+    }
+}
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ObjectPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<Map<String, Value>>,
+}
+impl ObjectPatch {
+    pub fn empty(&self) -> bool {
+        self.name.is_none()
+            && self.formula.is_none()
+            && self.code.is_none()
+            && self.params.is_none()
+            && self.data.is_none()
+            && self.run.is_none()
+    }
+}
+
+/// Typed commands only. Effects must be authorized by the host against the
+/// existing manifest/contract; the panel cannot send arbitrary route/action names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Command {
+    Home {
+        all: bool,
+    },
+    Adopt {
+        state: Value,
+    },
+    ListObjects {
+        all: bool,
+        kind: Option<Kind>,
+        query: String,
+        folder: Option<String>,
+        cursor: Option<String>,
+    },
+    ReadObject {
+        object_id: String,
+        part: ObjectPart,
+        cursor: Option<String>,
+    },
+    ReadResources {
+        part: ResourcePart,
+        cursor: Option<String>,
+    },
+    ListRuns {
+        object_id: String,
+        all: bool,
+        cursor: Option<String>,
+    },
+    ReadRun {
+        run_id: String,
+        part: RunPart,
+        cell: Option<u64>,
+        compare_to: Option<String>,
+    },
+    ReadRunTable {
+        run_id: String,
+        table: RunTable,
+        cell: Option<u64>,
+        cursor: Option<String>,
+    },
+    ReadLibrary {
+        item_id: Option<String>,
+        version_id: Option<String>,
+        cursor: Option<String>,
+        query: String,
+    },
+    CreateObject {
+        kind: Kind,
+        name: Option<String>,
+        folder: Option<String>,
+        preset: Option<String>,
+        copy_of: Option<String>,
+    },
+    UpdateObject {
+        object_id: String,
+        revision: Revision,
+        patch: ObjectPatch,
+    },
+    MoveObject {
+        object_id: String,
+        revision: Revision,
+        folder: Option<String>,
+    },
+    DeleteObject {
+        object_id: String,
+    },
+    ValidateObject {
+        object_id: String,
+        mode: ValidateMode,
+        text: String,
+    },
+    StartRun {
+        object_id: String,
+        cache_only: bool,
+    },
+    CancelRun {
+        run_id: String,
+    },
+    AnnotateRun {
+        run_id: String,
+        note: Option<String>,
+        starred: Option<bool>,
+    },
+    AddCell {
+        object_id: String,
+        revision: Revision,
+        cell_type: CellKind,
+        source: String,
+    },
+    ReplaceCell {
+        object_id: String,
+        revision: Revision,
+        cell_id: String,
+        source: String,
+    },
+    DeleteCell {
+        object_id: String,
+        revision: Revision,
+        cell_id: String,
+    },
+    CreateFolder {
+        kind: Kind,
+        name: String,
+    },
+    RenameFolder {
+        kind: Kind,
+        from_name: String,
+        name: String,
+    },
+    /// Original Electron/Shell owns this compatibility handoff; never call a remote service.
+    OpenCompatibility {
+        state: Value,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Wire {
+    Action {
+        name: String,
+        input: Value,
+    },
+    Route {
+        method: String,
+        path: String,
+        body: Option<Value>,
+    },
+    Compatibility {
+        state: Value,
+    },
+}
+fn action(name: &str, input: Value) -> Wire {
+    Wire::Action {
+        name: format!("quant.{name}"),
+        input,
+    }
+}
+fn optional(v: &mut Value, k: &str, a: Option<Value>) {
+    if let Some(a) = a {
+        v[k] = a;
+    }
+}
+fn s(v: &Option<String>) -> Option<Value> {
+    v.as_ref().map(|a| json!(a))
+}
+fn rev(object_id: &str, revision: &Revision) -> Value {
+    json!({"objectId":object_id,"expectedVersion":revision.version,"expectedProjectDigest":revision.project_digest})
+}
+impl Command {
+    pub fn is_write(&self) -> bool {
+        matches!(
+            self,
+            Self::Adopt { .. }
+                | Self::CreateObject { .. }
+                | Self::UpdateObject { .. }
+                | Self::MoveObject { .. }
+                | Self::DeleteObject { .. }
+                | Self::StartRun { .. }
+                | Self::CancelRun { .. }
+                | Self::AnnotateRun { .. }
+                | Self::AddCell { .. }
+                | Self::ReplaceCell { .. }
+                | Self::DeleteCell { .. }
+                | Self::CreateFolder { .. }
+                | Self::RenameFolder { .. }
+                | Self::OpenCompatibility { .. }
+        )
+    }
+    pub fn wire(&self) -> Wire {
+        use Command::*;
+        match self {
+            Home { all } => Wire::Route {
+                method: "GET".into(),
+                path: format!(
+                    "/home?scope={}&limit=20",
+                    if *all { "all" } else { "workspace" }
+                ),
+                body: None,
+            },
+            Adopt { state } => Wire::Route {
+                method: "POST".into(),
+                path: "/workspace/adopt".into(),
+                body: Some(state.clone()),
+            },
+            ListObjects {
+                all,
+                kind,
+                query,
+                folder,
+                cursor,
+            } => {
+                let mut v = json!({"scope":if *all{"all"}else{"workspace"},"limit":200});
+                optional(&mut v, "kind", kind.map(|x| json!(x)));
+                optional(
+                    &mut v,
+                    "query",
+                    (!query.trim().is_empty()).then(|| json!(query.trim())),
+                );
+                optional(&mut v, "folder", s(folder));
+                optional(&mut v, "cursor", s(cursor));
+                action("list_objects", v)
+            }
+            ReadObject {
+                object_id,
+                part,
+                cursor,
+            } => {
+                let mut v = json!({"objectId":object_id,"part":part});
+                optional(&mut v, "cursor", s(cursor));
+                action("read_object", v)
+            }
+            ReadResources { part, cursor } => {
+                let mut v = json!({"part":part,"limit":200});
+                optional(&mut v, "cursor", s(cursor));
+                action("read_resources", v)
+            }
+            ListRuns {
+                object_id,
+                all,
+                cursor,
+            } => {
+                let mut v = json!({"objectId":object_id,"scope":if *all{"all"}else{"workspace"},"limit":100});
+                optional(&mut v, "cursor", s(cursor));
+                action("list_runs", v)
+            }
+            ReadRun {
+                run_id,
+                part,
+                cell,
+                compare_to,
+            } => {
+                let mut v = json!({"runId":run_id,"part":part});
+                optional(&mut v, "cell", cell.map(|x| json!(x)));
+                optional(&mut v, "compareTo", s(compare_to));
+                action("read_run", v)
+            }
+            ReadRunTable {
+                run_id,
+                table,
+                cell,
+                cursor,
+            } => {
+                let mut v = json!({"runId":run_id,"table":table,"limit":100});
+                optional(&mut v, "cell", cell.map(|x| json!(x)));
+                optional(&mut v, "cursor", s(cursor));
+                action("read_run_table", v)
+            }
+            ReadLibrary {
+                item_id,
+                version_id,
+                cursor,
+                query,
+            } => {
+                let mut v = json!({"part":"summary","limit":100});
+                optional(&mut v, "itemId", s(item_id));
+                optional(&mut v, "versionId", s(version_id));
+                optional(&mut v, "cursor", s(cursor));
+                optional(
+                    &mut v,
+                    "query",
+                    (!query.trim().is_empty()).then(|| json!(query.trim())),
+                );
+                action("read_library", v)
+            }
+            CreateObject {
+                kind,
+                name,
+                folder,
+                preset,
+                copy_of,
+            } => {
+                let mut v = json!({"kind":kind});
+                optional(&mut v, "name", s(name));
+                optional(&mut v, "folder", s(folder));
+                optional(&mut v, "preset", s(preset));
+                optional(&mut v, "copyOf", s(copy_of));
+                action("create_object", v)
+            }
+            UpdateObject {
+                object_id,
+                revision,
+                patch,
+            } => {
+                let mut v = rev(object_id, revision);
+                for (k, val) in serde_json::to_value(patch).unwrap().as_object().unwrap() {
+                    v[k] = val.clone();
+                }
+                action("update_object", v)
+            }
+            MoveObject {
+                object_id,
+                revision,
+                folder,
+            } => {
+                let mut v = rev(object_id, revision);
+                v["folder"] = json!(folder);
+                action("update_object", v)
+            }
+            DeleteObject { object_id } => action("delete_object", json!({"objectId":object_id})),
+            ValidateObject {
+                object_id,
+                mode,
+                text,
+            } => {
+                let mut v = json!({"objectId":object_id,"mode":mode});
+                v[if *mode == ValidateMode::Formula {
+                    "formula"
+                } else {
+                    "code"
+                }] = json!(text);
+                action("validate_object", v)
+            }
+            StartRun {
+                object_id,
+                cache_only,
+            } => action(
+                "start_run",
+                json!({"objectId":object_id,"mode":"single","cacheOnly":cache_only,"autoFillTicks":false,"autoFillFinancials":false}),
+            ),
+            CancelRun { run_id } => action("manage_run", json!({"op":"cancel","runId":run_id})),
+            AnnotateRun {
+                run_id,
+                note,
+                starred,
+            } => {
+                let mut v = json!({"op":"annotate","runId":run_id});
+                optional(&mut v, "note", s(note));
+                optional(&mut v, "starred", starred.map(|x| json!(x)));
+                action("manage_run", v)
+            }
+            AddCell {
+                object_id,
+                revision,
+                cell_type,
+                source,
+            } => {
+                let mut v = rev(object_id, revision);
+                v["op"] = json!("add");
+                v["cellType"] = json!(cell_type);
+                v["source"] = json!(source);
+                action("write_cell", v)
+            }
+            ReplaceCell {
+                object_id,
+                revision,
+                cell_id,
+                source,
+            } => {
+                let mut v = rev(object_id, revision);
+                v["op"] = json!("replace");
+                v["cellId"] = json!(cell_id);
+                v["source"] = json!(source);
+                action("write_cell", v)
+            }
+            DeleteCell {
+                object_id,
+                revision,
+                cell_id,
+            } => {
+                let mut v = rev(object_id, revision);
+                v["op"] = json!("delete");
+                v["cellId"] = json!(cell_id);
+                action("write_cell", v)
+            }
+            CreateFolder { kind, name } => action(
+                "manage_folders",
+                json!({"op":"create","kind":kind,"name":name}),
+            ),
+            RenameFolder {
+                kind,
+                from_name,
+                name,
+            } => action(
+                "manage_folders",
+                json!({"op":"rename","kind":kind,"fromName":from_name,"name":name}),
+            ),
+            OpenCompatibility { state } => Wire::Compatibility {
+                state: state.clone(),
+            },
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    pub scope: Scope,
+    pub id: u64,
+    pub command: Command,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Outcome {
+    Ok { value: Value },
+    Rejected { code: String, message: String },
+    Unknown { message: String },
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reply {
+    pub scope: Scope,
+    pub id: u64,
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObjectRow {
+    #[serde(rename = "objectId")]
+    pub object_id: String,
+    pub kind: Kind,
+    pub name: String,
+    #[serde(rename = "workspaceId")]
+    pub workspace_id: String,
+    pub version: u64,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default, rename = "updatedAt")]
+    pub updated_at: Option<i64>,
+    #[serde(default, rename = "representativeRun")]
+    pub representative_run: Option<Value>,
+    #[serde(default, rename = "latestRun")]
+    pub latest_run: Option<Value>,
+    #[serde(default, rename = "projectDigest")]
+    pub project_digest: Option<String>,
+    #[serde(default)]
+    pub settings: Map<String, Value>,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl ObjectRow {
+    pub fn valid(&self) -> bool {
+        !self.object_id.is_empty() && !self.workspace_id.is_empty() && self.version > 0
+    }
+    pub fn revision(&self) -> Option<Revision> {
+        let r = Revision {
+            version: self.version,
+            project_digest: self.project_digest.clone()?,
+        };
+        r.valid().then_some(r)
+    }
+}
+
+/// Match original TS data-settings normalization when editing data: clear a
+/// previous freeze and inactive sibling keys, never merge two universes.
+pub fn serialize_data_settings(mut data: Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let list = data
+        .get("list")
+        .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+        .cloned()
+        .or_else(|| {
+            data.get("listId")
+                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                .cloned()
+        });
+    let mut index = data.get("index").filter(|v| v.is_object()).cloned();
+    let code = data.get("universe").and_then(Value::as_str) == Some("code");
+    let symbols = data.get("symbols").cloned().unwrap_or(json!([]));
+    let candidates = data.get("candidates").cloned().unwrap_or(Value::Null);
+    let active = if list.is_some() {
+        "list"
+    } else if index.is_some() {
+        "index"
+    } else if code {
+        "code"
+    } else {
+        "symbols"
+    };
+    if active == "index" {
+        let i = index.as_mut().unwrap();
+        let symbol = i
+            .get("instrument")
+            .and_then(|ins| {
+                ["instrumentId", "symbol", "displaySymbol"]
+                    .into_iter()
+                    .find_map(|k| ins.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()))
+            })
+            .ok_or("Index must use an authorized instrument identity")?
+            .to_owned();
+        i["symbol"] = json!(symbol);
+        if let Some(at) = i.get("asOf").cloned() {
+            i["at"] = at;
+        }
+    }
+    for (key, val) in [
+        ("freezeId", Value::Null),
+        (
+            "symbols",
+            if active == "symbols" {
+                symbols
+            } else {
+                Value::Null
+            },
+        ),
+        (
+            "list",
+            if active == "list" {
+                list.unwrap()
+            } else {
+                Value::Null
+            },
+        ),
+        ("listId", Value::Null),
+        (
+            "index",
+            if active == "index" {
+                index.unwrap()
+            } else {
+                Value::Null
+            },
+        ),
+        (
+            "universe",
+            if active == "code" {
+                json!("code")
+            } else {
+                Value::Null
+            },
+        ),
+        (
+            "candidates",
+            if active == "code" {
+                candidates
+            } else {
+                Value::Null
+            },
+        ),
+    ] {
+        data.insert(key.into(), val);
+    }
+    if let Some(v) = data.get("since").cloned() {
+        data.insert("start".into(), v);
+    }
+    if let Some(v) = data.get("until").cloned() {
+        data.insert("end".into(), v);
+    }
+    Ok(data)
+}

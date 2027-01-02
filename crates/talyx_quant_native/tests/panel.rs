@@ -1,0 +1,298 @@
+use serde_json::{Value, json};
+use talyx_quant_native::*;
+fn scope() -> Scope {
+    Scope {
+        workspace_id: "ws".into(),
+        panel_id: "panel".into(),
+        generation: 1,
+    }
+}
+fn p(s: Value) -> QuantPanel {
+    let mut p = QuantPanel::new(scope(), s).unwrap();
+    p.mount().unwrap();
+    p
+}
+fn ok(p: &mut QuantPanel, r: &Request, value: Value) -> bool {
+    p.receive(Reply {
+        scope: r.scope.clone(),
+        id: r.id,
+        outcome: Outcome::Ok { value },
+    })
+}
+fn get(p: &mut QuantPanel, f: impl Fn(&Command) -> bool) -> Request {
+    p.take_requests()
+        .into_iter()
+        .find(|r| f(&r.command))
+        .unwrap()
+}
+fn object(id: &str, version: u64) -> Value {
+    json!({"objectId":id,"workspaceId":"ws","name":"MA Cross","kind":"strategy","version":version,"projectDigest":"digest","settings":{"params":{"fast":10,"slow":20}}})
+}
+#[test]
+fn scoped_adopt_and_opaque_state() {
+    let mut p = p(json!({"objectId":"object:abc","sideSize":220,"futureKey":{"a":1}}));
+    let r = get(&mut p, |c| matches!(c, Command::Adopt { .. }));
+    assert!(!p.receive(Reply {
+        scope: Scope {
+            generation: 2,
+            ..scope()
+        },
+        id: r.id,
+        outcome: Outcome::Ok { value: json!({}) }
+    }));
+    assert!(ok(
+        &mut p,
+        &r,
+        json!({"objectId":"copied","sideSize":220,"futureKey":{"a":1}})
+    ));
+    assert_eq!(p.capture_state()["objectId"], "copied");
+    let r = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Summary,
+                ..
+            }
+        )
+    });
+    assert!(ok(&mut p, &r, object("copied", 2)));
+    assert!(p.accept_target("objects").is_ok());
+    assert_eq!(
+        p.capture_state(),
+        json!({"objects":true,"sideSize":220,"futureKey":{"a":1}})
+    );
+}
+#[test]
+fn stale_object_reply_and_mutation_reconciliation() {
+    let mut p = p(json!({}));
+    p.take_requests();
+    p.navigate(Target::Object {
+        object_id: "a".into(),
+    })
+    .unwrap();
+    let old = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Summary,
+                ..
+            }
+        )
+    });
+    p.navigate(Target::Object {
+        object_id: "b".into(),
+    })
+    .unwrap();
+    let new = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Summary,
+                ..
+            }
+        )
+    });
+    assert!(!ok(&mut p, &old, object("a", 1)));
+    assert!(ok(&mut p, &new, object("b", 2)));
+    let revision = p.feed().detail.as_ref().unwrap().revision().unwrap();
+    let c = Command::UpdateObject {
+        object_id: "b".into(),
+        revision: revision.clone(),
+        patch: ObjectPatch {
+            name: Some("Changed".into()),
+            ..Default::default()
+        },
+    };
+    assert!(p.submit(c.clone()).is_ok());
+    assert!(p.submit(c.clone()).is_err());
+    let r = get(&mut p, Command::is_write);
+    assert!(p.receive(Reply {
+        scope: r.scope.clone(),
+        id: r.id,
+        outcome: Outcome::Unknown {
+            message: "Lost ack".into()
+        }
+    }));
+    assert!(matches!(
+        p.prepare_leave("close"),
+        LeaveDecision::Block { .. }
+    ));
+    assert!(p.submit(c).is_err());
+    assert!(p.take_requests().is_empty());
+    assert_eq!(p.feed().detail.as_ref().unwrap().name, "MA Cross");
+    p.reconcile_after_review().unwrap();
+    assert!(p.reading());
+}
+#[test]
+fn wrong_write_identity_blocks_and_never_optimistic() {
+    let mut p = p(json!({}));
+    p.take_requests();
+    p.navigate(Target::Object {
+        object_id: "a".into(),
+    })
+    .unwrap();
+    let r = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Summary,
+                ..
+            }
+        )
+    });
+    ok(&mut p, &r, object("a", 3));
+    let revision = p.feed().detail.as_ref().unwrap().revision().unwrap();
+    assert!(
+        p.submit(Command::UpdateObject {
+            object_id: "a".into(),
+            revision: Revision {
+                version: 1,
+                ..revision.clone()
+            },
+            patch: ObjectPatch {
+                name: Some("stale".into()),
+                ..Default::default()
+            }
+        })
+        .is_err()
+    );
+    p.submit(Command::UpdateObject {
+        object_id: "a".into(),
+        revision,
+        patch: ObjectPatch {
+            name: Some("valid".into()),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let r = get(&mut p, Command::is_write);
+    ok(&mut p, &r, object("b", 4));
+    assert!(p.unknown().is_some());
+    assert_eq!(p.feed().detail.as_ref().unwrap().name, "MA Cross");
+}
+#[test]
+fn original_wire_and_universe_normalization() {
+    let command = Command::UpdateObject {
+        object_id: "a".into(),
+        revision: Revision {
+            version: 4,
+            project_digest: "abc".into(),
+        },
+        patch: ObjectPatch {
+            name: Some("renamed".into()),
+            ..Default::default()
+        },
+    };
+    assert_eq!(
+        command.wire(),
+        Wire::Action {
+            name: "quant.update_object".into(),
+            input: json!({"objectId":"a","expectedVersion":4,"expectedProjectDigest":"abc","name":"renamed"})
+        }
+    );
+    let d = json!({"listId":"list","symbols":[1],"freezeId":"old","since":"2025-01-01","until":"latest","index":{"unused":true}});
+    let n = serialize_data_settings(d.as_object().unwrap().clone()).unwrap();
+    assert_eq!(n["list"], "list");
+    assert_eq!(n["freezeId"], Value::Null);
+    assert_eq!(n["symbols"], Value::Null);
+    assert_eq!(n["index"], Value::Null);
+    assert_eq!(n["start"], "2025-01-01");
+    assert_eq!(n["end"], "latest");
+}
+#[test]
+fn object_pages_scopes_and_draft_guard() {
+    let mut p = p(json!({"objects":true}));
+    let r = get(&mut p, |c| matches!(c, Command::ListObjects { .. }));
+    ok(
+        &mut p,
+        &r,
+        json!({"items":[object("a",1)],"total":2,"nextCursor":"1"}),
+    );
+    assert_eq!(p.feed().objects.len(), 1);
+    p.more().unwrap();
+    let r = get(&mut p, |c| matches!(c, Command::ListObjects { .. }));
+    ok(
+        &mut p,
+        &r,
+        json!({"items":[object("a",1)],"total":2,"nextCursor":null}),
+    );
+    assert!(p.error().is_some());
+    assert_eq!(p.feed().objects.len(), 1);
+    p.set_draft_dirty(true);
+    assert!(p.accept_target("home").is_err());
+    assert!(matches!(
+        p.prepare_leave("close"),
+        LeaveDecision::Block { .. }
+    ));
+}
+#[test]
+fn genuine_egui_frame() {
+    let mut p = p(json!({}));
+    let r = get(&mut p, |c| matches!(c, Command::Home { .. }));
+    ok(
+        &mut p,
+        &r,
+        json!({"workspaceId":"ws","scope":"workspace","recent":[object("abc",1)],"counts":{"strategy":1}}),
+    );
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000., 800.),
+            )),
+            ..Default::default()
+        },
+        |ui| p.show(ui),
+    );
+    assert!(output.shapes.len() > 20);
+    output.textures_delta.clear(); // intentional headless test: no graphics backend
+}
+
+#[test]
+fn concurrent_refresh_cannot_rebase_unsaved_draft() {
+    let mut p = p(json!({}));
+    p.take_requests();
+    p.navigate(Target::Object {
+        object_id: "a".into(),
+    })
+    .unwrap();
+    let r = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Summary,
+                ..
+            }
+        )
+    });
+    ok(&mut p, &r, object("a", 1));
+    p.refresh().unwrap();
+    let r = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Summary,
+                ..
+            }
+        )
+    });
+    p.set_draft_dirty(true);
+    assert!(ok(&mut p, &r, object("a", 2)));
+    assert_eq!(p.feed().detail.as_ref().unwrap().version, 1);
+    assert!(p.error().unwrap().contains("changed while editing"));
+    assert!(
+        p.submit(Command::UpdateObject {
+            object_id: "a".into(),
+            revision: Revision {
+                version: 2,
+                project_digest: "digest".into()
+            },
+            patch: ObjectPatch {
+                name: Some("must not rebase".into()),
+                ..Default::default()
+            }
+        })
+        .is_err()
+    );
+}

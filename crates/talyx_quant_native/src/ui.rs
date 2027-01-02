@@ -1,0 +1,897 @@
+use crate::*;
+use egui::{Color32, ScrollArea, Ui};
+use serde_json::{Map, Value, json};
+
+fn string(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or("").into()
+}
+fn compact(v: &Value) -> String {
+    match v {
+        Value::Null => "—".into(),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => v.to_string(),
+    }
+}
+fn json_display(ui: &mut Ui, title: &str, v: &Value) {
+    ui.collapsing(title, |ui| {
+        let mut s = serde_json::to_string_pretty(v).unwrap_or_default();
+        ui.add(
+            egui::TextEdit::multiline(&mut s)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(f32::INFINITY)
+                .interactive(false),
+        );
+    });
+}
+fn data_table(ui: &mut Ui, v: &Value) {
+    let Some(rows) = v
+        .get("rows")
+        .or_else(|| v.get("items"))
+        .and_then(Value::as_array)
+    else {
+        json_display(ui, "Original result", v);
+        return;
+    };
+    if rows.is_empty() {
+        ui.label("No rows");
+        return;
+    }
+    let mut columns: Vec<String> = v
+        .get("columns")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.get("name").and_then(Value::as_str).map(str::to_owned))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if columns.is_empty() {
+        columns = rows[0]
+            .as_object()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+    }
+    if columns.is_empty() {
+        json_display(ui, "Original rows", v);
+        return;
+    }
+    ScrollArea::horizontal().show(ui, |ui| {
+        egui::Grid::new("quant_table").striped(true).show(ui, |ui| {
+            for c in &columns {
+                ui.strong(c);
+            }
+            ui.end_row();
+            for row in rows {
+                for c in &columns {
+                    ui.label(compact(row.get(c).unwrap_or(&Value::Null)));
+                }
+                ui.end_row();
+            }
+        });
+    });
+}
+fn row_action(ui: &mut Ui, row: &ObjectRow) -> bool {
+    let click = ui.selectable_label(false, &row.name).clicked();
+    ui.label(row.kind.label());
+    ui.label(row.folder.as_deref().unwrap_or("—"));
+    ui.label(format!("v{}", row.version));
+    let rep = row.representative_run.as_ref().or(row.latest_run.as_ref());
+    ui.label(
+        rep.and_then(|r| r.get("state"))
+            .and_then(Value::as_str)
+            .unwrap_or("—"),
+    );
+    ui.end_row();
+    click
+}
+fn parse_map(s: &str) -> Result<Map<String, Value>, String> {
+    serde_json::from_str::<Value>(s)
+        .map_err(|e| e.to_string())?
+        .as_object()
+        .cloned()
+        .ok_or("Expected JSON object".into())
+}
+impl QuantPanel {
+    /// Draw the real module view into the caller's Dock pane. No native window,
+    /// transport or Host state is created by this function.
+    pub fn show(&mut self, ui: &mut Ui) {
+        ui.push_id(self.scope().panel_id.clone(),|ui|{
+            ui.horizontal_wrapped(|ui|{
+                ui.heading("Quant");
+                for (name,t) in [("Home",Target::Home),("Objects",Target::Objects),("Library",Target::Library{item_id:None,version_id:None}),("Packages",Target::Packages)] {
+                    if ui.selectable_label(self.target()==&t,name).clicked(){let res=self.navigate(t);self.report(res);}
+                }
+                if ui.button("Refresh").clicked(){let res=self.refresh();self.report(res);}
+                let mut all=self.all();if ui.checkbox(&mut all,"All workspaces").changed(){let res=self.set_all(all);self.report(res);}
+                if ui.button("Open original Quant…").on_hover_text("Shell compatibility path for workflows not yet migrated").clicked(){let res=self.submit(Command::OpenCompatibility{state:self.capture_state()});self.report(res);}
+            });
+            if let Some(e)=self.error.clone(){ui.colored_label(Color32::from_rgb(240,130,108),e);}
+            if let Some(e)=self.unknown.clone(){ui.colored_label(Color32::from_rgb(235,180,85),format!("Uncertain action: {e}. Check original worker before reloading."));if ui.button("I reviewed the original state · reload").clicked(){let res=self.reconcile_after_review();self.report(res);}}
+            if self.busy(){ui.horizontal(|ui|{ui.spinner();ui.label("Waiting for authoritative result…");});}
+            if self.reading(){ui.horizontal(|ui|{ui.spinner();ui.label("Loading research…");});}
+            if self.draft_dirty(){ui.colored_label(Color32::from_rgb(235,180,85),"Unsaved edit — save or discard before leaving.");}
+            ui.separator();
+            ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui|match self.target().clone(){
+                Target::Home=>self.home_ui(ui),
+                Target::Objects=>self.objects_ui(ui),
+                Target::Object{object_id}=>self.object_ui(ui,&object_id),
+                Target::Run{run_id,..}=>self.run_ui(ui,&run_id),
+                Target::Library{item_id,version_id}=>self.library_ui(ui,item_id.as_deref(),version_id.as_deref()),
+                Target::Packages=>{ui.heading("Optional and research packages");if let Some(v)=self.feed().packages.as_ref(){data_table(ui,v);json_display(ui,"Package status",v);}ui.label("Installation and removal use original Quant; no package installation is initiated by this panel.");},
+            });
+            if let Some(command)=self.ui.confirm.clone(){
+                ui.separator();ui.group(|ui|{
+                    let wire=command.wire();
+                    ui.strong("Review action");ui.label(match &command {
+                        Command::DeleteObject{..}=>"Delete this research object and its project, using original Quant’s undo backup.",
+                        Command::DeleteCell{..}=>"Delete this notebook cell.",
+                        Command::StartRun{..}=>"Run the saved research using existing cached data. No automatic data purchases or fills.",
+                        Command::CancelRun{..}=>"Request cancellation through original Quant.",
+                        _=>"Submit this change to the original Quant worker.",
+                    });
+                    ui.collapsing("Request details",|ui|ui.monospace(serde_json::to_string_pretty(&wire).unwrap_or_default()));
+                    ui.horizontal(|ui|{if ui.button("Confirm").clicked(){self.ui.confirm=None;let res=self.submit(command);self.report(res);}if ui.button("Keep editing / Cancel").clicked(){self.ui.confirm=None;}});
+                });
+            }
+        });
+    }
+    fn home_ui(&mut self, ui: &mut Ui) {
+        ui.heading("Research");
+        ui.label("Write, run and compare research.");
+        let home = self.feed().home.clone();
+        let presets = self.feed().presets.clone();
+        ui.columns(2, |cols| {
+            for (i, kind) in Kind::ALL.into_iter().enumerate() {
+                cols[i % 2].group(|ui| {
+                    ui.heading(kind.label());
+                    let count = home.as_ref().and_then(|h| h["counts"][kind.key()].as_u64());
+                    ui.label(
+                        count
+                            .map(|n| format!("{n} objects"))
+                            .unwrap_or("Loading…".into()),
+                    );
+                    let matching: Vec<_> = presets
+                        .iter()
+                        .filter(|x| x.get("kind").and_then(Value::as_str) == Some(kind.key()))
+                        .collect();
+                    if ui.button("New research…").clicked() {
+                        self.ui.new_kind = Some(kind);
+                        self.ui.new_name.clear();
+                        self.ui.preset = if kind == Kind::Strategy {
+                            Some("strategy_ma_cross".into())
+                        } else {
+                            None
+                        };
+                    }
+                    for p in matching.into_iter().take(3) {
+                        let label = p
+                            .get("label")
+                            .or_else(|| p.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Preset");
+                        if ui.small_button(label).clicked() {
+                            self.ui.new_kind = Some(kind);
+                            self.ui.preset = Some(string(p, "id"));
+                            self.ui.new_name.clear();
+                        }
+                    }
+                });
+            }
+        });
+        self.create_form(ui);
+        ui.separator();
+        ui.heading("Recently changed");
+        if let Some(h) = home {
+            if let Some(archive) = h
+                .get("legacyArchive")
+                .filter(|v| v.get("hasLegacyArchive").and_then(Value::as_bool) == Some(true))
+            {
+                ui.colored_label(
+                    Color32::from_rgb(235, 180, 85),
+                    format!("Previous Quant archive: {}", string(archive, "archivePath")),
+                );
+            }
+            if let Some(rows) = h.get("recent").and_then(Value::as_array) {
+                self.object_rows(
+                    ui,
+                    rows.iter()
+                        .filter_map(|r| serde_json::from_value(r.clone()).ok())
+                        .collect(),
+                );
+            }
+        }
+    }
+    fn create_form(&mut self, ui: &mut Ui) {
+        let Some(kind) = self.ui.new_kind else { return };
+        ui.group(|ui| {
+            ui.heading(format!("New {}", kind.label()));
+            ui.horizontal(|ui| {
+                ui.label("Name (optional)");
+                ui.text_edit_singleline(&mut self.ui.new_name);
+            });
+            let presets = self.feed().presets.clone();
+            egui::ComboBox::from_id_salt("quant_create_preset")
+                .selected_text(self.ui.preset.as_deref().unwrap_or("Default"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.ui.preset, None, "Default");
+                    for p in presets
+                        .iter()
+                        .filter(|v| v["kind"].as_str() == Some(kind.key()))
+                    {
+                        ui.selectable_value(
+                            &mut self.ui.preset,
+                            Some(string(p, "id")),
+                            p.get("label").and_then(Value::as_str).unwrap_or("Preset"),
+                        );
+                    }
+                });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.busy(), egui::Button::new("Create"))
+                    .clicked()
+                {
+                    let preset =
+                        self.ui.preset.clone().or_else(|| {
+                            (kind == Kind::Strategy).then(|| "strategy_ma_cross".into())
+                        });
+                    let name = (!self.ui.new_name.trim().is_empty())
+                        .then(|| self.ui.new_name.trim().to_owned());
+                    let res = self.submit(Command::CreateObject {
+                        kind,
+                        name,
+                        folder: None,
+                        preset,
+                        copy_of: None,
+                    });
+                    if res.is_ok() {
+                        self.ui.new_kind = None;
+                    }
+                    self.report(res);
+                }
+                if ui.button("Cancel").clicked() {
+                    self.ui.new_kind = None;
+                }
+            });
+        });
+    }
+    fn object_rows(&mut self, ui: &mut Ui, rows: Vec<ObjectRow>) {
+        if rows.is_empty() {
+            ui.label("No research objects in this view.");
+            return;
+        }
+        let mut open = None;
+        egui::Grid::new("quant_objects")
+            .striped(true)
+            .show(ui, |ui| {
+                for h in ["Name", "Kind", "Folder", "Revision", "Run"] {
+                    ui.strong(h);
+                }
+                ui.end_row();
+                for row in &rows {
+                    if row_action(ui, row) {
+                        open = Some(row.object_id.clone());
+                    }
+                }
+            });
+        if let Some(object_id) = open {
+            let res = self.navigate(Target::Object { object_id });
+            self.report(res);
+        }
+    }
+    fn objects_ui(&mut self, ui: &mut Ui) {
+        ui.heading("Research objects");
+        ui.horizontal_wrapped(|ui| {
+            ui.text_edit_singleline(&mut self.ui.search);
+            egui::ComboBox::from_id_salt("quant_kind")
+                .selected_text(self.ui.kind.map(Kind::label).unwrap_or("All kinds"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.ui.kind, None, "All kinds");
+                    for k in Kind::ALL {
+                        ui.selectable_value(&mut self.ui.kind, Some(k), k.label());
+                    }
+                });
+            let folders = self.feed().folders.clone();
+            egui::ComboBox::from_id_salt("quant_folder")
+                .selected_text(self.ui.folder.as_deref().unwrap_or("All folders"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.ui.folder, None, "All folders");
+                    for f in folders {
+                        let name = string(&f, "name");
+                        if !name.is_empty() {
+                            ui.selectable_value(&mut self.ui.folder, Some(name.clone()), name);
+                        }
+                    }
+                });
+            if ui.button("Search").clicked() {
+                let res = self.search(self.ui.search.clone(), self.ui.kind, self.ui.folder.clone());
+                self.report(res);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for k in Kind::ALL {
+                if ui.small_button(format!("+ {}", k.label())).clicked() {
+                    self.ui.new_kind = Some(k);
+                    self.ui.new_name.clear();
+                    self.ui.preset = None;
+                }
+            }
+        });
+        self.create_form(ui);
+        ui.horizontal(|ui| {
+            ui.label("Folder");
+            ui.text_edit_singleline(&mut self.ui.new_folder);
+            if ui
+                .add_enabled(
+                    self.ui.kind.is_some() && !self.ui.new_folder.trim().is_empty(),
+                    egui::Button::new("Create folder"),
+                )
+                .clicked()
+            {
+                let res = self.submit(Command::CreateFolder {
+                    kind: self.ui.kind.unwrap(),
+                    name: self.ui.new_folder.trim().to_owned(),
+                });
+                self.report(res);
+            }
+        });
+        ui.label(format!(
+            "{} of {} loaded",
+            self.feed().objects.len(),
+            self.feed()
+                .objects_total
+                .map(|n| n.to_string())
+                .unwrap_or("—".into())
+        ));
+        self.object_rows(ui, self.feed().objects.clone());
+        if self.feed().objects_next.is_some() && ui.button("Load more objects").clicked() {
+            let res = self.more();
+            self.report(res);
+        }
+    }
+    fn object_ui(&mut self, ui: &mut Ui, id: &str) {
+        let Some(row) = self.feed().detail.clone() else {
+            ui.label("Opening original research object…");
+            return;
+        };
+        if row.object_id != id {
+            return;
+        }
+        ui.heading(&row.name);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(row.kind.label());
+            ui.label(format!("Revision {}", row.version));
+            ui.label(row.folder.as_deref().unwrap_or("No folder"));
+            if row.workspace_id != self.scope().workspace_id {
+                ui.colored_label(Color32::from_rgb(235, 180, 85), "Other workspace");
+            }
+        });
+        let revision = row.revision();
+        let edit_enabled = revision.is_some() && !self.busy();
+        ui.add_enabled_ui(edit_enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                if ui.text_edit_singleline(&mut self.ui.edit_name).changed() {
+                    self.set_draft_dirty(true);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Folder");
+                ui.text_edit_singleline(&mut self.ui.edit_folder);
+                if ui.button("Move").clicked() {
+                    let res = self.submit(Command::MoveObject {
+                        object_id: id.into(),
+                        revision: revision.clone().unwrap(),
+                        folder: (!self.ui.edit_folder.trim().is_empty())
+                            .then(|| self.ui.edit_folder.trim().to_owned()),
+                    });
+                    self.report(res);
+                }
+            });
+            if row.kind != Kind::Notebook {
+                if row.mode.as_deref() == Some("formula") {
+                    ui.strong("Formula");
+                    if ui.text_edit_multiline(&mut self.ui.formula).changed() {
+                        self.set_draft_dirty(true);
+                    }
+                    if ui.button("Validate formula").clicked() {
+                        let res = self.submit(Command::ValidateObject {
+                            object_id: id.into(),
+                            mode: ValidateMode::Formula,
+                            text: self.ui.formula.clone(),
+                        });
+                        self.report(res);
+                    }
+                }
+                egui::CollapsingHeader::new("Research parameters")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        if ui
+                            .add(
+                                egui::TextEdit::multiline(&mut self.ui.params)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .changed()
+                        {
+                            self.set_draft_dirty(true);
+                        }
+                    });
+                egui::CollapsingHeader::new("Data settings").show(ui, |ui| {
+                    if ui
+                        .add(
+                            egui::TextEdit::multiline(&mut self.ui.data)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed()
+                    {
+                        self.set_draft_dirty(true);
+                    }
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(self.draft_dirty(), egui::Button::new("Save edits"))
+                    .clicked()
+                {
+                    let result = (|| {
+                        let mut patch = ObjectPatch::default();
+                        if self.ui.edit_name != row.name {
+                            patch.name = Some(self.ui.edit_name.trim().into());
+                        }
+                        if row.kind != Kind::Notebook {
+                            let p = parse_map(&self.ui.params)?;
+                            if row.settings.get("params").cloned().unwrap_or(json!({}))
+                                != Value::Object(p.clone())
+                            {
+                                patch.params = Some(p);
+                            }
+                            let d = parse_map(&self.ui.data)?;
+                            if row.settings.get("data").cloned().unwrap_or(json!({}))
+                                != Value::Object(d.clone())
+                            {
+                                patch.data = Some(d);
+                            }
+                            if row.mode.as_deref() == Some("formula")
+                                && row.settings.get("formula").and_then(Value::as_str)
+                                    != Some(self.ui.formula.as_str())
+                            {
+                                patch.formula = Some(self.ui.formula.clone());
+                            }
+                        }
+                        if patch.empty() {
+                            return Err(
+                                "No object-level changes; save notebook cells in the cell editor."
+                                    .into(),
+                            );
+                        }
+                        self.submit(Command::UpdateObject {
+                            object_id: id.into(),
+                            revision: revision.clone().unwrap(),
+                            patch,
+                        })
+                    })();
+                    self.report(result);
+                }
+                if ui
+                    .add_enabled(
+                        self.draft_dirty(),
+                        egui::Button::new("Discard draft · reload"),
+                    )
+                    .clicked()
+                {
+                    self.set_draft_dirty(false);
+                    let res = self.refresh();
+                    self.report(res);
+                }
+                if ui.button("Duplicate").clicked() {
+                    let res = self.submit(Command::CreateObject {
+                        kind: row.kind,
+                        name: None,
+                        folder: None,
+                        preset: None,
+                        copy_of: Some(id.into()),
+                    });
+                    self.report(res);
+                }
+                if ui.button("Delete…").clicked() {
+                    self.ui.confirm = Some(Command::DeleteObject {
+                        object_id: id.into(),
+                    });
+                }
+                if row.kind != Kind::Notebook
+                    && ui
+                        .add_enabled(
+                            !self.draft_dirty(),
+                            egui::Button::new("Run cached research…"),
+                        )
+                        .clicked()
+                {
+                    self.ui.confirm = Some(Command::StartRun {
+                        object_id: id.into(),
+                        cache_only: true,
+                    });
+                }
+            });
+        });
+        if let Some(v) = self.feed().validation.as_ref() {
+            if v.get("valid").and_then(Value::as_bool) == Some(true) {
+                ui.colored_label(Color32::from_rgb(100, 200, 140), "Validation passed");
+            } else {
+                ui.colored_label(
+                    Color32::from_rgb(240, 130, 108),
+                    "Validation reported errors",
+                );
+            }
+            json_display(ui, "Validation details", v);
+        }
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            let parts = if row.kind == Kind::Notebook {
+                vec![
+                    ("Cells", ObjectPart::Notebook),
+                    ("Kernel status", ObjectPart::Kernel),
+                ]
+            } else {
+                vec![
+                    ("Parameters/options", ObjectPart::Options),
+                    ("Source", ObjectPart::Code),
+                    ("Data defaults", ObjectPart::DataDefaults),
+                ]
+            };
+            for (label, part) in parts {
+                if ui.small_button(label).clicked() {
+                    let res = self.read_part(part);
+                    self.report(res);
+                }
+            }
+        });
+        if let Some(part) = self.feed().object_part.clone() {
+            if part["part"].as_str() == Some("notebook") {
+                self.cells_ui(ui, id, &part, revision);
+            } else {
+                json_display(ui, "Original result (read only)", &part);
+            }
+            if self.feed().object_part_cursor.is_some() && ui.button("Next page").clicked() {
+                let res = self.more_object_part();
+                self.report(res);
+            }
+        }
+        ui.separator();
+        ui.heading("Runs");
+        self.runs_ui(ui);
+        if let Some(r) = row.representative_run.as_ref() {
+            if let Some(rid) = r.get("runId").and_then(Value::as_str) {
+                if ui.button("Representative run").clicked() {
+                    let res = self.navigate(Target::Run {
+                        run_id: rid.into(),
+                        cell: None,
+                        compare_to: None,
+                    });
+                    self.report(res);
+                }
+            }
+        }
+    }
+    fn cells_ui(&mut self, ui: &mut Ui, id: &str, part: &Value, rv: Option<Revision>) {
+        ui.heading("Notebook cells");
+        ui.label("Read and edit persisted cells. Live kernel execution/streaming use original Quant until migrated.");
+        if let Some(cells) = part.get("cells").and_then(Value::as_array) {
+            for c in cells {
+                let cid = string(c, "cellId");
+                let ct = string(c, "cellType");
+                if cid.is_empty() {
+                    continue;
+                }
+                ui.group(|ui| {
+                    ui.strong(format!("{ct} · {cid}"));
+                    let source = c.get("source").and_then(Value::as_str);
+                    if let Some(source) = source {
+                        ui.monospace(source);
+                        if ui
+                            .add_enabled(
+                                !self.draft_dirty() && rv.is_some(),
+                                egui::Button::new("Edit cell"),
+                            )
+                            .clicked()
+                        {
+                            self.ui.cell_id = Some(cid.clone());
+                            self.ui.cell_source = source.to_owned();
+                        }
+                    } else {
+                        ui.monospace(string(c, "sourcePreview"));
+                        ui.label("Large cell; open original editor to avoid truncation.");
+                    }
+                    if let Some(outputs) = c.get("outputs") {
+                        json_display(ui, "Stored outputs", outputs);
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.draft_dirty() && rv.is_some(),
+                            egui::Button::new("Delete cell…"),
+                        )
+                        .clicked()
+                    {
+                        self.ui.confirm = Some(Command::DeleteCell {
+                            object_id: id.into(),
+                            revision: rv.clone().unwrap(),
+                            cell_id: cid,
+                        });
+                    }
+                });
+            }
+        }
+        if let Some(cid) = self.ui.cell_id.clone() {
+            ui.label(format!("Editing {cid}"));
+            if ui
+                .add(
+                    egui::TextEdit::multiline(&mut self.ui.cell_source)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                self.set_draft_dirty(true);
+            }
+            if ui
+                .add_enabled(rv.is_some() && !self.busy(), egui::Button::new("Save cell"))
+                .clicked()
+            {
+                let res = self.submit(Command::ReplaceCell {
+                    object_id: id.into(),
+                    revision: rv.clone().unwrap(),
+                    cell_id: cid,
+                    source: self.ui.cell_source.clone(),
+                });
+                self.report(res);
+            }
+        }
+        if ui
+            .add_enabled(
+                !self.draft_dirty() && rv.is_some(),
+                egui::Button::new("+ Code cell"),
+            )
+            .clicked()
+        {
+            let res = self.submit(Command::AddCell {
+                object_id: id.into(),
+                revision: rv.clone().unwrap(),
+                cell_type: CellKind::Code,
+                source: String::new(),
+            });
+            self.report(res);
+        }
+        if ui
+            .add_enabled(
+                !self.draft_dirty() && rv.is_some(),
+                egui::Button::new("+ Markdown cell"),
+            )
+            .clicked()
+        {
+            let res = self.submit(Command::AddCell {
+                object_id: id.into(),
+                revision: rv.unwrap(),
+                cell_type: CellKind::Markdown,
+                source: String::new(),
+            });
+            self.report(res);
+        }
+    }
+    fn runs_ui(&mut self, ui: &mut Ui) {
+        let runs = self.feed().runs.clone();
+        let mut open = None;
+        if runs.is_empty() {
+            ui.label("No saved runs");
+        }
+        egui::Grid::new("quant_run_rows")
+            .striped(true)
+            .show(ui, |ui| {
+                for h in ["Run", "Mode", "State", "Note"] {
+                    ui.strong(h);
+                }
+                ui.end_row();
+                for r in runs {
+                    let id = string(&r, "runId");
+                    let label = format!(
+                        "#{} · {}",
+                        compact(r.get("number").unwrap_or(&Value::Null)),
+                        id
+                    );
+                    if ui.selectable_label(false, label).clicked() {
+                        open = Some(id);
+                    }
+                    ui.label(string(&r, "runKind"));
+                    ui.label(string(&r, "state"));
+                    ui.label(string(&r, "note"));
+                    ui.end_row();
+                }
+            });
+        if let Some(run_id) = open {
+            let res = self.navigate(Target::Run {
+                run_id,
+                cell: None,
+                compare_to: None,
+            });
+            self.report(res);
+        }
+        if self.feed().runs_next.is_some() && ui.button("Load more runs").clicked() {
+            let res = self.more();
+            self.report(res);
+        }
+    }
+    fn run_ui(&mut self, ui: &mut Ui, id: &str) {
+        let Some(run) = self.feed().run.clone() else {
+            ui.label(format!("Reading run {id}…"));
+            return;
+        };
+        ui.heading(format!(
+            "Run #{} · {}",
+            compact(&run["number"]),
+            string(&run, "state")
+        ));
+        if let Some(object) = run["editableObjectId"].as_str() {
+            if ui.button("Open source object").clicked() {
+                let res = self.navigate(Target::Object {
+                    object_id: object.into(),
+                });
+                self.report(res);
+            }
+        }
+        if !matches!(
+            run["state"].as_str(),
+            Some("completed" | "failed" | "cancelled" | "interrupted")
+        ) {
+            if ui.button("Cancel run…").clicked() {
+                self.ui.confirm = Some(Command::CancelRun { run_id: id.into() });
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(&mut self.ui.run_note);
+            if ui.button("Save note").clicked() {
+                let res = self.submit(Command::AnnotateRun {
+                    run_id: id.into(),
+                    note: Some(self.ui.run_note.clone()),
+                    starred: None,
+                });
+                self.report(res);
+            }
+            if ui
+                .button(if run["starred"].as_bool() == Some(true) {
+                    "Unstar"
+                } else {
+                    "Star"
+                })
+                .clicked()
+            {
+                let res = self.submit(Command::AnnotateRun {
+                    run_id: id.into(),
+                    note: None,
+                    starred: Some(run["starred"].as_bool() != Some(true)),
+                });
+                self.report(res);
+            }
+        });
+        if let Some(m) = run.get("metrics").and_then(Value::as_object) {
+            egui::Grid::new("quant_metrics")
+                .striped(true)
+                .show(ui, |ui| {
+                    for (k, v) in m {
+                        ui.label(k);
+                        ui.strong(compact(v));
+                        ui.end_row();
+                    }
+                });
+        }
+        json_display(ui, "Run summary", &run);
+        ui.horizontal_wrapped(|ui| {
+            for (name, part) in [
+                ("Results", RunPart::Results),
+                ("Work", RunPart::Work),
+                ("Equity", RunPart::Equity),
+                ("Settings", RunPart::Settings),
+                ("Returns", RunPart::Returns),
+                ("IC", RunPart::Ic),
+                ("Weights", RunPart::Weights),
+                ("Risk", RunPart::Risk),
+                ("Sweep", RunPart::Sweep),
+                ("Walk-forward", RunPart::WalkForward),
+            ] {
+                if ui.small_button(name).clicked() {
+                    let res = self.read_run_part(part);
+                    self.report(res);
+                }
+            }
+        });
+        if let Some(p) = self.feed().run_part.as_ref() {
+            data_table(ui, p);
+            json_display(ui, "Original report projection", p);
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (name, table) in [
+                ("Trades", RunTable::Trades),
+                ("Orders", RunTable::Orders),
+                ("Daily", RunTable::Daily),
+                ("Rebalances", RunTable::Rebalances),
+                ("Log", RunTable::Log),
+                ("Cells", RunTable::Cells),
+            ] {
+                if ui.small_button(name).clicked() {
+                    let res = self.read_run_table(table, None);
+                    self.report(res);
+                }
+            }
+        });
+        if let Some(t) = self.feed().run_table.as_ref() {
+            data_table(ui, t);
+        }
+    }
+    fn library_ui(&mut self, ui: &mut Ui, item: Option<&str>, version: Option<&str>) {
+        ui.heading("Immutable snapshot library");
+        if item.is_none() && version.is_none() {
+            ui.horizontal(|ui| {
+                ui.text_edit_singleline(&mut self.ui.search);
+                if ui.button("Search").clicked() {
+                    let res = self.search(self.ui.search.clone(), None, None);
+                    self.report(res);
+                }
+            });
+        }
+        let Some(v) = self.feed().library.clone() else {
+            return;
+        };
+        if let Some(rows) = v.get("items").and_then(Value::as_array) {
+            for row in rows {
+                let id = string(row, "itemId");
+                if !id.is_empty() {
+                    ui.horizontal(|ui| {
+                        if ui.link(string(row, "name")).clicked() {
+                            let res = self.navigate(Target::Library {
+                                item_id: Some(id),
+                                version_id: None,
+                            });
+                            self.report(res);
+                        }
+                        ui.label(string(row, "kind"));
+                    });
+                }
+            }
+        }
+        if let Some(item) = v.get("item") {
+            ui.heading(string(item, "name"));
+            json_display(ui, "Item metadata", item);
+        }
+        if let Some(versions) = v.get("versions").and_then(Value::as_array) {
+            for row in versions {
+                let id = string(row, "versionId");
+                if !id.is_empty()
+                    && ui
+                        .link(format!(
+                            "Version {} · {}",
+                            compact(&row["version"]),
+                            string(row, "state")
+                        ))
+                        .clicked()
+                {
+                    let res = self.navigate(Target::Library {
+                        item_id: item.map(str::to_owned),
+                        version_id: Some(id),
+                    });
+                    self.report(res);
+                }
+            }
+        }
+        if let Some(v) = v.get("selectedVersion") {
+            json_display(ui, "Selected immutable version", v);
+        }
+        if self.feed().library_next.is_some() && ui.button("Load more library items").clicked() {
+            let res = self.more();
+            self.report(res);
+        }
+        ui.label("Publishing/importing and full snapshot reports still use original Quant.");
+    }
+}
