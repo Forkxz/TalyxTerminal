@@ -12,10 +12,11 @@ mod alpha158;
 mod attribution;
 mod combiner;
 mod holdings;
+mod fundamentals;
 mod panel;
 mod rolling_ml;
 mod temporal;
-const ABI: u32 = 9;
+const ABI: u32 = 10;
 fn cmp(a: f64, b: f64) -> Ordering {
     match (a.is_nan(), b.is_nan()) {
         (true, true) => Ordering::Equal,
@@ -294,6 +295,9 @@ fn _talyx_quant_rank(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(abi_version, m)?)?;
     m.add_function(wrap_pyfunction!(source_hash, m)?)?;
     m.add_function(wrap_pyfunction!(rank_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(fundamentals::pit_fact_schedule, m)?)?;
+    m.add_function(wrap_pyfunction!(fundamentals::pit_effective_shares_schedule, m)?)?;
+    m.add_function(wrap_pyfunction!(fundamentals::pit_trailing_div_schedule, m)?)?;
     m.add_function(wrap_pyfunction!(alpha158::alpha158_structural, m)?)?;
     m.add_function(wrap_pyfunction!(row_correlation, m)?)?;
     m.add_function(wrap_pyfunction!(rank_correlation, m)?)?;

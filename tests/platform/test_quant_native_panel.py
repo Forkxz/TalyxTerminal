@@ -1666,3 +1666,77 @@ def compute(data):
             print("QUANT_ALPHA158_WORKER_PROVENANCE",json.dumps({"workerPid":worker_pid,"task":req["taskId"],
                 "run":task["result"]["runId"],"provenance":expected},sort_keys=True))
     run(scenario())
+
+
+def test_quant_native_fundamentals_actual_worker_provenance(tmp_path: Path):
+    """Original isolated code Worker exercises actual normalized ABI10 PIT compiler paths."""
+    from modules.quant.native.rank_core import provenance
+    expected=provenance()
+    if expected.get("mode")!="bundle" or expected.get("abi",0)<10:
+        pytest.skip("build current PIT fundamentals bundle")
+    root,symbols=synthetic_market_root(tmp_path)
+    code=f"""import numpy as np
+from datetime import date
+from quant.native.rank_core import provenance
+from quant.native.fundamentals import math as m
+from quant.native import metrics
+
+def compute(data):
+    assert provenance() == {expected!r}
+    assert m._pit_core is metrics._rank_core
+    core=m._pit_core
+    class Tracking:
+        def __init__(self): self.calls=[]
+        def __getattr__(self,name):
+            def invoke(*args):
+                result=getattr(core,name)(*args)
+                self.calls.append(name)
+                return result
+            return invoke
+    tracker=Tracking()
+    m._pit_core=tracker
+    try:
+        day=date(2024,3,31)
+        p=m.day_start_ns(day,"America/New_York"); d=m.DAY_NS
+        k=p+30*d
+        facts=m.compile_pit_fact_schedule(((k,p,0,2.),(k,p,0,99.),(k+d,p,1,3.)))
+        assert facts.starts_ns==(k,k+d) and facts.vals==(2.,3.)
+        expiry=facts.stale_ns[-1]
+        assert m.lookup_pit_fact(facts,expiry)==(3.,False)
+        assert np.isnan(m.lookup_pit_fact(facts,expiry+1)[0])
+        shares=m.compile_effective_shares_schedule(
+            (m.ShareObservation(p,2.,"total",k),),
+            (m.SplitEvent(p,10.,k),m.SplitEvent(p+45*d,3.,k)),
+            tz_name="America/New_York",reporting_cadence=None)
+        assert shares.eff_shares==(2.,6.)
+        div=m.compile_trailing_div_schedule(
+            (m.CashDividendEvent(p,8.,"USD",k),),
+            (m.SplitEvent(p+45*d,2.,k),),trade_currency="USD",tz_name="America/New_York")
+        assert div.div_sums==(8.,4.,0.)
+        assert tracker.calls==["pit_fact_schedule","pit_effective_shares_schedule","pit_trailing_div_schedule"]
+        assert m.compile_trailing_div_schedule((m.CashDividendEvent(p,8.,"HKD",k),),(),trade_currency="USD") is None
+    finally:
+        m._pit_core=core
+    return data.close.pct_change(5)
+"""
+    async def scenario():
+        async with real_modules(tmp_path,"quant",root=root) as platform:
+            ws=await platform.workspace("Native PIT fundamentals provenance fixture")
+            worker_pid=platform.process("quant").process.pid
+            for symbol in symbols:
+                page=await platform.call("market.read_data",{"symbols":[symbol],"timeframe":"1d","start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},workspace=ws)
+                assert len(page["rows"])>100
+            obj=await platform.call("quant.create_object",{"kind":"signal","mode":"code","name":"Actual PIT ABI provenance","code":code,
+                "data":{"symbols":symbols,"timeframe":"1d","start":"2025-01-01","end":"2025-12-31","adjustment":"raw"},
+                "run":{"filters":{"halted":False,"excludeSt":False,"newListingDays":0,"illiquidPercentile":0.0},"groups":3,
+                    "includeFunding":False,"includeStampDuty":False,"enforcePriceLimits":False}},workspace=ws)
+            req=await platform.call("quant.start_run",{"objectId":obj["objectId"],"mode":"single","cacheOnly":True,
+                "autoFillTicks":False,"autoFillFinancials":False},workspace=ws)
+            for _ in range(400):
+                task=await platform.call("platform.tasks.get",{"taskId":req["taskId"]},workspace=ws)
+                if task["state"] in ("completed","failed","cancelled"):break
+                await asyncio.sleep(.1)
+            assert task["state"]=="completed",task
+            print("QUANT_PIT_WORKER_PROVENANCE",json.dumps({"workerPid":worker_pid,"task":req["taskId"],
+                "run":task["result"]["runId"],"provenance":expected},sort_keys=True))
+    run(scenario())

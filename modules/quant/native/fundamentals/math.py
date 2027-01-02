@@ -17,6 +17,10 @@ from datetime import date, datetime, timedelta
 from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from ..rank_core import load as _load_rank_core
+
+_pit_core = _load_rank_core()
+
 from .catalog import (
     _FLOAT_SHARE_KINDS,
     _TOTAL_SHARE_KINDS,
@@ -291,6 +295,16 @@ def compile_pit_fact_schedule(
     )
     known_lim = ANNUAL_STALE_KNOWN_NS if eff_cadence == "annual" else QUARTERLY_STALE_KNOWN_NS
     period_lim = ANNUAL_STALE_PERIOD_NS if eff_cadence == "annual" else QUARTERLY_STALE_PERIOD_NS
+    if _pit_core is not None:
+        try:
+            starts, vals, stales = _pit_core.pit_fact_schedule(
+                [tuple(r[:4]) for r in ordered], known_lim, period_lim,
+            )
+        except OverflowError:
+            # Original Python integers retain arbitrary timestamp range.
+            pass
+        else:
+            return PitFactSchedule(tuple(starts), tuple(vals), tuple(stales))
     isfinite = math.isfinite
 
     starts: list[int] = []
@@ -436,6 +450,20 @@ def compile_effective_shares_schedule(
         t_eff = max(sp.known_at_ns, day_start_ns(ex_day, tz_name))
         sp_events.append((t_eff, ex_day, sp.ratio))
     sp_events.sort(key=lambda item: item[0])
+    if _pit_core is not None:
+        try:
+            native_shares = [
+                (ts, day.toordinal(), known, rank, value,
+                 stale_cutoff_ns(known, observed, reporting_cadence) + 1
+                 if reporting_cadence is not None else None)
+                for ts, day, known, rank, value, observed in sh_events
+            ]
+            native_splits = [(ts, day.toordinal(), ratio) for ts, day, ratio in sp_events]
+            starts, values = _pit_core.pit_effective_shares_schedule(native_shares, native_splits)
+        except OverflowError:
+            pass
+        else:
+            return EffectiveSharesSchedule(tuple(starts), tuple(values))
 
     starts: list[int] = []
     values: list[float] = []
@@ -603,6 +631,15 @@ def compile_trailing_div_schedule(
         sp_events.append((t_eff, ex_day, sp.ratio))
         change_set.add(t_eff)
     sp_events.sort(key=lambda item: item[0])
+    if _pit_core is not None:
+        try:
+            native_windows = [(enter, exit, day.toordinal(), amt) for enter, exit, day, amt in div_windows]
+            native_splits = [(ts, day.toordinal(), ratio) for ts, day, ratio in sp_events]
+            starts, sums, flags = _pit_core.pit_trailing_div_schedule(first_known, native_windows, native_splits)
+        except OverflowError:
+            pass
+        else:
+            return TrailingDivSchedule(tuple(starts), tuple(sums), tuple(flags))
 
     starts: list[int] = []
     sums: list[float] = []
