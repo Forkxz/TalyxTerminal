@@ -651,3 +651,67 @@ async def test_the_servers_temporary_files_stay_in_its_directory_and_go_with_it(
     assert [path.name[:5] for path in (server.directory / "tmp").iterdir()] == ["fake-"]
     await server.stop()
     assert not server.directory.exists()
+
+
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_admitted_windows_keep_exact_document_and_request_identity_through_release(tmp_path, fake):
+    server = make_server(tmp_path, fake, idle=0.2)
+    ended = []
+    server.on_end = ended.append
+    first, second, unrelated = (Connection(Socket()) for _ in range(3))
+    shared, distinct = ROOT_A + "/shared.py", ROOT_B + "/distinct.py"
+    try:
+        await server.set_root(ROOT_A, SETTINGS)
+        nested = {"paths": ["nested"], "declared": False, "mode": "strict"}
+        await server.set_root(ROOT_A + "/Nested", nested)
+        assert server.settings(ROOT_A.upper() + "/NESTED/source.py", "basedpyright.analysis")["extraPaths"] == ["nested"]
+        await server.start()
+        for window in (first, second, unrelated):
+            await server.attach(window)
+        async def open_doc(window, uri):
+            await server.from_client(window, {"method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": uri, "languageId": "python", "version": 1, "text": "fixture"}}})
+        await open_doc(first, shared)
+        await until(lambda: len(first.socket.received) == 1)
+        await open_doc(second, shared)
+        await until(lambda: len(first.socket.received) == 2 and len(second.socket.received) == 1)
+        await open_doc(unrelated, distinct)
+        await until(lambda: len(unrelated.socket.received) == 1)
+        assert server.owners[shared] is second
+        assert server.doc_connections[shared] == {first, second}
+        assert (len(first.socket.received), len(second.socket.received), len(unrelated.socket.received)) == (2, 1, 1)
+        for window in (first, second):
+            await server.from_client(window, {"method": "textDocument/hover", "id": "opaque", "params": {
+                "textDocument": {"uri": shared}, "position": {"line": 0, "character": 0}}})
+        first_id = next(k for k, v in server.pending.items() if isinstance(v, tuple) and v[0] is first)
+        second_id = next(k for k, v in server.pending.items() if isinstance(v, tuple) and v[0] is second)
+        assert first_id != second_id
+        for window in (unrelated, second):
+            await server.from_client(window, {"method": "$/cancelRequest", "params": {"id": "opaque"}})
+        await until(lambda: any(m.get("method") == "$/cancelRequest" for m in logged(fake[1])))
+        assert [m["params"]["id"] for m in logged(fake[1]) if m.get("method") == "$/cancelRequest"] == [second_id]
+        await server.detach(second)
+        assert second_id not in server.pending and first_id in server.pending
+        assert server.owners[shared] is first and server.doc_connections[shared] == {first}
+        # Late old reply must not be delivered after release. Current owner remains independent.
+        await server._dispatch({"id": second_id, "result": {"unexpected": True}})
+        assert not any(m.get("result", {}).get("unexpected") for m in second.socket.received if isinstance(m.get("result"), dict))
+        await server.from_client(first, {"method": "$/cancelRequest", "params": {"id": "opaque"}})
+        await until(lambda: sum(m.get("method") == "$/cancelRequest" for m in logged(fake[1])) == 2)
+        assert [m["params"]["id"] for m in logged(fake[1]) if m.get("method") == "$/cancelRequest"] == [second_id, first_id]
+        await server.from_client(first, {"method": "textDocument/didClose", "params": {"textDocument": {"uri": shared}}})
+        assert shared not in server.doc_connections and shared not in server.owners
+        await server.detach(first)
+        assert first_id not in server.pending
+        assert distinct in server.doc_connections
+        await server.detach(unrelated)
+        await until(lambda: ended and not running(server))
+        assert ended == [server] and not server.directory.exists()
+        events = [(m["method"], m.get("params", {}).get("textDocument", {}).get("uri"))
+                  for m in logged(fake[1]) if m.get("method") in {"textDocument/didOpen", "textDocument/didClose"}]
+        assert events == [("textDocument/didOpen", shared), ("textDocument/didClose", shared),
+                          ("textDocument/didOpen", shared), ("textDocument/didOpen", distinct),
+                          ("textDocument/didClose", shared), ("textDocument/didClose", distinct)]
+    finally:
+        await server.stop()

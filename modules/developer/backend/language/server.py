@@ -19,6 +19,8 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 from talyx_sdk.jobs import spawn
 
+from .native_state import native_language
+
 IDLE_SECONDS = 3.0
 START_SECONDS = 60
 # What the editor may ask of the server. Anything else (commands, edits to workspace folders) is refused.
@@ -89,6 +91,7 @@ class Connection:
 
 class LanguageServer:
     def __init__(self, *, key: str, interpreter: str, stamp: str, command: list[str], directory: Path, environment: dict, idle: float = IDLE_SECONDS):
+        self.native_state = native_language()
         self.key, self.interpreter, self.stamp = key, interpreter, stamp
         self.command, self.directory, self.environment, self.idle = command, directory, environment, idle
         self.roots: dict[str, dict] = {}
@@ -112,6 +115,8 @@ class LanguageServer:
 
     # ---- settings the server asks for ----
     def _root_value(self, root: str | None) -> dict:
+        if self.native_state is not None:
+            return self.native_state.root_value(self, root, _norm_uri)
         if root:
             direct = self.roots.get(root)
             if direct is not None:
@@ -126,6 +131,8 @@ class LanguageServer:
         return {"paths": [], "declared": False, "mode": "standard"}
 
     def settings(self, root: str | None, section: str):
+        if self.native_state is not None:
+            return self.native_state.settings(self, root, section, _norm_uri)
         value = self._root_value(root)
         analysis = {"extraPaths": value["paths"], "autoSearchPaths": not value["declared"], "diagnosticMode": "openFilesOnly",
                     "useLibraryCodeForTypes": True, "typeCheckingMode": value["mode"]}
@@ -139,6 +146,13 @@ class LanguageServer:
 
     async def set_root(self, uri: str, value: dict) -> None:
         """A folder whose documents this server analyses, with the import folders its support declared."""
+        if self.native_state is not None:
+            decision = self.native_state.set_root(self, uri, value)
+            if decision == "announce":
+                await self._announce()
+            elif decision == "configure":
+                await self.notify("workspace/didChangeConfiguration", {"settings": None})
+            return
         known = self.roots.get(uri)
         self.roots[uri] = value
         if self.state == "ready":
@@ -148,9 +162,12 @@ class LanguageServer:
                 await self.notify("workspace/didChangeConfiguration", {"settings": None})
 
     async def _announce(self) -> None:
-        added = [{"uri": uri, "name": folder_name(uri)} for uri in self.roots if uri not in self.announced]
-        if added:
+        if self.native_state is not None:
+            added = self.native_state.announce(self, folder_name)
+        else:
+            added = [{"uri": uri, "name": folder_name(uri)} for uri in self.roots if uri not in self.announced]
             self.announced.update(folder["uri"] for folder in added)
+        if added:
             await self.notify("workspace/didChangeWorkspaceFolders", {"event": {"added": added, "removed": []}})
 
     # ---- process ----
@@ -244,10 +261,14 @@ class LanguageServer:
 
     async def request(self, method: str, params):
         """The server's answer to a request this class makes for itself."""
-        self.sequence += 1
         future = asyncio.get_running_loop().create_future()
-        self.pending[self.sequence] = future
-        await self._write({"id": self.sequence, "method": method, "params": params})
+        if self.native_state is not None:
+            ident = self.native_state.register(self, future)
+        else:
+            self.sequence += 1
+            self.pending[self.sequence] = future
+            ident = self.sequence
+        await self._write({"id": ident, "method": method, "params": params})
         return await future
 
     async def _dispatch(self, message: dict) -> None:
@@ -257,14 +278,17 @@ class LanguageServer:
         elif method is not None:
             if method == "textDocument/publishDiagnostics":
                 uri = (message.get("params") or {}).get("uri")
-                targets: set[Connection] = set()
-                if uri:
-                    norm = _norm_uri(uri)
-                    for open_uri, conns in list(self.doc_connections.items()):
-                        if _norm_uri(open_uri) == norm:
-                            targets.update(conns)
-                if not targets:
-                    targets = set(self.connections)
+                if self.native_state is not None:
+                    targets = self.native_state.diagnostic_targets(self, uri, _norm_uri)
+                else:
+                    targets: set[Connection] = set()
+                    if uri:
+                        norm = _norm_uri(uri)
+                        for open_uri, conns in list(self.doc_connections.items()):
+                            if _norm_uri(open_uri) == norm:
+                                targets.update(conns)
+                    if not targets:
+                        targets = set(self.connections)
                 for connection in tuple(targets):
                     await connection.send(message)
         elif ident in self.pending:
@@ -317,27 +341,33 @@ class LanguageServer:
 
     async def _release(self, connection: Connection) -> None:
         """Close documents no other attached window holds open and drop unanswered requests for this window."""
-        closing_uris = []
-        for uri in tuple(connection.documents):
-            holders = self.doc_connections.get(uri)
-            if holders is not None:
-                holders.discard(connection)
-                if not holders:
-                    self.doc_connections.pop(uri, None)
+        if self.native_state is not None:
+            closing_uris = self.native_state.begin_release(self, connection)
+        else:
+            closing_uris = []
+            for uri in tuple(connection.documents):
+                holders = self.doc_connections.get(uri)
+                if holders is not None:
+                    holders.discard(connection)
+                    if not holders:
+                        self.doc_connections.pop(uri, None)
+                        self.owners.pop(uri, None)
+                        closing_uris.append(uri)
+                    elif self.owners.get(uri) is connection:
+                        self.owners[uri] = next(iter(holders))
+                else:
                     self.owners.pop(uri, None)
                     closing_uris.append(uri)
-                elif self.owners.get(uri) is connection:
-                    self.owners[uri] = next(iter(holders))
-            else:
-                self.owners.pop(uri, None)
-                closing_uris.append(uri)
         if self.state == "ready":
             for uri in closing_uris:
                 with contextlib.suppress(ContractError):
                     await self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
-        connection.documents.clear()
-        for ident in [ident for ident, waiting in self.pending.items() if isinstance(waiting, tuple) and waiting[0] is connection]:
-            del self.pending[ident]
+        if self.native_state is not None:
+            self.native_state.finish_release(self, connection)
+        else:
+            connection.documents.clear()
+            for ident in [ident for ident, waiting in self.pending.items() if isinstance(waiting, tuple) and waiting[0] is connection]:
+                del self.pending[ident]
 
     async def _settled(self) -> None:
         """Wait until the server is ready; a server that stopped meanwhile is an error, not a wait."""
@@ -367,32 +397,46 @@ class LanguageServer:
         method, params = message["method"], message.get("params") or {}
         if method == "textDocument/didOpen":
             uri = params["textDocument"]["uri"]
-            holders = self.doc_connections.setdefault(uri, set())
-            already_open = bool(holders)
-            holders.add(connection)
-            self.owners[uri] = connection
-            connection.documents.add(uri)
+            if self.native_state is not None:
+                already_open = self.native_state.open_document(self, connection, uri)
+            else:
+                holders = self.doc_connections.setdefault(uri, set())
+                already_open = bool(holders)
+                holders.add(connection)
+                self.owners[uri] = connection
+                connection.documents.add(uri)
             if already_open:
                 await self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
         elif method == "textDocument/didClose":
             uri = params["textDocument"]["uri"]
-            connection.documents.discard(uri)
-            holders = self.doc_connections.get(uri)
-            if holders is not None:
-                holders.discard(connection)
-                if holders:
-                    if self.owners.get(uri) is connection:
-                        self.owners[uri] = next(iter(holders))
+            if self.native_state is not None:
+                if not self.native_state.close_document(self, connection, uri):
                     return
-                self.doc_connections.pop(uri, None)
-            self.owners.pop(uri, None)
+            else:
+                connection.documents.discard(uri)
+                holders = self.doc_connections.get(uri)
+                if holders is not None:
+                    holders.discard(connection)
+                    if holders:
+                        if self.owners.get(uri) is connection:
+                            self.owners[uri] = next(iter(holders))
+                        return
+                    self.doc_connections.pop(uri, None)
+                self.owners.pop(uri, None)
         elif method == "$/cancelRequest":
-            ours = next((ident for ident, waiting in self.pending.items() if isinstance(waiting, tuple) and waiting[0] is connection and waiting[1] == params.get("id")), None)
+            if self.native_state is not None:
+                ours = self.native_state.cancel_id(self, connection, params.get("id"))
+            else:
+                ours = next((ident for ident, waiting in self.pending.items() if isinstance(waiting, tuple) and waiting[0] is connection and waiting[1] == params.get("id")), None)
             if ours is None:
                 return
             message = {**message, "params": {**params, "id": ours}}
         if message.get("id") is not None:
-            self.sequence += 1
-            self.pending[self.sequence] = (connection, message["id"])
-            message = {**message, "id": self.sequence}
+            if self.native_state is not None:
+                ident = self.native_state.register(self, (connection, message["id"]))
+            else:
+                self.sequence += 1
+                self.pending[self.sequence] = (connection, message["id"])
+                ident = self.sequence
+            message = {**message, "id": ident}
         await self._write({key: value for key, value in message.items() if key != "jsonrpc"})
