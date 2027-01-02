@@ -9,6 +9,7 @@ struct Fact {
     provider: u64,
     origin: u64,
     request: u64,
+    provisional: bool,
 }
 #[derive(Default, Clone, PartialEq, Eq)]
 pub(super) struct Calls {
@@ -31,11 +32,80 @@ impl Calls {
                 provider,
                 origin,
                 request: request,
+                provisional: false,
             },
             &mut out,
         )
     }
 
+    pub(super) fn reserve_recorded(
+        &mut self,
+        ticket: u64,
+        provider: u64,
+        origin: u64,
+        request: u64,
+    ) -> i32 {
+        let mut out = [0; LIMIT];
+        self.apply(
+            1,
+            Fact {
+                ticket,
+                provider,
+                origin,
+                request,
+                provisional: true,
+            },
+            &mut out,
+        )
+    }
+    pub(super) fn recorded_phase(
+        &self,
+        ticket: u64,
+        provider: u64,
+        origin: u64,
+        request: u64,
+    ) -> i32 {
+        match self.rows.iter().find(|r| r.ticket == ticket) {
+            None => 0,
+            Some(r) if r.provider == provider && r.origin == origin && r.request == request => {
+                if r.provisional { 1 } else { 2 }
+            }
+            _ => -1,
+        }
+    }
+    pub(super) fn abort_recorded(
+        &mut self,
+        ticket: u64,
+        provider: u64,
+        origin: u64,
+        request: u64,
+    ) -> i32 {
+        match self.recorded_phase(ticket, provider, origin, request) {
+            0 => 0,
+            1 => {
+                self.rows.retain(|r| r.ticket != ticket);
+                1
+            }
+            _ => -1,
+        }
+    }
+    pub(super) fn commit_recorded(
+        &mut self,
+        ticket: u64,
+        provider: u64,
+        origin: u64,
+        request: u64,
+    ) -> bool {
+        if self.recorded_phase(ticket, provider, origin, request) != 1 {
+            return false;
+        }
+        self.rows
+            .iter_mut()
+            .find(|r| r.ticket == ticket)
+            .unwrap()
+            .provisional = false;
+        true
+    }
     pub(super) fn retire_existing(&mut self, endpoint: u64, out: &mut [u64; LIMIT]) -> i32 {
         self.apply(
             4,
@@ -44,6 +114,7 @@ impl Calls {
                 origin: endpoint,
                 provider: 0,
                 request: 0,
+                provisional: false,
             },
             out,
         )
@@ -72,11 +143,9 @@ impl Calls {
                 if key.ticket == 0 || key.provider == 0 {
                     return BAD;
                 }
-                if let Some(i) = self
-                    .rows
-                    .iter()
-                    .position(|r| r.ticket == key.ticket && r.provider == key.provider)
-                {
+                if let Some(i) = self.rows.iter().position(|r| {
+                    r.ticket == key.ticket && r.provider == key.provider && !r.provisional
+                }) {
                     out[0] = self.rows.remove(i).ticket;
                     1
                 } else {
@@ -126,6 +195,12 @@ impl Calls {
                 }
                 self.rows.len() as i32
             }
+            6 => {
+                for (x, r) in out.iter_mut().zip(&self.rows) {
+                    *x = r.ticket * 2 + u64::from(r.provisional)
+                }
+                self.rows.len() as i32
+            }
             _ => BAD,
         }
     }
@@ -165,6 +240,7 @@ pub unsafe extern "C" fn talyx_calls_apply(
                 provider,
                 origin,
                 request,
+                provisional: false,
             },
             out,
         )
@@ -190,6 +266,7 @@ mod tests {
             provider: p,
             origin: o,
             request: r,
+            provisional: false,
         }
     }
     #[test]

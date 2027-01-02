@@ -29,6 +29,7 @@ pub(super) struct Runtime {
     plan_mask: u32,
     pub(super) sockets: std::collections::BTreeMap<u64, Box<super::framing::socket::Socket>>,
     pub(super) promotion: Option<super::promotion::Promotion>,
+    pub(super) recorded: Option<super::recorded_send::RecordedPlan>,
 }
 impl Runtime {
     fn handles(&mut self, mask: u32) -> [*mut c_void; 4] {

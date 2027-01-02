@@ -604,3 +604,71 @@ and actual full FIFO waiting-only refusal. Prior direct-send and all other
 existing selected/default gates remain regression. No production enable, speed
 claim, Market/provider or Chart implementation change, or Mac/Windows
 qualification.
+
+### Stage 80: selected recorded original module write, provisional unsent phase
+
+Explicit disposable Linux `recorded_send=True` requires previous unified/
+owned-socket, direct and waiting triple fixture. Only direct original resolved
+**distinct, authenticated ready module→module write (not delete)** using the
+original module caller and exact current original endpoints is selected.
+Original AI/code/delete, unready/pending, platform and other routes, user
+direct and waiting triple, and production/default behavior remain unchanged.
+
+Reuse existing Calls selector with a provisional phase bit, not a separate
+call ledger or duplicate admission. The existing verified ordered ticket
+snapshot includes an additional exact phase snapshot in this selected mode.
+One bounded private prepared frame and full active-state/version snapshot
+belong to the same Runtime. The actual FIFO is untouched while the
+provisional row exists. Native premature provider reply cannot remove it;
+original cancel selection of an unqueued row instead aborts exact native row/
+plan and ends not_started/none without any provider cancel frame. Exact
+origin/provider retirement uses the earlier retirement selectors and original
+callback flow, with unsent terminal classification and no fabricated cancel.
+One synchronous recorded callback at a time (nested selected recorded
+admission refuses before record). Existing logical capacity, generation and
+correlation ceilings unchanged; a prepared frame bounded by existing head/body
+limit is separate temporary allocation. Wrong generation, active or FIFO
+capacity refuses before original record/queue. Unused exact plan aborts even
+if original retirement removed active row first.
+
+A provisional original active mirror allows unchanged original Host.record
+to do actual CallLog.begin and attach the original on_end closure (selected
+guard/receipt only for exact scoped call). The actual open record identity,
+caller object and original scalar caller snapshot, capability, request identity,
+route effects, summary and original callback attachment are
+verified before selecting actual FIFO commit. Original CallLog begins in
+memory; its original SQLite append remains **after terminal**, not a durable
+before-send log. After original record returns, exact current authenticated
+origin/target generations, active inventory/phase, original callback and
+actual FIFO version/snapshot are checked. Native full active-state and FIFO
+version CAS then atomically marks existing provisional row sent and appends
+exact tagged bytes. ACK, exact plan release and independent mirrors/log are
+verified before original socket pump; no second original deliver or replay.
+Actual reentrant record cancel/retire or callback/association failure before
+queue commit settles not_started with original log terminal once if genuinely
+begun. The selected reconciliation only ends the actual matching original
+open record if original callback was never attached or failed; never
+creates a record or completes another caller. If already ended, no duplicate
+terminal. A real accepted/partial or ambiguous attempted commit/ACK/release
+closes exact old provider socket before callbacks and classifies unknown,
+with original log terminal once and no retry. A poisoned/ambiguous private
+plan may remain bounded until owner teardown; no later replay. Earlier
+accepted operations fail per original native ledger policy. This is not a
+new generic recorded bridge, network or module authorization, or complete
+production-native CallLog storage.
+
+`tests/live_recorded_send.py` exercises genuine original consumer SDK calling
+echo write, provisional actual empty FIFO and forged premature result
+rejection, exact original log callback before pump, original terminal SQLite
+lookup once, original user direct and waiting triple unchanged in the same
+selected Host. Actual callback failure/reentrant cancellation before/after
+original begin and attach, real original origin/provider connection retirement,
+wrong generation and missing/wrong callback association, actual version ABA
+via independent original direct stream, malformed pre/post commit/release
+acknowledgements, actual paused SDK fanout of 56 synthetic 1 MiB module writes
+and known prequeue refusals with no log/marker, actual worker SIGKILL after
+partially pumped accepted recorded writes with original unknown terminal
+records once. Rust unit native real loopback phase/abort/reply/capacity/
+version/retire evidence, prior original/selected and default gated tests.
+No live user profile, Market/provider or Chart code, production activation,
+Mac/Windows or performance claim.

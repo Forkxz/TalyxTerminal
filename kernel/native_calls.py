@@ -49,6 +49,7 @@ class NativeCalls:
         self.mirror=None
         self.uncertain=None
         self.closing=[]
+        self.recorded_enabled=False
 
     def _thread(self):
         if threading.get_ident()!=self.owner_thread:raise CallUnavailable()
@@ -75,8 +76,13 @@ class NativeCalls:
         if list(self.mirror)!=list(self.records) or any(self.mirror[k] is not r.call for k,r in self.records.items()):
             raise CallUnavailable(True)
 
-    def _snapshot(self,expected):
-        if self._invoke(5)!=list(expected):raise CallUnavailable(True)
+    def _snapshot(self,expected,*,provisional=None):
+        expected=list(expected)
+        if self._invoke(5)!=expected:raise CallUnavailable(True)
+        if self.recorded_enabled:
+            pending=({r.ticket for r in self.records.values() if r.call.record_phase=="unsent"}
+                     if provisional is None else set(provisional))
+            if self._invoke(6)!=[ticket*2+int(ticket in pending) for ticket in expected]:raise CallUnavailable(True)
 
     def detach_poison(self):
         self._thread()
@@ -167,7 +173,7 @@ class NativeCalls:
         # Unknown/stale ids have no native live ticket. The monotonically
         # fresh unused key cannot select any admitted call.
         ticket=row.ticket if row else next(self.tokens)
-        expected=[(row,0)] if row and row.call.provider is provider else []
+        expected=[(row,0)] if row and row.call.provider is provider and getattr(row.call,"record_phase",None) not in ("unsent","attempted") else []
         items=self._select(2,expected,ticket=ticket,provider=self._key(provider))
         return items[0][1] if items else None
 

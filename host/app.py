@@ -501,6 +501,7 @@ class Host:
                              native_streams=config.native_worker_fixture.create_streams() if config.native_worker_fixture else None,
                              native_events=config.native_worker_fixture.create_events() if config.native_worker_fixture else None,
                              native_registry=config.native_worker_fixture.create_registry() if config.native_worker_fixture else None)
+        if self.router.native_recorded is not None:self.router.native_recorded.bind_host(self)
         self.platform = PlatformEndpoint(self)
         self.internal = InternalEndpoint(self)
         if self.router.native_registry is not None:
@@ -1004,6 +1005,9 @@ class Host:
             raise ContractError("permission_denied", t("{capability} only accepts calls from {value}", capability=capability, value=', '.join(allowed)))
 
     def record(self, caller: dict, capability: str, body: bytes, call_id: str) -> None:
+        recorded=getattr(self.router,"native_recorded",None)
+        tracked=recorded is not None and recorded.tracks(call_id)
+        if tracked:recorded.guard_record(call_id,caller,capability,body)
         self.calls.begin(caller, capability, body, call_id)
         call = self.router.calls[call_id] if call_id in self.router.calls else None
         previous = call.on_end if call else None
@@ -1015,6 +1019,7 @@ class Host:
 
         if call is not None:
             call.on_end = ended
+            if tracked:recorded.attached(call_id,call,ended,previous)
 
     def authorize_settings_write(self, caller: dict, module: str, workspace_id: str) -> None:
         """Enforce caller scope on settings writes/resets: non-user callers cannot write global settings or cross workspaces."""

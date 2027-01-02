@@ -50,6 +50,7 @@ class _Call:
     effects: tuple[str, ...]
     on_end: Callable | None = None
     ended: bool = False  # selected native terminal guard
+    record_phase: str | None = None  # selected recorded native provisional mirror
 
 
 @dataclass
@@ -116,6 +117,7 @@ class Router:
         self.native_retirement=None
         self.native_promotion=None
         self.native_send=None
+        self.native_recorded=None
         if native_registry is not None:
             if any(ledger is None for ledger in (native_waiting,native_calls,native_streams,native_events)):
                 raise ValueError("Selected shared registry requires all four ledgers")
@@ -129,6 +131,9 @@ class Router:
             if getattr(native_registry,"direct_send",False):
                 from .native_send import NativeSend
                 self.native_send=NativeSend(self)
+            if getattr(native_registry,"recorded_send",False):
+                from .native_recorded import NativeRecorded
+                self.native_recorded=NativeRecorded(self)
 
     def next_id(self) -> str:
         return f"{self.instance}-{next(self.ids)}"
@@ -255,6 +260,20 @@ class Router:
                     self._drop_subscription(host_id)
 
     def _finish_retired_call(self,host_id,call,role,provider_error):
+        if call.record_phase=="unsent":
+            # Native provisional row was retired, no bytes ever in FIFO.
+            # Do not send a cancel frame to a provider that never got it.
+            if role==1:
+                error=ContractError(provider_error.code if provider_error else "provider_restarted",
+                                    "Provider disconnected before the recorded call was queued",execution="not_started",effects="none")
+                self._native_failure(host_id,call,error)
+            else:
+                try:self._ended(call,None,ContractError("cancelled",t("Caller disconnected"),execution="not_started",effects="none").to_dict())
+                except Exception:self._native_end_uncertain(call)
+            return
+        if call.record_phase=="attempted" and self.native_recorded is not None:
+            self.native_recorded.ambiguous_current(host_id,call)
+            return
         try:
             if role==1:
                 error=provider_error or provider_restarted(call.capability)
@@ -339,6 +358,8 @@ class Router:
             if self.native_calls is not None:
                 for host_id,call,_ in self.native_calls.cancel(endpoint,envelope["id"]):
                     if self.calls.get(host_id) is call:
+                        if self.native_recorded is not None and call.record_phase in ("unsent","attempted"):
+                            self.native_recorded.cancel(host_id,call);continue
                         try:call.provider.deliver({"t":"cancel","id":host_id})
                         except Exception:self.native_calls.poison()
             else:
@@ -370,6 +391,10 @@ class Router:
 
         def send(endpoint: Endpoint,promotion=None) -> None:
             call=_Call(origin,origin_id,endpoint,capability,caller,route.effects,on_end)
+            if (self.native_recorded is not None and original_resolution and promotion is None
+                    and self.native_recorded.selected(origin,endpoint,caller,route)):
+                self.native_recorded.dispatch(host_id,call,{"t":"call","id":host_id,"cap":capability,"from":caller},body,route)
+                return
             if (self.native_send is not None and original_resolution and promotion is None
                     and self.native_send.selected(origin,endpoint,caller,route)):
                 self.native_send.dispatch(self.native_calls,host_id,call,{"t":"call","id":host_id,"cap":capability,"from":caller},body,route)
@@ -480,19 +505,21 @@ class Router:
 
     def _native_uncertain(self,host_id,call):
         from .native_calls import CallUnavailable
-        self._native_failure(host_id,call,CallUnavailable(True))
+        self._native_failure(host_id,call,CallUnavailable(call.record_phase!="unsent"))
 
     def _native_end_uncertain(self,call):
         from .native_calls import CallUnavailable
-        try:self._ended(call,None,CallUnavailable(True).to_dict())
+        try:self._ended(call,None,CallUnavailable(call.record_phase!="unsent").to_dict())
         except Exception:log.warning("Native in-flight terminal callback failed; no retry")
 
     def _ended(self, call: _Call, body: bytes | None, error: dict | None) -> None:
         if self.native_calls is not None:
             if call.ended:return
             call.ended=True
-        if call.on_end is not None:
-            call.on_end(body, error)
+        try:
+            if call.on_end is not None:call.on_end(body,error)
+        finally:
+            if self.native_recorded is not None:self.native_recorded.finish_terminal(call,error)
 
     def subscribe(self, origin: Endpoint, envelope: dict, body: bytes) -> None:
         origin_id = envelope["sub"]
