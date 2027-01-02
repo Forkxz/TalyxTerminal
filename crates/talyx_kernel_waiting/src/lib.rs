@@ -289,6 +289,7 @@ mod framing;
 mod registry;
 
 mod retirement;
+mod retirement_lifecycle;
 mod retirement_receipt;
 
 mod runtime;

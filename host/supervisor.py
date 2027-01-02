@@ -8,6 +8,8 @@ its error output). Reloading a module is stopping its process and starting a new
 
 from __future__ import annotations
 
+from kernel.retirement_evidence import note_local_delivery
+
 import asyncio
 import collections
 import contextlib
@@ -79,6 +81,9 @@ class ModuleEndpoint(Endpoint):
                 self.framing.deliver_frame(envelope,body)
             else:
                 self.writer.write(self.framing.encode(envelope,body) if self.framing is not None else wire.frame(envelope,body))
+            note_local_delivery(self,envelope,True)
+        else:
+            note_local_delivery(self,envelope,False)
 
     async def flush(self, timeout: float = 1.0) -> None:
         async with self._drain_lock:

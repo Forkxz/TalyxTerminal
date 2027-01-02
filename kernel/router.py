@@ -9,6 +9,8 @@ checked its output.
 
 from __future__ import annotations
 
+from .retirement_evidence import observe_delivery,observe_callback,observe_fault,observe_skip,observe_status
+
 import asyncio
 import itertools
 import logging
@@ -82,6 +84,8 @@ class _Waiting:
     kind: str
     promote: Callable | None = None
     resource_charge: tuple[int,int,int] = (0,0,0)
+    failure_subject: object | None = None
+    failure_expects_callback: bool = False
 
 
 @dataclass
@@ -270,24 +274,27 @@ class Router:
                                     "Provider disconnected before the recorded call was queued",execution="not_started",effects="none")
                 self._native_failure(host_id,call,error)
             else:
+                observe_skip(call)
                 try:self._ended(call,None,ContractError("cancelled",t("Caller disconnected"),execution="not_started",effects="none").to_dict())
                 except Exception:self._native_end_uncertain(call)
             return
         if call.record_phase=="attempted" and self.native_recorded is not None:
+            observe_fault(call)
             self.native_recorded.ambiguous_current(host_id,call)
             return
         try:
             if role==1:
                 error=provider_error or provider_restarted(call.capability)
-                call.origin.deliver({"t":"error","id":call.origin_id,"callId":host_id,"err":error.to_dict()})
+                observe_delivery(call,call.origin,{"t":"error","id":call.origin_id,"callId":host_id,"err":error.to_dict()})
                 self._ended(call,None,error.to_dict())
             else:
-                call.provider.deliver({"t":"cancel","id":host_id})
+                observe_delivery(call,call.provider,{"t":"cancel","id":host_id})
                 self._ended(call,None,ContractError("cancelled",t("Caller disconnected"),execution="unknown",
                                                    effects="may_have_occurred").to_dict())
         except Exception:
             # Callback/delivery may have already taken effect.
             # Terminal once, never replay or send a second reply.
+            observe_fault(call)
             self._native_end_uncertain(call)
 
     def _finish_retired_stream(self,host_id,sub,role,provider_error):
@@ -296,20 +303,38 @@ class Router:
 
     def _deliver_coordinated(self,retired,provider_error,stopped_module=None):
         native=self.native_retirement
+        evidence=native.delivery_begin(retired)
         try:
             # Native commit and all exact mirror removals are complete before
             # any original callbacks. Keep existing inter-domain order.
             native.deliver_poison(retired,0)
             native.deliver_poison(retired,1)
             for host_id,call,role in retired.calls:
-                self._finish_retired_call(host_id,call,role,provider_error)
+                if evidence is None:self._finish_retired_call(host_id,call,role,provider_error)
+                else:
+                    with evidence.item(2,call,require_callback=call.on_end is not None,uncertain=call.record_phase=="attempted"):
+                        self._finish_retired_call(host_id,call,role,provider_error)
             native.deliver_poison(retired,3)
             native.deliver_poison(retired,2)
             for host_id,sub,role in retired.streams:
-                self._finish_retired_stream(host_id,sub,role,provider_error)
+                if evidence is None:self._finish_retired_stream(host_id,sub,role,provider_error)
+                else:
+                    with evidence.item(3,sub):
+                        self._finish_retired_stream(host_id,sub,role,provider_error)
             if stopped_module is not None:
-                self.native_waiting.dispatch(retired.waiting,lambda item:item.fail(
-                    ContractError("unavailable",t("{module} was stopped",module=stopped_module))))
+                if evidence is None:
+                    self.native_waiting.dispatch(retired.waiting,lambda item:item.fail(
+                        ContractError("unavailable",t("{module} was stopped",module=stopped_module))))
+                else:
+                    def fail_item(item):
+                        with evidence.item(1,item.failure_subject if item.failure_subject is not None else item.fail,require_callback=item.failure_expects_callback):
+                            item.fail(ContractError("unavailable",t("{module} was stopped",module=stopped_module)))
+                    self.native_waiting.dispatch(retired.waiting,fail_item)
+        except BaseException:
+            if evidence is not None:evidence.finish(False)
+            raise
+        else:
+            if evidence is not None:evidence.finish(True)
         finally:native.finish(retired)
 
     # ── frames arriving from an endpoint ─────────────────────────────────
@@ -453,12 +478,14 @@ class Router:
                 if self.native_calls is None:raise
                 self.native_calls.poison()
 
-        self._when_ready(route, send, lambda error: (
-            origin.deliver({"t": "error", "id": origin_id, "callId": host_id, "err": error.to_dict()}),
-            on_end and on_end(None, error.to_dict())), origin, origin_id, "call", body=body)
+        failure_subject=object() if self.native_retirement is not None and self.native_retirement.lifecycle_enabled else None
+        def waiting_failure(error):
+            return (observe_delivery(failure_subject,origin,{"t":"error","id":origin_id,"callId":host_id,"err":error.to_dict()}),
+                    on_end and observe_callback(failure_subject,on_end,None,error.to_dict()))
+        self._when_ready(route, send, waiting_failure, origin, origin_id, "call", body=body,failure_subject=failure_subject,failure_expects_callback=on_end is not None)
 
     def _when_ready(self, route: Route, action: Callable[[Endpoint], None], fail: Callable, origin: Endpoint,
-                    origin_id: str, kind: str, *, body: bytes = b"", cursor=None, cursor_present=False, cursor_copy=0) -> None:
+                    origin_id: str, kind: str, *, body: bytes = b"", cursor=None, cursor_present=False, cursor_copy=0, failure_subject=None, failure_expects_callback=False) -> None:
         if route.endpoint is not None:
             action(route.endpoint)
             return
@@ -468,6 +495,7 @@ class Router:
         loop = asyncio.get_running_loop()
         item = _Waiting(route.module, lambda: action(self.ready[route.module]), loop.time() + QUEUE_SECONDS, fail,
                         origin, origin_id, kind)
+        item.failure_subject=failure_subject;item.failure_expects_callback=failure_expects_callback
         if self.native_promotion is not None:item.promote=lambda endpoint,row:action(endpoint,promotion=row)
         if self.native_waiting is not None:
             from .native_waiting import QueueUnavailable,WaitingBytesUnavailable
@@ -543,28 +571,30 @@ class Router:
             self._ended(call, None, envelope["err"])
 
     def _native_failure(self,host_id,call,error):
-        if call.ended:return
-        try:call.origin.deliver({"t":"error","id":call.origin_id,"callId":host_id,"err":error.to_dict()})
-        except Exception:log.warning("Native in-flight terminal delivery failed; no retry")
+        if call.ended:observe_fault(call);return
+        try:observe_delivery(call,call.origin,{"t":"error","id":call.origin_id,"callId":host_id,"err":error.to_dict()})
+        except Exception:observe_fault(call);log.warning("Native in-flight terminal delivery failed; no retry")
         finally:
             try:self._ended(call,None,error.to_dict())
-            except Exception:log.warning("Native in-flight terminal callback failed; no retry")
+            except Exception:observe_fault(call);log.warning("Native in-flight terminal callback failed; no retry")
 
     def _native_uncertain(self,host_id,call):
         from .native_calls import CallUnavailable
         self._native_failure(host_id,call,CallUnavailable(call.record_phase!="unsent"))
 
     def _native_end_uncertain(self,call):
+        observe_fault(call)
         from .native_calls import CallUnavailable
         try:self._ended(call,None,CallUnavailable(call.record_phase!="unsent").to_dict())
-        except Exception:log.warning("Native in-flight terminal callback failed; no retry")
+        except Exception:observe_fault(call);log.warning("Native in-flight terminal callback failed; no retry")
 
     def _ended(self, call: _Call, body: bytes | None, error: dict | None) -> None:
         if self.native_calls is not None:
-            if call.ended:return
+            if call.ended:observe_fault(call);return
             call.ended=True
+        observe_status(call,error)
         try:
-            if call.on_end is not None:call.on_end(body,error)
+            if call.on_end is not None:observe_callback(call,call.on_end,body,error)
         finally:
             if self.native_recorded is not None:self.native_recorded.finish_terminal(call,error)
 
@@ -642,10 +672,12 @@ class Router:
                 endpoint.deliver(forwarded, body)
                 origin.deliver({"t": "result", "id": envelope.get("id", origin_id)}, b"null")
 
-        self._when_ready(route, send, lambda error: origin.deliver(
-            {"t": "error", "id": envelope.get("id", origin_id), "err": error.to_dict()}), origin, origin_id, "sub", body=body,
+        failure_subject=object() if self.native_retirement is not None and self.native_retirement.lifecycle_enabled else None
+        def waiting_failure(error):
+            return observe_delivery(failure_subject,origin,{"t":"error","id":envelope.get("id",origin_id),"err":error.to_dict()})
+        self._when_ready(route, send, waiting_failure, origin, origin_id, "sub", body=body,
             cursor=envelope.get("cursor"),cursor_present="cursor" in envelope,
-            cursor_copy=len(read_scope.cursor) if read_scope is not None and read_scope.cursor is not None else 0)
+            cursor_copy=len(read_scope.cursor) if read_scope is not None and read_scope.cursor is not None else 0,failure_subject=failure_subject)
 
     def item(self, provider: Endpoint, envelope: dict, body: bytes) -> None:
         if self.native_registry is not None and not self.native_registry.known(provider):return
@@ -703,7 +735,7 @@ class Router:
     def _native_stream_ack(self,subscription):
         if subscription.acked or subscription.terminal:return
         subscription.acked=True
-        try:subscription.origin.deliver({"t":"result","id":subscription.request_id},b"null")
+        try:observe_delivery(subscription,subscription.origin,{"t":"result","id":subscription.request_id},b"null")
         except AggregateQueueUnavailable:
             # Original ack was not actually queued.
             subscription.acked=False
@@ -715,36 +747,37 @@ class Router:
         if retired is not None:self._native_stream_failure(host_id,retired,StreamUnavailable(retired.sent))
 
     def _native_stream_cleanup(self,host_id,subscription):
-        if not subscription.sent or subscription.cleanup_sent:return
+        if not subscription.sent or subscription.cleanup_sent:observe_skip(subscription);return
         subscription.cleanup_sent=True
-        if not self._native_stream_current(subscription.provider):return
-        try:subscription.provider.deliver({"t":"unsub","sub":host_id})
-        except Exception:log.warning("Native stream exact unsubscribe cleanup failed; no retry")
+        if not self._native_stream_current(subscription.provider):observe_skip(subscription);return
+        try:observe_delivery(subscription,subscription.provider,{"t":"unsub","sub":host_id})
+        except Exception:observe_fault(subscription);log.warning("Native stream exact unsubscribe cleanup failed; no retry")
 
     def _native_stream_cancel(self,host_id,subscription):
-        if subscription.terminal:return
+        if subscription.terminal:observe_fault(subscription);return
         subscription.terminal=True
         self._native_stream_cleanup(host_id,subscription)
 
     def _native_stream_end(self,subscription,error=None,raw_error=None):
-        if subscription.terminal:return
+        if subscription.terminal:observe_fault(subscription);return
         try:
             self._native_stream_ack(subscription)
-            if subscription.terminal:return
+            if subscription.terminal:observe_fault(subscription);return
             subscription.terminal=True
             err=error.to_dict() if error is not None else raw_error
-            subscription.origin.deliver({"t":"end","sub":subscription.origin_id,**({"err":err} if err else {})})
+            observe_delivery(subscription,subscription.origin,{"t":"end","sub":subscription.origin_id,**({"err":err} if err else {})})
         except Exception:
+            observe_fault(subscription)
             subscription.terminal=True
             log.warning("Native stream terminal delivery failed; no retry")
 
     def _native_stream_failure(self,host_id,subscription,error):
-        if subscription.terminal:return
+        if subscription.terminal:observe_fault(subscription);return
         subscription.terminal=True
         try:
             envelope={"t":"end","sub":subscription.origin_id} if subscription.acked else {"t":"error","id":subscription.request_id}
-            subscription.origin.deliver({**envelope,"err":error.to_dict()})
-        except Exception:log.warning("Native stream failure delivery failed; no retry")
+            observe_delivery(subscription,subscription.origin,{**envelope,"err":error.to_dict()})
+        except Exception:observe_fault(subscription);log.warning("Native stream failure delivery failed; no retry")
         finally:self._native_stream_cleanup(host_id,subscription)
 
     def _native_stream_uncertain(self,host_id,subscription):
@@ -752,12 +785,12 @@ class Router:
         self._native_stream_failure(host_id,subscription,StreamUnavailable(subscription.sent))
 
     def _native_event_failure(self,event,error):
-        if event.terminal:return
+        if event.terminal:observe_fault(event);return
         event.terminal=True
         try:
             envelope={"t":"end","sub":event.origin_id} if event.acked else {"t":"error","id":event.request_id}
-            event.origin.deliver({**envelope,"err":error.to_dict()})
-        except Exception:log.warning("Native event terminal delivery failed; no retry")
+            observe_delivery(event,event.origin,{**envelope,"err":error.to_dict()})
+        except Exception:observe_fault(event);log.warning("Native event terminal delivery failed; no retry")
 
     def _native_event_uncertain(self,host_id,event):
         from .native_events import EventUnavailable

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from kernel.retirement_evidence import note_local_delivery
+
 import asyncio
 import contextlib
 import logging
@@ -100,6 +102,7 @@ class WindowEndpoint(Endpoint):
 
     def deliver(self, envelope: dict, body: bytes = b"") -> None:
         self.outgoing.put_nowait(orjson.dumps(envelope) + b"\n" + body)
+        note_local_delivery(self,envelope,True)
 
     def caller(self, envelope: dict) -> dict:
         """The user, in the workspace the frame names. Every module's frontend shares the window, so the Host cannot

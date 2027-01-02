@@ -16,8 +16,8 @@ class RuntimeUnavailable(ContractError):
 
 _DOMAINS=frozenset(("waiting","calls","streams","events","registry"))
 class NativeRuntime:
-    def __init__(self,lib,*,budget=None,batched_read_status=False,receive_budget=None,waiting_budget=None,bulk_receive=False,compact_retention=False,retirement_receipt=False):
-        if type(retirement_receipt) is not bool or type(compact_retention) is not bool or type(batched_read_status) is not bool or type(bulk_receive) is not bool or (bulk_receive and receive_budget is None):raise RuntimeUnavailable()
+    def __init__(self,lib,*,budget=None,batched_read_status=False,receive_budget=None,waiting_budget=None,bulk_receive=False,compact_retention=False,retirement_receipt=False,retirement_lifecycle=False):
+        if type(retirement_lifecycle) is not bool or (retirement_lifecycle and not retirement_receipt) or type(retirement_receipt) is not bool or type(compact_retention) is not bool or type(batched_read_status) is not bool or type(bulk_receive) is not bool or (bulk_receive and receive_budget is None):raise RuntimeUnavailable()
         self.lib=lib;self.thread=threading.get_ident()
         lib.talyx_runtime_abi.argtypes=[];lib.talyx_runtime_abi.restype=ctypes.c_uint32
         if lib.talyx_runtime_abi()!=1:raise RuntimeUnavailable()
@@ -38,6 +38,24 @@ class NativeRuntime:
                 lib.talyx_runtime_retirement_receipt_abi.argtypes=[];lib.talyx_runtime_retirement_receipt_abi.restype=ctypes.c_uint32
                 lib.talyx_runtime_retirement_receipt_configure.argtypes=[ctypes.c_void_p];lib.talyx_runtime_retirement_receipt_configure.restype=ctypes.c_int32
                 if lib.talyx_runtime_retirement_receipt_abi()!=1 or lib.talyx_runtime_retirement_receipt_configure(self.handle)!=0:raise RuntimeUnavailable()
+            except (AttributeError,RuntimeUnavailable):
+                lib.talyx_runtime_free(self.handle);self.handle=None;raise RuntimeUnavailable() from None
+        self.retirement_lifecycle=retirement_lifecycle
+        self.lifecycle_faults=0
+        if retirement_lifecycle:
+            try:
+                lib.talyx_runtime_retirement_lifecycle_abi.argtypes=[];lib.talyx_runtime_retirement_lifecycle_abi.restype=ctypes.c_uint32
+                lib.talyx_runtime_retirement_lifecycle_configure.argtypes=[ctypes.c_void_p];lib.talyx_runtime_retirement_lifecycle_configure.restype=ctypes.c_int32
+                if lib.talyx_runtime_retirement_lifecycle_abi()!=1 or lib.talyx_runtime_retirement_lifecycle_configure(self.handle)!=0:raise RuntimeUnavailable()
+                for name,args in (
+                    ("view",[ctypes.c_void_p,ctypes.c_uint64,ctypes.POINTER(ctypes.c_uint64),ctypes.c_size_t]),
+                    ("delivery_begin",[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64,ctypes.POINTER(ctypes.c_uint32),ctypes.c_size_t]),
+                    ("delivery_finish",[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64,ctypes.POINTER(ctypes.c_uint32),ctypes.c_size_t,ctypes.c_uint32]),
+                    ("delivery_fault",[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64]),
+                    ("socket_claim",[ctypes.c_void_p,ctypes.c_uint64]),
+                    ("socket_fault",[ctypes.c_void_p,ctypes.c_uint64])):
+                    op=getattr(lib,"talyx_runtime_retirement_"+("lifecycle_view" if name=="view" else name))
+                    op.argtypes=args;op.restype=ctypes.c_int32
             except (AttributeError,RuntimeUnavailable):
                 lib.talyx_runtime_free(self.handle);self.handle=None;raise RuntimeUnavailable() from None
         if compact_retention:
@@ -223,11 +241,45 @@ class NativeRuntime:
             os.close(fd);raise FrameUnavailable("runtime-adopt") from None
         if self.lib.talyx_runtime_socket_adopt(self.handle,key,fd)!=0:raise FrameUnavailable("runtime-adopt")
         self.sockets[key]=conn
+    def lifecycle_view(self,key):
+        self._owner()
+        if not self.retirement_lifecycle:raise RuntimeUnavailable()
+        raw=(ctypes.c_uint64*27)()
+        if self.lib.talyx_runtime_retirement_lifecycle_view(self.handle,key,raw,27)!=0 or raw[26]!=key:
+            raise RuntimeUnavailable()
+        return tuple(raw)
+    def lifecycle_fault(self,key,plan=None):
+        self.lifecycle_faults+=1
+        try:
+            if plan is None:self.lib.talyx_runtime_retirement_socket_fault(self.handle,key)
+            else:self.lib.talyx_runtime_retirement_delivery_fault(self.handle,key,plan)
+        except Exception:pass # no retry, no change to original callback/dispatch
     def free_socket(self,key,conn):
         self._owner()
-        if self.sockets.get(key) is not conn or self.lib.talyx_runtime_socket_free(self.handle,key)!=0:
-            raise RuntimeUnavailable()
+        if self.sockets.get(key) is not conn:raise RuntimeUnavailable()
+        if not self.retirement_lifecycle:
+            if self.lib.talyx_runtime_socket_free(self.handle,key)!=0:raise RuntimeUnavailable()
+            del self.sockets[key];return
+        # Original NativeSocket.close already unregistered exact selector and
+        # cleared handle; check this prior to claiming local owner release.
+        try:
+            if conn.handle or conn.read_registered or conn.write_registered:raise RuntimeUnavailable()
+            if self.lib.talyx_runtime_socket_free(self.handle,key)!=0:raise RuntimeUnavailable()
+            if self.lib.talyx_runtime_socket_count(self.handle)!=len(self.sockets)-1:
+                raise RuntimeUnavailable()
+        except Exception:
+            self.lifecycle_fault(key);raise
         del self.sockets[key]
+        # Evidence failure after verified original free is not a second free,
+        # and cannot turn a successful physical local drop into replay.
+        try:
+            view=self.lifecycle_view(key)
+            if view[2]!=2 or view[3]&2:raise RuntimeUnavailable()
+            if self.lib.talyx_runtime_retirement_socket_claim(self.handle,key)!=0:
+                raise RuntimeUnavailable()
+            view=self.lifecycle_view(key)
+            if view[2]!=3 or view[3]&2:raise RuntimeUnavailable()
+        except Exception:self.lifecycle_fault(key)
     def socket_count(self):
         self._owner()
         count=self.lib.talyx_runtime_socket_count(self.handle)

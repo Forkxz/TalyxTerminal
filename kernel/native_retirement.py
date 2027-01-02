@@ -17,6 +17,9 @@ class Retired:
     events:list=field(default_factory=list)
     poison:dict=field(default_factory=dict)
     slot:int=0
+    waiting_origin:int=0
+    lifecycle_key:int=0
+    lifecycle_plan:int=0
 
 class CompletedBitmap:
     """Exact lifetime-only set of original numeric completed keys, no reclaim."""
@@ -60,6 +63,7 @@ class NativeRetirement:
             lib.talyx_runtime_retire_commit.restype=ctypes.c_int32
             lib.talyx_runtime_retire_free.argtypes=[ctypes.c_void_p,ctypes.c_uint64];lib.talyx_runtime_retire_free.restype=ctypes.c_int32
         self.receipt_enabled=self.runtime is not None and self.runtime.retirement_receipt
+        self.lifecycle_enabled=self.runtime is not None and self.runtime.retirement_lifecycle
         self.receipt_confirmed=0;self.receipt_faults=0
         if self.receipt_enabled:
             lib.talyx_runtime_retirement_confirm.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64,ctypes.c_uint64,ctypes.c_uint32]
@@ -112,7 +116,8 @@ class NativeRetirement:
                 if i==3:
                     group=ledger.index[x.event.capability];group.remove(x.host_id)
                     if not group:del ledger.index[x.event.capability]
-        if i==0:result.waiting=[x.item for x in selection[1]]
+        if i==0:
+            result.waiting_origin=len(selection[0]);result.waiting=[x.item for x in selection[1]]
         elif i==1:result.calls=[(x.host_id,x.call,role) for x,role in selection]
         elif i==2:result.streams=[(x.host_id,x.stream,role) for x,role in selection]
         else:
@@ -214,6 +219,7 @@ class NativeRetirement:
                         raise ValueError("retirement receipt generation")
                 elif latest!=0:raise ValueError("retirement window receipt")
                 self.receipt_confirmed+=1
+                if self.runtime.retirement_lifecycle:result.lifecycle_key=key;result.lifecycle_plan=plan
             except Exception:
                 self.receipt_faults+=1;failed.update(valid);valid=[]
         if self.receipt_enabled and (failed or (mask and not committed)):
@@ -226,6 +232,15 @@ class NativeRetirement:
         # Quarantine only implicated domains, before growing any callback stack.
         for i in sorted(failed):result.poison[i]=self.ledgers[i].detach_poison()
         return result
+    def delivery_begin(self,result):
+        if not result.lifecycle_plan or result.poison:return None
+        try:
+            from .retirement_evidence import RetirementDelivery
+            return RetirementDelivery(self.runtime,result)
+        except Exception:
+            self.runtime.lifecycle_fault(result.lifecycle_key,result.lifecycle_plan)
+            return None
+
     def deliver_poison(self,result,index):
         if index in result.poison:self.ledgers[index].deliver_poison(result.poison[index])
     def finish(self,result):

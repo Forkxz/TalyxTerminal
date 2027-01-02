@@ -3,6 +3,8 @@ it runs no module code."""
 
 from __future__ import annotations
 
+from kernel.retirement_evidence import note_local_delivery
+
 import asyncio
 import contextlib
 import dataclasses
@@ -173,12 +175,17 @@ class PlatformEndpoint(Endpoint):
         kind = envelope["t"]
         if kind == "call":
             self.tasks[envelope["id"]] = asyncio.create_task(self._call(envelope, body))
+            note_local_delivery(self,envelope,True)
         elif kind == "sub":
             self.tasks[envelope["sub"]] = asyncio.create_task(self._stream(envelope, body))
+            note_local_delivery(self,envelope,True)
         elif kind in ("unsub", "cancel"):
             task = self.tasks.pop(envelope.get("sub") or envelope.get("id"), None)
             if task is not None:
-                task.cancel()
+                requested=task.cancel()
+                note_local_delivery(self,envelope,requested)
+            else:note_local_delivery(self,envelope,False)
+        else:note_local_delivery(self,envelope,False)
 
     async def _call(self, envelope: dict, body: bytes) -> None:
         name = envelope["cap"].removeprefix("platform.")
@@ -316,11 +323,13 @@ class InternalEndpoint(Endpoint):
     def deliver(self, envelope: dict, body: bytes = b"") -> None:
         future = self.pending.pop(envelope.get("id"), None)
         if future is None or future.done():
+            note_local_delivery(self,envelope,False)
             return
         if envelope["t"] == "result":
             future.set_result(body)
         else:
             future.set_exception(ContractError.from_dict(envelope["err"]))
+        note_local_delivery(self,envelope,True)
 
     async def call_raw(self, caller: dict, capability: str, value, *, endpoint: Endpoint | None = None,
                        host_id: str | None = None) -> bytes:

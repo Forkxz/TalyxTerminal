@@ -29,6 +29,9 @@ pub unsafe extern "C" fn talyx_runtime_socket_adopt(h: *mut c_void, key: u64, fd
         return -1;
     }
     r.sockets.insert(key, s);
+    if let Some(evidence) = &mut r.retirement_lifecycle {
+        evidence.adopted(key);
+    }
     0
 }
 
@@ -179,8 +182,12 @@ pub unsafe extern "C" fn talyx_runtime_socket_free(h: *mut c_void, key: u64) -> 
         return -1;
     }
     let r = unsafe { &mut *h.cast::<Runtime>() };
-    if r.sockets.remove(&key).is_none() {
+    let Some(socket) = r.sockets.remove(&key) else {
         return -1;
+    };
+    drop(socket);
+    if let Some(evidence) = &mut r.retirement_lifecycle {
+        evidence.dropped(key);
     }
     0
 }

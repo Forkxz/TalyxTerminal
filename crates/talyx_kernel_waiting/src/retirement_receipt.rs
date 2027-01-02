@@ -179,6 +179,13 @@ impl ReceiptFence {
         self.rows[i].phase = MIRROR_CONFIRMED;
         true
     }
+    pub(super) fn mirror_claim_exact(&self, key: u64, plan: u64) -> bool {
+        self.row(key)
+            .is_some_and(|row| row.phase == MIRROR_CONFIRMED && row.plan == plan && plan != 0)
+    }
+    pub(super) fn plan_for(&self, key: u64) -> Option<u64> {
+        self.row(key).map(|row| row.plan)
+    }
     fn view(&self, reg: &Registry, key: u64) -> Option<[u64; 8]> {
         let row = self.row(key)?;
         let actual_slot = reg.retired_slot(key)?;

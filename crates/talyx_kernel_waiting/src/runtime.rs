@@ -28,6 +28,7 @@ pub(super) struct Runtime {
     pub(super) events: Box<Events>,
     pub(super) plan: *mut c_void,
     pub(super) retirement_receipt: Option<super::retirement_receipt::ReceiptFence>,
+    pub(super) retirement_lifecycle: Option<super::retirement_lifecycle::LifecycleFence>,
     plan_id: u64,
     plan_mask: u32,
     pub(super) sockets: std::collections::BTreeMap<u64, Box<super::framing::socket::Socket>>,
@@ -352,6 +353,9 @@ pub unsafe extern "C" fn talyx_runtime_retire_prepare(
         r.plan_mask = mask;
         if let Some(fence) = &mut r.retirement_receipt {
             fence.prepared(key, slot, mask, next);
+        }
+        if let Some(evidence) = &mut r.retirement_lifecycle {
+            evidence.prepared(key, unsafe { (*out).counts });
         }
         next
     })
