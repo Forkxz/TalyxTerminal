@@ -2,6 +2,8 @@
 //! Reads use the existing real Host. Explicit user-initiated operations may open a saved
 //! record, create a scratch workspace, save only a new native layout, and revision-guard rename.
 //! It never registers itself as the platform window, starts modules, or overwrites a saved layout.
+#[cfg(feature = "fixture-native-plugins")]
+pub mod product;
 use crate::model::{
     Catalog, LoadedWorkspace, Module, NativeWorkspace, OpenRecord, SavedInfo, SavedList,
     validate_name,

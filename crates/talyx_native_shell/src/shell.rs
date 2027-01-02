@@ -81,6 +81,10 @@ struct MixedFixture {
 }
 pub struct Shell {
     integrated_preview: bool,
+    #[cfg(feature = "fixture-native-plugins")]
+    product_preview: Option<crate::product_workspace::ProductWorkspace>,
+    #[cfg(feature = "fixture-native-plugins")]
+    product_departure: Option<DepartureTarget>,
     #[cfg(feature = "fixture-workspace-preview")]
     focusing_original: bool,
     #[cfg(feature = "fixture-workspace-preview")]
@@ -228,6 +232,14 @@ impl Shell {
             Some(crate::fixture_developer_preview::DeveloperPreview::compatibility(snapshot));
         shell
     }
+    #[cfg(feature = "fixture-native-plugins")]
+    pub fn live_open_native_plugins(endpoint: Endpoint, snapshot: String, ticket: String) -> Self {
+        let mut shell = Self::live_open(endpoint, snapshot.clone());
+        shell.product_preview = Some(crate::product_workspace::ProductWorkspace::new(
+            snapshot, ticket,
+        ));
+        shell
+    }
     fn fixture_mode(&self) -> bool {
         #[cfg(feature = "fixture-native-editor")]
         let mixed = self.mixed_fixture.is_some() || self.market_preview.is_some();
@@ -245,7 +257,11 @@ impl Shell {
         let developer = self.developer_preview.is_some();
         #[cfg(not(feature = "fixture-developer-preview"))]
         let developer = false;
-        mixed || quant || agent || developer
+        #[cfg(feature = "fixture-native-plugins")]
+        let product = self.product_preview.is_some();
+        #[cfg(not(feature = "fixture-native-plugins"))]
+        let product = false;
+        mixed || quant || agent || developer || product
     }
     #[cfg(feature = "fixture-quant-preview")]
     fn quant_scope(&self) -> Option<SavedInfo> {
@@ -448,6 +464,10 @@ impl Shell {
         let worker = endpoint.as_ref().map(|e| ReadWorker::start(e.clone()));
         Self {
             integrated_preview: false,
+            #[cfg(feature = "fixture-native-plugins")]
+            product_preview: None,
+            #[cfg(feature = "fixture-native-plugins")]
+            product_departure: None,
             #[cfg(feature = "fixture-workspace-preview")]
             focusing_original: false,
             #[cfg(feature = "fixture-workspace-preview")]
@@ -640,6 +660,18 @@ impl Shell {
         self.refresh_catalog(true);
     }
     fn open_saved(&mut self, info: &SavedInfo) {
+        #[cfg(feature = "fixture-native-plugins")]
+        if self
+            .product_preview
+            .as_ref()
+            .is_some_and(|p| p.snapshot != info.snapshot_id || p.departed())
+        {
+            self.status = Some(
+                "Relaunch explicit native product preview to mount a fresh original window".into(),
+            );
+            return;
+        }
+
         #[cfg(feature = "fixture-workspace-preview")]
         if self.integrated_preview
             && self.screen != Screen::Workspace
@@ -1033,6 +1065,49 @@ impl Shell {
         self.name_dialog = Some(dialog);
     }
 
+    #[cfg(feature = "fixture-native-plugins")]
+    fn show_product_departure(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.product_departure else {
+            return;
+        };
+        let Some(product) = &mut self.product_preview else {
+            return;
+        };
+        if product.departed() {
+            self.product_departure = None;
+            match target {
+                DepartureTarget::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                DepartureTarget::CloseTab => {
+                    let active = self.active.take();
+                    self.workspaces.retain(|w| Some(&w.id) != active.as_ref());
+                    self.screen = Screen::Home;
+                }
+                DepartureTarget::Navigate(screen, attention) => {
+                    self.navigate(screen, attention, ctx)
+                }
+            }
+            return;
+        }
+        let mut confirm = false;
+        let mut stay = false;
+        egui::Window::new("Leave actual native product workspace").collapsible(false).resizable(false)
+            .anchor(Align2::CENTER_CENTER,Vec2::ZERO).default_width(470.).show(ctx,|ui|{
+            if product.leaving(){ui.spinner();ui.label("Draining original Agent presence and retiring actual window");}
+            else{
+                ui.label("This preview does not save the outer workspace yet. Already committed original plugin changes remain; local layout/selection changes are not saved. Resolve dirty documents and pending or uncertain requests before leaving.");
+                ui.horizontal(|ui|{
+                    confirm=ui.add_enabled(product.can_depart(),egui::Button::new("Leave preview")).clicked();
+                    stay=ui.button("Stay in workspace").clicked();
+                });
+            }
+        });
+        if stay {
+            self.product_departure = None;
+        }
+        if confirm {
+            product.begin_departure();
+        }
+    }
     fn ensure_logo(&mut self, ctx: &egui::Context) {
         if self.logo.is_some() {
             return;
@@ -1052,6 +1127,17 @@ impl Shell {
 
     #[cfg(feature = "fixture-native-editor")]
     fn request_departure(&mut self, target: DepartureTarget, ctx: &egui::Context) -> bool {
+        #[cfg(feature = "fixture-native-plugins")]
+        if self.product_preview.as_ref().is_some_and(|p| !p.departed()) {
+            if matches!(target, DepartureTarget::CloseWindow) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            if self.product_departure.is_none() {
+                self.product_departure = Some(target);
+            }
+            return true;
+        }
+
         #[cfg(feature = "fixture-workspace-preview")]
         if self.layout_pending {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2066,6 +2152,10 @@ impl Shell {
 
     fn workspace(&mut self, ui: &mut egui::Ui, p: Palette) {
         let fixture_mode = self.fixture_mode();
+        #[cfg(feature = "fixture-native-plugins")]
+        let product_mode = self.product_preview.is_some();
+        #[cfg(not(feature = "fixture-native-plugins"))]
+        let product_mode = false;
         #[cfg(feature = "fixture-quant-preview")]
         let quant_mode = self.quant_preview.is_some();
         #[cfg(not(feature = "fixture-quant-preview"))]
@@ -2159,7 +2249,7 @@ impl Shell {
         ui.horizontal(|ui| {
             ui.heading(&w.title);
             ui.label(
-                RichText::new(if self.integrated_preview {
+                RichText::new(if product_mode {"Actual native plugin workspace · original Host"} else if self.integrated_preview {
                     "Integrated saved workspace · compatibility preview"
                 } else if editor_mode {
                     "Explicit disposable mixed editor"
@@ -2459,7 +2549,19 @@ Worker digest {}",proof.boot,proof.presentation,proof.module_generation,proof.wo
             return;
         }
         if w.saved {
-            if matches!(
+            #[cfg(feature = "fixture-native-plugins")]
+            let actual_owner = self
+                .product_preview
+                .as_ref()
+                .is_some_and(|p| p.actual_owner());
+            #[cfg(not(feature = "fixture-native-plugins"))]
+            let actual_owner = false;
+            if actual_owner {
+                ui.colored_label(
+                    p.success,
+                    "Original Host confirms this actual native workspace window",
+                );
+            } else if matches!(
                 preview_state,
                 PreviewState::Current {
                     ordinary_busy: true
@@ -2470,7 +2572,8 @@ Worker digest {}",proof.boot,proof.presentation,proof.module_generation,proof.wo
                     "Another Host window or unsaved session is active · saved layout only",
                 );
             }
-            ui.label(RichText::new(if self.integrated_preview {"Saved v6 Dock · five original module scopes · divider geometry only"}
+            ui.label(RichText::new(if product_mode {"Saved v6 Dock · actual independent native plugin mounts · outer save not yet enabled"}
+                else if self.integrated_preview {"Saved v6 Dock · five original module scopes · divider geometry only"}
                 else if quant_mode {"Saved v6 Dock · exact Quant scope · read-only local selection"}
                 else if agent_mode {"Saved v6 Dock · exact Agent metadata scope · no conversation content"}
                 else if developer_mode {"Saved v6 Dock · exact Developer reference scope · no source access"}
@@ -2655,6 +2758,23 @@ Worker digest {}",proof.boot,proof.presentation,proof.module_generation,proof.wo
             );
             let content = Rect::from_min_max(bar.left_bottom(), r.max);
             if let Some(panel) = w.panels.iter().find(|p| p.id == g.active) {
+                #[cfg(feature = "fixture-native-plugins")]
+                if let Some(product) = &mut self.product_preview {
+                    let rect = content.shrink(10.);
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt((&w.id, &panel.id, "actual-native-product"))
+                            .max_rect(rect),
+                        |child| {
+                            child.set_clip_rect(rect);
+                            if !product.panel(child, panel, w.selected.as_ref() == Some(&panel.id))
+                            {
+                                child.label("Unsupported actual native module mount");
+                            }
+                        },
+                    );
+                    continue;
+                }
                 #[cfg(feature = "fixture-quant-preview")]
                 if let Some(preview) = &mut self.quant_preview
                     && (!self.integrated_preview || panel.kind == "module:quant")
@@ -2993,6 +3113,39 @@ impl eframe::App for Shell {
         {
             self.refresh_catalog(true);
         }
+        #[cfg(feature = "fixture-native-plugins")]
+        if self.product_preview.is_some() {
+            let claim = if self.screen == Screen::Workspace
+                && self.catalog_valid
+                && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false))
+            {
+                self.workspaces
+                    .iter()
+                    .find(|w| Some(&w.id) == self.active.as_ref())
+                    .filter(|w| {
+                        matches!(
+                            self.catalog.preview_state(w, self.catalog_valid),
+                            PreviewState::Current { .. }
+                        )
+                    })
+                    .cloned()
+                    .zip(self.endpoint.clone())
+            } else {
+                None
+            };
+            let product = self.product_preview.as_mut().unwrap();
+            if let Some((workspace, endpoint)) = claim {
+                if workspace
+                    .info
+                    .as_ref()
+                    .is_some_and(|i| i.snapshot_id == product.snapshot)
+                {
+                    product.prepare(endpoint, &workspace, &self.catalog);
+                }
+            } else if product.started() && !product.departed() {
+                product.retire();
+            }
+        }
         #[cfg(feature = "fixture-native-editor")]
         if self.mixed_fixture.is_some() {
             let scope = self.mixed_scope();
@@ -3113,6 +3266,25 @@ impl eframe::App for Shell {
             self.request_departure(DepartureTarget::CloseWindow, ui.ctx());
         }
         self.render(ui);
+        #[cfg(feature = "fixture-native-plugins")]
+        if self.product_preview.is_some() {
+            let grid = self
+                .workspaces
+                .iter()
+                .find(|w| Some(&w.id) == self.active.as_ref())
+                .and_then(|w| w.grid())
+                .map(|g| g.encode());
+            if self.screen == Screen::Workspace
+                && let Some(grid) = grid
+            {
+                self.product_preview.as_mut().unwrap().presented(grid);
+            }
+            self.show_product_departure(ui.ctx());
+            self.registry.dispose_all();
+            self.native_owner = None;
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            return;
+        }
         #[cfg(feature = "fixture-workspace-preview")]
         self.review_layout(ui.ctx());
         #[cfg(feature = "fixture-native-editor")]

@@ -1,0 +1,56 @@
+"""Real private product admission; no fake workspace shown or module mount."""
+from __future__ import annotations
+import json, os, socket, subprocess, sys, tempfile, time
+from pathlib import Path
+import httpx
+from websockets.sync.client import connect
+from live_native_integrated_workspace import wire
+import native_shell_preview as launch
+
+def main():
+    mode="native-plugins"
+    with tempfile.TemporaryDirectory(prefix="talyx-native-market-preview-") as folder, socket.socket() as reserved:
+        profile=Path(folder)
+        reserved.bind(("127.0.0.1",0))
+        port=reserved.getsockname()[1]
+        fd,writer=os.pipe()
+        env=launch.child_environment(profile);env[launch.MODES[mode][3]]="yes"
+        report=Path(sys.argv[1])
+        with (profile/"host.log").open("wb") as log:
+            host=subprocess.Popen([sys.executable,str(launch.SCRIPT),"--internal-demo",mode,str(profile),str(reserved.fileno()),str(writer)],cwd=launch.ROOT,env=env,
+                pass_fds=(reserved.fileno(),writer),stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+            workers=launch.OwnedWorkers(host)
+            os.close(writer);reserved.close()
+            try:
+                identity=launch.read_identity(fd,host,time.monotonic()+100,mode)
+                ticket=identity.pop("layoutTicket")
+                assert workers.verified(identity["workers"].values())
+                health=launch.await_health(identity,host,time.monotonic()+10,mode)
+                base=f"http://127.0.0.1:{port}"
+                with connect(f"ws://127.0.0.1:{port}/ws/bridge",origin=base,proxy=None) as ws, httpx.Client(trust_env=False,timeout=5) as client:
+                    welcome=json.loads(ws.recv(timeout=3).split(b"\n",1)[0])
+                    saved=wire(ws,"platform.workspace.load",{"snapshotId":identity["snapshot"]})
+                    scope={"snapshot":identity["snapshot"],"revision":identity["revision"]}
+                    headers={"x-talyx-session":welcome["session"]}
+                    url=base+"/_disposable/native-product-claim"
+                    wrong=client.post(url,headers=headers,json={"ticket":"0"*64,**scope})
+                    assert wrong.status_code==403,(wrong.status_code,wrong.text)
+                    assert client.post(url,headers={"x-talyx-session":"foreign"},json={"ticket":ticket,**scope}).status_code==403
+                    assert client.post(url,headers=headers,json={"ticket":ticket,**scope,"revision":"0"*64}).status_code==403
+                    receipt=client.post(url,headers=headers,json={"ticket":ticket,**scope})
+                    assert receipt.status_code==200,receipt.text
+                    data=receipt.json()
+                    assert data["workspaceId"]==saved["workspaceId"] and data["bootId"]==welcome["bootId"]
+                    assert {m:v["pid"] for m,v in data["modules"].items()}==identity["workers"]
+                    assert client.post(url,headers=headers,json={"ticket":ticket,**scope}).status_code==403
+                    # Before a genuine UI mount, even authorized selected bridge
+                    # cannot perform a plugin private read. No fake shown frame.
+                    denied=client.post(base+"/m/agent/conversation",headers={**headers,"x-talyx-workspace":saved["workspaceId"]},json={"operation":"list","value":{}})
+                    assert denied.status_code==403,denied.text
+                    report.write_text(json.dumps({"originalWorkerCount":len(data["modules"]),"exactBoot":True,"wrongTicket":403,"foreignSession":403,"wrongRevision":403,"replay":403,"premount":403},indent=2))
+                    print("PASS real original Host/5 worker private claim, foreign/replay and unmounted operation denied",flush=True)
+            finally:
+                os.close(fd)
+                launch.stop(host);assert workers.finish()["allExited"]
+                if not report.exists():print((profile/"host.log").read_text()[-6000:],flush=True)
+if __name__=="__main__":main()

@@ -36,3 +36,6 @@ mod fixture_agent_preview;
 
 #[cfg(feature = "fixture-developer-preview")]
 mod fixture_developer_preview;
+
+#[cfg(feature = "fixture-native-plugins")]
+pub mod product_workspace;

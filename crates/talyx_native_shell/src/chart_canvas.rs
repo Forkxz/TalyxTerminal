@@ -115,6 +115,71 @@ impl CanvasWorker {
             None,
         )
     }
+    /// Actual original normal Chart stream under the genuine native
+    /// window's existing authorized session. Same Canvas/FeedBatch/scene,
+    /// no second read-only observer owner and no private route fallback.
+    #[cfg(feature = "fixture-native-plugins")]
+    fn product(
+        endpoint: Endpoint,
+        request: CanvasRequest,
+        session: String,
+        live: Arc<AtomicBool>,
+    ) -> Self {
+        let (tx, rx) = mpsc::sync_channel(128);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = stop.clone();
+        thread::spawn(move || {
+            let _ = tx.send(CanvasEvent::Reset(
+                "Connecting original native window Chart stream",
+            ));
+            let url = match transport::chart_url(
+                &endpoint.chart_origin(),
+                &request.scope.workspace_id,
+                &request.chart_id,
+                &session,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = tx.send(CanvasEvent::Failed(e.into()));
+                    return;
+                }
+            };
+            let source = transport::spawn(Source::Live(url));
+            while live.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
+                let event = match source.rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Event::Connecting) => continue,
+                    Ok(Event::Connected) => CanvasEvent::Verified,
+                    Ok(Event::Data(message)) => {
+                        if let Message::Frame(Frame::Document {
+                            document, revision, ..
+                        }) = message.as_ref()
+                        {
+                            if document.id != request.chart_id
+                                || request.expected_revision.is_some_and(|r| r != *revision)
+                            {
+                                let _ = tx.send(CanvasEvent::Failed(
+                                    "Original window Chart identity/revision changed".into(),
+                                ));
+                                return;
+                            }
+                        }
+                        CanvasEvent::Data(message)
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    _ => {
+                        let _ = tx.send(CanvasEvent::Failed(
+                            "Original window Chart stream stopped; no replay".into(),
+                        ));
+                        return;
+                    }
+                };
+                if tx.send(event).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { rx, stop }
+    }
     fn spawn(
         endpoint: Endpoint,
         request: CanvasRequest,
@@ -353,6 +418,20 @@ impl Canvas {
     pub fn new(endpoint: Endpoint, request: CanvasRequest) -> Self {
         Self::from_worker(
             CanvasWorker::start(endpoint, request.clone()),
+            request,
+            #[cfg(feature = "fixture-recorded-market")]
+            None,
+        )
+    }
+    #[cfg(feature = "fixture-native-plugins")]
+    pub(crate) fn new_product(
+        endpoint: Endpoint,
+        request: CanvasRequest,
+        session: String,
+        live: Arc<AtomicBool>,
+    ) -> Self {
+        Self::from_worker(
+            CanvasWorker::product(endpoint, request.clone(), session, live),
             request,
             #[cfg(feature = "fixture-recorded-market")]
             None,

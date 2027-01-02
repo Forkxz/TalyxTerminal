@@ -734,6 +734,9 @@ def create_app(host: Host) -> FastAPI:
                     host.desktop_channel.handle_frame(window, envelope, is_desktop_host=is_desktop_host)
                     continue
                 try:
+                    product_guard = getattr(host, "native_product_guard", None)
+                    if product_guard is not None:
+                        product_guard.frame(window, envelope, body)
                     host.router.receive(window, envelope, body)
                 except ContractError as exc:
                     if envelope.get("t") in ("call", "sub"):
@@ -763,6 +766,9 @@ def create_app(host: Host) -> FastAPI:
             except TimeoutError:
                 raise ContractError("unavailable",
                                     t("{module_id} did not finish starting within {READY_SECONDS} s", module_id=module_id, READY_SECONDS=f'{READY_SECONDS:g}')) from None
+        product_guard = getattr(host, "native_product_guard", None)
+        if product_guard is not None:
+            product_guard.private(session, module_id, request_headers)
         routes = (process.ready_info or {}).get("routes") if process is not None and process.state == "ready" else None
         if routes is None:
             raise ContractError("unavailable", t("{module_id} is not running or has no private routes", module_id=module_id))
@@ -773,6 +779,9 @@ def create_app(host: Host) -> FastAPI:
     @app.api_route("/m/{module_id}/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
     async def private_route(module_id: str, path: str, request: Request):
         try:
+            product_guard = getattr(host, "native_product_guard", None)
+            if product_guard is not None and product_guard.selected(request.headers.get("x-talyx-session")):
+                product_guard.http_scope(request.headers.get("x-talyx-session"), module_id, path, request.method, await request.body())
             address, extra = await private_target(module_id, request.headers)
         except ContractError as exc:
             return failed(exc, 403 if exc.code == "permission_denied" else 503)
@@ -819,6 +828,9 @@ def create_app(host: Host) -> FastAPI:
                          "talyx-preview-pid", "talyx-preview-digest")
         try:
             try:
+                product_guard = getattr(host, "native_product_guard", None)
+                if product_guard is not None:
+                    product_guard.socket_scope(session, module_id, path)
                 address, extra = await private_target(module_id, {
                     "x-talyx-session": session, "x-talyx-workspace": claimed})
                 workspace_id = extra["x-talyx-workspace"]

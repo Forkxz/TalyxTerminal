@@ -155,3 +155,93 @@ with EPERM. No sandbox bypass and no real Electron/Chromium original GUI
 reopen was claimed. The actual original Host schema/loads and exact
 original focus refusal are verified; full original Electron GUI remains
 unverified. Native candidate is still preview, not production replacement.
+
+## Product Gate 2 — actual separate native plugin workbenches in one Dock
+
+Run the original disposable source entry point (Linux/Xvfb or an authorized
+local Linux display, exact locked build dependencies):
+
+```sh
+python scripts/native_shell_preview.py --confirm-disposable --demo native-plugins
+```
+
+This is not the old five-pane metadata-only compatibility mode. One actual
+native main window paints all five saved v6 singleton Dock groups, then
+opens **its own original authenticated Host window bridge** and uses the
+original `platform.workspace.shown` action. It waits for its exact original
+`platform.workspace.windows` inventory before enabling the real controllers.
+Original Host permissions, caller stamping, routing, private route proxy
+and worker authentication are unchanged. The private disposable claim is
+one-time and additionally bound to the original saved workspace digest,
+Host boot, ready official worker identities and exact chart slot. No
+desktop secret, fake Electron window, generic shell registration or real
+user profile is permitted. The bridge is intentionally fixture-only,
+not a production bulk route/privilege grant.
+
+One Rust Shell owns the shared panel layout/transport/lifecycle; it does not
+copy plugin business logic. The exact pins used in this gate are:
+
+| Domain | Native crate / revision | Real integrated surface |
+|---|---|---|
+| Chart | `talyx-chart-native` `693e876c82f1b8c85438c0e3f62ab059f747f140` | Existing shared ChartScene/transport; original ordinary Chart worker read stream, 120 actual closed synthetic bars; read-only here |
+| Market | Original unchanged module and local synthetic source fixture | Original public local watchlist/source reads; no provider migration or provider writes |
+| Quant | `talyx-quant-native` `6bef175ad46c5bb70807f77523ad12b86208e8ad` | Actual native object/research workbench, original typed actions/private routes and events |
+| Agent | `talyx-agent-native` `9ae8d955ae0214fcd6e963b8d357da25e8b63389` | Actual native chat/bot presenter and scoped original private routes/events/presence; no provider/model execution in this fixture |
+| Developer | `talyx-developer-native` `d4d72dcec2021e21408c7afa0959c8260925e604` | Actual main native Workbench with original project documents, private actions/routes/events |
+
+Pins are fixed and independently owned. Later plugin-branch progress is not
+silently folded into this accepted surface. Exact single egui 0.37
+dependency identity. Separate module transport-free APIs remain reusable;
+Host owns the authorization boundary. Native scopes and one-time
+presentation generation are retired, not replayed. Fresh original catalog
+worker mismatch retires the old native window. In-flight receipt loss is
+reported unknown rather than falsely not-started. Outer Save is
+**deliberately not enabled** for this mode. Local layout/selection capture is
+not falsely claimed persisted, and leave explicitly distinguishes already
+committed plugin effects from unsaved outer workspace state.
+
+Actual physical GUI evidence uses the own-profile launcher and real
+original official Host and five workers. Independent original
+`workspace.windows` confirms moduleInstances exactly 1 for each of the
+five modules, with genuine session (raw token not archived). Actual
+original readbacks establish:
+
+* Agent: same existing exact conversation id renamed using the pinned
+  native control, no model or network execution.
+* Quant: edited existing object through pinned native draft and explicit
+  Save edits; original list record unchanged until physical Save, then
+  same object version 2 to 3 and requested fixture name.
+* Developer: edited existing synthetic second file via pinned native text
+  buffer; on-disk bytes unchanged until physical Save, then exact new text;
+  first file untouched.
+* Original workspace snapshot/digest and actual original Chart raw
+  current/saved rows plus Market watchlist data unchanged. Real explicit
+  leave retires original presence, native window and Host exit 0;
+  descendant worker cleanup and private profile removal verified.
+* Actual private claim oracle: original boot and all five actual worker
+  identities, wrong ticket / foreign session / wrong saved revision /
+  replay / action before real mount all refused. No fake shown frame.
+
+Reproduction: run `crates/talyx_native_shell/tests/live_native_product_claim.py`
+(with repository SDK, scripts and test directory on PYTHONPATH in the
+locked Host venv); run
+`crates/talyx_native_shell/tests/live_native_product_workspace.py <new-output-dir>`
+on an owned Linux Xvfb display with `TALYX_NATIVE_DISPOSABLE_LAUNCHER=yes`.
+The latter uses physical XTEST controls and independent original read APIs,
+not a bypass of the native UI. Set `TALYX_PRODUCT_RESTART_TEST=yes` for the
+owned Quant-worker restart retirement case. Original Electron/Chromium
+launch remains unverified (normal sandbox process singleton socket EPERM
+described under Gate 1); Mac/Windows packaging/GUI remains unverified.
+
+What still blocks a product replacement: actual multi-module
+prepare/settle/capture/onSaved and compensating rollback on one original
+workspace save transaction, including shared Chart's editor ownership,
+Developer checkpoints, exact Quant/Agent local capture and unchanged Market
+navigation state. The earlier special Chart+Market editor/save labs are
+not that full participant transaction. Original private interactive
+Notebook/kernel and Developer language WebSockets, genuine compatibility
+handoffs and Agent model execution are not claimed integrated here; no
+fake connected socket or provider access. The next product milestone owns
+the common workspace transaction/lifecycle; independent plugin branches
+continue their remaining domain/backend migration. Electron remains the
+default application until functional acceptance.

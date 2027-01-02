@@ -19,6 +19,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "crates/talyx_native_shell/tests"
 MODES = {
+    "native-plugins": (("market", "chart", "quant", "agent", "developer"), "fixture-native-plugins", "--disposable-native-plugins", "TALYX_NATIVE_DISPOSABLE_PLUGINS"),
     "workspace": (("market", "chart", "quant", "agent", "developer"), "fixture-workspace-preview", "--disposable-workspace-preview", "TALYX_NATIVE_DISPOSABLE_WORKSPACE"),
     "chart-market": (("market", "chart"), "fixture-native-editor", "--disposable-mixed-preview", "TALYX_NATIVE_DISPOSABLE_EDITOR"),
     "quant": (("market", "quant"), "fixture-quant-preview", "--disposable-quant-preview", "TALYX_NATIVE_DISPOSABLE_QUANT"),
@@ -88,7 +89,11 @@ def prepare(profile: Path, data: Path, mode: str) -> Path:
         project.mkdir(mode=0o700)
         (project / "first.txt").touch()
         (project / "second.txt").touch()
-        os.environ["TALYX_NATIVE_DEMO_PROJECT"] = str(project)
+        if mode!="native-plugins":
+            os.environ["TALYX_NATIVE_DEMO_PROJECT"] = str(project)
+        else:
+            (project/"first.txt").write_text("synthetic native Developer document\n",encoding="utf-8")
+            (project/"second.txt").write_text("second synthetic document\n",encoding="utf-8")
     os.environ[opt_in] = "yes"
     os.environ["TALYX_NATIVE_DEMO_AUDIT"] = str(profile / "worker-audit.log")
     (official / "sitecustomize.py").write_text("from scripts.native_shell_demo import install_audit\ninstall_audit()\n")
@@ -129,26 +134,26 @@ async def seed(host, profile: Path, data: Path, mode: str):
         return await host.internal.call(caller(ws),cap,body)
 
     all_panels=[]
-    if mode in ("quant","workspace"):
+    if mode in ("quant","workspace","native-plugins"):
         first=await call("quant.create_object",{"kind":"signal","name":"Demo Momentum"})
         first=await call("quant.update_object",{"objectId":first["objectId"],"expectedVersion":first["version"],"name":"Demo Momentum v2"})
         await call("quant.create_object",{"kind":"strategy","preset":"strategy_ma_cross","name":"Demo Crossover"})
         all_panels.append(panel("quant-panel","quant","quant.workspace",
             {"objectId":first["objectId"],"view":"work","side":"none"},"Quant"))
-    if mode in ("agent","workspace"):
+    if mode in ("agent","workspace","native-plugins"):
         first=(await call("agent.chat",{"operation":{"op":"create","title":"Demo Research"}}))["result"]
         await call("agent.chat",{"operation":{"op":"update","conversationId":first["id"],"changes":{"pinned":True}}})
         other=(await call("agent.chat",{"operation":{"op":"create","title":"Demo Review"}}))["result"]
         await call("agent.chat",{"operation":{"op":"update","conversationId":other["id"],"changes":{"archived":True}}})
         all_panels.append(panel("agent-panel","agent","agent.chat",{"mode":"chats","conversationId":first["id"]},"Agent"))
-    if mode in ("developer","workspace"):
+    if mode in ("developer","workspace","native-plugins"):
         project=profile/"fixture-project"
         ref=await call("developer.projects.open",{"directory":str(project),"name":"Synthetic project"})
         pid=ref["projectId"]
         sources=[{"kind":"file","uri":p.as_uri(),"projectId":pid} for p in (project/"first.txt",project/"second.txt")]
         all_panels.append(panel("developer-panel","developer","developer.main",
             {"view":"editor","activeProjectId":pid,"sources":sources,"activeSource":sources[1],"treeWidth":240},"Developer"))
-    if mode in ("chart-market","workspace"):
+    if mode in ("chart-market","workspace","native-plugins"):
         symbol=json.loads((data/"modules/market/native-market-fixture-scope.json").read_text())["instrumentId"]
         await call("market.write_watchlist",{"operation":{"op":"create","name":"Demo BTC",
             "sections":[{"name":"Local","symbols":[symbol]}]}})
@@ -172,7 +177,7 @@ async def seed(host, profile: Path, data: Path, mode: str):
             panel("market-panel","market","market.main",{"area":"watchlists","market":"a-shares","page":"overview",
                 "list":"mine","mode":"conditions","data":"sources","getTab":"history"},"Market")]
     layout=saved_layout(*all_panels)
-    if mode=="workspace":
+    if mode in ("workspace","native-plugins"):
         # Real Dockview v6 nested grid: left 55% Chart, right 45% Market/
         # Quant and Agent/Developer stacked. Every group has its own actual
         # visible module; Developer's persisted active scope exact.

@@ -23,8 +23,14 @@ fixture-agent-preview = []
 fixture-developer-preview = []
 # Integrated original-worker workspace compatibility preview, never a writer.
 fixture-workspace-preview = ["fixture-native-editor", "fixture-quant-preview", "fixture-agent-preview", "fixture-developer-preview"]
+# Real independent plugin crate integration, selected only by explicit
+# disposable original-Host product launch, not the default application.
+fixture-native-plugins = ["fixture-workspace-preview", "dep:talyx-quant-native", "dep:talyx-agent-native", "dep:talyx-developer-native"]
 
 [dependencies]
+talyx-quant-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "6bef175ad46c5bb70807f77523ad12b86208e8ad", default-features = false, optional = true }
+talyx-agent-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "9ae8d955ae0214fcd6e963b8d357da25e8b63389", optional = true }
+talyx-developer-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "d4d72dcec2021e21408c7afa0959c8260925e604", optional = true }
 talyx-chart-native = { git = "https://github.com/Forkxz/TalyxTerminal.git", rev = "693e876c82f1b8c85438c0e3f62ab059f747f140", default-features = false }
 egui-charts = { git = "https://github.com/userFRM/egui-charts.git", rev = "125bae96e92a5720a72c5bd3d6ee35f0c781bd62", default-features = false, features = ["widget", "studies", "drawings", "timezones"] }
 eframe = { version = "=0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }

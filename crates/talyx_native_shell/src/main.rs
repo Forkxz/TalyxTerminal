@@ -7,6 +7,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut check_host = false;
     #[cfg(feature = "fixture-workspace-preview")]
     let mut disposable_workspace = false;
+    #[cfg(feature = "fixture-native-plugins")]
+    let mut disposable_native_plugins = false;
     #[cfg(feature = "fixture-quant-preview")]
     let mut disposable_quant = false;
     #[cfg(feature = "fixture-agent-preview")]
@@ -24,6 +26,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--check-host" => check_host = true,
             #[cfg(feature = "fixture-workspace-preview")]
             "--disposable-workspace-preview" => disposable_workspace = true,
+            #[cfg(feature = "fixture-native-plugins")]
+            "--disposable-native-plugins" => disposable_native_plugins = true,
             #[cfg(feature = "fixture-quant-preview")]
             "--disposable-quant-preview" => disposable_quant = true,
             #[cfg(feature = "fixture-agent-preview")]
@@ -141,6 +145,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("Explicit integrated disposable workspace requires exact Host, snapshot and private opt-in".into());
     }
+    #[cfg(feature = "fixture-native-plugins")]
+    if disposable_native_plugins
+        && (check_host
+            || host.is_none()
+            || snapshot.is_none()
+            || disposable_workspace
+            || disposable_editor.is_some()
+            || disposable_preview
+            || disposable_quant
+            || disposable_agent
+            || disposable_developer
+            || std::env::var("TALYX_NATIVE_DISPOSABLE_PLUGINS").as_deref() != Ok("yes"))
+    {
+        return Err("Actual native product requires explicit disposable original Host, snapshot and private pipe".into());
+    }
     if check_host {
         let host = host.ok_or("--check-host requires --host")?;
         let mut bridge = Endpoint::new(&host, &origin)?.connect()?;
@@ -233,6 +252,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         fixture
     };
+    #[cfg(feature = "fixture-native-plugins")]
+    let fixture = if disposable_native_plugins {
+        use std::io::BufRead;
+        let mut ticket = String::new();
+        std::io::stdin().lock().read_line(&mut ticket)?;
+        let ticket = ticket.trim().to_owned();
+        if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Private product ticket refused".into());
+        }
+        Some(Shell::live_open_native_plugins(
+            Endpoint::new(host.as_deref().unwrap(), &origin)?,
+            snapshot.clone().unwrap(),
+            ticket,
+        ))
+    } else {
+        fixture
+    };
     let shell = if let Some(fixture) = fixture {
         fixture
     } else {
@@ -244,7 +280,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     #[cfg(feature = "fixture-workspace-preview")]
-    let initial_size = if disposable_workspace {
+    let initial_size = if disposable_workspace
+        || cfg!(feature = "fixture-native-plugins") && {
+            #[cfg(feature = "fixture-native-plugins")]
+            {
+                disposable_native_plugins
+            }
+            #[cfg(not(feature = "fixture-native-plugins"))]
+            {
+                false
+            }
+        } {
         [1720.0, 980.0]
     } else {
         [1180.0, 760.0]

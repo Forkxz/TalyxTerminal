@@ -94,11 +94,16 @@ def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None
             if mode:
                 app=create_app(host)
                 layout_authority=None
+                product_guard=None
                 if mode=="workspace":
                     from native_layout_demo import install
                     layout_authority={"ticket":secrets.token_hex(32)}
                     rollback_probe=(profile/"layout-rollback-probe.txt") if os.environ.get("TALYX_NATIVE_LAYOUT_ROLLBACK_TEST")=="yes" else None
                     install(app,host,layout_authority,rollback_probe=rollback_probe)
+                elif mode=="native-plugins":
+                    from native_product_demo import ProductGuard,install
+                    product_guard=ProductGuard(host,profile,secrets.token_hex(32))
+                    install(app,host,product_guard)
                 class DemoServer(HostServer):
                     seeded=False
                     async def main_loop(self):
@@ -109,6 +114,10 @@ def host_child(profile: Path, socket_fd: int, identity_fd: int, mode: str | None
                                 layout_authority["scope"]={"snapshot":result["snapshot"],"revision":result["revision"],
                                     "workspace":saved["workspaceId"],"name":saved["name"]}
                                 write_identity({"demo":mode,**result,"layoutTicket":layout_authority["ticket"]})
+                            elif product_guard is not None:
+                                saved=await host.workspaces.load(result["snapshot"])
+                                product_guard.scope={"snapshot":result["snapshot"],"revision":result["revision"],"workspace":saved["workspaceId"]}
+                                write_identity({"demo":mode,**result,"layoutTicket":product_guard.ticket})
                             else:write_identity({"demo":mode,**result})
                             self.seeded=True
                         except Exception as exc:
@@ -243,8 +252,8 @@ def read_identity(fd: int, child: subprocess.Popen, deadline: float, mode: str |
     identity = json.loads(data)
     expected={"pid","instance","port"}
     if mode: expected|={"demo","snapshot","revision","workers"}
-    if mode=="workspace":expected|={"layoutTicket"}
-    if mode=="workspace" and not re.fullmatch(r"[0-9a-f]{64}",str(identity.get("layoutTicket",""))):
+    if mode in ("workspace","native-plugins"):expected|={"layoutTicket"}
+    if mode in ("workspace","native-plugins") and not re.fullmatch(r"[0-9a-f]{64}",str(identity.get("layoutTicket",""))):
         raise RuntimeError("Invalid private layout authority")
     if set(identity)!=expected or identity["pid"]!=child.pid:
         raise RuntimeError("Private Host identity mismatch")
@@ -310,7 +319,7 @@ def run_preview(args, report: dict) -> int:
                       build="cargo build --release --locked --offline --no-default-features --bin talyx-native-shell")
         if args.demo:
             report["build"] += f" --features {MODES[args.demo][1]} --jobs 1"
-        prefix="talyx-native-market-preview-" if args.demo in ("chart-market","quant","workspace") else "talyx-native-preview-"
+        prefix="talyx-native-market-preview-" if args.demo in ("chart-market","quant","workspace","native-plugins") else "talyx-native-preview-"
         with tempfile.TemporaryDirectory(prefix=prefix) as folder:
             profile=Path(folder)
             if args.demo:

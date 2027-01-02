@@ -2593,6 +2593,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "talyx-agent-native"
+version = "0.1.0"
+source = "git+https://github.com/Forkxz/TalyxTerminal.git?rev=9ae8d955ae0214fcd6e963b8d357da25e8b63389#9ae8d955ae0214fcd6e963b8d357da25e8b63389"
+dependencies = [
+ "egui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "talyx-chart-native"
 version = "0.1.0"
 source = "git+https://github.com/Forkxz/TalyxTerminal.git?rev=693e876c82f1b8c85438c0e3f62ab059f747f140#693e876c82f1b8c85438c0e3f62ab059f747f140"
@@ -2611,6 +2621,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "talyx-developer-native"
+version = "0.1.0"
+source = "git+https://github.com/Forkxz/TalyxTerminal.git?rev=d4d72dcec2021e21408c7afa0959c8260925e604#d4d72dcec2021e21408c7afa0959c8260925e604"
+dependencies = [
+ "egui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "talyx-native-shell"
 version = "0.1.0"
 dependencies = [
@@ -2624,11 +2644,25 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "talyx-agent-native",
  "talyx-chart-native",
+ "talyx-developer-native",
+ "talyx-quant-native",
  "tungstenite",
  "ureq",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "talyx-quant-native"
+version = "0.1.0"
+source = "git+https://github.com/Forkxz/TalyxTerminal.git?rev=6bef175ad46c5bb70807f77523ad12b86208e8ad#6bef175ad46c5bb70807f77523ad12b86208e8ad"
+dependencies = [
+ "chrono",
+ "egui",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
