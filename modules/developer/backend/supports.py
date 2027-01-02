@@ -8,6 +8,7 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from . import templates as builtin_templates
+from .native_packaging import native_packaging
 
 
 class DevelopmentSupports:
@@ -19,6 +20,9 @@ class DevelopmentSupports:
         document = self.documents.record(document_id)
         project_id = document["context"]["projectId"]
         project = self.projects.get(project_id) if project_id else None
+        native = native_packaging()
+        if native is not None:
+            return native.support_applicable(self.developer.implementations("development_support"), document, project, fnmatch.fnmatchcase)
         result = []
         for item in self.developer.implementations("development_support"):
             applies = item["descriptor"].get("appliesTo", {})
@@ -37,6 +41,9 @@ class DevelopmentSupports:
 
     def list_templates(self) -> list[dict]:
         """Built-in Developer templates followed by all enabled modules' declared templates."""
+        native = native_packaging()
+        if native is not None:
+            return native.support_catalog(self.developer.implementations("development_support"), builtin_templates.BUILTIN_TEMPLATES, True)
         result = [dict(item) for item in builtin_templates.BUILTIN_TEMPLATES]
         for item in self.developer.implementations("development_support"):
             desc = item.get("descriptor") or {}
@@ -58,6 +65,9 @@ class DevelopmentSupports:
 
     def list_entries(self) -> list[dict]:
         """All enabled modules' declared code/script authoring entries."""
+        native = native_packaging()
+        if native is not None:
+            return native.support_catalog(self.developer.implementations("development_support"), (), False)
         result = []
         for item in self.developer.implementations("development_support"):
             desc = item.get("descriptor") or {}
@@ -77,6 +87,23 @@ class DevelopmentSupports:
                 })
         return result
 
+    def _admission(self, module_id: str, support_id: str, requested_id: str, *, template: bool) -> str:
+        implementations = self.developer.implementations("development_support")
+        native = native_packaging()
+        if native is not None:
+            return native.support_admission(implementations, module_id, support_id, requested_id, template)
+        match = next((item for item in implementations
+                      if item["moduleId"] == module_id and item["id"] == support_id), None)
+        if match is None:
+            return "missing"
+        desc = match.get("descriptor") or {}
+        capability, group, identifier = ("template", "templates", "templateId") if template else ("entry", "entries", "id")
+        if capability not in (desc.get("capabilities") or []):
+            return "capability"
+        if not any(item.get(identifier) == requested_id for item in (desc.get(group) or [])):
+            return "undeclared"
+        return "admitted"
+
     async def render_template(
         self,
         provider: str | None,
@@ -93,22 +120,17 @@ class DevelopmentSupports:
         if ":" not in prov:
             raise ContractError("invalid_input", t("Template provider must be 'developer' or '<moduleId>:<supportId>'."))
         mod_id, sup_id = prov.split(":", 1)
-        match = next(
-            (
-                item for item in self.developer.implementations("development_support")
-                if item["moduleId"] == mod_id and item["id"] == sup_id
-            ),
-            None,
-        )
-        if match is None:
+        decision = self._admission(mod_id, sup_id, tid, template=True)
+        if decision == "missing":
             raise ContractError("not_found", t("Template provider {provider} is not available.", provider=prov))
-        desc = match.get("descriptor") or {}
-        if "template" not in (desc.get("capabilities") or []):
+        if decision == "capability":
             raise ContractError("invalid_input", t("{moduleId}:{id} does not provide {capability}.",
                                                    moduleId=mod_id, id=sup_id, capability="template"))
-        if not any(tmpl.get("templateId") == tid for tmpl in (desc.get("templates") or [])):
+        if decision == "undeclared":
             raise ContractError("not_found", t("Template {templateId} was not found on {provider}.",
                                                templateId=tid, provider=prov))
+        if decision != "admitted":
+            raise RuntimeError("Unknown Developer support admission decision")
         payload = {
             "capability": "template",
             "command": "render",
@@ -128,22 +150,17 @@ class DevelopmentSupports:
         return files, open_file
 
     async def open_entry(self, module_id: str, support_id: str, entry_id: str) -> dict:
-        match = next(
-            (
-                item for item in self.developer.implementations("development_support")
-                if item["moduleId"] == module_id and item["id"] == support_id
-            ),
-            None,
-        )
-        if match is None:
+        decision = self._admission(module_id, support_id, entry_id, template=False)
+        if decision == "missing":
             raise ContractError("not_found", t("Creation entry provider {moduleId}:{id} is not available.",
                                                moduleId=module_id, id=support_id))
-        desc = match.get("descriptor") or {}
-        if "entry" not in (desc.get("capabilities") or []):
+        if decision == "capability":
             raise ContractError("invalid_input", t("{moduleId}:{id} does not provide {capability}.",
                                                    moduleId=module_id, id=support_id, capability="entry"))
-        if not any(entry.get("id") == entry_id for entry in (desc.get("entries") or [])):
+        if decision == "undeclared":
             raise ContractError("not_found", t("Creation entry {entryId} was not found.", entryId=entry_id))
+        if decision != "admitted":
+            raise RuntimeError("Unknown Developer support admission decision")
         payload = {
             "capability": "entry",
             "command": "open",

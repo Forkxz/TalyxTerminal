@@ -35,7 +35,7 @@ def native_packaging():
         raise RuntimeError("Native Developer packaging artifact is not a compatible Python extension")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    if module.abi_version() != 1:
+    if module.abi_version() != 2:
         raise RuntimeError("Unsupported native Developer packaging ABI")
-    logging.getLogger(__name__).info("Native Developer packaging loaded ABI 1")
+    logging.getLogger(__name__).info("Native Developer packaging loaded ABI 2")
     return module

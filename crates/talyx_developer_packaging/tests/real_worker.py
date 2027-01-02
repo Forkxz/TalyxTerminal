@@ -30,7 +30,7 @@ async def run_mode(root,lib=None):
             nonlocal count;count+=1
             return await host.call("developer."+name,value,workspace=ws)
         created=await call("projects.create_module",{"name":"Fixture Module","moduleId":"native_package_fixture","templateProvider":"developer","templateId":"backend_module","author":"Fixture"})
-        assert any("Native Developer packaging loaded ABI 1" in line for line in host.process("developer").output)==bool(lib)
+        assert any("Native Developer packaging loaded ABI 2" in line for line in host.process("developer").output)==bool(lib)
         folder=Path(created["directory"])
         assert folder.is_relative_to(root)
         manifest=json.loads((folder/"talyx.module.json").read_text())

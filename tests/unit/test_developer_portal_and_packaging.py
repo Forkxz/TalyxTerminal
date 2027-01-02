@@ -667,3 +667,83 @@ def test_external_local_module_reload_syncs_updated_source_directory(tmp_path: P
             assert second == {"reply": "UPDATED-Ext Counter: v2"}
 
     run(scenario())
+
+
+def test_development_support_declared_admission_and_applicable_patterns(tmp_path: Path) -> None:
+    async def scenario():
+        data = tmp_path / "app" / "data" / "developer"
+        modules = tmp_path / "app" / "modules"
+        user = tmp_path / "app" / "user" / "developer"
+        for directory in (data, modules, user):
+            directory.mkdir(parents=True)
+        desc = {
+            "capabilities": ["template", "entry", "language"],
+            "appliesTo": {"sourceKinds": ["file"], "providerIds": ["provider"],
+                          "filePatterns": ["[a-z]é*.PY", "A[!x].py"], "projectKinds": ["local"]},
+            "entries": [{"id": "script", "title": "Script", "help": "H", "category": "", "icon": None}],
+            "templates": [{"templateId": "module", "title": "Module", "help": "T", "category": ""}],
+        }
+        okay = {"moduleId": "fixture", "id": "support", "descriptor": desc}
+        missing_cap = {"moduleId": "other", "id": "none", "descriptor": {"capabilities": []}}
+        wrong = {"moduleId": "wrong", "id": "wrong", "descriptor": {"appliesTo": {"filePatterns": ["*.txt"]}}}
+        calls = []
+        async def handler(point, module, impl, action, payload):
+            assert (point, module, impl, action) == ("development_support", "fixture", "support", "invoke")
+            calls.append(payload)
+            if payload["capability"] == "template":
+                return {"files": {"talyx.module.json": "{}", "backend/entry.py": "fixture data", "readme.md": "hello"}, "openFile": "readme.md"}
+            if payload["capability"] == "entry":
+                return {"openTarget": {"kind": "fixture"}}
+            raise AssertionError("Unexpected invocation")
+        ctx = _FakeDeveloperCtx(extensions=[okay, missing_cap, wrong], extension_handler=handler)
+        dev = Developer(ctx, {"dataDir": str(data), "modulesDir": str(modules), "userDir": str(user)})
+        await dev.start()
+        supports = dev.supports
+        # Existing authoritative DocumentService/ProjectService methods remain the lookup owners.
+        # Isolated record results represent already admitted fixture document metadata.
+        doc = {"name": "BÉNOTE.Py", "source": {"kind": "file", "providerId": "provider"},
+               "context": {"projectId": "p"}}
+        supports.documents = SimpleNamespace(record=lambda _: doc)
+        supports.projects = SimpleNamespace(get=lambda _: {"kind": "local"})
+        assert supports.applicable("admitted") == [okay, missing_cap]
+        doc["name"] = "Ax.py"
+        assert supports.applicable("admitted") == [missing_cap]
+        doc["name"] = "AB.py"
+        assert supports.applicable("admitted") == [okay, missing_cap]
+        doc["source"]["providerId"] = "other"
+        assert supports.applicable("admitted") == [missing_cap]
+        doc["source"]["providerId"] = "provider"
+        supports.projects = SimpleNamespace(get=lambda _: {"kind": "reference"})
+        assert supports.applicable("admitted") == [missing_cap]
+        doc["context"]["projectId"] = None
+        assert supports.applicable("admitted") == [okay, missing_cap]  # original no-project rule
+        row = supports.list_templates()[-1]
+        assert row == {"provider": "fixture:support", "moduleId": "fixture", "supportId": "support",
+                       "templateId": "module", "title": "Module", "help": "T", "category": "module", "icon": None}
+        assert supports.list_entries() == [{"provider": "fixture:support", "moduleId": "fixture", "supportId": "support",
+                                           "entryId": "script", "title": "Script", "help": "H", "category": "script", "icon": None}]
+        for provider, tid, error in (("missing:x", "module", "not_found"), ("other:none", "module", "invalid_input"),
+                                     ("fixture:support", "wrong", "not_found")):
+            with pytest.raises(ContractError) as err:
+                await supports.render_template(provider, tid, "id", "Name")
+            assert err.value.code == error
+        for module, implementation, entry, error in (("missing", "x", "script", "not_found"),
+                                                       ("other", "none", "script", "invalid_input"),
+                                                       ("fixture", "support", "wrong", "not_found")):
+            with pytest.raises(ContractError) as err:
+                await supports.open_entry(module, implementation, entry)
+            assert err.value.code == error
+        assert not calls
+        files, open_file = await supports.render_template(" fixture:support ", " module ", "id", "Name", author=" Author ")
+        assert open_file == "readme.md" and files == {"talyx.module.json": "{}", "backend/entry.py": "fixture data", "readme.md": "hello"}
+        assert await supports.open_entry("fixture", "support", "script") == {"openTarget": {"kind": "fixture"}, "documentSource": None}
+        assert calls == [
+            {"capability": "template", "command": "render", "target": {"templateId": "module", "moduleId": "id", "name": "Name", "author": "Author"}, "document": None},
+            {"capability": "entry", "command": "open", "target": {"entryId": "script"}, "document": None},
+        ]
+        ctx.set_extensions([missing_cap, wrong])
+        assert not supports.list_entries()
+        with pytest.raises(ContractError) as err:
+            await supports.open_entry("fixture", "support", "script")
+        assert err.value.code == "not_found" and len(calls) == 2
+    asyncio.run(scenario())

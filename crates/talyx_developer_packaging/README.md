@@ -23,6 +23,29 @@ member/target iterator and already-open file objects. It opens no archive
 path or process on its own, introduces no second writer and does not
 execute any generated module.
 
+## Development support declaration metadata (ABI2)
+
+The original SDK/Host selects enabled provider implementation records and the
+original DocumentService/ProjectService resolves the document/project. Rust
+now filters that exact snapshot by the original source kind, case-insensitive
+fnmatchcase file pattern, provider ID and project-kind rules. Rust builds
+the built-in then enabled-provider template catalog and creation-entry
+catalog in original order (including default category and icon behavior),
+and decides only whether the selected provider identity, capability and
+requested declaration are admitted. No alternate provider lookup or dispatch.
+Original Python retains error codes/text, exact payload, async extension
+authority, validation of returned file paths/content/manifest, and open-target
+validation. Disabled, missing, wrong-capability or undeclared requests never
+call the extension. An unknown native decision refuses rather than dispatching.
+
+Matched actual original Developer Context fixture exercises source/provider/
+project/fnmatch Unicode and negation rules, no-project rule, original catalog
+metadata/defaults and six declined requests with zero dispatch; exactly two
+intended calls (render and open) with original payload, disabled provider
+refused on refresh. Existing original portal test verifies built-in and
+third-party metadata and removal of disabled records. Tests run original
+and native; fixture callbacks deterministic and no real provider launched.
+
 ## Fixture-only explicit opt-in
 
 Original Python remains the default; no native extension required. For a
@@ -34,16 +57,15 @@ TALYX_DEVELOPER_PACKAGING_NATIVE_SHA256=<exact verified built artifact SHA256>
 TALYX_DEVELOPER_PACKAGING_DISPOSABLE=yes
 ```
 
-The explicit artifact and exact SHA, absolute path, fixture gate and ABI 1
-are checked before the original project/contract/staging or archive writer
-starts. No provider or document selects an extension. The original caller
+The explicit artifact and exact SHA, absolute path, fixture gate and ABI 2 (obsolete ABI1 rejected)
+are checked before native support selection or the original project/contract/staging or archive writer starts. No provider or document selects an extension. The original caller
 does not silently switch after a native failure. Default release behavior,
 original schema and public contracts remain unchanged. Actual shipped
 Python 3.13 extension packaging and Mac/Windows acceptance are separate.
 
 Linux verification used locked offline Rust 1.101 / PyO3 0.24.2 on the
 original fixture CPython 3.12, compiled artifact SHA-256:
-`7db06c04a0dc9a3a75054c3a1735011b2b4be22b3f2cb4865251cef93ad4a19d`.
+`a01a8757e57ff6e02c917b62f8e0bf23950c6d4b2f4401ebe488a7c4628f152c`.
 
 ```sh
 PYO3_PYTHON=/path/to/original/python cargo build --locked
