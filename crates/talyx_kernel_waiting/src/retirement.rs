@@ -21,6 +21,30 @@ struct Plan {
     streams: Option<(*mut Streams, Pair<Streams>)>,
     events: Option<(*mut Events, Pair<Events>)>,
 }
+/// Read-only diagnostic of exact plan owned by Runtime. Caller must not
+/// pass any external plan pointer; no dereference of stored ledger handles.
+pub(super) unsafe fn plan_resources(h: *const c_void) -> [u64; 2] {
+    if h.is_null() {
+        return [0; 2];
+    }
+    let p = unsafe { &*h.cast::<Plan>() };
+    let mut totals = [0; 2];
+    macro_rules! add {
+        ($field:ident) => {
+            if let Some((_, (a, b))) = &p.$field {
+                for row in [a.resources(), b.resources()] {
+                    totals[0] += row[0];
+                    totals[1] += row[1];
+                }
+            }
+        };
+    }
+    add!(waiting);
+    add!(calls);
+    add!(streams);
+    add!(events);
+    totals
+}
 #[repr(C)]
 pub struct Output {
     pub counts: [u32; 5],

@@ -75,8 +75,9 @@ async def free_fault():
         print("PASS actual typed native plan release exception after commit: all participating mirrors quarantine once, no retry; outstanding internally owned plan dropped at original Host teardown",flush=True)
     finally:f.close()
 
-async def pressure():
-    f,base=fixture(True,registry=True,coordinated=True,unified=True)
+async def pressure(*,observe=None,setup_extra=None,owned=False):
+    f,base=fixture(True,registry=True,coordinated=True,unified=True,promotion=owned,owned=owned,direct=owned,triple=owned,recorded=owned,recorded_waiting=owned,module_read=owned)
+    if setup_extra is not None:setup_extra(f,base)
     start=time.monotonic();churn=0
     try:
         async with actual(f,True) as p:
@@ -89,6 +90,7 @@ async def pressure():
                 admitted=next(row for row in r.native_calls.records.values() if row.call.origin_id=="held")
                 terminal=[];admitted.call.on_end=lambda body,error:terminal.append((body,error))
                 baseline=len(reg.live)
+                if observe is not None:await observe(p,keep,0,"fixed-live")
                 async def one():
                     async with await authenticated(p) as ws:
                         head,_=await recv(ws)
@@ -102,8 +104,11 @@ async def pressure():
                     assert reg.inventory()==runtime.inventory()
                     assert r.native_calls.records.get(admitted.host_id) is admitted
                     churn+=n
-                    if churn%4096==0:print("PROGRESS actual authorized bridge churn",churn,"native inventory",reg.inventory(),"elapsed",round(time.monotonic()-start,1),flush=True)
+                    if churn%4096==0:
+                        print("PROGRESS actual authorized bridge churn",churn,"native inventory",reg.inventory(),"elapsed",round(time.monotonic()-start,1),flush=True)
+                        if observe is not None:await observe(p,keep,churn,"fixed-live")
                 assert reg.high==65535
+                if observe is not None:await observe(p,keep,churn,"near-cap")
                 async with await authenticated(p) as last:
                     head,_=await recv(last);assert head["t"]=="welcome"
                     last_ep=p.host.sessions[head["session"]]

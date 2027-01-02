@@ -213,6 +213,15 @@ async def stream_capacity():
                 await recv(parked);await recv(a)
                 initial=(prom.commits,prom.refusals);late=await start_late(p)
                 await send(a,{"t":"sub","id":"full","sub":"full","cap":"late.native_once","cursor":"full"});await queued(p,1)
+                # The real SDK language follower subscribes asynchronously
+                # even while late is starting. Count only after the exact
+                # original baseline SDK subscriptions have been admitted.
+                # Otherwise a legitimate fourth stream races parked #4092.
+                await until(lambda:{"echo","consumer","late"}=={
+                    x.stream.origin.module for x in r.native_streams.records.values()
+                    if x.stream.capability=="platform.settings.changes"
+                } and any(x.stream.capability=="echo.ticks" and x.stream.origin.module=="consumer"
+                          for x in r.native_streams.records.values()))
                 count=4096-len(r.native_streams.records);assert count>4000
                 async def acks():
                     for i in range(count):

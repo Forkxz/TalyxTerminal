@@ -18,6 +18,15 @@ pub(super) struct Events {
     high: u64,
 }
 impl Events {
+    /// Diagnostic live rows, reserved vector element bytes and monotonic high.
+    pub(super) fn resources(&self) -> [u64; 3] {
+        [
+            self.rows.len() as u64,
+            (self.rows.capacity() * std::mem::size_of::<Fact>()) as u64,
+            self.high,
+        ]
+    }
+
     pub(super) fn retire_existing(&mut self, endpoint: u64, out: &mut [u64; LIMIT]) -> i32 {
         self.apply(
             4,

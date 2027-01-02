@@ -42,6 +42,27 @@ pub(super) struct Promotion {
     active_request: u64,
     pub(super) used: bool,
 }
+impl Promotion {
+    /// Private staged frame length/capacity and actual cloned ledger rows/capacity bytes.
+    pub(super) fn resources(&self) -> [u64; 4] {
+        let frame = self
+            .send
+            .as_ref()
+            .and_then(|s| s.frame.as_ref())
+            .map_or([0; 2], QueuedFrame::resources);
+        let w = [self.waiting.0.resources(), self.waiting.1.resources()];
+        let a = match &self.target {
+            Target::Call(a, b) => [a.resources(), b.resources()],
+            Target::Stream(a, b) => [a.resources(), b.resources()],
+        };
+        [
+            frame[0],
+            frame[1],
+            w.iter().chain(a.iter()).map(|x| x[0]).sum(),
+            w.iter().chain(a.iter()).map(|x| x[1]).sum(),
+        ]
+    }
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn talyx_runtime_promotion_abi() -> u32 {
     1

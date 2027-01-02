@@ -22,6 +22,12 @@ pub(super) struct RecordedPlan {
     used: bool,
 }
 impl RecordedPlan {
+    pub(super) fn resources(&self) -> [u64; 4] {
+        let frame = self.frame.as_ref().map_or([0; 2], QueuedFrame::resources);
+        let a = self.active.resources();
+        [frame[0], frame[1], a[0], a[1]]
+    }
+
     pub(super) fn promoted(
         id: u64,
         ticket: u64,

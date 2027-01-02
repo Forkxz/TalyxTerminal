@@ -775,3 +775,109 @@ Linux disposable selected tests only, per-socket and lifetime caps
 unchanged; aggregate queue/RSS and retained resource-lifetime qualification
 remain separate before any production adoption. No Market/source/provider,
 Chart, user data, Mac/Windows, production activation or performance claim.
+
+### Passive resource qualification (Stage83; no admission policy changes)
+
+The private fixture C ABI `talyx_runtime_resources_abi=1`,
+`talyx_runtime_resources(..., len=44)` and per-exact-owner
+`talyx_runtime_resource_socket(..., len=9)` is read-only. No Host HTTP/WS
+route, caller access, credentials, payload, file or production activation.
+It exposes opaque native registry high/live/slots/retired counts, exact
+live rows/monotonic high and Vec element capacity bytes for each of the
+four ledgers, per-owner and aggregate pending/allocated wire bytes/frame
+count/raw Vec capacity/queue descriptor capacity, decoder unread/storage
+length and capacity, poison count, maximum owner and pending/frame counts,
+private Promotion/RecordedPlan frame length and capacity and actual cloned
+rows/capacity, and held retirement-plan flag/clones. A frame in transit
+between promotion and recorded plan is counted once, not duplicated. Vec
+element capacity is not total allocator bytes, BTreeMap node bytes, TCP
+kernel buffers, Python envelope copies or RSS. No live owner selection,
+cleanup, cap modification, or recovery operation is performed by this ABI.
+
+`tests/live_resources.py` independently sums actual native per-owner counts
+and checks existing Python socket count/ordered ledger selectors and exact
+registry inventory at original callback barriers. Fixture only reads
+Python mirrors and closure lengths, never logs message contents; original
+pending body wire bytes, encoded retained stream envelope (logical wire
+length, not object size), cursor subset and selected immutable cursor
+snapshot copy are reported separately. Python used-ID and completed set
+counts/shallow sizes are not equivalent to native queue storage or RSS.
+Host-only Linux VmRSS/PSS/Private_Dirty from /proc are snapshots, not
+allocator accounting, full-process-tree memory, physical device memory or
+production SLA. No synthetic registration or cap seeding.
+
+Measured single disposable Linux run (all actual original SDK/Host;
+not a production performance claim):
+
+* At 17 fixed-live intervals, genuine authorized loopback churn of
+  65,528 windows from high 7 to high 65,535 (five live endpoints, two
+  current native sockets, one held admitted SDK call and three streams,
+  zero waiting/events/pending queue/staged frames at checkpoints). Native
+  retired entries and Python completed both 0 → 65,528; weak entries
+  stayed 5. Original 2,176 completed calls and 1,088 finite SDK stream +
+  1,088 original event subscribe/publish/unsubscribe cycles. Used call IDs
+  131 → 2,179, stream 67 → 1,091, event 64 → 1,088 (first sample already
+  includes 64 iterations). Completed set shallow bytes 216 → 2,097,368;
+  actual ledger row counts stable; native retired map allocator not
+  measured. VmRSS 93,328 → 109,244 KiB (+15,916), PSS 85,645 → 101,060
+  KiB (+15,415). This includes ordinary allocator effects: not a precise
+  attribution of growth to one structure. Final authorized key 65,536;
+  next actual bridge connection clean close 1013, held SDK call completes
+  once, exact original shutdown and fresh Host restore independent
+  capacity; 159.68 s including fixture completed operations.
+* Two pending actual requests: Python retained body wire bytes 1,048,616,
+  encoded captured stream envelope 65,640 (cursor subset 65,548), selected
+  cursor-copy bytes 65,548. First promotion private frame 1,048,780 and
+  empty FIFO, then exact transfer to real queue. Second private frame
+  65,747 while first still has allocated 1,048,780, then combined FIFO
+  1,114,527; pending and staged zero after drain. Recorded waiting actual
+  frame 161 bytes measured in promotion, staged recorded plan, and real
+  FIFO at distinct phases; original terminal CallLog once.
+* Genuine SDK SIGKILL and actual old retirement plan (8 cloned rows,
+  336 capacity bytes). Explicit fault-injected delay of exact used plan
+  free across fresh verified owner; old reply/commit/repeated free cannot
+  consume fresh held work. An additional test-only unused plan prepared
+  against the actual retained old key after exact delayed free sees
+  current live rows, fails its full-state CAS after fresh admission,
+  frees exactly; both fresh held calls settle once. This proves a
+  retained-old-key dependency and the existing ABA protection, not a
+  safe general tombstone-reclaim algorithm.
+* Three actual allowed disposable original SDK slow readers (echo,
+  late, sample_ext) and independent healthy consumer: native aggregate
+  allocated 97,537,062 bytes (93 frames), pending 94,821,218, each owner
+  within existing 32MiB/4096. The real recorded callback had staged
+  1,048,760 bytes while two queues held 65,024,758 (combined
+  66,073,518), decoder capacity separately 2,293,760. Exact sample_ext
+  SDK SIGKILL after 905,309-byte partial transfer and 31,607,163 pending;
+  removed its 32,512,472 allocated bytes, other two queues retained
+  65,024,590 then drained. Echo 45 results/11 not_started, late 46/10,
+  sample_ext 46 unknown/10 not_started and no marker/replay. Healthy
+  independent actual SDK 20 calls each phase all delivered; observed
+  p50 baseline 1.72 ms, three slow peers 1.97 ms, after one retirement
+  0.94 ms, drained 0.67 ms (single small synthetic sample, no SLA).
+  Host RSS baseline 96,672 KiB, max observed sample 212,140 KiB, drained
+  179,648 KiB; PSS 87,745 / 203,597 / 170,586 KiB. Native queued/staged
+  zero after drain, decoder capacity persists. RSS still elevated does
+  not by itself prove leaked live ownership.
+
+**Next resource gate, not implemented:** existing lifetime 65,536 key
+ceiling and per-domain used-ID ceilings are still real uptime limits
+(about 45.5 days at one endpoint/minute, 4.55 days at ten; other
+allocation types also consume keys). No automatic restart or widening.
+At current 1,024 logical module-slot ceiling alone, per-socket 32MiB
+limits would nominally permit 32GiB across simultaneously current
+modules; not an actual Runtime-wide budget and not inclusive of
+retired/partial plans, decoder, Python pending bodies, kernel buffers
+or allocator RSS. The actual three-peer test exceeds one-socket cap
+without violating any individual cap. Prioritize **explicit aggregate
+outbound reservation accounting** for actual allocated wire/capacity and
+private staged frames, with atomic pre-admission/rollback/release and
+tested healthy peer headroom; qualify candidate limits and refusal
+classification rather than infer a production limit from this one run.
+Separately bound/qualify decoder and Python waiting storage. Design
+retirement metadata retention/reclaim only with exact generation,
+outstanding plans, all ledger/socket references and late original
+callbacks accounted for; monotonic IDs never reused and no blanket
+eviction. Keep fixture caps unchanged until separately proven. No
+Market/providers/Chart, real user profile, Mac/Windows or production
+behavior changes.

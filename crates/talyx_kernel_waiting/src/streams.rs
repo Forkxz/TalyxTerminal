@@ -17,6 +17,15 @@ pub(super) struct Streams {
     high: u64,
 }
 impl Streams {
+    /// Diagnostic live rows, reserved vector element bytes and monotonic high.
+    pub(super) fn resources(&self) -> [u64; 3] {
+        [
+            self.rows.len() as u64,
+            (self.rows.capacity() * std::mem::size_of::<Fact>()) as u64,
+            self.high,
+        ]
+    }
+
     pub(super) fn promote_existing(
         &mut self,
         ticket: u64,

@@ -19,6 +19,12 @@ pub(crate) struct QueuedFrame {
     raw: Vec<u8>,
     fact: Option<SendFact>,
 }
+impl QueuedFrame {
+    /// Exact wire length and Vec capacity; excludes allocator overhead.
+    pub(crate) fn resources(&self) -> [u64; 2] {
+        [self.raw.len() as u64, self.raw.capacity() as u64]
+    }
+}
 pub(crate) struct Socket {
     tcp: TcpStream,
     decoder: Decoder,
@@ -31,6 +37,23 @@ pub(crate) struct Socket {
     send_version: u64,
 }
 impl Socket {
+    /// Passive diagnostic, never peeks/drains/changes poison or generation.
+    /// pending, allocated wire, frames, raw capacity, descriptor capacity,
+    /// decoder pending, decoder len, decoder capacity, poisoned.
+    pub(crate) fn resources(&self) -> [u64; 9] {
+        [
+            self.pending as u64,
+            self.allocated as u64,
+            self.queue.len() as u64,
+            self.queue.iter().map(|f| f.resources()[1]).sum(),
+            (self.queue.capacity() * std::mem::size_of::<QueuedFrame>()) as u64,
+            self.decoder.pending() as u64,
+            self.decoder.buf.len() as u64,
+            self.decoder.buf.capacity() as u64,
+            u64::from(self.poison != 0),
+        ]
+    }
+
     fn fail(&mut self, code: i32) -> i32 {
         self.poison = code;
         self.send_version = self.send_version.saturating_add(1);

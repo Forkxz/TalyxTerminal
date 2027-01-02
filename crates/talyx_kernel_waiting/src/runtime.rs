@@ -211,6 +211,91 @@ pub unsafe extern "C" fn talyx_runtime_inventory(h: *mut c_void, out: *mut u64) 
         0
     })
 }
+/// Passive fixture diagnostic scalar ABI; no remote route, no body/identity
+/// data, no mutation/dispatch or allocation policy. Vector capacities are
+/// element storage only, **not** allocator bytes or process RSS.
+#[unsafe(no_mangle)]
+pub extern "C" fn talyx_runtime_resources_abi() -> u32 {
+    1
+}
+const RESOURCE_FIELDS: usize = 44;
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_resources(
+    h: *const c_void,
+    out: *mut u64,
+    len: usize,
+) -> i32 {
+    if h.is_null() || out.is_null() || len != RESOURCE_FIELDS {
+        return -1;
+    }
+    let r = unsafe { &*h.cast::<Runtime>() };
+    let mut v = [0u64; RESOURCE_FIELDS];
+    v[0] = 1;
+    v[1..5].copy_from_slice(&r.registry.inventory());
+    for (i, a) in [
+        r.waiting.resources(),
+        r.calls.resources(),
+        r.streams.resources(),
+        r.events.resources(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        v[5 + 3 * i..8 + 3 * i].copy_from_slice(a);
+    }
+    v[17] = r.sockets.len() as u64;
+    for (key, socket) in &r.sockets {
+        let a = socket.resources();
+        for i in 0..9 {
+            v[18 + i] += a[i];
+        }
+        if a[1] > v[27] {
+            v[27] = a[1];
+            v[28] = *key;
+        }
+        v[29] = v[29].max(a[0]);
+        v[30] = v[30].max(a[2]);
+    }
+    if let Some(p) = &r.promotion {
+        v[31] = 1;
+        v[32..36].copy_from_slice(&p.resources());
+    }
+    if let Some(p) = &r.recorded {
+        v[36] = 1;
+        v[37..41].copy_from_slice(&p.resources());
+    }
+    // Exact owned plan pointer only. No external pointer exposed.
+    if !r.plan.is_null() {
+        let a = unsafe { super::retirement::plan_resources(r.plan) };
+        v[41] = 1;
+        v[42] = a[0];
+        v[43] = a[1];
+    }
+    unsafe {
+        *out.cast::<[u64; RESOURCE_FIELDS]>() = v;
+    }
+    0
+}
+/// Per-owner independent scalar view for the actual fixture sum oracle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_resource_socket(
+    h: *const c_void,
+    key: u64,
+    out: *mut u64,
+    len: usize,
+) -> i32 {
+    if h.is_null() || out.is_null() || len != 9 {
+        return -1;
+    }
+    let r = unsafe { &*h.cast::<Runtime>() };
+    let Some(s) = r.sockets.get(&key) else {
+        return -1;
+    };
+    unsafe {
+        *out.cast::<[u64; 9]>() = s.resources();
+    }
+    0
+}
 /// Prepare against the runtime's own fields; no external domain handles or plan pointer.
 /// Returns one nonzero opaque plan number, 0 on refusal.
 #[unsafe(no_mangle)]
@@ -368,6 +453,70 @@ mod tests {
             assert_eq!(inventory, [3, 1, 1, 1]);
             talyx_runtime_free(a);
             talyx_runtime_free(b); // outstanding plan on b drops before all state
+        }
+    }
+    #[test]
+    fn passive_resource_snapshot_exact_length_retained_rows_and_no_state_change() {
+        unsafe {
+            let h = talyx_runtime_new();
+            let mut a = [0u64; RESOURCE_FIELDS];
+            let mut b = [0u64; RESOURCE_FIELDS];
+            assert_eq!(
+                talyx_runtime_resources(h, a.as_mut_ptr(), RESOURCE_FIELDS - 1),
+                -1
+            );
+            assert_eq!(
+                talyx_runtime_resources(h, a.as_mut_ptr(), RESOURCE_FIELDS),
+                0
+            );
+            assert_eq!(a[0], 1);
+            assert!(a[1..].iter().all(|x| *x == 0));
+            let origin = talyx_runtime_registry_apply(h, 2, 0, 2) as u64;
+            let provider = talyx_runtime_registry_apply(h, 2, 0, 2) as u64;
+            let mut rows = [0; 4096];
+            assert_eq!(
+                talyx_runtime_calls_apply(h, 1, 1, provider, origin, 1, rows.as_mut_ptr(), 4096),
+                0
+            );
+            assert_eq!(talyx_runtime_registry_apply(h, 5, origin, 0), 0);
+            let mut out = output();
+            let plan = talyx_runtime_retire_prepare(h, origin, 0, 2, &mut out);
+            assert_ne!(plan, 0);
+            assert_eq!(
+                talyx_runtime_resources(h, a.as_mut_ptr(), RESOURCE_FIELDS),
+                0
+            );
+            assert_eq!(&a[1..5], &[2, 0, 1, 1]);
+            assert_eq!(a[8], 1);
+            assert_eq!(a[41], 1);
+            assert_eq!(a[42], 1);
+            assert!(a[43] > 0);
+            assert_eq!(
+                talyx_runtime_resources(h, b.as_mut_ptr(), RESOURCE_FIELDS),
+                0
+            );
+            assert_eq!(a, b);
+            let mut s = [0u64; 9];
+            assert_eq!(
+                talyx_runtime_resource_socket(h, origin, s.as_mut_ptr(), 9),
+                -1
+            );
+            assert_eq!(talyx_runtime_retire_commit(h, plan, origin, 0, 2), 2);
+            assert_eq!(
+                talyx_runtime_resources(h, b.as_mut_ptr(), RESOURCE_FIELDS),
+                0
+            );
+            assert_eq!(b[8], 0);
+            assert_eq!(b[41], 1);
+            assert_eq!(b[42], 0);
+            assert_eq!(talyx_runtime_retire_free(h, plan), 0);
+            assert_eq!(
+                talyx_runtime_resources(h, b.as_mut_ptr(), RESOURCE_FIELDS),
+                0
+            );
+            assert_eq!(b[41], 0);
+            assert_eq!(b[4], 1); // retained original tombstone
+            talyx_runtime_free(h);
         }
     }
 }
