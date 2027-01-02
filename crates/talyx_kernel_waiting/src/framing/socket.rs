@@ -12,6 +12,7 @@ const FRAMES: usize = 4096;
 const EOF: i32 = -4;
 const IO: i32 = -5;
 pub(crate) const FULL: i32 = -6;
+pub(crate) const AGGREGATE_FULL: i32 = -7;
 /// Opaque admission metadata retained only with its actual queued bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SendFact(pub(crate) [u64; 5]);
@@ -37,6 +38,13 @@ pub(crate) struct Socket {
     send_version: u64,
 }
 impl Socket {
+    pub(crate) fn allocated_wire(&self) -> u64 {
+        self.allocated as u64
+    }
+    pub(crate) fn frame_full(&self, n: usize) -> bool {
+        self.allocated.checked_add(n).is_none_or(|v| v > QUEUE) || self.queue.len() >= FRAMES
+    }
+
     /// Passive diagnostic, never peeks/drains/changes poison or generation.
     /// pending, allocated wire, frames, raw capacity, descriptor capacity,
     /// decoder pending, decoder len, decoder capacity, poisoned.
@@ -101,7 +109,7 @@ impl Socket {
             return Err(BAD);
         }
         let n = HEADER + h.len() + b.len();
-        if self.allocated + n > QUEUE || self.queue.len() >= FRAMES {
+        if self.frame_full(n) {
             return Err(FULL);
         }
         let mut raw = Vec::new();

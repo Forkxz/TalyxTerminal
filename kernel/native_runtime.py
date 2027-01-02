@@ -4,13 +4,19 @@ import ctypes
 import threading
 from talyx_sdk.errors import ContractError
 
+class AggregateQueueUnavailable(ContractError):
+    """Exact selected aggregate rejection of *this frame*, not its parent operation."""
+    def __init__(self):
+        super().__init__("unavailable","Selected native aggregate outbound budget full; frame not queued",
+                         execution="unknown",effects="may_have_occurred")
+
 class RuntimeUnavailable(ContractError):
     def __init__(self):
         super().__init__("unavailable","Selected native Kernel runtime unavailable; no Python fallback",execution="not_started",effects="none")
 
 _DOMAINS=frozenset(("waiting","calls","streams","events","registry"))
 class NativeRuntime:
-    def __init__(self,lib):
+    def __init__(self,lib,*,budget=None):
         self.lib=lib;self.thread=threading.get_ident()
         lib.talyx_runtime_abi.argtypes=[];lib.talyx_runtime_abi.restype=ctypes.c_uint32
         if lib.talyx_runtime_abi()!=1:raise RuntimeUnavailable()
@@ -21,6 +27,20 @@ class NativeRuntime:
         self.handle=lib.talyx_runtime_new()
         if not self.handle:raise RuntimeUnavailable()
         self.claims=set();self.used=set();self.sockets={}
+        self.budget=budget
+        if budget is not None:
+            lib.talyx_runtime_budget_abi.argtypes=[];lib.talyx_runtime_budget_abi.restype=ctypes.c_uint32
+            lib.talyx_runtime_budget_configure.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_uint64]
+            lib.talyx_runtime_budget_configure.restype=ctypes.c_int32
+            lib.talyx_runtime_budget_snapshot.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64),ctypes.c_size_t]
+            lib.talyx_runtime_budget_snapshot.restype=ctypes.c_int32
+            lib.talyx_runtime_resource_socket.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.POINTER(ctypes.c_uint64),ctypes.c_size_t]
+            lib.talyx_runtime_resource_socket.restype=ctypes.c_int32
+            lib.talyx_runtime_resources.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64),ctypes.c_size_t]
+            lib.talyx_runtime_resources.restype=ctypes.c_int32
+            if lib.talyx_runtime_budget_abi()!=1 or lib.talyx_runtime_budget_configure(self.handle,*budget)!=0:
+                lib.talyx_runtime_free(self.handle);self.handle=None;raise RuntimeUnavailable()
+
         lib.talyx_runtime_socket_abi.argtypes=[];lib.talyx_runtime_socket_abi.restype=ctypes.c_uint32
         if lib.talyx_runtime_socket_abi()!=1:raise RuntimeUnavailable()
         lib.talyx_runtime_socket_adopt.argtypes=[ctypes.c_void_p,ctypes.c_uint64,ctypes.c_int]
@@ -47,6 +67,46 @@ class NativeRuntime:
         out=(ctypes.c_uint64*4)()
         if self.lib.talyx_runtime_inventory(self.handle,out)!=0:raise RuntimeUnavailable()
         return tuple(out)
+    def budget_state(self):
+        """Fixture-only independent scalar sum versus exact native owners.
+        No original endpoint or queue mutation, no body data.
+        """
+        if self.budget is None:return None
+        self._owner();raw=(ctypes.c_uint64*10)()
+        if self.lib.talyx_runtime_budget_snapshot(self.handle,raw,10)!=0:raise RuntimeUnavailable()
+        limit,reserve,allocated,staged,charge,count,po,pn,ro,rn=raw
+        if (limit,reserve)!=self.budget or count!=self.socket_count():raise RuntimeUnavailable()
+        owners={}
+        for key in self.sockets:
+            row=(ctypes.c_uint64*9)()
+            if self.lib.talyx_runtime_resource_socket(self.handle,key,row,9)!=0:raise RuntimeUnavailable()
+            if not 0<=row[0]<=row[1]<=32*1024*1024:raise RuntimeUnavailable()
+            owners[key]=int(row[1])
+        resources=(ctypes.c_uint64*44)()
+        if self.lib.talyx_runtime_resources(self.handle,resources,44)!=0:raise RuntimeUnavailable()
+        if (resources[17]!=count or resources[19]!=allocated or resources[32]!=pn or resources[37]!=rn
+                or (po==0)!=(pn==0) or (ro==0)!=(rn==0)):raise RuntimeUnavailable()
+        reservations=((po,pn),(ro,rn))
+        used={k:n+sum(x for owner,x in reservations if owner==k) for k,n in owners.items()}
+        charged=sum(max(n,reserve) for n in used.values())+sum(n for key,n in reservations if key not in owners)
+        if allocated!=sum(owners.values()) or staged!=pn+rn or charge!=charged or not allocated+staged<=charge<=limit:raise RuntimeUnavailable()
+        return {"limit":limit,"headroom":reserve,"allocated":allocated,"staged":staged,"charged":charge,
+                "owners":owners,"usage":used,"promotion":(po,pn),"recorded":(ro,rn)}
+
+    @staticmethod
+    def budget_allows(state,key,size):
+        if state is None:return True
+        if key not in state["usage"]:return False
+        usage=state["usage"][key];head=state["headroom"]
+        extra=max(head,usage+size)-max(head,usage)
+        return state["charged"]+extra<=state["limit"]
+
+    def budget_stage(self,name,key,size):
+        if self.budget is not None:
+            state=self.budget_state()
+            expected=(key,size) if size else (0,0)
+            if state[name]!=expected:raise RuntimeUnavailable()
+
     def adopt_socket(self,key,conn,fd):
         import os
         from .native_framing import FrameUnavailable

@@ -6,6 +6,7 @@ import ctypes
 from dataclasses import dataclass
 import orjson
 from .native_calls import CallUnavailable
+from .native_runtime import AggregateQueueUnavailable
 from .native_streams import StreamUnavailable
 from .native_framing import NativeConnection
 from .native_socket import NativeSocket,_QUEUE
@@ -48,6 +49,7 @@ class NativeSend:
             lib.talyx_runtime_read_send.restype=ctypes.c_int32
         self.commits=0;self.refusals=0;self.ambiguous=0
         self.module_read_commits=0
+        self.budget_refusals=0
 
     @staticmethod
     def selected(origin,endpoint,caller,route,*,waiting=False):
@@ -161,32 +163,39 @@ class NativeSend:
             ledger._snapshot(x.ticket for x in before);ledger_verified=True
             head,body=conn.prepare_frame(envelope,body)
             queue_check=True
-            snapshot=self._versioned_snapshot if read_scope is not None else self._snapshot
+            snapshot=self._versioned_snapshot if read_scope is not None or self.runtime.budget is not None else self._snapshot
             beforeq=snapshot(candidate.provider);queue_check=False
             size=8+len(head)+len(body)
             fact=[kind,candidate.ticket,candidate.origin,candidate.provider,
                   candidate.request if kind==1 else candidate.subscription]
+            budget=self.runtime.budget_state()
             expected=3 if kind==2 and ledger.duplicate(candidate) else 2 if len(before)>=_LIMIT else 4 if beforeq[1]+size>_QUEUE or beforeq[2]>=_LIMIT else 1
+            if expected==1 and not self.runtime.budget_allows(budget,candidate.provider,size):expected=5
             out=(ctypes.c_uint64*9)()
             attempted=True
             status=(self.lib.talyx_runtime_read_send if read_scope is not None else self.lib.talyx_runtime_send)(self.runtime.handle,*fact,NativeConnection._ptr(head),len(head),NativeConnection._ptr(body),len(body),out)
             ledger._snapshot([*(x.ticket for x in before),*([candidate.ticket] if status==1 else [])])
             afterq=snapshot(candidate.provider)
+            afterbudget=self.runtime.budget_state()
             if (not self._current(value,conn,route,read_scope=read_scope) or len(ledger.records)!=len(before)
                     or any(a is not b for a,b in zip(ledger.records.values(),before))):
                 raise ValueError("send mirror changed")
             ledger._validate()
-            if status==expected and status in (2,3,4):
-                if afterq!=beforeq or any(out):raise ValueError("refusal changed queue")
+            if status==expected and status in (2,3,4,5):
+                if afterq!=beforeq or any(out) or budget!=afterbudget:raise ValueError("refusal changed queue/budget")
+                if status==5:self.budget_refusals+=1
                 self.refusals+=1;self._failure(kind,host_id,value,False);return
-            if status==-1 and afterq==beforeq and not any(out):
+            if status==-1 and afterq==beforeq and not any(out) and budget==afterbudget:
                 # Actual native prequeue rejection independently verified
                 # unchanged ordered ledger AND exact FIFO state.
                 self.refusals+=1;self._failure(kind,host_id,value,False);return
             expectq=[beforeq[0]+size,beforeq[1]+size,beforeq[2]+1,*fact,size]
-            expect_state=expectq+[beforeq[9]+1] if read_scope is not None else expectq
+            expect_state=expectq+[beforeq[9]+1] if read_scope is not None or self.runtime.budget is not None else expectq
             if status!=1 or expected!=1 or list(out)!=expectq or afterq!=expect_state:
                 raise ValueError("send acknowledgement/queue mismatch")
+            if budget is not None and (afterbudget["owners"].get(candidate.provider)!=budget["owners"][candidate.provider]+size
+                   or afterbudget["promotion"]!=budget["promotion"] or afterbudget["recorded"]!=budget["recorded"]):
+                raise ValueError("committed aggregate owner mismatch")
             ledger.install(candidate)
             if kind==2:value.sent=True
             self.commits+=1
@@ -194,7 +203,9 @@ class NativeSend:
             # Actual existing native readiness/pump, not original deliver:
             # bytes are already in FIFO. No yield or callback before install.
             conn.pump_accepted_frame(size)
-            if kind==2 and self.router.subscriptions.get(host_id) is value:self.router._native_stream_ack(value)
+            if kind==2 and self.router.subscriptions.get(host_id) is value:
+                try:self.router._native_stream_ack(value)
+                except AggregateQueueUnavailable:self.router._native_stream_budget_failure(host_id,value)
         except Exception:
             if attempted:
                 self.ambiguous+=1

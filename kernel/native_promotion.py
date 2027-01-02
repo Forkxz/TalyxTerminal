@@ -5,6 +5,7 @@ from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 from .native_waiting import QueueUnavailable
 from .native_calls import CallUnavailable
+from .native_runtime import AggregateQueueUnavailable
 from .native_streams import StreamUnavailable
 from .native_framing import NativeConnection
 from .native_socket import _QUEUE
@@ -41,6 +42,7 @@ class NativePromotion:
             lib.talyx_runtime_promote_read_commit.argtypes=lib.talyx_runtime_promote_send_commit.argtypes
             lib.talyx_runtime_promote_read_commit.restype=ctypes.c_int32
         self.module_read_commits=0
+        self.budget_refusals=0
         self.recorded_enabled=getattr(self.registry,"recorded_waiting",False)
         if self.recorded_enabled:
             lib.talyx_runtime_promote_recorded_prepare.argtypes=lib.talyx_runtime_promote_send_prepare.argtypes
@@ -191,6 +193,8 @@ class NativePromotion:
                 beforefifo=gate._versioned_snapshot(candidate.provider)
                 size=8+len(head)+len(body)
                 if expected==1 and (beforefifo[1]+size>_QUEUE or beforefifo[2]>=LIMIT):expected=5
+                budget=self.runtime.budget_state()
+                if expected==1 and not self.runtime.budget_allows(budget,candidate.provider,size):expected=6
                 output=(ctypes.c_uint64*6)()
                 plan=(self.lib.talyx_runtime_promote_recorded_prepare if recorded is not None else self.lib.talyx_runtime_promote_read_prepare if read_scope is not None else self.lib.talyx_runtime_promote_send_prepare)(*args,NativeConnection._ptr(head),len(head),NativeConnection._ptr(body),len(body),output)
             expect=[expected,row.ticket,candidate.ticket if expected==1 else 0,kind,candidate.provider]
@@ -198,6 +202,7 @@ class NativePromotion:
             if not plan or list(output)!=expect:
                 raise ValueError("native promotion preflight")
             if gate is not None:
+                self.runtime.budget_stage("promotion",candidate.provider,size if expected==1 else 0)
                 # A real synchronous cancellation/reentry during the preflight
                 # may retire this or a later ticket, or change the FIFO. Free
                 # exact unused plan, validate live mirrors and refuse current
@@ -239,6 +244,10 @@ class NativePromotion:
             if ack!=expected:
                 self.ambiguous+=1;ambiguous=True;raise ValueError("ambiguous native promotion commit")
             committed=True;self.commits+=1
+            if gate is not None:
+                self.runtime.budget_stage("promotion",candidate.provider,0)
+                if recorded is not None:self.runtime.budget_stage("recorded",candidate.provider,size if expected==1 else 0)
+                if self.runtime.budget is not None and expected==6:self.budget_refusals+=1
             q._snapshot(x.ticket for x in beforeq if x is not row)
             ledger._snapshot([*(x.ticket for x in beforea),*([candidate.ticket] if expected==1 else [])],
                              **({"provisional":{x.ticket for x in beforea if x.call.record_phase=="unsent"}|
@@ -310,7 +319,9 @@ class NativePromotion:
                 self.send_commits+=1
                 if read_scope is not None:self.module_read_commits+=1
                 conn.pump_accepted_frame(size)
-                if kind==2 and self.router.subscriptions.get(host_id) is value:self.router._native_stream_ack(value)
+                if kind==2 and self.router.subscriptions.get(host_id) is value:
+                    try:self.router._native_stream_ack(value)
+                    except AggregateQueueUnavailable:self.router._native_stream_budget_failure(host_id,value)
             except BaseException as exc:
                 self.ambiguous+=1
                 if recorded is not None:quarantine_recorded()

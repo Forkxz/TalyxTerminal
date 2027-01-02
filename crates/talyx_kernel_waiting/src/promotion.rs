@@ -20,6 +20,7 @@ const FULL: u64 = 2;
 const DUPLICATE: u64 = 3;
 const EXPIRED: u64 = 4;
 const QUEUE_FULL: u64 = 5;
+const AGGREGATE_FULL: u64 = 6;
 struct SendPlan {
     before: [u64; 10],
     frame: Option<QueuedFrame>,
@@ -43,6 +44,13 @@ pub(super) struct Promotion {
     pub(super) used: bool,
 }
 impl Promotion {
+    pub(super) fn reservation(&self) -> (u64, u64) {
+        self.send
+            .as_ref()
+            .and_then(|s| s.frame.as_ref())
+            .map_or((0, 0), |f| (self.provider, f.resources()[0]))
+    }
+
     /// Private staged frame length/capacity and actual cloned ledger rows/capacity bytes.
     pub(super) fn resources(&self) -> [u64; 4] {
         let frame = self
@@ -430,39 +438,49 @@ unsafe fn prepare(
             if !r.registry.ready_module_exact(provider) {
                 return 0;
             }
+            let budget_ok = r.budget_allows(provider, (8 + head.len() + body.len()) as u64);
             let Some(socket) = r.sockets.get_mut(&provider) else {
                 return 0;
             };
             let Some(before) = socket.versioned_snapshot() else {
                 return 0;
             };
-            let prepared = if status == ADMIT {
-                match socket.prepare_frame(
-                    head,
-                    body,
-                    Some(SendFact([
-                        kind,
-                        active_ticket,
-                        origin,
-                        provider,
-                        active_request,
-                    ])),
-                ) {
-                    Ok(frame) => Some(frame),
-                    Err(x) if x == FIFO_FULL => {
-                        status = QUEUE_FULL;
-                        // Target must be unchanged on waiting-only refusal.
-                        match &mut target {
-                            Target::Call(before, after) => *after = before.clone(),
-                            Target::Stream(before, after) => *after = before.clone(),
-                        }
-                        None
+            let prepared =
+                if status == ADMIT && !socket.frame_full(8 + head.len() + body.len()) && !budget_ok
+                {
+                    status = AGGREGATE_FULL;
+                    match &mut target {
+                        Target::Call(before, after) => *after = before.clone(),
+                        Target::Stream(before, after) => *after = before.clone(),
                     }
-                    Err(_) => return 0,
-                }
-            } else {
-                None
-            };
+                    None
+                } else if status == ADMIT {
+                    match socket.prepare_frame(
+                        head,
+                        body,
+                        Some(SendFact([
+                            kind,
+                            active_ticket,
+                            origin,
+                            provider,
+                            active_request,
+                        ])),
+                    ) {
+                        Ok(frame) => Some(frame),
+                        Err(x) if x == FIFO_FULL => {
+                            status = QUEUE_FULL;
+                            // Target must be unchanged on waiting-only refusal.
+                            match &mut target {
+                                Target::Call(before, after) => *after = before.clone(),
+                                Target::Stream(before, after) => *after = before.clone(),
+                            }
+                            None
+                        }
+                        Err(_) => return 0,
+                    }
+                } else {
+                    None
+                };
             Some(SendPlan {
                 before,
                 frame: prepared,

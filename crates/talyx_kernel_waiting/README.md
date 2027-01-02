@@ -881,3 +881,92 @@ callbacks accounted for; monotonic IDs never reused and no blanket
 eviction. Keep fixture caps unchanged until separately proven. No
 Market/providers/Chart, real user profile, Mac/Windows or production
 behavior changes.
+
+### Aggregate outbound budget (Stage84; explicit Linux fixture only)
+
+`NativeWorkerFixture(outbound_budget=(limit, headroom))` is available only
+with the selected unified owned-socket Runtime. Configuration is one-time
+on an empty Runtime. The original no-budget modes and production default
+are unchanged. The original per-socket 32 MiB/4,096-frame and registry
+65,536 cumulative allocation ceilings remain independently enforced.
+
+For each exact live owned socket generation, charge the greater of its
+allocated **wire frame lengths plus exact private staged frame length**
+and the configured headroom. An orphan private staged frame remains
+charged in full until its exact plan retires/aborts. Sum those charges
+and refuse a new allocation/reservation/adoption if the prospective
+charge exceeds the configured limit; frame capacity/allocator overhead,
+decoder and Python waiting bodies/cursors are not part of this charge.
+There is no shadow mutable byte counter: runtime-owned queues and
+existing promotion/recorded plans are the source of truth. The Python
+bridge independently recomputes each generation's charge against the
+fixed native scalar snapshot and verifies mutation-specific before/after
+receipts. One private staged frame transferred from promotion to recorded
+plan and then FIFO retains one charge, not two. Pumping a partial frame
+does not refund its allocated length; complete drain, exact abort, or
+retirement refunds only actual released allocation. New owner headroom
+is reserved before adoption; no previous owner is evicted. Idle/low
+usage headroom is not a guarantee for a saturated owner or arbitrary
+control/terminal message size.
+
+The selected direct, queued and recorded barriers distinguish aggregate
+refusal before actual queue admission (known not_started) from existing
+attempted/ambiguous FIFO commit (unknown); existing original authorization,
+callback/CallLog terminal behavior and no-replay policy remain. Raw frame
+aggregate refusal is nonmutating, with original local FIFO overflow
+policy retained. A raw refused request that was never queued is known
+not_started; a refused delivery of an already executed reply/item/event
+is not a claim the underlying work never executed. Original terminal
+error is attempted to that exact endpoint and the matching subscription
+retired where appropriate. If even terminal delivery cannot fit, the
+exact owner closes; no other generation is selected or evicted. Control
+cancellation/unsubscription is best effort under these experimental
+limits; no replay. No production limit or admission-policy recommendation
+taken from one synthetic sweep.
+
+Actual original Host/SDK fixture (`tests/live_budget.py 48 64 96`)
+on Linux with 1 MiB headroom per owner and three deliberately paused
+SDK peers, fourth independent healthy consumer:
+
+| Limit MiB | Peak allocated wire bytes | Peak charge bytes | Aggregate refusals | Healthy pressure tail p50/p95 ms |
+|---:|---:|---:|---:|---:|
+|48|48,244,133|49,292,709|77|0.864/1.667|
+|64|65,024,707|66,073,283|61|1.155/1.903|
+|96|97,537,077|98,585,653|0|1.049/1.383|
+
+Each slow peer received 56 actual synthetic 1 MiB requests. At 48 MiB,
+31/30/30 completed and 25/26/26 were known not_started. At 64 MiB,
+36/36 completed and 35 accepted by the killed third generation became
+unknown exactly once (partial head 906,157 bytes, pending 20,069,636);
+20/20/21 refused known unsent; other peers remained exact, no replay.
+Third retirement dropped charge to 45,097,490 bytes. At 96 MiB, 46
+completed and 10 refused per peer (original per-socket limits dominate).
+All healthy 20 small request tails completed; after drain allocated and
+staged were zero, only 4 MiB reserve remained. Host process-only RSS/PSS
+KiB measured 95,608/86,690 -> 173,376/164,331 at 48; 96,192/87,273 ->
+192,140/183,102 at 64; 194,996/186,081 -> 220,756/211,711 at 96.
+The latter sweep followed 64 in the same process; allocator retained
+memory. These are not desktop total memory or acceleration/SLA numbers.
+
+`--staged` proved real original recorded abort releases a held 4,194,487
+byte frame, that actual reservation blocks a reentrant authenticated
+stream otherwise fitting, and actual recorded FIFO commit transfers its
+charge without change (45,096,931 bytes). `--pending` at 8 MiB proved
+actual two 4 MiB original waiting requests declined waiting-only, small
+window+recorded calls fit, exact 247-byte promotion-to-recorded transfer
+and original durable terminal CallLog once, prior peer exact and drain
+returns to only 3 MiB reserve. Raw test `--raw` proves actual accepted
+12 MiB SDK result/event delivery refused by the aggregate, original
+smaller exact unknown terminal and independent original window event
+delivered, other queued work drained, no call/event-domain poison.
+Measured decoder capacity after raw test 16,973,824 bytes despite zero
+outbound allocation: this budget is not a Host RSS bound.
+
+Future stages: separately qualify decoder and Python waiting storage,
+retired metadata retention and lifetime churn. Evaluate matched
+original Electron/Python vs egui with the same original Host vs egui
+plus selected native Runtime on the same feature-equivalent synthetic
+workload (startup/populated workspace, actual visible response, CPU/PSS,
+IPC throughput and latency). Do not treat this pressure sweep as a
+frontend/runtime speed benchmark. Mac/Windows, production enablement,
+Market/provider compatibility and Chart core remain unchanged/unverified.

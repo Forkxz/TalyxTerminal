@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from talyx_sdk.errors import ContractError, provider_restarted
 from talyx_sdk.i18n import t
+from .native_runtime import AggregateQueueUnavailable
 
 log = logging.getLogger("talyx.router")
 # Calls to a module that is still starting wait this long, at most this many at a time.
@@ -361,6 +362,7 @@ class Router:
                         if self.native_recorded is not None and call.record_phase in ("unsent","attempted"):
                             self.native_recorded.cancel(host_id,call);continue
                         try:call.provider.deliver({"t":"cancel","id":host_id})
+                        except AggregateQueueUnavailable:log.warning("Selected aggregate cancel not queued; prior exact call remains in flight")
                         except Exception:self.native_calls.poison()
             else:
                 for host_id, call in list(self.calls.items()):
@@ -440,6 +442,12 @@ class Router:
                 # native entry; never dispatch it after its terminal error.
                 if self.native_calls is None or self.calls.get(host_id) is call:
                     endpoint.deliver({"t": "call", "id": host_id, "cap": capability, "from": caller}, body)
+            except AggregateQueueUnavailable:
+                # The original raw call was not queued; exact existing active
+                # selector removes only that attempt and settles original
+                # record callback if one began. No ledger-wide poison.
+                from .native_calls import CallUnavailable
+                if self.native_calls.reply(host_id,endpoint) is call:self._native_failure(host_id,call,CallUnavailable(False))
             except Exception:
                 if self.native_calls is None:raise
                 self.native_calls.poison()
@@ -561,6 +569,11 @@ class Router:
                 try:
                     event.acked=True
                     origin.deliver({"t":"result","id":event.request_id},b"null")
+                except AggregateQueueUnavailable:
+                    from .native_events import EventUnavailable
+                    event.acked=False
+                    retired=self.native_events.drop(host_id,event)
+                    if retired is not None:self._native_event_failure(retired,EventUnavailable(False))
                 except Exception:self.native_events.poison()
             else:
                 self.subscriptions[host_id]=event
@@ -595,10 +608,14 @@ class Router:
                 elif not self._native_stream_current(endpoint) or not self.native_streams.add(host_id,subscription):
                     self._native_stream_failure(host_id,subscription,StreamUnavailable(False))
                     return
+                delivered=False
                 try:
                     subscription.sent=True
-                    endpoint.deliver(forwarded,body)
+                    endpoint.deliver(forwarded,body);delivered=True
                     if self.subscriptions.get(host_id) is subscription:self._native_stream_ack(subscription)
+                except AggregateQueueUnavailable:
+                    if not delivered:subscription.sent=False
+                    self._native_stream_budget_failure(host_id,subscription)
                 except Exception:self.native_streams.poison()
             else:
                 self.subscriptions[host_id]=subscription
@@ -623,6 +640,7 @@ class Router:
                 forwarded={"t":"item","sub":subscription.origin_id}
                 if "cursor" in envelope:forwarded["cursor"]=envelope["cursor"]
                 subscription.origin.deliver(forwarded,body)
+            except AggregateQueueUnavailable:self._native_stream_budget_failure(envelope["sub"],subscription)
             except Exception:self.native_streams.poison()
             return
         subscription = self.subscriptions.get(envelope["sub"])
@@ -663,7 +681,16 @@ class Router:
     def _native_stream_ack(self,subscription):
         if subscription.acked or subscription.terminal:return
         subscription.acked=True
-        subscription.origin.deliver({"t":"result","id":subscription.request_id},b"null")
+        try:subscription.origin.deliver({"t":"result","id":subscription.request_id},b"null")
+        except AggregateQueueUnavailable:
+            # Original ack was not actually queued.
+            subscription.acked=False
+            raise
+
+    def _native_stream_budget_failure(self,host_id,subscription):
+        from .native_streams import StreamUnavailable
+        retired=self.native_streams.drop(host_id,subscription)
+        if retired is not None:self._native_stream_failure(host_id,retired,StreamUnavailable(retired.sent))
 
     def _native_stream_cleanup(self,host_id,subscription):
         if not subscription.sent or subscription.cleanup_sent:return
@@ -743,6 +770,9 @@ class Router:
                 # retirement must not receive an already retired event.
                 if self.subscriptions.get(host_id) is event and not event.terminal:
                     try:event.origin.deliver({"t":"item","sub":event.origin_id},body)
+                    except AggregateQueueUnavailable:
+                        retired=self.native_events.drop(host_id,event)
+                        if retired is not None:self._native_event_uncertain(host_id,retired)
                     except Exception:self.native_events.poison()
             return
         for host_id in list(self.events.get(capability, ())):

@@ -17,7 +17,7 @@ pub unsafe extern "C" fn talyx_runtime_socket_adopt(h: *mut c_void, key: u64, fd
         return -1;
     }
     let r = unsafe { &mut *h.cast::<Runtime>() };
-    if r.sockets.contains_key(&key) || !r.registry.claim_socket(key) {
+    if r.sockets.contains_key(&key) || !r.budget_adopt() || !r.registry.claim_socket(key) {
         return -1;
     }
     let mut s = Box::new(s);
@@ -52,7 +52,38 @@ macro_rules! forward {
 forward!(talyx_runtime_socket_recv, talyx_socket_recv);
 forward!(talyx_runtime_socket_peek,talyx_socket_peek,out:*mut u32);
 forward!(talyx_runtime_socket_take,talyx_socket_take,out:*mut u8,n:usize);
-forward!(talyx_runtime_socket_enqueue,talyx_socket_enqueue,head:*const u8,a:usize,body:*const u8,b:usize);
+// Raw original forwarding/control also counts. New aggregate refusal is
+// nonmutating; original per-socket overflow/invalid failure remains unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_runtime_socket_enqueue(
+    h: *mut c_void,
+    key: u64,
+    head: *const u8,
+    a: usize,
+    body: *const u8,
+    b: usize,
+) -> i32 {
+    let socket = unsafe { current(h, key) };
+    if !socket.is_null() {
+        let r = unsafe { &*h.cast::<Runtime>() };
+        // Preserve old argument validation and local overflow precedence.
+        if !head.is_null()
+            && a > 0
+            && a <= 1024 * 1024
+            && b <= 16 * 1024 * 1024
+            && (b == 0 || !body.is_null())
+        {
+            let s = r.sockets.get(&key).expect("exact current socket");
+            if s.versioned_snapshot().is_some()
+                && !s.frame_full(8 + a + b)
+                && !r.budget_allows(key, (8 + a + b) as u64)
+            {
+                return AGGREGATE_FULL;
+            }
+        }
+    }
+    unsafe { talyx_socket_enqueue(current(h, key), head, a, body, b) }
+}
 forward!(talyx_runtime_socket_pump, talyx_socket_pump);
 forward!(talyx_runtime_socket_counts,talyx_socket_counts,out:*mut u32);
 #[unsafe(no_mangle)]

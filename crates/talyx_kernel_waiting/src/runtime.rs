@@ -19,6 +19,7 @@ use std::{
 pub(super) static NEXT_PLAN: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
 pub(super) struct Runtime {
+    pub(super) budget: Option<super::budget::Budget>,
     pub(super) registry: Box<Registry>,
     pub(super) waiting: Box<Waiting>,
     pub(super) calls: Box<Calls>,

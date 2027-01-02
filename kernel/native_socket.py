@@ -11,6 +11,7 @@ import orjson
 from talyx_sdk import wire
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import platform_t
+from .native_runtime import AggregateQueueUnavailable
 from .native_framing import FrameUnavailable,NativeConnection,_HEAD,_BODY,_BUFFER,_CHUNK
 
 _QUEUE=32*1024*1024
@@ -212,7 +213,24 @@ class NativeSocket:
         head,body=self.prepare_frame(envelope,body)
         try:
             self._check()
-            self._status(self._native("enqueue",NativeConnection._ptr(head),len(head),NativeConnection._ptr(body),len(body)))
+            budget=self.runtime.budget_state() if self.runtime is not None else None
+            status=self._native("enqueue",NativeConnection._ptr(head),len(head),NativeConnection._ptr(body),len(body))
+            if status==-7:
+                size=8+len(head)+len(body)
+                if budget is None or self.runtime.budget_allows(budget,self.registry_key,size) or self.runtime.budget_state()!=budget:
+                    self._fail("aggregate-receipt")
+                self.metrics["aggregate_refusals"]=self.metrics.get("aggregate_refusals",0)+1
+                # Exact non-enqueued frame; preserve earlier owned FIFO. An
+                # undeliverable final error/end cannot be silently dropped:
+                # retire only that destination by existing endpoint failure.
+                if envelope.get("t") in ("error","end"):self.close()
+                raise AggregateQueueUnavailable()
+            self._status(status)
+            if budget is not None:
+                after=self.runtime.budget_state()
+                if (after["owners"].get(self.registry_key)!=budget["owners"][self.registry_key]+8+len(head)+len(body)
+                        or after["promotion"]!=budget["promotion"] or after["recorded"]!=budget["recorded"]):
+                    self._fail("aggregate-commit-receipt")
             self.metrics["encoded_frames"]+=1;self.metrics["encoded_bytes"]+=8+len(head)+len(body)
             self._counts();self._pump();self._check()
         except FrameUnavailable:

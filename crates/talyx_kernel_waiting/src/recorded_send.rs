@@ -22,6 +22,12 @@ pub(super) struct RecordedPlan {
     used: bool,
 }
 impl RecordedPlan {
+    pub(super) fn reservation(&self) -> (u64, u64) {
+        self.frame
+            .as_ref()
+            .map_or((0, 0), |f| (self.key.provider, f.resources()[0]))
+    }
+
     pub(super) fn resources(&self) -> [u64; 4] {
         let frame = self.frame.as_ref().map_or([0; 2], QueuedFrame::resources);
         let a = self.active.resources();
@@ -58,7 +64,7 @@ pub extern "C" fn talyx_recorded_send_abi() -> u32 {
     1
 }
 /// Output [status,ticket,origin,provider,request,version]; status1 provisional,
-/// 2 active full, 3 FIFO full. Refusal changes neither active nor actual FIFO.
+/// 2 active full, 3 FIFO full, 4 aggregate full. Refusal changes neither active nor actual FIFO.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn talyx_recorded_send_prepare(
     h: *mut c_void,
@@ -93,6 +99,7 @@ pub unsafe extern "C" fn talyx_recorded_send_prepare(
     {
         return 0;
     }
+    let budget_ok = r.budget_allows(provider, (8 + a + b) as u64);
     let Some(socket) = r.sockets.get_mut(&provider) else {
         return 0;
     };
@@ -106,6 +113,12 @@ pub unsafe extern "C" fn talyx_recorded_send_prepare(
         return 0;
     }
     if result != 0 {
+        return 0;
+    }
+    if !budget_ok && !socket.frame_full(8 + a + b) {
+        unsafe {
+            *out.cast::<[u64; 6]>() = [4, ticket, origin, provider, request, queue[9]];
+        }
         return 0;
     }
     let head = unsafe { slice::from_raw_parts(head, a) };

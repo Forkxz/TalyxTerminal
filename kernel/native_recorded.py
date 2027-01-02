@@ -48,7 +48,7 @@ class NativeRecorded:
         lib.talyx_recorded_send_free.argtypes=[ctypes.c_void_p,ctypes.c_uint64];lib.talyx_recorded_send_free.restype=ctypes.c_int32
         self.ledger.recorded_enabled=True
         self.waiting_enabled=getattr(router.native_registry,"recorded_waiting",False)
-        self.prepared=0;self.commits=0;self.refusals=0;self.ambiguous=0
+        self.prepared=0;self.commits=0;self.refusals=0;self.ambiguous=0;self.budget_refusals=0
 
     def bind_host(self,host):
         if self.host is not None or host.router is not self.router:raise ValueError("recorded Host")
@@ -157,6 +157,7 @@ class NativeRecorded:
                         provisional={r.ticket for r in l.records.values() if r is not row and r.call.record_phase=="unsent"})
         if present:del l.records[row.host_id];del l.mirror[row.host_id]
         t.plan=0
+        self.runtime.budget_stage("recorded",row.provider,0)
 
     def _unsent(self,t,error):
         if t.settled:
@@ -227,6 +228,8 @@ class NativeRecorded:
                 self.prepared+=1
             else:
                 expected=2 if len(before)>=_LIMIT else 3 if fifo[1]+size>_QUEUE or fifo[2]>=_LIMIT else 1
+                budget=self.runtime.budget_state()
+                if expected==1 and not self.runtime.budget_allows(budget,row.provider,size):expected=4
                 out=(ctypes.c_uint64*6)()
                 t.plan=self.lib.talyx_recorded_send_prepare(self.runtime.handle,*self._facts(t),
                                 NativeConnection._ptr(head),len(head),NativeConnection._ptr(encoded),len(encoded),out)
@@ -237,6 +240,8 @@ class NativeRecorded:
                     l._snapshot(r.ticket for r in before)
                     if gate._versioned_snapshot(row.provider)!=fifo or (any(out) and (out[0]!=expected or expected==1 or list(out[1:])!=[*fact,fifo[9]])):
                         raise ValueError("recorded prequeue refusal mismatch")
+                    if self.runtime.budget_state()!=budget:raise ValueError("recorded refusal changed budget")
+                    if expected==4 and out[0]==4:self.budget_refusals+=1
                     self._unsent(t,CallUnavailable(False));return
                 if expected!=1 or list(out)!=[1,*fact,fifo[9]]:
                     raise ValueError("recorded prepare acknowledgement")
@@ -244,8 +249,10 @@ class NativeRecorded:
                 if (gate._versioned_snapshot(row.provider)!=fifo or len(l.records)!=len(before)
                         or any(a is not b for a,b in zip(l.records.values(),before))):
                     raise ValueError("recorded prepared state")
+                self.runtime.budget_stage("recorded",row.provider,size)
                 l.install(row);self.prepared+=1
                 admitted=True
+            self.runtime.budget_stage("recorded",row.provider,size)
             # Original method, original caller/body, exact original active row.
             self.router.record(call.caller,call.capability,body,host_id)
             if call.ended or l.records.get(host_id) is not row:
@@ -267,6 +274,7 @@ class NativeRecorded:
                     self._unsent(t,CallUnavailable(False));return
             wanted=[fifo[0]+size,fifo[1]+size,fifo[2]+1,1,row.ticket,row.origin,row.provider,row.request,size,fifo[9]+1]
             if status!=1 or list(ack)!=wanted:raise ValueError("recorded send commit acknowledgement")
+            self.runtime.budget_stage("recorded",row.provider,0)
             l._snapshot([*(r.ticket for r in before),row.ticket])
             if self.lib.talyx_recorded_send_free(self.runtime.handle,t.plan)!=0:raise ValueError("recorded plan release")
             t.plan=0

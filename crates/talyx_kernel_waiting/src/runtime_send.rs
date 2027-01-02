@@ -13,7 +13,7 @@ pub extern "C" fn talyx_runtime_send_abi() -> u32 {
 }
 
 /// Same owner-thread invocation, exact registered current module and origin.
-/// 1 committed, 2 active capacity, 3 duplicate, 4 FIFO capacity, -1 refused.
+/// 1 committed, 2 active capacity, 3 duplicate, 4 FIFO capacity, 5 aggregate capacity, -1 refused.
 /// On every noncommit return logical state is unchanged. No socket pump.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn talyx_runtime_send(
@@ -92,6 +92,7 @@ unsafe fn send(
     {
         return -1;
     }
+    let budget_ok = r.budget_allows(provider, (8 + a + b) as u64);
     let Some(socket) = r.sockets.get_mut(&provider) else {
         return -1;
     };
@@ -115,6 +116,9 @@ unsafe fn send(
         -2 => return 2,
         -3 if kind == 2 => return 3,
         _ => return -1,
+    }
+    if !budget_ok && !socket.frame_full(8 + a + b) {
+        return 5;
     }
     let head = unsafe { slice::from_raw_parts(head, a) };
     let body = if b == 0 {
