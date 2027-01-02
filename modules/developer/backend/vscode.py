@@ -15,6 +15,8 @@ from talyx_sdk.atomic import read_text_shared, write_text_atomic
 from talyx_sdk.i18n import t
 from talyx_sdk.jobs import spawn_detached
 
+from .language.native_state import native_language
+
 PREFIX = "TALYX: "
 MACOS_SYSTEM_CODE = Path("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code")
 MACOS_USER_CODE_REL = Path("Applications/Visual Studio Code.app/Contents/Resources/app/bin/code")
@@ -22,6 +24,9 @@ MACOS_USER_CODE_REL = Path("Applications/Visual Studio Code.app/Contents/Resourc
 
 def jsonc(text: str):
     """Read VS Code's JSON with comments and trailing commas."""
+    native = native_language()
+    if native is not None:
+        return json.loads(re.sub(r",(\s*[}\]])", r"\1", native.jsonc_strip(text)))
     output, index, length = [], 0, len(text)
     while index < length:
         char = text[index]
@@ -53,8 +58,12 @@ def write_launch(root: Path, configurations: list[dict]) -> Path:
     existing = current.get("configurations", []) if isinstance(current, dict) else None
     if not isinstance(existing, list) or not all(isinstance(item, dict) for item in existing):
         raise ContractError("invalid_input", t("{path} needs an object with a list of configurations. Fix it in VS Code, then retry.", path=path))
-    names = {item["name"] for item in configurations}
-    merged = [item for item in existing if item.get("name") not in names] + configurations
+    native = native_language()
+    if native is not None:
+        merged = native.launch_merge(existing, configurations)
+    else:
+        names = {item["name"] for item in configurations}
+        merged = [item for item in existing if item.get("name") not in names] + configurations
     if path.is_file() and merged == existing:
         return path
     current["configurations"] = merged
@@ -67,6 +76,9 @@ def write_launch(root: Path, configurations: list[dict]) -> Path:
 
 def module_attach(root: Path, name: str, pid: int) -> dict:
     """Attach VS Code to the running interpreter reported by the module."""
+    native = native_language()
+    if native is not None:
+        return native.module_attach(root, name, pid, PREFIX)
     return {"name": PREFIX + name, "type": "debugpy", "request": "attach", "processId": pid,
             "justMyCode": True, "pathMappings": [{"localRoot": "${workspaceFolder}", "remoteRoot": str(root)}]}
 

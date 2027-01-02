@@ -35,7 +35,7 @@ def native_language():
         raise RuntimeError("Native Developer language artifact is not a compatible Python extension")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    if module.abi_version() != 1:
+    if module.abi_version() != 2:
         raise RuntimeError("Unsupported native Developer language ABI")
-    logging.getLogger(__name__).info("Native Developer language loaded ABI 1")
+    logging.getLogger(__name__).info("Native Developer language loaded ABI 2")
     return module

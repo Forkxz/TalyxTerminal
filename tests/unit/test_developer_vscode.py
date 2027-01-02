@@ -139,3 +139,40 @@ def test_debug_route_reads_the_selected_modules_current_pid_on_each_click(tmp_pa
             assert response.status_code == 503 and response.json()["error"]["code"] == "unavailable"
         assert launch.read_bytes() == previous
         assert opener.call_count == 2
+
+
+def test_jsonc_preserves_string_escapes_unicode_and_original_failures():
+    source = r"""
+    /* before */
+    {"configurations": [
+      {"name":"作者", "url":"http://test//literal", "quote":"a\"b", "block":"/* literal */",},
+    ], "extra": "本文",} // last
+    """
+    assert vscode.jsonc(source) == {"configurations": [
+        {"name": "作者", "url": "http://test//literal", "quote": 'a"b', "block": "/* literal */"}], "extra": "本文"}
+    for content, error in (("/* unfinished", ValueError), ('{"x":"unterminated', IndexError), ('{"x": [}', ValueError)):
+        with pytest.raises(error):
+            vscode.jsonc(content)
+
+
+def test_launch_merge_replaces_only_exact_names_keeps_author_metadata_and_idempotence(tmp_path):
+    launch = tmp_path / ".vscode" / "launch.json"
+    launch.parent.mkdir()
+    original = {"version": "0.2.0", "opaque": {"retain": [1, "作者"]}, "configurations": [
+        {"name": "Mine", "type": "node", "custom": {"keep": True}},
+        {"name": "TALYX: Signals", "processId": 1},
+        {"name": "TALYX: Signals", "processId": 2},
+        {"name": "TALYX: Signals extra", "processId": 3},
+        {"name": "TALYX: Other", "processId": 4},
+    ]}
+    launch.write_text(json.dumps(original, ensure_ascii=False), encoding="utf-8")
+    intended = module_attach(tmp_path, "Signals", 2**67)
+    write_launch(tmp_path, [intended])
+    after = json.loads(launch.read_text(encoding="utf-8"))
+    assert after == {"version": "0.2.0", "opaque": original["opaque"],
+                     "configurations": [original["configurations"][i] for i in (0, 3, 4)] + [intended]}
+    assert intended["processId"] == 2**67  # metadata not narrowed or re-resolved
+    assert intended["pathMappings"][0]["remoteRoot"] == str(tmp_path)
+    written = (launch.read_bytes(), launch.stat().st_mtime_ns)
+    write_launch(tmp_path, [intended])
+    assert (launch.read_bytes(), launch.stat().st_mtime_ns) == written

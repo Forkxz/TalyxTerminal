@@ -28,7 +28,7 @@ os.environ[prefix + "DISPOSABLE"] = "yes"
 os.environ[prefix + "NATIVE_SHA256"] = digest
 native_language.cache_clear()
 native = native_language()
-assert native.abi_version() == 1
+assert native.abi_version() == 2
 with tempfile.TemporaryDirectory() as name:
     def new_server():
         return LanguageServer(key="fixture", interpreter="fixture-python", stamp="1", command=[],

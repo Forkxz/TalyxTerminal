@@ -18,6 +18,15 @@ process launcher, socket, credential, document authorization or command API.
 - Exact diagnostic target set from original URI normalization / holder set, with
   original fallback to currently attached connections.
 
+IDE hand-off launch metadata (ABI2): original selected project and current
+Host PID, native JSONC comment scan, exact name merge and attach configuration
+data construction. Python retains original JSON decoder/trailing-comma
+normalization, validation and translated errors, authorized path and atomic
+writer, repeated-save no-op, CLI discovery and optional external IDE launch.
+The native code neither discovers nor attaches to any process; it only receives
+the original owner-selected metadata. Original test fixtures use disposable
+launch files and mock the external launcher; no actual debugging session.
+
 Original websocket routes/authentication, method allowlist/refusal, server requests,
 subprocess launch, job lifetime, asyncio transport, environment selection and
 package stamps remain original Python. The extension does not run commands,
@@ -31,10 +40,10 @@ TALYX_DEVELOPER_LANGUAGE_NATIVE_SHA256=<exact verified artifact SHA256>
 TALYX_DEVELOPER_LANGUAGE_DISPOSABLE=yes
 ```
 
-Loader requires exact attribute-checked pinned file and compatible ABI1, rejects
+Loader requires exact attribute-checked pinned file and compatible ABI2 (ABI1 obsolete), rejects
 wrong digest or missing fixture gate. No per-document or provider override.
 Locked Rust1.101 / PyO3 0.24.2, Linux CPython3.12 fixture library SHA256:
-`f0a00c10dea12a05c70babe0218dddc597fee48725286eb40d851d2a44bcf2b4`.
+`1014f9a3c061602a335e7eb965366fc7e17343c5ba9e01ca125192fe4fa1675e`.
 
 ```sh
 PYO3_PYTHON=/path/to/original/python cargo build --locked
@@ -60,3 +69,14 @@ package-induced restart, two windows sharing a process, malformed JSON, and
 unknown/private route session refusal. No real user project files or programs.
 Actual basedpyright unavailable, IDE/debug integration and shipped CPython3.13,
 macOS/Windows remain unverified. No performance or product package claim.
+
+IDE actual original vs native fixture: 10 tests passed per mode. Original
+JSONC parser behavior for comments, escaped quote, Unicode, literal comment
+markers and trailing commas, original malformed errors; exact-name duplicate
+replacement while unrelated author's configuration/top-level opaque metadata
+retained, no-op mtime+bytes preserved; original atomic replacement failure
+translated and left no partially-written launch file. Original debug route
+reads the current selected module's PID on each call and refuses stopped or
+absent module without overwriting prior config; external opener mocked.
+All actual writes are temporary fixtures. Rebuilt ABI2 still passes the
+16 language tests and direct 70 root/settings/opaque ID/gate checks.
