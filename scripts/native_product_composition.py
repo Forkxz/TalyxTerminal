@@ -25,10 +25,11 @@ def pins():
     return value
 
 def exact_source(root,module,meta):
-    commit=meta["commit"]
+    commit=meta["commit"];ui_commit=meta.get("uiCommit",commit)
     for ref,expected in ((f"{commit}^{{tree}}",meta["tree"]),
                          (f"{commit}:modules/{module}",meta["moduleTree"]),
-                         (f"{commit}:crates/talyx_{module}_native/src",meta["uiSourceTree"])):
+                         (f"{ui_commit}:modules/{module}",meta["moduleTree"]),
+                         (f"{ui_commit}:crates/talyx_{module}_native/src",meta["uiSourceTree"])):
         if git(root,"rev-parse","--verify",ref).decode().strip()!=expected:
             raise RuntimeError("Exact pinned source unavailable; fetch documented commits before launch")
     expected={}
@@ -99,6 +100,8 @@ def freeze(root,profile,archives):
         (folder/meta["archive"]).write_bytes(raw)
     if subprocess.run(["git","-C",str(root),"diff","--quiet"],check=False).returncode:
         raise RuntimeError("Stage exact product source before composing, no unrecorded source changes")
+    for name,sha in config["sdkReferenceFiles"].items():
+        if hash_file(root/name)!=sha:raise RuntimeError("Exact original SDK reference changed")
     evidence={**config,"shellHead":git(root,"rev-parse","HEAD").decode().strip(),
               "shellSourceTree":git(root,"write-tree").decode().strip(),"pinManifestSha256":hash_file(PIN_PATH)}
     (folder/"composition.json").write_text(json.dumps(evidence,sort_keys=True))
@@ -117,6 +120,23 @@ def stage(root,profile,module,destination):
         p=target/name
         if p.exists() or p.is_symlink():raise RuntimeError("Pinned source unexpectedly included binary artifact")
         p.write_bytes(raw);p.chmod(0o400)
+
+def stage_sdk_references(root,profile):
+    # Existing official SDK provider resolves these fixed original references
+    # relative to its staged worker installation. Copy only the six approved
+    # read-only documents, never the user profile or any arbitrary path.
+    config=pins()
+    evidence=json.loads((profile/"composition-input/composition.json").read_bytes())
+    if evidence["sdkReferenceFiles"]!=config["sdkReferenceFiles"]:
+        raise RuntimeError("Frozen SDK reference identity changed")
+    for name,sha in config["sdkReferenceFiles"].items():
+        path=root/name
+        raw=path.read_bytes()
+        if hashlib.sha256(raw).hexdigest()!=sha:raise RuntimeError("Exact original SDK reference mismatch")
+        target=profile/name
+        target.parent.mkdir(parents=True,exist_ok=True)
+        with target.open("xb") as out:out.write(raw)
+        target.chmod(0o400)
 
 def apply_environment(official):
     # This is selected only by the explicit disposable product launcher,
@@ -141,4 +161,4 @@ def observed(profile,module,pid):
     if mapped!=set(expected):raise RuntimeError(f"Actual ready {module} worker native artifacts not mapped")
     if any(hash_file(Path(p))!=sha for p,sha in expected.items()):raise RuntimeError("Actual mapped native artifact changed")
     return {"mode":"verified-native-bundle","workerPid":pid,"sourceCommit":meta["commit"],
-            "moduleTree":meta["moduleTree"],"artifacts":{Path(p).name:sha for p,sha in expected.items()}}
+            "moduleTree":meta["moduleTree"],"uiCommit":meta.get("uiCommit",meta["commit"]),"artifacts":{Path(p).name:sha for p,sha in expected.items()}}

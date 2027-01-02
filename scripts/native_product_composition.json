@@ -2,49 +2,58 @@
   "chartUiCommit": "693e876c82f1b8c85438c0e3f62ab059f747f140",
   "modules": {
     "agent": {
-      "archive": "Talyx_Agent_native_store_ABI1_linux_x86_64_cp312.zip",
-      "archiveSha256": "e35fa67715ae7f948461b6217b87d02e8005fbf9d9537a7e98c973e29bd3087e",
-      "commit": "a849feb0ebac72d766df1f87fdaac1eed0ad0482",
+      "archive": "Talyx_Agent_native_store_ABI3_linux_x86_64_cp312.zip",
+      "archiveSha256": "2b8b718995c6c2233945536662b51ffb81a9c3a3021168f3bfa6d09b68b32ad1",
+      "commit": "2ebb581a531b88e9e739a92d027a0ca984e35da1",
       "destination": "native/store",
       "files": {
-        "manifest.json": "c9dbbf01172b3a3fcdba911c078e6cfb7ce70decc7ff06926b14fbd8a1239a33",
-        "talyx_agent_store_native.cpython-312-x86_64-linux-gnu.so": "d9915fda39c040801ed9e9d405e80f7d1ac1104e0f1f104469d8a6b7ab27410c"
+        "manifest.json": "42637e50e08844826608ef0ef7dc2738e9bc9400b1b9e9bea7cf2c239ec5b1a9",
+        "talyx_agent_store_native.cpython-312-x86_64-linux-gnu.so": "b90f8ea5bf352b70e7aab2ff439f0ff3e3a751e2a046a8c6475ae1dcd678f824"
       },
-      "moduleTree": "ff7f469f8e2127f18a8beb6842c3878f5b81bc98",
-      "tree": "e00601fbb86153fa440916e984a4997ca34e24da",
+      "moduleTree": "52797364179e38aead016bd0ff62dd0e1d126253",
+      "tree": "106f4e78a8c52c8b05299419eab775e9e4e2006d",
       "uiSourceTree": "227a5fbac9db8a94b903453a7dddbb5a73268851"
     },
     "developer": {
-      "archive": "Developer_native_backend_bundle_linux_cpython312_418e0cd.zip",
-      "archiveSha256": "8ea14f8c99601c478aacac75ebcc61d148031eb33065feca57752fc81d51c53f",
-      "commit": "418e0cdac850be12cd4b74cd2d26ecdac999132c",
+      "archive": "Developer_native_backend_bundle_linux_cpython312_3095e16.zip",
+      "archiveSha256": "a2c9c5c4a25237bdeea82df633e2ee2d303a3a7cbcf779b698344c513edbf8ea",
+      "commit": "3095e1677d66d20401ac842e06e44f658823ca5a",
       "destination": "native/product-bundle",
       "files": {
-        "developer-native-bundle.json": "5879c6b7e88e5fe75c2ad796ac96c301ea4ef74b32ba9066eccc9fcbbab2ead8",
+        "developer-native-bundle.json": "e2f40efc0268b3c5ddc1e268bd8cee64cf64433f6ade9b1246472800bb1a4d4b",
         "libtalyx_developer_documents.so": "4a822c0fc5a2f738cac97b53da7522c9be5050a390214cb01cea71281820ca6c",
         "libtalyx_developer_journal.so": "ae3a57e695e5f39b894a72cc68c8f8e3e032a099b962c11133e439c65f62a53e",
         "libtalyx_developer_language.so": "1014f9a3c061602a335e7eb965366fc7e17343c5ba9e01ca125192fe4fa1675e",
         "libtalyx_developer_packaging.so": "a01a8757e57ff6e02c917b62f8e0bf23950c6d4b2f4401ebe488a7c4628f152c",
-        "libtalyx_developer_storage.so": "1319fc22e14f5ecade607004656d85cf3cf913c432bbe04d75e3c7245f3d9c3d"
+        "libtalyx_developer_storage.so": "8f2c7542a76bbb1298c822a8991e4be2d8bf16b6e121785a7729a59b5d1a2001"
       },
-      "moduleTree": "02335f3c0faa180f8a5a32c69b7aff6fe170004d",
-      "tree": "d52c09b85aaa935d2e25de5fea66b03602c6a202",
-      "uiSourceTree": "fdf6cd0dddbcc33b7da912f8cfc40bc7bb9fbc83"
+      "moduleTree": "c771ee150864cc68499fafee02105ffb1cbf3918",
+      "tree": "35c4508d3487aaaa781f6e8f20897f06cac4842f",
+      "uiCommit": "176a699714f7661c85566571bd898678e6f52127",
+      "uiSourceTree": "b49b97253b4202f2c4b6062ea613ae5c9b52562f"
     },
     "quant": {
-      "archive": "quant-rank-abi6-linux-cp312.tar.gz",
-      "archiveSha256": "5edcafcb2d017f1de547973cb7e538e22b921e3055a655aa4150b81379d0d95c",
-      "commit": "4ad75a9f2deb14db147ed0759df2b2b749838f6e",
+      "archive": "quant-rank-abi8-linux-cp312.tar.gz",
+      "archiveSha256": "a4b43d4253fc3583e646670bb16365797eedd4928715df0de014ad1ede7eef1c",
+      "commit": "95270744125b42b203866b631f313ba31f65dcf7",
       "destination": "native/_rank_bundle",
       "files": {
-        "_talyx_quant_rank.cpython-312-x86_64-linux-gnu.so": "8d2b692b4e42047826f5f37f4eb726c01cfa472413417761c84c5a14bbe6ca80",
-        "manifest.json": "e288c66351c6281c92c8f00a6f7eb94e80a78329b36866de872caab5300a0631"
+        "_talyx_quant_rank.cpython-312-x86_64-linux-gnu.so": "f9e3f7cdebff8397af6248d066766378d1f3a5103da0cff06f4630fe88b0baf2",
+        "manifest.json": "d1eac54e57ff7d8c3aabf5f164819a9946cf47e5b6c65052fd269d2e1d9d7ee3"
       },
-      "moduleTree": "4022652c91fe61a2f54a8b3ba1528be0b9056445",
-      "tree": "12c56efceed68a82d046c3ad182418697755405e",
+      "moduleTree": "f00a657e370af0fd6d13ab50e86fb449db3aae3d",
+      "tree": "56e765b7f6f1b1542449251239eaa26e1a72f34c",
       "uiSourceTree": "5817f95ccadc14ddeb9fe1d7a8824e1082c99edc"
     }
   },
   "schema": 1,
+  "sdkReferenceFiles": {
+    "contracts/manifest_v5.schema.json": "852289809588f47ddb271b08599723ee6b7b2aa74bb4ee224f7035dd4ec52115",
+    "docs/developer-guide.md": "85b3345c2c0f3959be7c3238ee9459b9a2ef79f61721d6a3d1e126d03120958f",
+    "host/public/contract.json": "d0dfd8eb2157955e2677ac47e9013d963b011a02d971bf3acecacd9fcaf58ad8",
+    "sdk/talyx_sdk/declare.py": "22b86ae16e091cc74771fefac0f28082d4925cd8470d4d23fffce01f03a0a3fc",
+    "sdk/talyx_sdk/process.py": "a1d944e07512f3910026f96b53c975c0fae307f0201d2ef14b21f9d4e7c585e2",
+    "sdk/ui/src/linkage.tsx": "986b4bde7e3422cfa29cc402eab3f9a398d0898efd6406e65ea9e6ba6c335b91"
+  },
   "target": "linux-x86_64-cpython-312"
 }

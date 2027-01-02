@@ -66,6 +66,14 @@ class ProductGuard:
         if module not in self.modules or self._module(module)!=self.modules[module]:
             raise invalid("Original native product worker generation changed")
 
+    def note_reference(self,cap):
+        # Bounded selected-fixture admission evidence only; no response,
+        # request body, credentials, session IDs, or log text is retained.
+        target=self.profile/"native-product-reference-admissions.json"
+        value=json.loads(target.read_text()) if target.exists() else []
+        if len(value)>=128:return
+        value.append(cap);target.write_text(json.dumps(value))
+
     def frame(self,window,envelope,body):
         if not self.selected(window.session):return
         if self.save is not None and (self.save.active is not None or self.save.finishing):raise invalid("Native product save is settling")
@@ -107,15 +115,46 @@ class ProductGuard:
         if envelope.get("module") not in (None,module):
             raise invalid("Foreign native product route")
         if module=="platform":
-            if cap not in ("platform.tasks.get","platform.tasks.cancel"):
-                raise invalid("Unsupported platform action in native product fixture")
-            return
+            if cap in ("platform.tasks.get","platform.tasks.cancel"):
+                return
+            # Explicit typed Developer reference/log action handoffs only.
+            # The original user-window caller, platform route and its
+            # original schema/redaction/permission checks still execute.
+            self._verify_module("developer")
+            if kind!="call":raise invalid("Developer reference handoff must be an original call")
+            try:value=json.loads(body)
+            except (TypeError,ValueError) as exc:raise invalid("Invalid Developer read handoff") from exc
+            if not isinstance(value,dict):raise invalid("Invalid Developer read handoff")
+            if cap=="platform.modules.definitions" and value=={}:self.note_reference(cap);return
+            if cap=="platform.ai.catalog" and set(value)=={"cursor"} and type(value["cursor"]) is int and 0<=value["cursor"]<=1048576:self.note_reference(cap);return
+            if (cap=="platform.ai.guide" and set(value)=={"module","topic","cursor"}
+                and value["module"] in (*MODULES,"platform") and type(value["cursor"]) is int and 0<=value["cursor"]<=1048576
+                and (value["topic"] is None or isinstance(value["topic"],str) and len(value["topic"])<=160)):
+                (self.profile/"native-product-reference-guide.json").write_text(json.dumps({"module":value["module"],"topic":value["topic"]}))
+                self.note_reference(cap);return
+            if cap=="platform.modules.logs" and set(value)=={"id","tail","maxChars"} and value["id"] in MODULES and value["tail"]==300 and value["maxChars"]==12000:
+                self._verify_module(value["id"]);self.note_reference(cap);return
+            raise invalid("Unsupported platform action in native product fixture")
         self._verify_module(module)
         # Original Chart/Market are compatible read-only in this gate.
         if module=="market" and cap not in ("market.read_source","market.read_watchlist"):
             raise invalid("Original Market compatibility is read-only")
         if module=="chart" and cap not in ("chart.read_chart",):
             raise invalid("Original Chart compatibility is read-only")
+        if module=="developer" and cap=="developer.help":self.note_reference(cap)
+        if module=="developer" and cap=="developer.documents.read_source":
+            value=json.loads(body);source=value.get("source") if isinstance(value,dict) else None
+            if not isinstance(source,dict):raise invalid("Exact Developer source required")
+            if source.get("kind")=="file":
+                raw=source.get("uri")
+                parsed=urlparse(raw) if isinstance(raw,str) else None
+                if (parsed is None or parsed.scheme!="file" or parsed.netloc not in ("","localhost")
+                    or not Path(unquote(parsed.path)).resolve().is_relative_to(self.profile/"fixture-project")):
+                    raise invalid("Only owned synthetic Developer file source")
+            elif (source.get("kind")!="contribution" or source.get("providerId")!="developer:talyx-sdk"
+                or source.get("sourceKey") not in ("guide","declare","process","typescript","manifest","platform")):
+                raise invalid("Only exact original SDK reference source is selected")
+            self.note_reference("developer.documents.read_source")
         if module=="developer" and cap=="developer.projects.open":
             value=json.loads(body)
             directory=value.get("directory")
@@ -166,6 +205,7 @@ class ProductGuard:
                 raise invalid("Only captured Developer post-save text reads allowed")
         if module=="agent" and (method!="POST" or path not in ("conversation","settings","bots")):
             raise invalid("Unsupported original Agent private path")
+        if module=="developer" and method=="GET" and path=="help":self.note_reference("developer.help")
         if module=="developer" and body:
             # Fixture only: never permit a native source URI to escape the
             # explicitly owned synthetic project. Original project API

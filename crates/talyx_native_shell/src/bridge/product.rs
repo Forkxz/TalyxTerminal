@@ -102,6 +102,10 @@ pub enum Operation {
         cap: String,
         body: Value,
     },
+    DeveloperReadHandoff {
+        cap: String,
+        body: Value,
+    },
     Private {
         method: String,
         path: String,
@@ -121,6 +125,11 @@ pub enum Event {
     },
     Reply {
         module: ModuleKey,
+        id: u64,
+        generation: u64,
+        result: Result<Value, Value>,
+    },
+    DeveloperHandoffReply {
         id: u64,
         generation: u64,
         result: Result<Value, Value>,
@@ -457,6 +466,7 @@ impl Wire {
         Ok(())
     }
     fn dispatch(&mut self, r: Request) {
+        let handoff = matches!(&r.operation, Operation::DeveloperReadHandoff { .. });
         let result = if !self.owner || r.generation != self.binding.generation {
             Err(unavailable("Native plugin mount retired before sending"))
         } else {
@@ -478,6 +488,27 @@ impl Wire {
                         ))
                     }
                 }
+                Operation::DeveloperReadHandoff { cap, body } => {
+                    // Only the explicit module-owned read handoff is eligible
+                    // for this separate original user-window authority path.
+                    if r.module == ModuleKey::Developer
+                        && matches!(
+                            cap.as_str(),
+                            "platform.modules.definitions"
+                                | "platform.ai.catalog"
+                                | "platform.ai.guide"
+                                | "platform.modules.logs"
+                        )
+                    {
+                        self.call(&cap, body)
+                    } else {
+                        Err(failed(
+                            "permission_denied",
+                            "Foreign Developer read handoff",
+                            false,
+                        ))
+                    }
+                }
                 Operation::Private { method, path, body } => {
                     self.private(r.module, &method, &path, body)
                 }
@@ -488,11 +519,19 @@ impl Wire {
                 )),
             }
         };
-        let _ = self.events.send(Event::Reply {
-            module: r.module,
-            id: r.id,
-            generation: r.generation,
-            result,
+        let _ = self.events.send(if handoff {
+            Event::DeveloperHandoffReply {
+                id: r.id,
+                generation: r.generation,
+                result,
+            }
+        } else {
+            Event::Reply {
+                module: r.module,
+                id: r.id,
+                generation: r.generation,
+                result,
+            }
         });
     }
     fn poll(&mut self) -> Result<(), Value> {

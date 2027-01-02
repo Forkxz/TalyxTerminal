@@ -80,7 +80,8 @@ def prepare(profile: Path, data: Path, mode: str, composed=False) -> Path:
         else:
             shutil.copytree(ROOT / "modules" / module, official / module, ignore=shutil.ignore_patterns("__pycache__"))
     if composed:
-        from scripts.native_product_composition import apply_environment
+        from scripts.native_product_composition import apply_environment,stage_sdk_references
+        stage_sdk_references(ROOT,profile)
         apply_environment(official)
     if "market" in modules:
         # Original official Market declarations, app/storage and handlers,
@@ -101,6 +102,10 @@ def prepare(profile: Path, data: Path, mode: str, composed=False) -> Path:
         else:
             (project/"first.txt").write_text("synthetic native Developer document\n",encoding="utf-8")
             (project/"second.txt").write_text("second synthetic document\n",encoding="utf-8")
+            if composed:
+                # Real original module metadata for the explicit read-only log viewer.
+                # This is a synthetic project reference, never installed or executed.
+                shutil.copyfile(official/"developer/talyx.module.json",project/"talyx.module.json")
     os.environ[opt_in] = "yes"
     os.environ["TALYX_NATIVE_DEMO_AUDIT"] = str(profile / "worker-audit.log")
     (official / "sitecustomize.py").write_text("from scripts.native_shell_demo import install_audit\ninstall_audit()\n")

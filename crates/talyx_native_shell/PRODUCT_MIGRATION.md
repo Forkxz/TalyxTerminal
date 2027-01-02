@@ -723,3 +723,80 @@ tracked worker owners retired and temporary product profiles removed.
 locked default/combined compilation and formatting passed. No Market,
 Chart core, plugin source, live provider, user data, Mac/Windows or
 production default change. No performance claim.
+
+## Gate 9: actual updated independent modules and Developer reference UI
+
+Same explicit Gate 8 product launch, using the **new** exact three bundle
+archives named in `scripts/native_product_composition.json`. The previous
+archives remain valid for their previous commit, not interchangeable.
+Fixed product selections:
+
+| Module | Original worker source | Rust native UI | Verified native backend |
+| --- | --- | --- | --- |
+| Agent | `2ebb581a531b88e9e739a92d027a0ca984e35da1` | same | ABI3 |
+| Developer | `3095e1677d66d20401ac842e06e44f658823ca5a` | `176a699714f7661c85566571bd898678e6f52127` | documents3/journal1/packaging2/storage8/language2 |
+| Quant | `95270744125b42b203866b631f313ba31f65dcf7` | same | ABI8 |
+
+The Developer worker and UI source commitments are distinct, with exact
+identical original module tree proven at both revisions. The composition
+verifies every actual source blob, archive and member digest; each
+genuine authenticated SDK worker PID maps exactly its selected native
+libraries. Market original compatibility and shared Chart exact
+`693e876c82f1b8c85438c0e3f62ab059f747f140` remain untouched. No independent
+module business algorithm copied into Shell.
+
+The actual independent Developer Workbench now exposes its owned Help
+source reader, reference catalog/grouped guide and module log reader
+in the actual native product. Only four explicit module-owned typed
+read handoffs flow through the original authorized current user-window
+bridge: `platform.modules.definitions`, `platform.ai.catalog`,
+`platform.ai.guide`, `platform.modules.logs`. Separate exact IDs,
+mount generation and reply channel prevent a handoff being mistaken
+for a Developer business request. The original selected workspace
+guard checks exact current shown workspace/module and fixed typed
+input; the original Host router, permissions, schema and log
+redaction remain authoritative. Unsupported install/enable/IDE/code
+execution or other non-read handoffs are refused, not silently sent.
+No arbitrary platform proxy. The selected product stages its six
+exact original SDK reference files in the private official source root
+required by the unchanged SDK contribution provider. SDK reference
+reads are limited to those six fixed keys (and existing synthetic
+project file reads); other contributed source providers remain
+unqualified. The synthetic project contains an exact manifest
+reference for the actual running Developer worker's original status and
+log view, never installed/executed from that project. Only the composed
+fixture is qualified for this newly integrated reference workflow.
+
+Actual native product through the selected Rust HTTP/WebSocket transport,
+unified SDK Runtime and Rust Host workspace repository:
+
+* Five genuine original mounted panes, all latest three separately
+  verified native backend bundles observed in their actual process maps.
+* Physical Helpful SDK source read shows TALYX Module Development Guide;
+  an independently authenticated original SDK read yields exactly
+  the fixed staged bytes SHA256
+  `85b3345c2c0f3959be7c3238ee9459b9a2ef79f61721d6a3d1e126d03120958f`.
+  Physical grouped original catalog, actual original Agent
+  `skills` guide rendered ("Writing an Agent skill"), and actual
+  redacted Developer log reader with physical Refresh (two original
+  requests, observed 7/7 lines). Original independent catalog, exact
+  selected guide topic and log receipts returned. Exact original
+  workspace bytes and five module business assets/source hashes unchanged.
+* Separate actual normal reviewed Chart edit and Developer draft
+  prepare/checkpoint, original saved snapshot and actual module
+  callbacks, genuine fresh original window and exact five-pane
+  reopen using the **same** native release binary SHA256
+  `0984a0923c7dab72184a76a84147db4ad46fa1a68c48da5b50c77fc36a397095`.
+* Every tracked worker, module TCP owner, original ASGI listener/request
+  set and Rust physical workspace repository released, private profiles
+  removed, EXIT0. 24 optimized Shell boundary tests, combined locked
+  release/check, default locked check and formatting passed.
+
+Earlier physical acceptance probes stopped on an audit-route mismatch
+(public original Help vs private support list) and OCR choosing an
+unrelated guide/project-refresh control; these observations are
+retained in the proof, and final actual original action/view checks
+passed without any weakening of authority. Original Electron/default
+Python behavior, real user profiles/providers, signed package and
+Mac/Windows acceptance remain unchanged/unqualified. No performance
+comparison or general external IDE/language/attachment/network claim.

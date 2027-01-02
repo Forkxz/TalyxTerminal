@@ -68,6 +68,7 @@ struct Mount {
     ready: bool,
     last_unsaved: bool,
     pending: BTreeSet<(ModuleKey, u64)>,
+    developer_handoffs: BTreeSet<u64>,
     error: Option<String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -218,6 +219,7 @@ impl Mount {
             ready: false,
             last_unsaved: false,
             pending: BTreeSet::new(),
+            developer_handoffs: BTreeSet::new(),
             error: None,
         })
     }
@@ -388,6 +390,47 @@ impl Mount {
             };
             self.submit(ModuleKey::Developer, r.id, operation);
         }
+        while let Some(h) = self.developer.take_handoff() {
+            if h.scope != *self.developer.scope() {
+                continue;
+            }
+            if let Some(developer::Endpoint::Action { name, input }) = h.operation.read_action() {
+                let request = Request {
+                    module: ModuleKey::Developer,
+                    id: h.id,
+                    generation: self.binding.generation,
+                    operation: Operation::DeveloperReadHandoff {
+                        cap: name,
+                        body: input,
+                    },
+                };
+                if self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|w| w.send(request).is_ok())
+                {
+                    self.developer_handoffs.insert(h.id);
+                    continue;
+                }
+            }
+            self.reply_developer_handoff(h.id,Err(json!({"code":"unsupported","message":"Only original scoped read-only Developer handoffs are selected in this native product","execution":"not_started","effects":"none"})));
+        }
+    }
+    fn reply_developer_handoff(&mut self, id: u64, result: Result<Value, Value>) {
+        self.developer_handoffs.remove(&id);
+        let outcome = match result {
+            Ok(value) => developer::Outcome::Ok { value },
+            Err(e) => developer::Outcome::Error {
+                error: developer::Error {
+                    code: error_field(&e, "code", "unavailable").into(),
+                    message: error_field(&e, "message", "Original Developer read handoff refused")
+                        .into(),
+                    outcome_unknown: unknown(&e),
+                },
+            },
+        };
+        self.developer
+            .complete_handoff(&self.developer.scope().clone(), id, outcome);
     }
     fn reply(&mut self, module: ModuleKey, id: u64, result: Result<Value, Value>) {
         self.pending.remove(&(module, id));
@@ -579,6 +622,15 @@ impl Mount {
                 {
                     self.reply(module, id, result)
                 }
+                Event::DeveloperHandoffReply {
+                    id,
+                    generation,
+                    result,
+                } if generation == self.binding.generation
+                    && self.developer_handoffs.contains(&id) =>
+                {
+                    self.reply_developer_handoff(id, result)
+                }
                 Event::Notice {
                     module,
                     name,
@@ -597,7 +649,7 @@ impl Mount {
         if !self.discard_requested
             || self.discard_sent
             || self.discard_complete
-            || !self.pending.is_empty()
+            || (!self.pending.is_empty() || !self.developer_handoffs.is_empty())
             || self.agent.busy()
         {
             return;
@@ -657,6 +709,15 @@ impl Mount {
         self.error = Some(error);
         // A queued command may or may not have crossed the original Host.
         // Retiring never fabricates not_started, receipt or automatic replay.
+        let handoffs = std::mem::take(&mut self.developer_handoffs);
+        for id in handoffs {
+            self.reply_developer_handoff(
+                id,
+                Err(unavailable(
+                    "Original Developer read scope retired; receipt unavailable",
+                )),
+            );
+        }
         let pending = std::mem::take(&mut self.pending);
         for (module, id) in pending {
             self.reply(module,id,Err(json!({"code":"connection_lost","message":"Original operation receipt unavailable after window retirement; verify actual state before retry","execution":"unknown","effects":"may_have_occurred"})));
@@ -770,6 +831,7 @@ impl Mount {
             && self.save_flow.is_none()
             && self.save_terminal.is_none()
             && self.pending.is_empty()
+            && self.developer_handoffs.is_empty()
             && !self.agent.busy()
             && !self.developer.state().busy
             && matches!(
@@ -894,7 +956,7 @@ impl Mount {
             }
             SaveStage::DeveloperPost => {
                 let state = self.developer.state();
-                if !state.busy && self.pending.is_empty() {
+                if !state.busy && self.pending.is_empty() && self.developer_handoffs.is_empty() {
                     let Some(receipt) = &flow.intermediate else {
                         self.save_failure("Missing original saved receipt".into(), flow);
                         return;
@@ -1089,7 +1151,9 @@ impl Mount {
             return false;
         }
         if self.save_terminal.is_some() {
-            return self.pending.is_empty() && !self.agent.busy();
+            return self.pending.is_empty()
+                && self.developer_handoffs.is_empty()
+                && !self.agent.busy();
         }
         self.chart_inflight.is_none()
             && self
@@ -1103,6 +1167,7 @@ impl Mount {
             )
             && matches!(self.developer.prepare_leave(), developer::Leave::Allow)
             && self.pending.is_empty()
+            && self.developer_handoffs.is_empty()
     }
 }
 impl ProductWorkspace {
@@ -1137,7 +1202,11 @@ impl ProductWorkspace {
             if m.discard_complete {
                 self.leaving = true;
             }
-            if self.leaving && m.pending.is_empty() && !m.agent.busy() {
+            if self.leaving
+                && m.pending.is_empty()
+                && m.developer_handoffs.is_empty()
+                && !m.agent.busy()
+            {
                 m.worker = None;
                 m.chart = None;
                 self.retired = true;
