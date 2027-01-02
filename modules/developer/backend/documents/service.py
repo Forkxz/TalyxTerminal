@@ -14,6 +14,7 @@ from talyx_sdk.atomic import read_bytes_shared, write_atomic
 from talyx_sdk.i18n import mark, t
 
 from ..projects.service import atomic_json, canonical_uri, file_path
+from ..native_storage import native_storage
 from .changes import DocumentChanges
 from .native_domain import native_domain
 from .checkpoints import CheckpointStore, source_identity
@@ -284,6 +285,7 @@ class DocumentService:
 
     async def replace_files(self, edits, call):
         """Check the entire batch under both locks and publish only committed buffers."""
+        storage = native_storage()
         async with self.lock:
             with self.projects.lock:
                 prepared = {}
@@ -306,45 +308,48 @@ class DocumentService:
                         raise ContractError("invalid_input", t("Select a UTF-8 document within the editor size limit."))
                     prepared[path] = (record, previous, content, project, relative)
 
-                changed = {}
-                committed = False
-                try:
-                    for path, (record, previous, content, project, relative) in prepared.items():
-                        if content is None:
-                            if previous is None or read_bytes_shared(path) != previous:
-                                raise ContractError("conflict", t("The file changed while saving."))
-                            self.projects._capture_history(project, relative, previous, mark("Before save"))
-                            path.unlink()
-                            version = None
-                        else:
-                            saved = self.projects.write(project, relative, content, record["baseVersion"])
-                            if saved["status"] != "saved":
-                                raise ContractError("conflict", saved["message"])
-                            version = saved["version"]
-                        changed[path] = version
-                    committed = True
-                finally:
-                    if not committed:
-                        failed = []
-                        for path, version in changed.items():
-                            try:
-                                current = hashlib.sha256(read_bytes_shared(path)).hexdigest() if path.exists() else None
-                                if current != version:
+                if storage is not None:
+                    changed = storage.batch_write(self.projects, prepared, read_bytes_shared, write_atomic, mark, t, ContractError)
+                else:
+                    changed = {}
+                    committed = False
+                    try:
+                        for path, (record, previous, content, project, relative) in prepared.items():
+                            if content is None:
+                                if previous is None or read_bytes_shared(path) != previous:
+                                    raise ContractError("conflict", t("The file changed while saving."))
+                                self.projects._capture_history(project, relative, previous, mark("Before save"))
+                                path.unlink()
+                                version = None
+                            else:
+                                saved = self.projects.write(project, relative, content, record["baseVersion"])
+                                if saved["status"] != "saved":
+                                    raise ContractError("conflict", saved["message"])
+                                version = saved["version"]
+                            changed[path] = version
+                        committed = True
+                    finally:
+                        if not committed:
+                            failed = []
+                            for path, version in changed.items():
+                                try:
+                                    current = hashlib.sha256(read_bytes_shared(path)).hexdigest() if path.exists() else None
+                                    if current != version:
+                                        failed.append(str(path))
+                                        continue
+                                    original = prepared[path][1]
+                                    if original is None:
+                                        path.unlink()
+                                    else:
+                                        write_atomic(path, original)
+                                except OSError:
                                     failed.append(str(path))
-                                    continue
-                                original = prepared[path][1]
-                                if original is None:
-                                    path.unlink()
-                                else:
-                                    write_atomic(path, original)
-                            except OSError:
-                                failed.append(str(path))
-                        if failed:
-                            raise ContractError(
-                                "conflict",
-                                t("Another change prevented restoring {file}.", file=", ".join(failed)),
-                                {"files": failed},
-                            )
+                            if failed:
+                                raise ContractError(
+                                    "conflict",
+                                    t("Another change prevented restoring {file}.", file=", ".join(failed)),
+                                    {"files": failed},
+                                )
                 results = []
                 for path, (record, _, content, _, _) in prepared.items():
                     text = (content or "").removeprefix("\ufeff")

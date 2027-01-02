@@ -1,7 +1,11 @@
 //! Actual Developer source CAS and checkpoint commit orchestration.
 //! All path authorization and portable file primitives are the original
 //! Python owner. Called under its same lock; no new path API or file writer.
-use pyo3::{prelude::*, types::PyDict};
+use pyo3::{
+    exceptions::PyOSError,
+    prelude::*,
+    types::{PyDict, PyList},
+};
 type O<'p> = Bound<'p, PyAny>;
 type D<'p> = Bound<'p, PyDict>;
 
@@ -38,7 +42,7 @@ fn contract(error_class: &O<'_>, translate: &O<'_>, code: &str, message: &str) -
 }
 #[pyfunction]
 fn abi_version() -> u32 {
-    1
+    2
 }
 
 /// Original caller owns ProjectService.lock across this whole operation.
@@ -175,10 +179,153 @@ fn checkpoint_commit<'p>(
     atomic_write.call1((target, record))?;
     store.call_method1("summary", (record,))
 }
+/// Execute only the original fully admitted, dual-lock batch of paths.
+/// Original single-file CAS/history writer is still the sole replace writer.
+/// On partial failure, roll back only a file whose actual digest still
+/// matches the version written by this exact batch.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+fn batch_write<'p>(
+    projects: &O<'p>,
+    prepared: &D<'p>,
+    read_bytes: &O<'p>,
+    write_atomic: &O<'p>,
+    mark: &O<'p>,
+    translate: &O<'p>,
+    error_class: &O<'p>,
+) -> PyResult<D<'p>> {
+    let py = projects.py();
+    let changed = PyDict::new(py);
+    let outcome = (|| -> PyResult<()> {
+        for (path, item) in prepared.iter() {
+            let record = item.get_item(0)?;
+            let previous = item.get_item(1)?;
+            let content = item.get_item(2)?;
+            let project = item.get_item(3)?;
+            let relative = item.get_item(4)?;
+            let version = if content.is_none() {
+                if previous.is_none() || !read_bytes.call1((&path,))?.eq(&previous)? {
+                    return Err(contract(
+                        error_class,
+                        translate,
+                        "conflict",
+                        "The file changed while saving.",
+                    ));
+                }
+                projects.call_method1(
+                    "_capture_history",
+                    (
+                        &project,
+                        &relative,
+                        &previous,
+                        mark.call1(("Before save",))?,
+                    ),
+                )?;
+                path.call_method0("unlink")?;
+                py.None().into_bound(py)
+            } else {
+                let saved = projects.call_method1(
+                    "write",
+                    (
+                        &project,
+                        &relative,
+                        &content,
+                        record.get_item("baseVersion")?,
+                    ),
+                )?;
+                if !saved.get_item("status")?.eq("saved")? {
+                    return Err(PyErr::from_value(
+                        error_class.call1(("conflict", saved.get_item("message")?))?,
+                    ));
+                }
+                saved.get_item("version")?
+            };
+            changed.set_item(path, version)?;
+        }
+        Ok(())
+    })();
+    if let Err(original_error) = outcome {
+        let failed = PyList::empty(py);
+        for (path, version) in changed.iter() {
+            let rolled = (|| -> PyResult<bool> {
+                let current = if truth(&path, "exists")? {
+                    hash(&read_bytes.call1((&path,))?)?
+                } else {
+                    py.None().into_bound(py)
+                };
+                if !current.eq(&version)? {
+                    return Ok(false);
+                }
+                let original = prepared.as_any().get_item(&path)?.get_item(1)?;
+                if original.is_none() {
+                    path.call_method0("unlink")?;
+                } else {
+                    write_atomic.call1((&path, original))?;
+                }
+                Ok(true)
+            })();
+            match rolled {
+                Ok(true) => {}
+                Ok(false) => failed.append(path.str()?)?,
+                Err(error) if error.is_instance_of::<PyOSError>(py) => {
+                    failed.append(path.str()?)?
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !failed.is_empty() {
+            let joined = py
+                .import("builtins")?
+                .getattr("str")?
+                .call1((", ",))?
+                .call_method1("join", (&failed,))?;
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("file", joined)?;
+            let message = translate.call(
+                ("Another change prevented restoring {file}.",),
+                Some(&kwargs),
+            )?;
+            let details = PyDict::new(py);
+            details.set_item("files", failed)?;
+            return Err(PyErr::from_value(
+                error_class.call1(("conflict", message, details))?,
+            ));
+        }
+        return Err(original_error);
+    }
+    Ok(changed)
+}
+
+/// Original history path authorization and verified history read (retains
+/// BOM) precede the original same source writer/expected digest. The Python
+/// async owner retains its original post-write refresh callback.
+#[pyfunction]
+fn restore_revision<'p>(
+    service: &O<'p>,
+    project: &O<'p>,
+    relative: &O<'p>,
+    revision: &O<'p>,
+    expected: &O<'p>,
+) -> PyResult<O<'p>> {
+    service.call_method1("history_path", (project, relative))?;
+    let kwargs = PyDict::new(service.py());
+    kwargs.set_item("keep_bom", true)?;
+    let previous = service.getattr("history")?.call_method(
+        "read",
+        (project, relative, revision),
+        Some(&kwargs),
+    )?;
+    service.call_method1(
+        "write",
+        (project, relative, previous.get_item("content")?, expected),
+    )
+}
 #[pymodule]
 fn talyx_developer_storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(abi_version, m)?)?;
     m.add_function(wrap_pyfunction!(project_write, m)?)?;
     m.add_function(wrap_pyfunction!(checkpoint_commit, m)?)?;
+    m.add_function(wrap_pyfunction!(batch_write, m)?)?;
+    m.add_function(wrap_pyfunction!(restore_revision, m)?)?;
     Ok(())
 }

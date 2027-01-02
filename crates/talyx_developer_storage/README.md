@@ -1,4 +1,4 @@
-# Developer source CAS and immutable checkpoint native storage
+# Developer source CAS, batch rollback, history restore and checkpoint native storage
 
 Independent portable Developer storage orchestration crate. PyO3 on the
 original Python platform/file primitives, no second file writer or locking
@@ -35,6 +35,23 @@ Immutable checkpoint write:
 - Original exception translation, read/release, digest verification and
   original history/recovery policy remain unchanged.
 
+Multi-file replacement and history restore (ABI 2):
+
+- Original Developer validates every selected document/version, clean buffer,
+  source version, path/identity permission and UTF-8 size, and prepares the
+  exact ordered map under its original document lock plus project lock.
+- Rust executes those admitted operations through the same original single
+  file writer or the original selected-file unlink, captures the original
+  Before save history, and records each actually written digest. On failure
+  it restores only a path whose digest still matches this batch, continues
+  restoring the other files after any external mismatch or OSError and
+  reports the exact original list of failed rollback paths.
+- Original Python publishes updated source snapshots/events only after the
+  entire batch succeeded; the native code creates no second lock or writer.
+- History restore drives the original history path authorization and verified
+  read (retains BOM), then invokes the same original source CAS writer with
+  the original expected digest. Python retains the async post-write refresh.
+
 The native component accepts only the existing original storage object and
 original callbacks/authorized target selected by its caller. It has no
 standalone filesystem API, background worker, direct OS replacement
@@ -55,13 +72,13 @@ TALYX_DEVELOPER_STORAGE_DISPOSABLE=yes
 The exact absolute artifact SHA and fixture gate are checked before a source
 or checkpoint write transaction. The original project registration metadata
 path is independent. No provider, document or public input can select a
-native extension. Native ABI 1 specified, wrong hash or missing disposable
+native extension. Native ABI 2 specified (obsolete ABI 1 rejected), wrong hash or missing disposable
 gate fails closed. The expected current CPython extension ABI must match
 the original worker; this Linux CPython3.12 verification is not shipped
 Python3.13, macOS or Windows packaging qualification.
 
 Built with locked offline Rust1.101 / PyO3 0.24.2, actual fixture library
-SHA-256 `3f0efc26e11cfc9340f4d5572be6e25498a7c0ba42727f606086bd3f26387e9e`.
+SHA-256 `9cbddf3f9840d3b1f2b4573ca0e71ffa954bd9c20dc1c45fc0843e3daf43fa7c`.
 
 ```sh
 PYO3_PYTHON=/path/to/original/python cargo build --locked
@@ -72,6 +89,8 @@ From repository root with original Host dependencies:
 ```sh
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/storage_store.py /absolute/path/to/libtalyx_developer_storage.so
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_worker.py /absolute/path/to/libtalyx_developer_storage.so
+PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/batch_store.py /absolute/path/to/libtalyx_developer_storage.so
+PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_batch_worker.py /absolute/path/to/libtalyx_developer_storage.so
 ```
 
 Actual original/native ProjectService results and source bytes matched
@@ -93,3 +112,19 @@ read, original explicit conflict resolution, save and new checkpoint.
 Native loader verified in both original worker generations when enabled.
 All source paths are disposable synthetic fixtures; no real user project
 files, extra process launch or arbitrary command. No performance claim.
+
+Actual original/native dual-lock batch fixture acceptance: edit, delete and
+create exact source bytes and document states; stale admission prevents all
+writes, final failure restores prior replacement/deletion/new file, actual
+external rollback digest mismatch preserves changed file and still restores
+other files, injected rollback I/O failure still restores other files, real
+changed deletion target remains untouched, and no partial buffer/event is
+published. History restore verifies original BOM/CRLF bytes and stale CAS,
+with original async post-write callback only on successful commit.
+
+Actual original/native public Developer workers each accepted 16 calls and
+returned identical clean snapshots, versions, saved SHA-256 values, and
+actual file bytes for edit/delete/create. Stale admission wrote nothing.
+The native history restore rejected a stale digest and then restored exact
+original BOM/CRLF from the original verified history, refreshed original
+document contents, and retained the original writer/authorization boundary.

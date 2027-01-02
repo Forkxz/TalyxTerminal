@@ -436,9 +436,13 @@ class ProjectService:
         return self.history.read(project_id, path, revision_id)
 
     async def restore_revision(self, project_id, path, revision_id, expected_version):
-        self.history_path(project_id, path)
-        previous = self.history.read(project_id, path, revision_id, keep_bom=True)
-        result = self.write(project_id, path, previous["content"], expected_version)
+        native = native_storage()
+        if native is not None:
+            result = native.restore_revision(self, project_id, path, revision_id, expected_version)
+        else:
+            self.history_path(project_id, path)
+            previous = self.history.read(project_id, path, revision_id, keep_bom=True)
+            result = self.write(project_id, path, previous["content"], expected_version)
         if result["status"] == "saved" and self.after_write is not None:
             await self.after_write(self.path(project_id, path))
         return result
