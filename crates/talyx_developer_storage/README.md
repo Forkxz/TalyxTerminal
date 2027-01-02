@@ -339,3 +339,9 @@ actual file bytes for edit/delete/create. Stale admission wrote nothing.
 The native history restore rejected a stale digest and then restored exact
 original BOM/CRLF from the original verified history, refreshed original
 document contents, and retained the original writer/authorization boundary.
+
+### ABI 8 — immutable Developer document checkpoints
+
+Original CheckpointStore RLock, Python JSON/digest/platform atomic writer remain authoritative. Native storage owns actual physical load and integrity/selection/submission/release, and original DocumentService locked capture and restore application; the awaited open/provider, exact authorization, original set_content, journal and recovery remain unchanged. Explicit resolution preserves the newer local buffer in a fixed checkpoint before replacing only the editor buffer, not the source file. Default off and fixture-only.
+
+Unit parity: tests/unit/test_developer_checkpoints.py and tests/unit/test_developer_documents.py -k checkpoint. Actual original Worker parity: crates/talyx_developer_storage/tests/real_checkpoint_worker.py. No real user project or external language process.

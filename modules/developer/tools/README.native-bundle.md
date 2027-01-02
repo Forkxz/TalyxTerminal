@@ -14,7 +14,7 @@ The five independent backend libraries, ABIs, and locked Cargo sources:
 - documents ABI3 (ctypes pure document domain)
 - journal ABI1 (PyO3 original SQLite connection)
 - packaging ABI2 (PyO3 archive/template/provider declaration state)
-- storage ABI7 (PyO3 physical project/history/recovery and buffer orchestration)
+- storage ABI8 (PyO3 physical project/history/recovery, immutable checkpoints, and buffer orchestration)
 - language ABI2 (PyO3 session state and IDE metadata)
 
 Each standalone crate is built using its existing Cargo.lock and the
