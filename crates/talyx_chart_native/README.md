@@ -1864,3 +1864,26 @@ window, but the physical OCR driver did not complete the settings click.
 That optional visual capture is not proof of full physical UI acceptance.
 Linux fixture only; no full optimized execution benchmark or platform
 release claim.
+
+#### Mounted editor capture/retirement handoff
+
+For the actual Shell owner, `Editor::capture_state()` and
+`capture_blocked()` expose only coarse participant readiness. A read-only
+catalog request does not block capture. A selected instance/editor draft
+(even unchanged), unsubmitted review, pending admission/receipt, or uncertain
+dispatch blocks capture. Check the same exact mounted owner's state during
+both prepare and capture; the existing ChartPanelParticipant and original
+Host workspace admission remain separate and must also pass.
+
+`Editor::retire_owner()` returns the coarse `OwnerRetirement` receipt only
+after the embedding's original authorized discard/owner revocation. It
+reports discarded local draft/review rather than silently claiming readiness.
+On `DispatchedUnknown`, carry that receipt into the replacement editor
+with `inherit_retirement`; an old response, connection interruption, clean
+retirement receipt, or catalog refresh cannot clear that inherited outcome.
+The external owner is responsible for independently verified recovery
+before explicitly admitting a clean new owner. These helpers do not authorize
+workspace persistence or expose draft content, and do not duplicate the
+Shell's Host/session lifecycle. Two focused unit tests plus the previous
+four indicator tests passed; actual composed product acceptance belongs
+to the Shell integration gate.
