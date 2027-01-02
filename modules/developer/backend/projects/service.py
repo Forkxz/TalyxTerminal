@@ -22,6 +22,7 @@ from talyx_sdk.recycle import recycle_directory
 
 from .history import FileHistory
 from ..documents.native_domain import native_domain
+from ..native_storage import native_storage
 
 
 class OpenProject(BaseModel):
@@ -52,6 +53,15 @@ def file_path(uri: str) -> Path:
 def identity(path: Path) -> str:
     stat = path.stat()
     return f"{stat.st_dev}:{stat.st_ino}"
+
+
+def _source_temporary(path: Path) -> Path:
+    return path.with_name(f".{path.name}.{os.getpid()}.{uuid4().hex}.tmp")
+
+
+def _write_source_temporary(path: Path, data: bytes):
+    with path.open("wb") as stream:
+        stream.write(data)
 
 
 class ProjectService:
@@ -350,7 +360,12 @@ class ProjectService:
             return {**stat, "content": content, "version": hashlib.sha256(data).hexdigest()}
 
     def write(self, project_id: str, relative: str, content: str, expected_version: str | None):
+        native = native_storage()
         with self.lock:
+            if native is not None:
+                return native.project_write(self, project_id, relative, content, expected_version,
+                                            read_bytes_shared, _source_temporary, _write_source_temporary,
+                                            replace_atomic, mark, t, ContractError)
             if self.get(project_id).get("readOnly"):
                 raise ContractError("permission_denied", t("Reference files are read-only."))
             path = self.path(project_id, relative)

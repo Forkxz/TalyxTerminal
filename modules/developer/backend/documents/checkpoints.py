@@ -13,6 +13,7 @@ from talyx_sdk.i18n import t
 
 from ..projects.service import atomic_json
 from .native_domain import native_domain
+from ..native_storage import native_storage
 
 
 def digest(value) -> str:
@@ -72,6 +73,7 @@ class CheckpointStore:
         return {"checkpoint": record["checkpoint"], "documents": [{key: value for key, value in item.items() if key not in {"content", "baseContent"}} for item in record["documents"]]}
 
     def create(self, submission_id: str, request: list[dict], documents: list[dict], *, max_bytes=MAX_BYTES):
+        storage = native_storage()
         checkpoint_id = self.key(submission_id)
         prepared = []
         for item in documents:
@@ -92,6 +94,8 @@ class CheckpointStore:
             raise ContractError("invalid_input", t("The source checkpoint exceeds 16 MiB. Capture a smaller document selection."))
         try:
             with self.lock:
+                if storage is not None:
+                    return storage.checkpoint_commit(self, submission_id, request, self.root / (checkpoint_id + ".json"), record, atomic_json)
                 previous = self.submission(submission_id, request)
                 if previous:
                     return previous
