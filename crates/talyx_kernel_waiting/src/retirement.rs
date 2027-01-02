@@ -119,6 +119,7 @@ pub unsafe extern "C" fn talyx_retire_prepare(
                 request: 0,
                 kind: 0,
                 deadline: 0,
+                charge: [0; 3],
             };
             let n = next.apply(3, f, &mut dest.waiting_origin);
             if n < 0 {

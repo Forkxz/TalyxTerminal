@@ -42,8 +42,8 @@ if os.environ.get("TALYX_MODULE")=="echo":
         return raw
     wire.frame=_native_fixture_frame
 """
-def fixture(selected,registry=False,coordinated=False,unified=False,promotion=False,owned=False,direct=False,triple=False,recorded=False,recorded_waiting=False,module_read=False,outbound_budget=None,receive_budget=None,batched_read_status=False):
-    f=NativeWorkerFixture(BINARY,SHA,**(({"waiting_binary":LIB,"waiting_digest":DIGEST,"inflight":True} if selected else {}) | ({'native_socket':True,'registry':True,'coordinated':coordinated,'unified':unified,'promotion':promotion,'owned_sockets':owned,'direct_send':direct,'promotion_send':triple,'recorded_send':recorded,'recorded_waiting':recorded_waiting,'module_read_send':module_read,'outbound_budget':outbound_budget,'receive_budget':receive_budget,'batched_read_status':batched_read_status,'inflight':True,'streams':True,'events':True} if registry else {})))
+def fixture(selected,registry=False,coordinated=False,unified=False,promotion=False,owned=False,direct=False,triple=False,recorded=False,recorded_waiting=False,module_read=False,outbound_budget=None,receive_budget=None,batched_read_status=False,waiting_budget=None):
+    f=NativeWorkerFixture(BINARY,SHA,**(({"waiting_binary":LIB,"waiting_digest":DIGEST,"inflight":True} if selected else {}) | ({'native_socket':True,'registry':True,'coordinated':coordinated,'unified':unified,'promotion':promotion,'owned_sockets':owned,'direct_send':direct,'promotion_send':triple,'recorded_send':recorded,'recorded_waiting':recorded_waiting,'module_read_send':module_read,'outbound_budget':outbound_budget,'receive_budget':receive_budget,'batched_read_status':batched_read_status,'waiting_budget':waiting_budget,'inflight':True,'streams':True,'events':True} if registry else {})))
     setup(f);entry=f.official/"echo/backend/entry.py";entry.write_text(entry.read_text()+EXTRA);write_contract(f.official/"echo")
     consumer=f.official/"consumer/backend/entry.py"
     consumer.write_text(consumer.read_text()+"""

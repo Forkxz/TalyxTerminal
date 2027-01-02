@@ -5,6 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 const LIMIT: usize = 1000;
 const BAD: i32 = -1;
 const FULL: i32 = -2;
+const BYTE_FULL: i32 = -3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fact {
     ticket: u64,
@@ -13,11 +14,38 @@ struct Fact {
     request: u64,
     kind: u64,
     deadline: u64,
+    charge: [u64; 3],
+}
+impl Fact {
+    fn same_identity(&self, other: &Self) -> bool {
+        (
+            self.ticket,
+            self.provider,
+            self.origin,
+            self.request,
+            self.kind,
+            self.deadline,
+        ) == (
+            other.ticket,
+            other.provider,
+            other.origin,
+            other.request,
+            other.kind,
+            other.deadline,
+        )
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WaitingBudget {
+    limit: u64,
+    per_origin: u64,
+    per_ticket: u64,
 }
 #[derive(Default, Clone, PartialEq, Eq)]
 struct Waiting {
     rows: Vec<Fact>,
     high: u64,
+    budget: Option<WaitingBudget>,
 }
 impl Waiting {
     /// Diagnostic live rows, reserved vector element bytes and monotonic high.
@@ -29,25 +57,56 @@ impl Waiting {
         ]
     }
 
+    fn admit(&mut self, key: Fact, selected: bool) -> i32 {
+        if self.budget.is_some() != selected || (!selected && key.charge != [0; 3]) {
+            return BAD;
+        }
+        if key.ticket <= self.high
+            || key.provider == 0
+            || key.origin == 0
+            || key.request == 0
+            || !matches!(key.kind, 1 | 2)
+            || key.deadline == 0
+        {
+            return BAD;
+        }
+        if self.rows.len() >= LIMIT {
+            return FULL;
+        }
+        if let Some(b) = self.budget {
+            let sum = |row: &Fact| row.charge.iter().try_fold(0u64, |a, n| a.checked_add(*n));
+            let Some(charge) = sum(&key) else {
+                return BAD;
+            };
+            let Some(total) = self
+                .rows
+                .iter()
+                .try_fold(0u64, |a, row| a.checked_add(sum(row)?))
+            else {
+                return BAD;
+            };
+            let Some(origin) = self
+                .rows
+                .iter()
+                .filter(|x| x.origin == key.origin)
+                .try_fold(0u64, |a, row| a.checked_add(sum(row)?))
+            else {
+                return BAD;
+            };
+            if charge > b.per_ticket
+                || total.checked_add(charge).is_none_or(|n| n > b.limit)
+                || origin.checked_add(charge).is_none_or(|n| n > b.per_origin)
+            {
+                return BYTE_FULL;
+            }
+        }
+        self.high = key.ticket;
+        self.rows.push(key);
+        0
+    }
     fn apply(&mut self, op: u32, key: Fact, out: &mut [u64; LIMIT]) -> i32 {
         match op {
-            1 => {
-                if key.ticket <= self.high
-                    || key.provider == 0
-                    || key.origin == 0
-                    || key.request == 0
-                    || !matches!(key.kind, 1 | 2)
-                    || key.deadline == 0
-                {
-                    return BAD;
-                }
-                if self.rows.len() >= LIMIT {
-                    return FULL;
-                }
-                self.high = key.ticket;
-                self.rows.push(key);
-                0
-            }
+            1 => self.admit(key, false),
             2..=4 => {
                 if (op == 2 && key.provider == 0)
                     || (op == 3
@@ -79,7 +138,7 @@ impl Waiting {
             6 => {
                 // Exact full waiting record removal; used only after a
                 // selected promotion refusal. Never select by ticket alone.
-                if let Some(i) = self.rows.iter().position(|r| *r == key) {
+                if let Some(i) = self.rows.iter().position(|r| r.same_identity(&key)) {
                     out[0] = self.rows.remove(i).ticket;
                     1
                 } else {
@@ -141,6 +200,7 @@ pub unsafe extern "C" fn talyx_waiting_apply(
                 request,
                 kind,
                 deadline,
+                charge: [0; 3],
             },
             out,
         )
@@ -177,6 +237,7 @@ mod tests {
             request,
             kind,
             deadline,
+            charge: [0; 3],
         }
     }
     #[test]
@@ -241,3 +302,4 @@ mod recorded_send;
 
 mod budget;
 mod receive_budget;
+mod waiting_budget;

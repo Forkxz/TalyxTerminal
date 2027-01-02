@@ -16,6 +16,9 @@ _LIMIT = 1000
 _lib = None
 _digest = None
 log = logging.getLogger("talyx.router")
+class WaitingBytesUnavailable(ContractError):
+    def __init__(self):
+        super().__init__("unavailable","Selected native waiting byte budget full; request not queued",execution="not_started",effects="none")
 class QueueUnavailable(ContractError):
     def __init__(self):
         super().__init__("unavailable","Selected native waiting ledger unavailable; no Python fallback",execution="not_started")
@@ -70,6 +73,7 @@ class Record:
     request: int
     kind: int
     deadline: int
+    charge: tuple[int,int,int]=(0,0,0)
 
 class NativeWaiting:
     def __init__(self,lib,runtime=None):
@@ -109,8 +113,34 @@ class NativeWaiting:
         if not 0<=result<=_LIMIT:raise QueueUnavailable()
         return list(out[:result])
 
-    def _snapshot(self,expected):
-        if self._invoke(5)!=list(expected):raise QueueUnavailable()
+    @property
+    def byte_budget(self):return self.runtime.waiting_budget if self.runtime is not None else None
+    def resource_snapshot(self,expected=None,candidate=None):
+        if self.byte_budget is None:return None
+        self._thread()
+        if self.poisoned or not self.handle:raise QueueUnavailable()
+        expected=list(self.records if expected is None else expected)
+        raw=(ctypes.c_uint64*(7+_LIMIT*5))()
+        if self.lib.talyx_runtime_waiting_budget_snapshot(self.handle,raw,len(raw))!=0:raise QueueUnavailable()
+        budget=tuple(raw[:3]);body,cursor,copy,count=raw[3:7]
+        if budget!=self.byte_budget or count!=len(expected) or count>_LIMIT:raise QueueUnavailable()
+        rows=[];origins={}
+        for i,key in enumerate(expected):
+            rec=candidate if candidate is not None and key==candidate.ticket else self.records.get(key)
+            if rec is None:raise QueueUnavailable()
+            wanted=(rec.ticket,rec.origin,*rec.charge)
+            if tuple(raw[7+5*i:12+5*i])!=wanted:raise QueueUnavailable()
+            rows.append(wanted);origins[rec.origin]=origins.get(rec.origin,0)+sum(rec.charge)
+        if any(raw[7+5*count:]):raise QueueUnavailable()
+        if (body,cursor,copy)!=tuple(sum(row[i] for row in rows) for i in (2,3,4)):raise QueueUnavailable()
+        if (body+cursor+copy>budget[0] or any(v>budget[1] for v in origins.values())
+                or any(sum(row[2:])>budget[2] for row in rows)):raise QueueUnavailable()
+        return {"limits":budget,"body":body,"cursor":cursor,"cursor_copy":copy,"total":body+cursor+copy,
+                "rows":rows,"origins":origins}
+    def _snapshot(self,expected,candidate=None):
+        expected=list(expected)
+        if self._invoke(5)!=expected:raise QueueUnavailable()
+        self.resource_snapshot(expected,candidate)
 
     @staticmethod
     def fail(item,error=None):
@@ -152,13 +182,30 @@ class NativeWaiting:
         request=next((r.request for r in records if r.item.origin is item.origin and r.item.origin_id==item.origin_id),None) or next(self.tokens)
         ticket=next(self.tokens)
         kind=1 if item.kind=="call" else 2
-        record=Record(item,ticket,provider,origin,request,kind,int(item.deadline*1e9))
+        charge=item.resource_charge if self.byte_budget is not None else (0,0,0)
+        record=Record(item,ticket,provider,origin,request,kind,int(item.deadline*1e9),charge)
         try:
-            result=self._invoke(1,ticket=ticket,provider=provider,origin=origin,request=request,kind=kind,deadline=record.deadline)
+            if self.byte_budget is not None:
+                if (type(charge) is not tuple or len(charge)!=3 or any(type(n) is not int or n<0 for n in charge)
+                        or charge[0]>16*1024*1024 or charge[1]>1024*1024 or not 0<=charge[2]<=charge[1]
+                        or (kind==1 and (charge[1] or charge[2]))):return False
+                before=self.resource_snapshot()
+                total=sum(charge);limits=before["limits"]
+                expected=(-2 if len(self.records)==_LIMIT else -3 if total>limits[2]
+                          or before["total"]+total>limits[0] or before["origins"].get(origin,0)+total>limits[1] else 0)
+                status=self.lib.talyx_runtime_waiting_budget_admit(self.handle,ticket,provider,origin,request,kind,record.deadline,*charge)
+                self.operations+=1
+                if status!=expected:raise QueueUnavailable()
+                if status==-3:
+                    self._snapshot(self.records)
+                    return WaitingBytesUnavailable()
+                result=None if status==-2 else []
+            else:
+                result=self._invoke(1,ticket=ticket,provider=provider,origin=origin,request=request,kind=kind,deadline=record.deadline)
             if result is None and len(self.records)==_LIMIT:
                 self._snapshot(self.records);return None
             if result!=[] or len(self.records)>=_LIMIT:raise QueueUnavailable()
-            self._snapshot([*self.records,ticket])
+            self._snapshot([*self.records,ticket],candidate=record)
             self.records[ticket]=record
             return True
         except Exception:

@@ -16,7 +16,7 @@ class RuntimeUnavailable(ContractError):
 
 _DOMAINS=frozenset(("waiting","calls","streams","events","registry"))
 class NativeRuntime:
-    def __init__(self,lib,*,budget=None,batched_read_status=False,receive_budget=None):
+    def __init__(self,lib,*,budget=None,batched_read_status=False,receive_budget=None,waiting_budget=None):
         if type(batched_read_status) is not bool:raise RuntimeUnavailable()
         self.lib=lib;self.thread=threading.get_ident()
         lib.talyx_runtime_abi.argtypes=[];lib.talyx_runtime_abi.restype=ctypes.c_uint32
@@ -30,6 +30,7 @@ class NativeRuntime:
         self.claims=set();self.used=set();self.sockets={}
         self.budget=budget
         self.receive_budget=receive_budget
+        self.waiting_budget=waiting_budget
         self.batched_read_status=batched_read_status
         if batched_read_status:
             try:
@@ -65,6 +66,18 @@ class NativeRuntime:
                 lib.talyx_runtime_resources.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64),ctypes.c_size_t]
                 lib.talyx_runtime_resources.restype=ctypes.c_int32
                 if lib.talyx_runtime_receive_budget_abi()!=1 or lib.talyx_runtime_receive_budget_configure(self.handle,*receive_budget)!=0:raise RuntimeUnavailable()
+            except (AttributeError,RuntimeUnavailable):
+                lib.talyx_runtime_free(self.handle);self.handle=None;raise RuntimeUnavailable() from None
+        if waiting_budget is not None:
+            try:
+                lib.talyx_runtime_waiting_budget_abi.argtypes=[];lib.talyx_runtime_waiting_budget_abi.restype=ctypes.c_uint32
+                lib.talyx_runtime_waiting_budget_configure.argtypes=[ctypes.c_void_p]+[ctypes.c_uint64]*3
+                lib.talyx_runtime_waiting_budget_configure.restype=ctypes.c_int32
+                lib.talyx_runtime_waiting_budget_snapshot.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint64),ctypes.c_size_t]
+                lib.talyx_runtime_waiting_budget_snapshot.restype=ctypes.c_int32
+                lib.talyx_runtime_waiting_budget_admit.argtypes=[ctypes.c_void_p]+[ctypes.c_uint64]*9
+                lib.talyx_runtime_waiting_budget_admit.restype=ctypes.c_int32
+                if lib.talyx_runtime_waiting_budget_abi()!=1 or lib.talyx_runtime_waiting_budget_configure(self.handle,*waiting_budget)!=0:raise RuntimeUnavailable()
             except (AttributeError,RuntimeUnavailable):
                 lib.talyx_runtime_free(self.handle);self.handle=None;raise RuntimeUnavailable() from None
         lib.talyx_runtime_socket_abi.argtypes=[];lib.talyx_runtime_socket_abi.restype=ctypes.c_uint32

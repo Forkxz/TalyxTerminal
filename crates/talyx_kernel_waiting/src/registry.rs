@@ -37,6 +37,9 @@ impl Registry {
         row.socket_taken = true;
         true
     }
+    pub(super) fn slot_known(&self, slot: u64) -> bool {
+        self.slots.contains(&slot)
+    }
     pub(super) fn active_exact(&self, key: u64) -> bool {
         self.endpoints.contains_key(&key)
     }

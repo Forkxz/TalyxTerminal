@@ -81,6 +81,7 @@ class _Waiting:
     origin_id: str
     kind: str
     promote: Callable | None = None
+    resource_charge: tuple[int,int,int] = (0,0,0)
 
 
 @dataclass
@@ -454,10 +455,10 @@ class Router:
 
         self._when_ready(route, send, lambda error: (
             origin.deliver({"t": "error", "id": origin_id, "callId": host_id, "err": error.to_dict()}),
-            on_end and on_end(None, error.to_dict())), origin, origin_id, "call")
+            on_end and on_end(None, error.to_dict())), origin, origin_id, "call", body=body)
 
     def _when_ready(self, route: Route, action: Callable[[Endpoint], None], fail: Callable, origin: Endpoint,
-                    origin_id: str, kind: str) -> None:
+                    origin_id: str, kind: str, *, body: bytes = b"", cursor=None, cursor_present=False, cursor_copy=0) -> None:
         if route.endpoint is not None:
             action(route.endpoint)
             return
@@ -469,19 +470,38 @@ class Router:
                         origin, origin_id, kind)
         if self.native_promotion is not None:item.promote=lambda endpoint,row:action(endpoint,promotion=row)
         if self.native_waiting is not None:
-            from .native_waiting import QueueUnavailable
+            from .native_waiting import QueueUnavailable,WaitingBytesUnavailable
+            selected=self.native_waiting.byte_budget is not None
+            if selected:
+                # Exact original raw body and cursor's canonical wire bytes
+                # only (not object memory). No closure/payload passed to Rust.
+                import orjson
+                if type(body) is not bytes:
+                    fail(QueueUnavailable());return
+                try:item.resource_charge=(len(body),len(orjson.dumps(cursor)) if cursor_present else 0,cursor_copy)
+                except Exception:
+                    fail(QueueUnavailable());return
             result=self.native_waiting.append(item)
+            if isinstance(result,WaitingBytesUnavailable):
+                fail(result);return
             if result is None:
                 fail(ContractError("unavailable", t("{module} is starting and too many calls are waiting for it", module=route.module)))
                 return
             if not result:
                 fail(QueueUnavailable())
                 return
+            # Selected queued ownership ends on native detach. The prior
+            # timeout closure strongly retained removed request bodies until
+            # its 30s callback; weak identity prevents that hidden retention.
+            import weakref
+            ref=weakref.ref(item) if selected else (lambda:item)
             def expire_native():
-                expired=self.native_waiting.expire(item,loop.time())
+                pending=ref()
+                if pending is None:return
+                expired=self.native_waiting.expire(pending,loop.time())
                 self.native_waiting.dispatch(expired,lambda pending:pending.fail(ContractError("unavailable", t("{module} did not start in time",module=route.module))))
-                if not expired and any(pending is item for pending in self.waiting):
-                    loop.call_later(max(0.000001,item.deadline-loop.time()),expire_native)
+                if not expired and any(other is pending for other in self.waiting):
+                    loop.call_later(max(0.000001,pending.deadline-loop.time()),expire_native)
             loop.call_later(QUEUE_SECONDS,expire_native)
             return
         self.waiting.append(item)
@@ -623,7 +643,9 @@ class Router:
                 origin.deliver({"t": "result", "id": envelope.get("id", origin_id)}, b"null")
 
         self._when_ready(route, send, lambda error: origin.deliver(
-            {"t": "error", "id": envelope.get("id", origin_id), "err": error.to_dict()}), origin, origin_id, "sub")
+            {"t": "error", "id": envelope.get("id", origin_id), "err": error.to_dict()}), origin, origin_id, "sub", body=body,
+            cursor=envelope.get("cursor"),cursor_present="cursor" in envelope,
+            cursor_copy=len(read_scope.cursor) if read_scope is not None and read_scope.cursor is not None else 0)
 
     def item(self, provider: Endpoint, envelope: dict, body: bytes) -> None:
         if self.native_registry is not None and not self.native_registry.known(provider):return

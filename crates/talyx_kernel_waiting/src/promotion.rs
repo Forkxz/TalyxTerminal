@@ -102,6 +102,7 @@ pub unsafe extern "C" fn talyx_runtime_promote_preview(
                 request: 0,
                 kind: 0,
                 deadline: 0,
+                charge: [0; 3],
             },
             unsafe { &mut *out.cast::<[u64; W]>() },
         )
@@ -390,10 +391,15 @@ unsafe fn prepare(
             request,
             kind,
             deadline,
+            charge: [0; 3],
         };
-        if r.waiting.rows.iter().find(|x| x.provider == slot) != Some(&row) {
+        let Some(full_row) = r.waiting.rows.iter().find(|x| x.provider == slot) else {
+            return 0;
+        };
+        if !full_row.same_identity(&row) {
             return 0;
         }
+        let row = *full_row;
         let old = (*r.waiting).clone();
         let mut next = old.clone();
         let mut wout = [0; W];
