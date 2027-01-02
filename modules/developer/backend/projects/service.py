@@ -75,6 +75,11 @@ def _project_name(root: Path) -> str:
     return name
 
 
+def _decode_source(data: bytes) -> str:
+    native = native_domain()
+    return native.decode_source(data) if native is not None else data.decode("utf-8-sig")
+
+
 class ProjectService:
     def __init__(self, data_dir: Path, *, recycler=None, protected_paths=(), before_remove=None):
         """``data_dir``: Developer's own data directory. ``protected_paths``: folders no project inside, around or
@@ -317,6 +322,10 @@ class ProjectService:
         raise ContractError("source_unavailable", t("This file does not belong to an open project."))
 
     def path(self, project_id: str, relative: str = "") -> Path:
+        native = native_storage()
+        if native is not None:
+            return native.project_path(self, project_id, relative, Path, PurePosixPath,
+                                       identity, os.path.normcase, t, ContractError)
         project = self.get(project_id)
         root = Path(project["root"]).resolve()
         if not root.is_dir():
@@ -335,6 +344,9 @@ class ProjectService:
         return path
 
     def stat(self, project_id: str, relative: str):
+        native = native_storage()
+        if native is not None:
+            return native.project_stat(self, project_id, relative, canonical_uri, identity)
         path = self.path(project_id, relative)
         if not path.exists():
             return {"path": relative, "uri": canonical_uri(path), "exists": False, "kind": "missing", "version": None, "size": 0}
@@ -343,16 +355,20 @@ class ProjectService:
         return {"path": relative, "uri": canonical_uri(path), "exists": True, "kind": "directory" if directory else "file", "version": f"{stat.st_mtime_ns}:{stat.st_size}:{stat.st_ino}", "size": stat.st_size, "identity": identity(path)}
 
     def children(self, project_id: str, relative: str = ""):
-        path = self.path(project_id, relative)
-        if not path.is_dir():
-            raise ContractError("source_unavailable", t("This directory is unavailable."))
-        entries = []
-        for child in path.iterdir():
-            name = (PurePosixPath(relative) / child.name).as_posix()
-            try:
-                entries.append(self.stat(project_id, name))
-            except (OSError, ContractError):
-                entries.append({"path": name, "kind": "unavailable", "exists": True, "version": None, "size": 0, "uri": child.as_uri()})
+        storage = native_storage()
+        if storage is not None:
+            entries = storage.project_children(self, project_id, relative, PurePosixPath, t, ContractError)
+        else:
+            path = self.path(project_id, relative)
+            if not path.is_dir():
+                raise ContractError("source_unavailable", t("This directory is unavailable."))
+            entries = []
+            for child in path.iterdir():
+                name = (PurePosixPath(relative) / child.name).as_posix()
+                try:
+                    entries.append(self.stat(project_id, name))
+                except (OSError, ContractError):
+                    entries.append({"path": name, "kind": "unavailable", "exists": True, "version": None, "size": 0, "uri": child.as_uri()})
         native = native_domain()
         if native is not None:
             order = native.tree_order([{"directory": entry["kind"] == "directory", "sortKey": entry["path"].casefold()} for entry in entries])
@@ -361,6 +377,10 @@ class ProjectService:
 
     def read(self, project_id: str, relative: str):
         with self.lock:
+            storage = native_storage()
+            if storage is not None:
+                return storage.project_read(self, project_id, relative, read_bytes_shared,
+                                            _decode_source, mark, t, ContractError)
             path = self.path(project_id, relative)
             stat = self.stat(project_id, relative)
             if stat["kind"] != "file":
@@ -369,8 +389,7 @@ class ProjectService:
                 raise ContractError("resource_too_large", t("This file is too large for the text editor. Open it in an external editor."))
             data = read_bytes_shared(path)
             try:
-                native = native_domain()
-                content = native.decode_source(data) if native is not None else data.decode("utf-8-sig")
+                content = _decode_source(data)
                 if "\x00" in content:
                     raise UnicodeError()
             except UnicodeError:

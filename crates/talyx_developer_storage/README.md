@@ -97,6 +97,45 @@ synthetic recycler callback tests cover failure/original root guard, no real
 Windows trash call or real user roots. Prior source CAS, multi-file rollback,
 history and checkpoint direct and real worker tests passed under ABI3.
 
+## Authorized project path, stat, scan and physical read (ABI4)
+
+The original selected ProjectService owns the registered root and identity.
+The Rust extension executes the same exact path validation under that owner:
+existing selected project summary, portable Path.resolve/is_dir, original
+root identity, original relative normalization and PurePosixPath restrictions,
+read-only selected-reference exact normcase, resolved containment. No new
+arbitrary path API, credentials, alternate root, filesystem authority or
+platform-specific bypass. Original uri parsing/locate/reference enrollment
+and original portable Python Path and identity helpers remain unchanged.
+
+Native stat constructs original missing/file/directory rows, canonical URI,
+actual original mtime/size/inode version and original identity. Native scan
+enumerates exactly the original authorized directory through Path.iterdir,
+checks every entry through original stat/path, preserves exact unavailable
+lexical link URI row on original OSError/ContractError, then original
+casefold/directory-first sort owner and existing cursor pagination. No
+filesystem traversal beyond original behavior. Native read uses original
+RLock, original path + stat, exact 16MiB size and file-kind gate before raw
+read, original portable shared-read callback (Windows share semantics
+unchanged), original UTF-8 BOM decoder/native document decoder selection,
+NUL/binary error translation, original history callback only if not read-only,
+original content digest. No new OS I/O handle or write authority.
+
+Actual direct fixture on one disposable root compared 29 exact old/new
+outcomes: canonical URI, physical stat identity/version, exact case ordering,
+in-root alias and missing link, unavailable external link lexical rows,
+failed traversal/backslash/colon/NUL/outside link/missing/directory/oversize
+before raw read, binary/NUL refusal, UTF-8 BOM/CRLF history bytes, literal
+percent path, selected reference read without history and refusal of sibling,
+real replaced synthetic root refused. Outside fixture content preserved.
+Actual genuine public original/native Host Developer Worker each 16 calls:
+same seven paginated tree rows, exact six original denial codes/messages,
+valid BOM content and source digest, literal percent source, selected project
+only; actual root replacement denied, outside sentinel intact. Only genuine
+Developer Worker started; no real user project or protected roots touched.
+Prior original/native storage CAS/immutable checkpoint, batch rollback/history,
+and actual source/project Worker comparisons re-passed on ABI4.
+
 ## Fixture-only explicit opt-in
 
 A trusted deployment test on a disposable source can select:
@@ -110,13 +149,13 @@ TALYX_DEVELOPER_STORAGE_DISPOSABLE=yes
 The exact absolute artifact SHA and fixture gate are checked before a source
 or checkpoint write transaction. The original project registration metadata
 path is independent. No provider, document or public input can select a
-native extension. Native ABI 3 specified (obsolete ABI 1/2 rejected), wrong hash or missing disposable
+native extension. Native ABI 4 specified (obsolete ABI 1/2/3 rejected), wrong hash or missing disposable
 gate fails closed. The expected current CPython extension ABI must match
 the original worker; this Linux CPython3.12 verification is not shipped
 Python3.13, macOS or Windows packaging qualification.
 
 Built with locked offline Rust1.101 / PyO3 0.24.2, actual fixture library
-SHA-256 `53ef4ffee9c8ada63b5ec6e57b27e3ac0c926fb265a18810882048a5ac3b51eb`.
+SHA-256 `e2a1a570570d15ebb9e8cc93b4344ac27288f98c438493a8cb353a73638dee69`.
 
 ```sh
 PYO3_PYTHON=/path/to/original/python cargo build --locked
@@ -130,6 +169,8 @@ PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_worker.py /
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/batch_store.py /absolute/path/to/libtalyx_developer_storage.so
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_batch_worker.py /absolute/path/to/libtalyx_developer_storage.so
 PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_project_worker.py /absolute/path/to/libtalyx_developer_storage.so
+PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/path_read_store.py /absolute/path/to/libtalyx_developer_storage.so
+PYTHONPATH=.:sdk python -B crates/talyx_developer_storage/tests/real_path_worker.py /absolute/path/to/libtalyx_developer_storage.so
 ```
 
 Actual original/native ProjectService results and source bytes matched

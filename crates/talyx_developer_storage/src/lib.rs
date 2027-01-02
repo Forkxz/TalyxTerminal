@@ -2,9 +2,9 @@
 //! All path authorization and portable file primitives are the original
 //! Python owner. Called under its same lock; no new path API or file writer.
 use pyo3::{
-    exceptions::PyOSError,
+    exceptions::{PyOSError, PyUnicodeError},
     prelude::*,
-    types::{PyDict, PyList},
+    types::{PyDict, PyList, PyString, PyTuple},
 };
 type O<'p> = Bound<'p, PyAny>;
 type D<'p> = Bound<'p, PyDict>;
@@ -42,7 +42,7 @@ fn contract(error_class: &O<'_>, translate: &O<'_>, code: &str, message: &str) -
 }
 #[pyfunction]
 fn abi_version() -> u32 {
-    3
+    4
 }
 
 /// Original caller owns ProjectService.lock across this whole operation.
@@ -457,6 +457,251 @@ fn project_remove_index<'p>(
     }
     Ok(previous)
 }
+/// Original selected root and path authorization, using original portable
+/// Path/PurePosixPath/identity semantics. No raw OS path API, new authority,
+/// external path search, or bypass of the original registered project.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+fn project_path<'p>(
+    service: &O<'p>,
+    project_id: &O<'p>,
+    relative: &O<'p>,
+    path_cls: &O<'p>,
+    pure_cls: &O<'p>,
+    identity: &O<'p>,
+    normcase: &O<'p>,
+    translate: &O<'p>,
+    error_class: &O<'p>,
+) -> PyResult<O<'p>> {
+    let project = service.call_method1("get", (project_id,))?;
+    let root = path_cls
+        .call1((project.get_item("root")?,))?
+        .call_method0("resolve")?;
+    if !truth(&root, "is_dir")? {
+        return Err(contract(
+            error_class,
+            translate,
+            "source_unavailable",
+            "The project directory is unavailable.",
+        ));
+    }
+    let current_identity = identity.call1((&root,))?;
+    let registered_identity = project.call_method1("get", ("rootIdentity",))?;
+    if registered_identity.is_truthy()?
+        && !project.get_item("rootIdentity")?.eq(&current_identity)?
+    {
+        return Err(contract(
+            error_class,
+            translate,
+            "source_replaced",
+            "The project directory was replaced. Reopen the directory before changing files.",
+        ));
+    }
+    let pure = pure_cls.call1((relative.call_method1("replace", ("\\", "/"))?,))?;
+    let parts = pure.getattr("parts")?;
+    let mut invalid = truth(&pure, "is_absolute")? || parts.contains("..")?;
+    if !invalid {
+        for part in parts.try_iter()? {
+            let part = part?;
+            if part.contains(":")? || part.contains("\0")? {
+                invalid = true;
+                break;
+            }
+        }
+    }
+    if invalid {
+        return Err(contract(
+            error_class,
+            translate,
+            "invalid_input",
+            "The file path must stay inside this project.",
+        ));
+    }
+    if project.call_method1("get", ("readOnly",))?.is_truthy()?
+        && !normcase
+            .call1((relative,))?
+            .eq(normcase.call1((project.get_item("referenceFile")?,))?)?
+    {
+        return Err(contract(
+            error_class,
+            translate,
+            "permission_denied",
+            "This context grants access only to the selected reference file.",
+        ));
+    }
+    let tuple = parts.downcast::<PyTuple>()?;
+    let path = root
+        .call_method1("__truediv__", (path_cls.call(tuple, None)?,))?
+        .call_method0("resolve")?;
+    if !path.call_method1("is_relative_to", (&root,))?.is_truthy()? {
+        return Err(contract(
+            error_class,
+            translate,
+            "permission_denied",
+            "The linked file is outside this project.",
+        ));
+    }
+    Ok(path)
+}
+/// Original authorized stat; actual platform stat and canonical URI remain
+/// original callbacks. The version/identity fields have original order.
+#[pyfunction]
+fn project_stat<'p>(
+    service: &O<'p>,
+    project_id: &O<'p>,
+    relative: &O<'p>,
+    canonical_uri: &O<'p>,
+    identity: &O<'p>,
+) -> PyResult<D<'p>> {
+    let path = service.call_method1("path", (project_id, relative))?;
+    let row = PyDict::new(service.py());
+    row.set_item("path", relative)?;
+    if !truth(&path, "exists")? {
+        row.set_item("uri", canonical_uri.call1((&path,))?)?;
+        row.set_item("exists", false)?;
+        row.set_item("kind", "missing")?;
+        row.set_item("version", service.py().None())?;
+        row.set_item("size", 0)?;
+        return Ok(row);
+    }
+    let stat = path.call_method0("stat")?;
+    let directory = truth(&path, "is_dir")?;
+    row.set_item("uri", canonical_uri.call1((&path,))?)?;
+    row.set_item("exists", true)?;
+    row.set_item("kind", if directory { "directory" } else { "file" })?;
+    row.set_item(
+        "version",
+        PyString::new(service.py(), "{}:{}:{}").call_method1(
+            "format",
+            (
+                stat.getattr("st_mtime_ns")?,
+                stat.getattr("st_size")?,
+                stat.getattr("st_ino")?,
+            ),
+        )?,
+    )?;
+    row.set_item("size", stat.getattr("st_size")?)?;
+    row.set_item("identity", identity.call1((&path,))?)?;
+    Ok(row)
+}
+/// Original enumeration of exactly the authorized directory. Each child is
+/// passed through the same stat/path checks; unavailable rows preserve the
+/// original lexical URI (not target content). Original sort owner unchanged.
+#[pyfunction]
+fn project_children<'p>(
+    service: &O<'p>,
+    project_id: &O<'p>,
+    relative: &O<'p>,
+    pure_cls: &O<'p>,
+    translate: &O<'p>,
+    error_class: &O<'p>,
+) -> PyResult<Bound<'p, PyList>> {
+    let path = service.call_method1("path", (project_id, relative))?;
+    if !truth(&path, "is_dir")? {
+        return Err(contract(
+            error_class,
+            translate,
+            "source_unavailable",
+            "This directory is unavailable.",
+        ));
+    }
+    let rows = PyList::empty(service.py());
+    for child in path.call_method0("iterdir")?.try_iter()? {
+        let child = child?;
+        let name = pure_cls
+            .call1((relative,))?
+            .call_method1("__truediv__", (child.getattr("name")?,))?
+            .call_method0("as_posix")?;
+        match service.call_method1("stat", (project_id, &name)) {
+            Ok(stat) => rows.append(stat)?,
+            Err(error)
+                if error.is_instance_of::<PyOSError>(service.py())
+                    || error.is_instance(service.py(), error_class) =>
+            {
+                let unavailable = PyDict::new(service.py());
+                unavailable.set_item("path", name)?;
+                unavailable.set_item("kind", "unavailable")?;
+                unavailable.set_item("exists", true)?;
+                unavailable.set_item("version", service.py().None())?;
+                unavailable.set_item("size", 0)?;
+                unavailable.set_item("uri", child.call_method0("as_uri")?)?;
+                rows.append(unavailable)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(rows)
+}
+/// Original RLock held by caller. Same path and stat checks, size gate,
+/// portable shared read, exact decoder and original history callback.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+fn project_read<'p>(
+    service: &O<'p>,
+    project_id: &O<'p>,
+    relative: &O<'p>,
+    read_bytes: &O<'p>,
+    decode: &O<'p>,
+    mark: &O<'p>,
+    translate: &O<'p>,
+    error_class: &O<'p>,
+) -> PyResult<D<'p>> {
+    let path = service.call_method1("path", (project_id, relative))?;
+    let stat = service.call_method1("stat", (project_id, relative))?;
+    if !stat.get_item("kind")?.eq("file")? {
+        return Err(contract(
+            error_class,
+            translate,
+            "source_unavailable",
+            "This file is unavailable.",
+        ));
+    }
+    if stat.get_item("size")?.gt(16 * 1024 * 1024)? {
+        return Err(contract(
+            error_class,
+            translate,
+            "resource_too_large",
+            "This file is too large for the text editor. Open it in an external editor.",
+        ));
+    }
+    let data = read_bytes.call1((&path,))?;
+    let binary = || {
+        contract(
+            error_class,
+            translate,
+            "binary_resource",
+            "This resource is preserved on disk. Open it with an external application.",
+        )
+    };
+    let content = match decode.call1((&data,)) {
+        Ok(content) => content,
+        Err(error) if error.is_instance_of::<PyUnicodeError>(service.py()) => return Err(binary()),
+        Err(error) => return Err(error),
+    };
+    if content.contains("\0")? {
+        return Err(binary());
+    }
+    if !service
+        .call_method1("get", (project_id,))?
+        .call_method1("get", ("readOnly",))?
+        .is_truthy()?
+    {
+        service.call_method1(
+            "_capture_history",
+            (
+                project_id,
+                relative,
+                &data,
+                mark.call1(("External change",))?,
+            ),
+        )?;
+    }
+    let out = PyDict::new(service.py());
+    out.call_method1("update", (stat,))?;
+    out.set_item("content", content)?;
+    out.set_item("version", hash(&data)?)?;
+    Ok(out)
+}
 #[pymodule]
 fn talyx_developer_storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(abi_version, m)?)?;
@@ -467,5 +712,9 @@ fn talyx_developer_storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(project_open, m)?)?;
     m.add_function(wrap_pyfunction!(project_remove_index, m)?)?;
     m.add_function(wrap_pyfunction!(project_restore_index, m)?)?;
+    m.add_function(wrap_pyfunction!(project_path, m)?)?;
+    m.add_function(wrap_pyfunction!(project_stat, m)?)?;
+    m.add_function(wrap_pyfunction!(project_children, m)?)?;
+    m.add_function(wrap_pyfunction!(project_read, m)?)?;
     Ok(())
 }

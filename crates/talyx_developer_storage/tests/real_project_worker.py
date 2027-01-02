@@ -41,7 +41,7 @@ async def run_mode(root, lib=None):
         assert (await call("projects.list",{}))["projects"]==[]
         initial=await call("projects.open",{"directory":str(folder)})
         assert initial["name"]=="Fixture Name" and initial["status"]=="available"
-        assert any("Native Developer storage loaded ABI 3" in line for line in host.process("developer").output)==bool(lib)
+        assert any("Native Developer storage loaded ABI 4" in line for line in host.process("developer").output)==bool(lib)
         nested=await call("projects.open",{"directory":str(subdir),"name":"Ignore"})
         assert nested==initial
         current=await call("projects.open",{"directory":str(folder),"name":"Renamed"})
@@ -81,7 +81,7 @@ async def run_mode(root, lib=None):
         assert (await call("projects.list",{}))["projects"]==[]
         reopened=await call("projects.open",{"directory":str(folder),"name":"Do not replace removed metadata"})
         assert reopened==current
-        assert any("Native Developer storage loaded ABI 3" in line for line in host.process("developer").output)==bool(lib)
+        assert any("Native Developer storage loaded ABI 4" in line for line in host.process("developer").output)==bool(lib)
         assert (await call("projects.list",{}))["projects"]==[current]
         assert folder.is_dir() and source.read_bytes()==b"user fixture\r\n"
         outcomes.append((reopened["name"],reopened["status"],source.read_bytes().hex()))
