@@ -1,0 +1,96 @@
+//! JSON-lines test driver for the genuine native Agent panel/controller. The Python
+//! fixture, not this program, owns the original worker's private route authority.
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Write};
+use talyx_agent_native::{AgentController, AgentPane, Event, Mode, Scope};
+
+fn main() {
+    let mut controller: Option<AgentController> = None;
+    let mut pane = AgentPane::new();
+    let ctx = egui::Context::default();
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    for line in io::stdin().lock().lines() {
+        let line = line.unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        let op = v["op"].as_str().unwrap();
+        let mut accepted = Value::Null;
+        let mut error = Value::Null;
+        let mut shapes = Value::Null;
+        if op == "mount" {
+            let c = AgentController::new(
+                serde_json::from_value(v["scope"].clone()).unwrap(),
+                serde_json::from_value(v["state"].clone()).unwrap(),
+            )
+            .unwrap();
+            controller = Some(c);
+            pane = AgentPane::new();
+        } else {
+            let c = controller.as_mut().expect("mounted");
+            match op {
+                "accept" => {
+                    if let Err(e) = c.accept(serde_json::from_value(v["response"].clone()).unwrap())
+                    {
+                        error = json!(e);
+                    }
+                }
+                "select" => accepted = json!(c.select_conversation(v["id"].as_str().unwrap())),
+                "selectBot" => accepted = json!(c.select_bot(v["id"].as_str().unwrap())),
+                "create" => accepted = json!(c.create(None)),
+                "rename" => accepted = json!(c.update_title(v["title"].as_str().unwrap())),
+                "pinned" => accepted = json!(c.set_pinned(v["value"].as_bool().unwrap())),
+                "archived" => accepted = json!(c.set_archived(v["value"].as_bool().unwrap())),
+                "mode" => c.set_mode(serde_json::from_value::<Mode>(v["mode"].clone()).unwrap()),
+                "presence" => c.presence(
+                    v["active"].as_bool().unwrap(),
+                    v["visible"].as_bool().unwrap(),
+                ),
+                "send" => accepted = json!(c.send_text(v["text"].as_str().unwrap(), false)),
+                "stop" => accepted = json!(c.stop()),
+                "decide" => {
+                    accepted = json!(c.decide(
+                        v["id"].as_str().unwrap(),
+                        v["version"].as_u64().unwrap(),
+                        v["allow"].as_bool().unwrap()
+                    ))
+                }
+                "earlier" => c.load_earlier(),
+                "event" => {
+                    let scope: Scope = serde_json::from_value(v["scope"].clone()).unwrap();
+                    let e = match v["event"].as_str().unwrap() {
+                        "conversation" => Event::ConversationChanged {
+                            workspace_id: v["workspaceId"].as_str().unwrap().into(),
+                            conversation_id: v["conversationId"].as_str().unwrap().into(),
+                        },
+                        "bots" => Event::BotsChanged {
+                            workspace_id: v["workspaceId"].as_str().unwrap().into(),
+                        },
+                        "settings" => Event::SettingsChanged,
+                        _ => Event::Reopen,
+                    };
+                    c.notify(&scope, e);
+                }
+                "frame" => {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1100., 700.),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| pane.show(ui, c));
+                    shapes = json!(output.shapes.len());
+                    // Headless shape test has no GPU texture consumer.
+                    output.textures_delta.clear();
+                }
+                "leave" => c.leave(),
+                _ => panic!("unknown driver operation"),
+            }
+        }
+        let c = controller.as_mut().unwrap();
+        let output = json!({"requests":c.take_requests(),"accepted":accepted,"error":error,"shapes":shapes,
+            "state":c.capture_state(),"selected":c.selected(),"selectedBot":c.selected_bot(),
+            "conversations":c.conversations,"snapshot":c.snapshot,"bots":c.bots,"botThread":c.bot_thread,"busy":c.busy()});
+        writeln!(out, "{output}").unwrap();
+        out.flush().unwrap();
+    }
+}

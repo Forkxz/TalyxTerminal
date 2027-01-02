@@ -1,0 +1,499 @@
+use crate::{AgentController, Mode};
+use egui::{Color32, RichText, ScrollArea, TextEdit, Ui};
+use serde_json::Value;
+
+/// Render only the Agent panel interior; Shell owns outer dock, typography,
+/// panel visibility, auth transport, and persistent state coordination.
+/// Drafts and confirmations belong to this mount, not the saved workspace.
+#[derive(Default)]
+pub struct AgentPane {
+    draft: String,
+    include_view: bool,
+    filter: String,
+    show_archived: bool,
+    rename: String,
+    selected_for_rename: Option<String>,
+    confirm: Option<(String, u64)>,
+    new_model: Option<String>,
+}
+
+fn text(v: &Value, key: &str) -> String {
+    v.get(key).and_then(Value::as_str).unwrap_or("").to_owned()
+}
+fn truth(v: &Value, key: &str) -> bool {
+    v.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+fn heading(ui: &mut Ui, label: &str) {
+    ui.label(RichText::new(label).strong());
+}
+
+impl AgentPane {
+    pub fn new() -> Self {
+        Self {
+            include_view: true,
+            ..Self::default()
+        }
+    }
+    pub fn show(&mut self, ui: &mut Ui, c: &mut AgentController) {
+        if let Some((chat, text)) = c.take_sent_text() {
+            if c.selected() == Some(&chat) && self.draft == text {
+                self.draft.clear();
+            }
+        }
+        ui.horizontal(|ui| {
+            heading(ui, "Agent");
+            if ui
+                .selectable_label(c.mode() == Mode::Chats, "Chats")
+                .clicked()
+            {
+                self.confirm = None;
+                c.set_mode(Mode::Chats);
+            }
+            if ui
+                .selectable_label(c.mode() == Mode::Bots, "Bots")
+                .clicked()
+            {
+                self.confirm = None;
+                c.set_mode(Mode::Bots);
+            }
+            if ui.button("Refresh").clicked() {
+                match c.mode() {
+                    Mode::Chats => {
+                        c.refresh_list();
+                        c.refresh_current();
+                    }
+                    Mode::Bots => c.refresh_bots(),
+                }
+            }
+            if c.busy() {
+                ui.spinner();
+            }
+        });
+        if let Some(e) = &c.error {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(Color32::LIGHT_RED, e);
+            });
+        }
+        ui.separator();
+        match c.mode() {
+            Mode::Chats => self.chats(ui, c),
+            Mode::Bots => self.bots(ui, c),
+        }
+        ui.separator();
+        ui.small("Native Agent • original execution and permissions • remaining settings, file attachments, routines and bot editing in legacy Agent");
+    }
+    fn chats(&mut self, ui: &mut Ui, c: &mut AgentController) {
+        let rows = c.conversations.clone();
+        let mode_width = ui.available_width();
+        let list_width = (mode_width * 0.28).clamp(130.0, 260.0);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(list_width);
+                ui.horizontal(|ui| {
+                    if ui.button("+ New chat").clicked() {
+                        c.create(self.new_model.as_deref());
+                    }
+                    ui.checkbox(&mut self.show_archived, "Archived");
+                });
+                let models = c
+                    .settings
+                    .as_ref()
+                    .and_then(|x| x.get("models"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                egui::ComboBox::from_id_salt("native-agent-model")
+                    .selected_text(
+                        self.new_model
+                            .as_ref()
+                            .and_then(|id| models.iter().find(|m| text(m, "id") == *id))
+                            .map(|m| text(m, "model"))
+                            .unwrap_or_else(|| "Default model".into()),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.new_model, None, "Default model");
+                        for m in models
+                            .iter()
+                            .filter(|m| m.get("tools").and_then(Value::as_bool) != Some(false))
+                        {
+                            let id = text(m, "id");
+                            if !id.is_empty() {
+                                ui.selectable_value(
+                                    &mut self.new_model,
+                                    Some(id),
+                                    text(m, "model"),
+                                );
+                            }
+                        }
+                    });
+                ui.add(TextEdit::singleline(&mut self.filter).hint_text("Filter titles"));
+                ScrollArea::vertical()
+                    .id_salt("native-agent-list")
+                    .max_height(ui.available_height().max(120.0))
+                    .show(ui, |ui| {
+                        let mut ordered = rows.clone();
+                        ordered.sort_by(|a, b| {
+                            truth(b, "pinned").cmp(&truth(a, "pinned")).then_with(|| {
+                                b["updatedAt"]
+                                    .as_f64()
+                                    .unwrap_or(0.)
+                                    .total_cmp(&a["updatedAt"].as_f64().unwrap_or(0.))
+                            })
+                        });
+                        for row in ordered
+                            .iter()
+                            .filter(|r| truth(r, "archived") == self.show_archived)
+                        {
+                            let title = text(row, "title");
+                            if !title.to_lowercase().contains(&self.filter.to_lowercase()) {
+                                continue;
+                            }
+                            let id = text(row, "id");
+                            let activity = row.get("activity").unwrap_or(&Value::Null);
+                            let status = if truth(activity, "waitingApproval") {
+                                " • approval"
+                            } else if truth(activity, "running") {
+                                " • running"
+                            } else if truth(row, "unread") {
+                                " • unread"
+                            } else {
+                                ""
+                            };
+                            let prefix = if truth(row, "pinned") { "★ " } else { "" };
+                            if ui
+                                .selectable_label(
+                                    c.selected() == Some(&id),
+                                    format!("{prefix}{title}{status}"),
+                                )
+                                .clicked()
+                            {
+                                self.confirm = None;
+                                self.draft.clear();
+                                c.select_conversation(&id);
+                            }
+                        }
+                        if ordered.is_empty() {
+                            ui.weak("No chats in this workspace.");
+                        }
+                    });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width().max(100.0));
+                self.chat_thread(ui, c);
+            });
+        });
+    }
+    fn chat_thread(&mut self, ui: &mut Ui, c: &mut AgentController) {
+        let Some(s) = c.snapshot.clone() else {
+            self.confirm = None;
+            ui.weak("Select or create a conversation.");
+            return;
+        };
+        let chat_id = text(&s.conversation, "id");
+        if self.selected_for_rename.as_deref() != Some(&chat_id) {
+            self.rename = text(&s.conversation, "title");
+            self.selected_for_rename = Some(chat_id.clone());
+            self.confirm = None;
+        }
+        ui.horizontal_wrapped(|ui| {
+            heading(ui, &text(&s.conversation, "title"));
+            let model = text(&s.conversation, "modelId");
+            if !model.is_empty() {
+                ui.small(format!("Model: {model}"));
+            }
+            ui.small(format!(
+                "Permission: {}",
+                text(&s.conversation, "permission")
+            ));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.rename)
+                    .desired_width(150.)
+                    .hint_text("Title"),
+            );
+            if ui.button("Rename").clicked() {
+                c.update_title(&self.rename);
+            }
+            let pinned = truth(&s.conversation, "pinned");
+            if ui.button(if pinned { "Unpin" } else { "Pin" }).clicked() {
+                c.set_pinned(!pinned);
+            }
+            let archived = truth(&s.conversation, "archived");
+            if ui
+                .button(if archived { "Unarchive" } else { "Archive" })
+                .clicked()
+            {
+                c.set_archived(!archived);
+            }
+        });
+        let activity = s.conversation.get("activity").unwrap_or(&Value::Null);
+        if truth(activity, "waitingApproval") {
+            ui.colored_label(Color32::YELLOW, "Approval needed");
+        }
+        if truth(activity, "running") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Agent is running");
+                if ui.button("Stop").clicked() {
+                    c.stop();
+                }
+            });
+        }
+        let scroll_h = (ui.available_height() - 112.0).max(100.0);
+        ScrollArea::vertical()
+            .id_salt(("native-thread", chat_id.as_str()))
+            .max_height(scroll_h)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                if s.next_before.is_some() && ui.button("Load earlier messages").clicked() {
+                    c.load_earlier();
+                }
+                for card in &s.cards {
+                    self.card(ui, card, c);
+                }
+                if s.cards.is_empty() {
+                    ui.weak("No messages.");
+                }
+            });
+        ui.separator();
+        ui.add(
+            TextEdit::multiline(&mut self.draft)
+                .hint_text("Message Agent")
+                .desired_rows(3)
+                .desired_width(ui.available_width()),
+        );
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.include_view, "Include current view");
+            let model_available = s
+                .conversation
+                .get("modelId")
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty());
+            if ui
+                .add_enabled(
+                    model_available && !c.sending() && !self.draft.trim().is_empty(),
+                    egui::Button::new("Send"),
+                )
+                .clicked()
+            {
+                c.send_text(&self.draft, self.include_view);
+            }
+            if !model_available {
+                ui.weak("No configured model for this chat.");
+            }
+        });
+    }
+    fn card(&mut self, ui: &mut Ui, card: &Value, c: &mut AgentController) {
+        let kind = text(card, "type");
+        let id = text(card, "id");
+        ui.push_id(&id, |ui| {
+            match kind.as_str() {
+                "answer" => {
+                    let role = text(card, "role");
+                    heading(ui, if role == "user" { "You" } else { "Agent" });
+                    ui.label(text(card, "text"));
+                    if let Some(files) = card.get("materials").and_then(Value::as_array) {
+                        for file in files {
+                            ui.small(format!("Attachment: {}", text(file, "name")));
+                        }
+                    }
+                    if let Some(sources) = card.get("sources").and_then(Value::as_array) {
+                        for source in sources {
+                            ui.small(format!(
+                                "Source: {} — {}",
+                                text(source, "title"),
+                                text(source, "url")
+                            ));
+                        }
+                    }
+                }
+                "thinking" => {
+                    ui.collapsing("Reasoning", |ui| {
+                        ui.label(text(card, "text"));
+                    });
+                }
+                "process_group" => {
+                    ui.collapsing(format!("Work · {}", text(card, "title")), |ui| {
+                        if let Some(steps) = card.get("steps").and_then(Value::as_array) {
+                            for step in steps {
+                                ui.label(format!(
+                                    "{} · {}",
+                                    text(step, "title"),
+                                    text(step, "state")
+                                ));
+                            }
+                        }
+                    });
+                }
+                "approval" => {
+                    let state = text(card, "state");
+                    heading(ui, &format!("Approval · {state}"));
+                    ui.label(text(card, "action"));
+                    if let Some(input) = card.get("input") {
+                        ui.monospace(serde_json::to_string_pretty(input).unwrap_or_default());
+                    }
+                    if state == "waiting"
+                        && let Some(version) = card.get("version").and_then(Value::as_u64)
+                    {
+                        if self.confirm.as_ref() == Some(&(id.clone(), version)) {
+                            ui.colored_label(Color32::YELLOW, "Allow this exact action once?");
+                            ui.horizontal(|ui| {
+                                if ui.button("Confirm allow").clicked() {
+                                    if c.decide(&id, version, true) {
+                                        self.confirm = None;
+                                    }
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.confirm = None;
+                                }
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                if ui.button("Review allow once").clicked() {
+                                    self.confirm = Some((id.clone(), version));
+                                }
+                                if ui.button("Deny").clicked() {
+                                    c.decide(&id, version, false);
+                                }
+                            });
+                        }
+                    }
+                }
+                "plan" => {
+                    heading(ui, "Proposed plan");
+                    ui.label(text(card, "text"));
+                    if text(card, "state") == "waiting" {
+                        ui.horizontal(|ui| {
+                            if ui.button("Accept plan").clicked() {
+                                c.decide_plan(&id, true);
+                            }
+                            if ui.button("Skip plan").clicked() {
+                                c.decide_plan(&id, false);
+                            }
+                        });
+                    }
+                }
+                "error" => {
+                    ui.colored_label(Color32::LIGHT_RED, text(card, "message"));
+                }
+                "todos" => {
+                    heading(ui, "To do");
+                    if let Some(items) = card.get("items").and_then(Value::as_array) {
+                        for item in items {
+                            ui.label(format!(
+                                "{} · {}",
+                                text(item, "status"),
+                                text(item, "content")
+                            ));
+                        }
+                    }
+                }
+                "task" | "result" | "summary" | "child_run" => {
+                    heading(ui, &format!("{} · {}", kind, text(card, "title")));
+                    ui.label(text(card, "state"));
+                    let sub = text(card, "subtitle");
+                    if !sub.is_empty() {
+                        ui.label(sub);
+                    }
+                }
+                "changes" => {
+                    heading(ui, "Changes");
+                    if let Some(items) = card.get("items").and_then(Value::as_array) {
+                        for item in items {
+                            ui.label(format!("{} · {}", text(item, "kind"), text(item, "label")));
+                        }
+                    }
+                }
+                "compaction" => {
+                    ui.weak("Conversation compacted");
+                }
+                "memory_saved" => {
+                    ui.label("Memory saved");
+                    if let Some(m) = card.get("memory") {
+                        ui.label(text(m, "body"));
+                    }
+                }
+                "experience_note" | "experience_promoted" => {
+                    ui.label(text(card, "label"));
+                    ui.label(text(card, "text"));
+                }
+                _ => {
+                    ui.weak(format!(
+                        "Unsupported card: {kind} (open original Agent to see details)"
+                    ));
+                }
+            }
+            ui.add_space(8.0);
+        });
+    }
+    fn bots(&mut self, ui: &mut Ui, c: &mut AgentController) {
+        let data = c.bots.clone().unwrap_or(Value::Null);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(180.);
+                heading(ui, "Bots and groups");
+                ScrollArea::vertical()
+                    .id_salt("native-bot-list")
+                    .show(ui, |ui| {
+                        for key in ["bots", "groups"] {
+                            if let Some(rows) = data.get(key).and_then(Value::as_array) {
+                                for row in rows {
+                                    let line = text(row, "id");
+                                    let title = text(row, "name");
+                                    if ui
+                                        .selectable_label(c.selected_bot() == Some(&line), title)
+                                        .clicked()
+                                    {
+                                        c.select_bot(&line);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                let Some(thread) = c.bot_thread.clone() else {
+                    ui.weak("Select a bot or group.");
+                    return;
+                };
+                let line = text(&thread, "id");
+                heading(ui, &format!("Bot thread · {line}"));
+                if truth(&thread, "running") {
+                    ui.label("Running");
+                }
+                ScrollArea::vertical()
+                    .id_salt(("native-bot-thread", line))
+                    .show(ui, |ui| {
+                        if let Some(blocks) = thread.get("blocks").and_then(Value::as_array) {
+                            for block in blocks {
+                                ui.separator();
+                                ui.small(text(block, "at"));
+                                if let Some(items) = block.get("items").and_then(Value::as_array) {
+                                    for item in items {
+                                        heading(ui, &text(item, "kind"));
+                                        ui.label(text(item, "text"));
+                                    }
+                                }
+                                if let Some(s) = block.get("snapshot") {
+                                    if let Some(cards) = s.get("cards").and_then(Value::as_array) {
+                                        // Bot decisions are not routed through Chat controller; no
+                                        // actionable false authority under bot mode.
+                                        for card in cards {
+                                            let kind = text(card, "type");
+                                            heading(ui, &kind);
+                                            ui.label(text(card, "text"));
+                                            ui.label(text(card, "title"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                ui.weak("Bot messaging, routines and settings remain in the original Agent.");
+            });
+        });
+    }
+}

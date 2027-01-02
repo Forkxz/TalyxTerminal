@@ -1,0 +1,944 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scope {
+    pub workspace_id: String,
+    pub panel_id: String,
+    pub generation: u64,
+}
+impl Scope {
+    fn valid(&self) -> bool {
+        !self.workspace_id.is_empty() && !self.panel_id.is_empty() && self.generation != 0
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Chats,
+    Bots,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_line_id: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+impl Default for PanelState {
+    fn default() -> Self {
+        Self {
+            mode: None,
+            conversation_id: None,
+            object_id: None,
+            bot_line_id: None,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+impl PanelState {
+    pub fn mode(&self) -> Mode {
+        self.mode.unwrap_or(if self.bot_line_id.is_some() {
+            Mode::Bots
+        } else {
+            Mode::Chats
+        })
+    }
+    pub fn chat_selection(&self) -> Option<&str> {
+        self.conversation_id
+            .as_deref()
+            .or(self.object_id.as_deref())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Route {
+    Conversation,
+    Settings,
+    Bots,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Request {
+    pub id: u64,
+    pub scope: Scope,
+    pub route: Route,
+    pub operation: String,
+    pub value: Value,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Response {
+    pub id: u64,
+    pub scope: Scope,
+    pub result: Result<Value, Value>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    ConversationChanged {
+        workspace_id: String,
+        conversation_id: String,
+    },
+    BotsChanged {
+        workspace_id: String,
+    },
+    SettingsChanged,
+    Reopen,
+}
+#[derive(Clone, Debug, PartialEq)]
+enum Pending {
+    List { offset: u64 },
+    Restore { selected: String },
+    Read { chat: String, before: Option<f64> },
+    Events { chat: String, after: u64 },
+    Settings,
+    Bots,
+    BotThread { line: String },
+    Create,
+    Update { chat: String, archive: bool },
+    Send { chat: String, text: String },
+    Stop { chat: String },
+    Decide { chat: String },
+    Plan { chat: String },
+    Presence,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub conversation: Value,
+    pub cards: Vec<Value>,
+    pub turns: Vec<Value>,
+    pub watermark: u64,
+    pub next_before: Option<f64>,
+}
+
+fn id(value: &Value) -> Option<&str> {
+    value.get("id")?.as_str().filter(|s| !s.is_empty())
+}
+fn bool_at(value: &Value, key: &str) -> bool {
+    value.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+fn str_at<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+fn valid_owned(value: &Value, scope: &Scope, expected: Option<&str>) -> bool {
+    id(value).is_some_and(|x| expected.is_none_or(|y| y == x))
+        && str_at(value, "workspaceId") == Some(scope.workspace_id.as_str())
+}
+fn valid_activity(value: &Value) -> bool {
+    value.get("running").and_then(Value::as_bool).is_some()
+        && value
+            .get("waitingApproval")
+            .and_then(Value::as_bool)
+            .is_some()
+}
+fn distinct(rows: &[Value]) -> bool {
+    let mut seen = BTreeSet::new();
+    rows.iter()
+        .all(|item| id(item).is_some_and(|key| seen.insert(key)))
+}
+fn upsert(rows: &mut Vec<Value>, value: Value) {
+    let key = id(&value).expect("validated");
+    if let Some(idx) = rows.iter().position(|r| id(r) == Some(key)) {
+        rows[idx] = value;
+    } else {
+        rows.push(value);
+    }
+}
+fn valid_turn(value: &Value, scope: &Scope, chat: &str) -> bool {
+    valid_owned(value, scope, None) && str_at(value, "conversationId") == Some(chat)
+}
+fn valid_snapshot(snapshot: &Snapshot, scope: &Scope, chat: &str) -> bool {
+    valid_owned(&snapshot.conversation, scope, Some(chat))
+        && snapshot
+            .conversation
+            .get("activity")
+            .is_some_and(valid_activity)
+        && distinct(&snapshot.cards)
+        && distinct(&snapshot.turns)
+        && snapshot
+            .cards
+            .iter()
+            .all(|card| str_at(card, "type").is_some_and(|x| !x.is_empty()))
+        && snapshot.turns.iter().all(|t| valid_turn(t, scope, chat))
+        && snapshot.next_before.is_none_or(|x| x.is_finite())
+}
+
+/// Explicitly scoped controller. No network, storage, credentials or provider calls.
+/// Host MUST send each Request through its real scoped, authorized private-route API.
+/// Before dispatch, Shell must check scope and current panel ownership; a callback
+/// from a replaced generation cannot apply to this instance.
+pub struct AgentController {
+    scope: Scope,
+    state: PanelState,
+    selected: Option<String>,
+    selected_bot: Option<String>,
+    requests: VecDeque<Request>,
+    pending: BTreeMap<u64, Pending>,
+    next_id: u64,
+    list_staging: Vec<Value>,
+    list_dirty: bool,
+    sync_dirty: bool,
+    bot_dirty: bool,
+    pub conversations: Vec<Value>,
+    pub snapshot: Option<Snapshot>,
+    pub settings: Option<Value>,
+    pub bots: Option<Value>,
+    pub bot_thread: Option<Value>,
+    pub error: Option<String>,
+    sent_text: Option<(String, String)>,
+    pub visible: bool,
+    pub active: bool,
+}
+impl AgentController {
+    pub fn new(scope: Scope, state: PanelState) -> Result<Self, String> {
+        if !scope.valid() {
+            return Err("Invalid Agent panel scope".into());
+        }
+        let mut c = Self {
+            scope,
+            state,
+            selected: None,
+            selected_bot: None,
+            requests: VecDeque::new(),
+            pending: BTreeMap::new(),
+            next_id: 1,
+            list_staging: vec![],
+            list_dirty: false,
+            sync_dirty: false,
+            bot_dirty: false,
+            conversations: vec![],
+            snapshot: None,
+            settings: None,
+            bots: None,
+            bot_thread: None,
+            error: None,
+            sent_text: None,
+            visible: false,
+            active: false,
+        };
+        c.request(Pending::Settings, Route::Settings, "read", json!({}));
+        if c.mode() == Mode::Chats {
+            c.refresh_list();
+            if let Some(id) = c.state.chat_selection().map(str::to_owned) {
+                c.restore_chat(id);
+            }
+        } else {
+            c.refresh_bots();
+        }
+        Ok(c)
+    }
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+    pub fn mode(&self) -> Mode {
+        self.state.mode()
+    }
+    pub fn selected(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+    pub fn selected_bot(&self) -> Option<&str> {
+        self.selected_bot.as_deref()
+    }
+    pub fn capture_state(&self) -> PanelState {
+        self.state.clone()
+    }
+    pub fn take_requests(&mut self) -> Vec<Request> {
+        self.requests.drain(..).collect()
+    }
+    pub fn sending(&self) -> bool {
+        self.any(|p| matches!(p, Pending::Send { .. }))
+    }
+    pub fn take_sent_text(&mut self) -> Option<(String, String)> {
+        self.sent_text.take()
+    }
+    pub fn busy(&self) -> bool {
+        !self.pending.is_empty()
+    }
+    fn any(&self, test: impl Fn(&Pending) -> bool) -> bool {
+        self.pending.values().any(test)
+    }
+    fn request(&mut self, p: Pending, route: Route, op: &str, value: Value) {
+        let Some(next) = self.next_id.checked_add(1) else {
+            self.error = Some("Request ID exhausted; reopen panel".into());
+            return;
+        };
+        let id = self.next_id;
+        self.next_id = next;
+        self.pending.insert(id, p);
+        self.requests.push_back(Request {
+            id,
+            scope: self.scope.clone(),
+            route,
+            operation: op.into(),
+            value,
+        });
+    }
+    fn chat_req(&mut self, p: Pending, op: &str, value: Value) {
+        self.request(p, Route::Conversation, op, value);
+    }
+    fn issue_bot_presence(&mut self, line: Option<&str>) {
+        self.request(
+            Pending::Presence,
+            Route::Bots,
+            "presence",
+            json!({"id":line,"panelId":self.scope.panel_id}),
+        );
+    }
+    fn presence_for(&mut self, chat: String, active: bool, visible: bool) {
+        self.chat_req(Pending::Presence,"presence",json!({"conversationId":chat,"panelId":self.scope.panel_id,"active":active,"visible":visible}));
+    }
+    pub fn presence(&mut self, active: bool, visible: bool) {
+        if self.active == active && self.visible == visible {
+            return;
+        }
+        self.active = active;
+        self.visible = visible;
+        if let Some(chat) = self.selected.clone() {
+            self.presence_for(chat, active, visible);
+        }
+        if self.mode() == Mode::Bots {
+            let line = if visible {
+                self.selected_bot.clone()
+            } else {
+                None
+            };
+            self.issue_bot_presence(line.as_deref());
+        }
+    }
+    /// Call before replacing/removing this panel, then dispatch these old-scope
+    /// presence messages using the still-authorized old owner, never the new scope.
+    pub fn leave(&mut self) {
+        self.presence(false, false);
+    }
+    pub fn set_mode(&mut self, mode: Mode) {
+        if self.mode() == mode {
+            return;
+        }
+        if let Some(chat) = self.selected.take() {
+            self.presence_for(chat, false, false);
+        }
+        if self.mode() == Mode::Bots {
+            self.issue_bot_presence(None);
+        }
+        self.snapshot = None;
+        self.selected_bot = None;
+        self.bot_thread = None;
+        self.state.mode = Some(mode);
+        match mode {
+            Mode::Chats => {
+                self.refresh_list();
+                if let Some(i) = self.state.chat_selection().map(str::to_owned) {
+                    self.restore_chat(i);
+                }
+            }
+            Mode::Bots => {
+                self.refresh_bots();
+            }
+        }
+    }
+    fn restore_chat(&mut self, selected: String) {
+        self.chat_req(
+            Pending::Restore {
+                selected: selected.clone(),
+            },
+            "restore_selection",
+            json!({"conversationId":selected}),
+        );
+    }
+    fn adopt_chat(&mut self, chat: Option<String>) {
+        if self.selected == chat && chat.is_some() {
+            return;
+        }
+        if let Some(old) = self.selected.take() {
+            self.presence_for(old, false, false);
+        }
+        self.selected = chat.clone();
+        self.snapshot = None;
+        self.sync_dirty = false;
+        self.state.mode = Some(Mode::Chats);
+        self.state.conversation_id = chat.clone();
+        self.state.object_id = None;
+        if let Some(chat) = chat {
+            self.presence_for(chat.clone(), self.active, self.visible);
+            self.read_chat(chat, None);
+        }
+    }
+    pub fn select_conversation(&mut self, chat: &str) -> bool {
+        if self.mode() != Mode::Chats || !self.conversations.iter().any(|x| id(x) == Some(chat)) {
+            return false;
+        }
+        self.adopt_chat(Some(chat.into()));
+        true
+    }
+    pub fn navigate(
+        &mut self,
+        mode: Mode,
+        conversation_id: Option<String>,
+        bot_line: Option<String>,
+    ) {
+        self.set_mode(mode);
+        if mode == Mode::Chats {
+            if let Some(chat) = conversation_id.filter(|s| !s.is_empty()) {
+                self.state.conversation_id = Some(chat.clone());
+                self.state.object_id = None;
+                self.restore_chat(chat);
+            }
+        } else if let Some(line) = bot_line.filter(|s| !s.is_empty()) {
+            self.state.bot_line_id = Some(line.clone());
+            if !self.select_bot(&line) {
+                self.refresh_bots();
+            }
+        }
+    }
+    fn read_chat(&mut self, chat: String, before: Option<f64>) {
+        let mut value = json!({"conversationId":chat});
+        if let Some(n) = before {
+            value["before"] = json!(n);
+        }
+        self.chat_req(Pending::Read { chat, before }, "read", value);
+    }
+    pub fn load_earlier(&mut self) {
+        if let Some(chat) = self.selected.clone()
+            && let Some(before) = self.snapshot.as_ref().and_then(|s| s.next_before)
+            && !self.any(
+                |p| matches!(p,Pending::Read{chat:c,..}|Pending::Events{chat:c,..} if c==&chat),
+            )
+        {
+            self.read_chat(chat, Some(before));
+        }
+    }
+    pub fn refresh_list(&mut self) {
+        if self.any(|p| matches!(p, Pending::List { .. })) {
+            self.list_dirty = true;
+            return;
+        }
+        self.list_staging.clear();
+        self.list_dirty = false;
+        self.chat_req(Pending::List { offset: 0 }, "list", json!({"offset":0}));
+    }
+    pub fn refresh_bots(&mut self) {
+        if self.any(|p| matches!(p, Pending::Bots | Pending::BotThread { .. })) {
+            self.bot_dirty = true;
+            return;
+        }
+        self.bot_dirty = false;
+        self.request(Pending::Bots, Route::Bots, "list", json!({}));
+    }
+    pub fn select_bot(&mut self, line: &str) -> bool {
+        if self.mode() != Mode::Bots
+            || !self.bots.as_ref().is_some_and(|b| {
+                ["bots", "groups"].iter().any(|k| {
+                    b.get(k)
+                        .and_then(Value::as_array)
+                        .is_some_and(|rows| rows.iter().any(|x| id(x) == Some(line)))
+                })
+            })
+        {
+            return false;
+        }
+        let changed = self.selected_bot.as_deref() != Some(line);
+        if changed {
+            self.bot_thread = None;
+            self.selected_bot = Some(line.into());
+            self.state.mode = Some(Mode::Bots);
+            self.state.bot_line_id = Some(line.into());
+        }
+        if changed && self.visible {
+            self.issue_bot_presence(Some(line));
+        }
+        self.request(
+            Pending::BotThread { line: line.into() },
+            Route::Bots,
+            "read",
+            json!({"id":line}),
+        );
+        true
+    }
+    pub fn refresh_current(&mut self) {
+        let Some(chat) = self.selected.clone() else {
+            return;
+        };
+        if self.any(|p| matches!(p,Pending::Read{chat:c,..}|Pending::Events{chat:c,..} if c==&chat))
+        {
+            self.sync_dirty = true;
+            return;
+        }
+        if let Some(after) = self.snapshot.as_ref().map(|s| s.watermark) {
+            self.chat_req(
+                Pending::Events {
+                    chat: chat.clone(),
+                    after,
+                },
+                "events",
+                json!({"conversationId":chat,"after":after}),
+            );
+        } else {
+            self.read_chat(chat, None);
+        }
+    }
+    pub fn notify(&mut self, scope: &Scope, event: Event) {
+        if scope != &self.scope {
+            return;
+        }
+        match event {
+            Event::ConversationChanged {
+                workspace_id,
+                conversation_id,
+            } if workspace_id == self.scope.workspace_id => {
+                if self.mode() == Mode::Chats {
+                    self.refresh_list();
+                    if self.selected.as_deref() == Some(&conversation_id) {
+                        self.refresh_current();
+                    }
+                }
+            }
+            Event::BotsChanged { workspace_id }
+                if workspace_id == self.scope.workspace_id && self.mode() == Mode::Bots =>
+            {
+                self.refresh_bots()
+            }
+            Event::SettingsChanged => {
+                if !self.any(|p| matches!(p, Pending::Settings)) {
+                    self.request(Pending::Settings, Route::Settings, "read", json!({}));
+                }
+            }
+            Event::Reopen => {
+                if self.mode() == Mode::Chats {
+                    self.refresh_list();
+                    self.refresh_current();
+                } else {
+                    self.refresh_bots();
+                }
+            }
+            _ => {}
+        }
+    }
+    pub fn create(&mut self, model: Option<&str>) -> bool {
+        if self.mode() != Mode::Chats || self.any(|p| matches!(p, Pending::Create)) {
+            return false;
+        }
+        let value = match model {
+            Some(m) if !m.is_empty() => json!({"modelId":m}),
+            _ => json!({}),
+        };
+        self.chat_req(Pending::Create, "create", value);
+        true
+    }
+    /// Only explicitly editable UI fields in this slice. Permission escalation
+    /// is intentionally not offered; original settings UI remains available.
+    pub fn update_title(&mut self, title: &str) -> bool {
+        if title.trim().is_empty() || title.chars().count() > 160 {
+            return false;
+        }
+        self.update_chat(json!({"title":title}))
+    }
+    pub fn set_pinned(&mut self, pinned: bool) -> bool {
+        self.update_chat(json!({"pinned":pinned}))
+    }
+    pub fn set_archived(&mut self, archived: bool) -> bool {
+        self.update_chat(json!({"archived":archived,"pinned":false}))
+    }
+    fn update_chat(&mut self, changes: Value) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if self.snapshot.is_none()
+            || self.any(|p| matches!(p,Pending::Update{chat:c,..} if c==&chat))
+        {
+            return false;
+        }
+        let archive = bool_at(&changes, "archived");
+        self.chat_req(
+            Pending::Update {
+                chat: chat.clone(),
+                archive,
+            },
+            "update",
+            json!({"conversationId":chat,"changes":changes}),
+        );
+        true
+    }
+    pub fn send_text(&mut self, text: &str, include_view: bool) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if text.trim().is_empty()
+            || text.chars().count() > 30_000
+            || self.snapshot.is_none()
+            || self.any(|p| matches!(p,Pending::Send{chat:c,..} if c==&chat))
+        {
+            return false;
+        }
+        // Original route controls model/tool access, authorization, supplemental/queue behavior.
+        self.chat_req(Pending::Send{chat:chat.clone(), text:text.into()},"send",json!({"conversationId":chat,"text":text,"includeView":include_view,"attachments":[],"supplemental":true}));
+        true
+    }
+    pub fn stop(&mut self) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if !self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.conversation.get("activity"))
+            .is_some_and(|a| bool_at(a, "running"))
+            || self.any(|p| matches!(p,Pending::Stop{chat:c} if c==&chat))
+        {
+            return false;
+        }
+        self.chat_req(
+            Pending::Stop { chat: chat.clone() },
+            "stop",
+            json!({"conversationId":chat}),
+        );
+        true
+    }
+    /// A decision always names a current authoritative waiting card and version.
+    /// Only a user's explicit one-time allow/deny is exposed here.
+    pub fn decide(&mut self, approval_id: &str, version: u64, allow: bool) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        let valid = self.snapshot.as_ref().is_some_and(|s| {
+            s.cards.iter().any(|c| {
+                id(c) == Some(approval_id)
+                    && str_at(c, "type") == Some("approval")
+                    && str_at(c, "state") == Some("waiting")
+                    && str_at(c, "conversationId") == Some(&chat)
+                    && c.get("version").and_then(Value::as_u64) == Some(version)
+            })
+        });
+        if !valid || self.any(|p| matches!(p,Pending::Decide{chat:c} if c==&chat)) {
+            return false;
+        }
+        self.chat_req(Pending::Decide{chat},"decide",json!({"approvalId":approval_id,"version":version,"decision":if allow{"allow"}else{"deny"},"reason":""}));
+        true
+    }
+    pub fn decide_plan(&mut self, card_id: &str, accepted: bool) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if !self.snapshot.as_ref().is_some_and(|s| {
+            s.cards.iter().any(|c| {
+                id(c) == Some(card_id)
+                    && str_at(c, "type") == Some("plan")
+                    && str_at(c, "state") == Some("waiting")
+            })
+        }) || self.any(|p| matches!(p,Pending::Plan{chat:c} if c==&chat))
+        {
+            return false;
+        }
+        self.chat_req(
+            Pending::Plan { chat: chat.clone() },
+            "plan_decision",
+            json!({"conversationId":chat,"cardId":card_id,"accepted":accepted}),
+        );
+        true
+    }
+
+    pub fn accept(&mut self, r: Response) -> Result<(), String> {
+        if r.scope != self.scope {
+            return Err("Stale or foreign Agent response".into());
+        }
+        let Some(p) = self.pending.remove(&r.id) else {
+            return Err("Unknown or duplicate Agent response".into());
+        };
+        let value = match r.result {
+            Ok(v) => v,
+            Err(e) => {
+                let message = e
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        e.get("error")
+                            .and_then(|v| v.get("message"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("Agent request refused");
+                self.error = Some(message.into());
+                return Err(message.into());
+            }
+        };
+        let res = self.apply(p, value);
+        if let Err(e) = &res {
+            self.error = Some(e.clone());
+        }
+        res
+    }
+    fn apply(&mut self, p: Pending, value: Value) -> Result<(), String> {
+        match p {
+            Pending::List { offset } => {
+                let rows = value
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .ok_or("Invalid conversation list")?;
+                if !distinct(rows) || rows.iter().any(|x| !valid_owned(x, &self.scope, None)) {
+                    return Err("Foreign or malformed conversation list".into());
+                }
+                let next = value.get("nextOffset").ok_or("Missing list cursor")?;
+                if !next.is_null() && next.as_u64() != offset.checked_add(25) {
+                    return Err("Invalid list cursor".into());
+                }
+                for row in rows {
+                    upsert(&mut self.list_staging, row.clone());
+                }
+                if let Some(n) = next.as_u64() {
+                    self.chat_req(Pending::List { offset: n }, "list", json!({"offset":n}));
+                } else {
+                    self.conversations = std::mem::take(&mut self.list_staging);
+                    if self.list_dirty {
+                        self.refresh_list();
+                    }
+                }
+            }
+            Pending::Restore { selected } => {
+                if self.mode() == Mode::Chats && self.state.chat_selection() == Some(&selected) {
+                    let chat = if value.is_null() {
+                        None
+                    } else {
+                        Some(
+                            value
+                                .as_str()
+                                .filter(|x| !x.is_empty())
+                                .ok_or("Invalid restore result")?
+                                .into(),
+                        )
+                    };
+                    self.adopt_chat(chat);
+                }
+            }
+            Pending::Read { chat, before } => {
+                if self.mode() != Mode::Chats || self.selected.as_deref() != Some(&chat) {
+                    return Ok(());
+                }
+                let page: Snapshot =
+                    serde_json::from_value(value).map_err(|_| "Malformed conversation snapshot")?;
+                if !valid_snapshot(&page, &self.scope, &chat) {
+                    return Err("Foreign or malformed conversation snapshot".into());
+                }
+                if before.is_none() {
+                    self.snapshot = Some(page);
+                    self.sync_dirty = false;
+                    self.refresh_current();
+                } else if let Some(s) = &mut self.snapshot {
+                    if s.next_before != before {
+                        return Ok(());
+                    }
+                    if page
+                        .next_before
+                        .is_some_and(|n| before.is_some_and(|b| n >= b))
+                    {
+                        return Err("Invalid history cursor".into());
+                    }
+                    let mut earlier = page.cards;
+                    let ids: BTreeSet<String> =
+                        s.cards.iter().filter_map(id).map(str::to_owned).collect();
+                    earlier.retain(|r| id(r).is_some_and(|k| !ids.contains(k)));
+                    earlier.append(&mut s.cards);
+                    s.cards = earlier;
+                    let mut turns = page.turns;
+                    for t in s.turns.drain(..) {
+                        upsert(&mut turns, t);
+                    }
+                    turns.sort_by(|a, b| {
+                        a["createdAt"]
+                            .as_f64()
+                            .unwrap_or(0.)
+                            .total_cmp(&b["createdAt"].as_f64().unwrap_or(0.))
+                    });
+                    s.turns = turns;
+                    s.next_before = page.next_before;
+                }
+                if self.sync_dirty {
+                    self.sync_dirty = false;
+                    self.refresh_current();
+                }
+            }
+            Pending::Events { chat, after } => {
+                if self.mode() != Mode::Chats || self.selected.as_deref() != Some(&chat) {
+                    return Ok(());
+                }
+                let Some(mut s) = self.snapshot.clone() else {
+                    return Ok(());
+                };
+                if s.watermark != after {
+                    return Ok(());
+                }
+                let rows = value
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .ok_or("Malformed events page")?;
+                let mut rewind = false;
+                for row in rows {
+                    if str_at(row, "conversationId") != Some(&chat)
+                        || str_at(row, "workspaceId") != Some(&self.scope.workspace_id)
+                    {
+                        return Err("Foreign event scope".into());
+                    }
+                    let seq = row
+                        .get("seq")
+                        .and_then(Value::as_u64)
+                        .ok_or("Malformed event sequence")?;
+                    if seq <= s.watermark {
+                        continue;
+                    }
+                    let payload = row.get("payload").ok_or("Missing event payload")?;
+                    let activity = row
+                        .get("activity")
+                        .filter(|v| valid_activity(v))
+                        .ok_or("Invalid event activity")?;
+                    match str_at(row, "type") {
+                        Some("rewind") => {
+                            rewind = true;
+                            break;
+                        }
+                        Some("card") => {
+                            let mut card = payload.clone();
+                            if id(&card).is_none() || str_at(&card, "type").is_none() {
+                                return Err("Invalid card".into());
+                            }
+                            card["turnId"] = json!(str_at(row, "turnId").unwrap_or(""));
+                            upsert(&mut s.cards, card);
+                        }
+                        Some("turn") => {
+                            if !valid_turn(payload, &self.scope, &chat) {
+                                return Err("Invalid turn scope".into());
+                            }
+                            upsert(&mut s.turns, payload.clone());
+                        }
+                        Some("conversation") => {
+                            if !valid_owned(payload, &self.scope, Some(&chat)) {
+                                return Err("Invalid conversation scope".into());
+                            }
+                            s.conversation = payload.clone();
+                        }
+                        Some("child_detail") => {}
+                        _ => return Err("Unknown Agent event; refresh required".into()),
+                    }
+                    s.conversation["activity"] = activity.clone();
+                    s.watermark = seq;
+                }
+                if rewind {
+                    self.snapshot = None;
+                    self.read_chat(chat, None);
+                    return Ok(());
+                }
+                let next = value.get("nextAfter").ok_or("Missing event cursor")?;
+                if !next.is_null() && (next.as_u64() != Some(s.watermark) || s.watermark <= after) {
+                    return Err("Invalid event cursor".into());
+                }
+                self.snapshot = Some(s);
+                if let Some(n) = next.as_u64() {
+                    self.chat_req(
+                        Pending::Events {
+                            chat: chat.clone(),
+                            after: n,
+                        },
+                        "events",
+                        json!({"conversationId":chat,"after":n}),
+                    );
+                } else if self.sync_dirty {
+                    self.sync_dirty = false;
+                    self.refresh_current();
+                }
+                if self.visible {
+                    self.presence_for(chat, self.active, true);
+                }
+            }
+            Pending::Settings => {
+                if !value.is_object() || value.get("models").and_then(Value::as_array).is_none() {
+                    return Err("Malformed settings".into());
+                }
+                self.settings = Some(value);
+            }
+            Pending::Bots => {
+                let bots = value
+                    .get("bots")
+                    .and_then(Value::as_array)
+                    .ok_or("Malformed bots list")?;
+                let groups = value
+                    .get("groups")
+                    .and_then(Value::as_array)
+                    .ok_or("Malformed groups list")?;
+                let all: Vec<_> = bots.iter().chain(groups).cloned().collect();
+                if !distinct(&all) {
+                    return Err("Invalid bot identities".into());
+                }
+                self.bots = Some(value);
+                if self.mode() == Mode::Bots
+                    && let Some(line) = self.state.bot_line_id.clone()
+                {
+                    if !self.select_bot(&line) {
+                        self.selected_bot = None;
+                        self.bot_thread = None;
+                    }
+                }
+                if self.bot_dirty && !self.any(|p| matches!(p, Pending::BotThread { .. })) {
+                    self.refresh_bots();
+                }
+            }
+            Pending::BotThread { line } => {
+                if self.mode() == Mode::Bots && self.selected_bot.as_deref() == Some(&line) {
+                    if id(&value) != Some(&line)
+                        || value.get("blocks").and_then(Value::as_array).is_none()
+                    {
+                        return Err("Foreign or malformed bot thread".into());
+                    }
+                    self.bot_thread = Some(value);
+                }
+                if self.bot_dirty {
+                    self.refresh_bots();
+                }
+            }
+            Pending::Create => {
+                if !valid_owned(&value, &self.scope, None) {
+                    return Err("Foreign or malformed new conversation".into());
+                }
+                self.refresh_list();
+                if self.mode() == Mode::Chats {
+                    self.adopt_chat(id(&value).map(str::to_owned));
+                }
+            }
+            Pending::Update { chat, archive } => {
+                if !valid_owned(&value, &self.scope, Some(&chat)) {
+                    return Err("Foreign or malformed updated conversation".into());
+                }
+                self.refresh_list();
+                if self.selected.as_deref() == Some(&chat) {
+                    if archive {
+                        self.adopt_chat(None);
+                    } else {
+                        self.refresh_current();
+                    }
+                }
+            }
+            Pending::Send { chat, text } => {
+                self.sent_text = Some((chat.clone(), text));
+                if self.selected.as_deref() == Some(&chat) {
+                    self.refresh_current();
+                }
+                self.refresh_list();
+            }
+            Pending::Stop { chat } | Pending::Decide { chat } | Pending::Plan { chat } => {
+                // Never synthesize a message or approval state from transport success.
+                if self.selected.as_deref() == Some(&chat) {
+                    self.refresh_current();
+                }
+                self.refresh_list();
+            }
+            Pending::Presence => {}
+        }
+        Ok(())
+    }
+}
