@@ -1,0 +1,83 @@
+# Developer document domain (Rust)
+
+This is a pure native backend component of the Developer plugin, independent
+of egui, Shell and the Host. It migrates actual document-domain operations
+called by the original Developer worker:
+
+- Python-compatible inclusive line replacement, including CR/LF and Unicode
+  line separators.
+- UTF-8 source decoding, one UTF-8 BOM removal, binary/NUL rejection.
+- Original snapshot projection and dirty-state calculation.
+- Reload transition: always update stat; clean buffer follows the source,
+  dirty buffer marks conflict without losing input.
+- Local edit and original save receipt state patches, including the original
+  no-op version behavior and conflict/source disposition.
+
+The original Python `DocumentService` and `ProjectService` remain the only
+authorities for project ACL, path identity, original lock lifetimes, public
+contract validation, native-result application, filesystem writes, digest/CAS,
+source encoding, SQLite, recovery, checkpoints, history and events. The Rust
+crate has no filesystem, networking, subprocess, lock or database ownership.
+A candidate native patch is only applied by the original worker through its
+existing commit path. No shared modules, contracts, data format, or primary
+process/Host behavior changes.
+
+## Opt-in and compatibility
+
+The default remains the original Python implementation; no binary is
+required. A trusted deployment can explicitly configure the original worker
+with *both* variables:
+
+```sh
+TALYX_DEVELOPER_DOCUMENTS_NATIVE=/absolute/path/to/libtalyx_developer_documents.so
+TALYX_DEVELOPER_DOCUMENTS_NATIVE_SHA256=<exact verified built artifact SHA256>
+```
+
+Build in this crate with `cargo build --locked`. The library path and digest
+are process deployment settings, not user document data, not public actions
+and not a per-call choice. ABI 1, an absolute artifact path and an exact
+SHA-256 are checked before loading; an explicitly misconfigured opt-in fails
+closed rather than silently switching during writes. The adapter does not
+read any file selected by an editor. This isolated Linux build and worker-mode
+test do not certify a shipped macOS/Windows library, or a packaging/installer
+pipeline. Keep the default Python fallback until those gates are validated.
+
+The C ABI receives bounded in-memory UTF-8 JSON or raw source bytes for
+decode, returns a JSON envelope, and uses a paired allocation/free operation.
+No arbitrary operations or file paths are accepted. Opaque source/context fields and wide integer source versions stay in the
+original Python owner; Rust only compares their typed identity, retaining
+exact representation and ordering. The current
+native ABI supports requests up to 128 MiB, not an unbounded allocator;
+large-document release qualification remains separate. Original source write
+encoding and file digests are not moved by this slice.
+
+## Verification (Linux)
+
+```sh
+cargo fmt --all --check
+cargo test --locked
+cargo build --locked
+```
+
+With the repository's original Host dependencies, from repo root:
+
+```sh
+PYTHONPATH=.:sdk python -B crates/talyx_developer_documents/tests/differential.py /absolute/path/to/libtalyx_developer_documents.so
+PYTHONPATH=.:sdk python -B crates/talyx_developer_documents/tests/real_worker.py /absolute/path/to/libtalyx_developer_documents.so
+```
+
+The pure oracle tests compare against the existing Python implementation:
+2,500 synthetic line-edit cases, 507 UTF-8/BOM/binary cases, 2,700 transition
+cases (each covers reload, snapshot, edit and save patches), wrong pinned
+artifact refused. Three Rust semantic tests also pass. The actual matched
+worker fixture starts original default and native-enabled Host/Developer,
+then separately restarts each, compares 16 actual receipts/bytes and verifies
+the original native loader startup log, actual Unicode/CRLF line editing and
+save, binary/stale/overlap refusal, clean external reload, dirty external
+conflict, unsaved restoration and explicit resolution/save. All sources are
+disposable fixtures, never real user projects. No performance claim or
+production-default change.
+
+The UI crate `talyx_developer_native` is separate; its authenticated fixture
+workflows can be rerun with the same opt-in environment variables to exercise
+the existing original worker with the native pure-domain implementation.

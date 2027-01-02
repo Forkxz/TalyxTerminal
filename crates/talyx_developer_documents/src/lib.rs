@@ -1,0 +1,275 @@
+//! Pure Developer document domain. The original Python worker retains its
+//! locks, identity/permissions, file and SQLite I/O, history and event dispatch.
+//! Native operations return candidate values/patches; never touch storage.
+use serde_json::{Value, json};
+use std::ffi::{CString, c_char};
+
+const SNAPSHOT_KEYS: [&str; 14] = [
+    "documentId",
+    "uri",
+    "name",
+    "source",
+    "context",
+    "content",
+    "version",
+    "language",
+    "conflict",
+    "readOnly",
+    "externalState",
+    "baseContent",
+    "error",
+    "baseVersion",
+];
+const INVALID: &str = "invalid_input";
+type Result<T> = std::result::Result<T, &'static str>;
+fn str_field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+    v.get(k).and_then(Value::as_str).ok_or(INVALID)
+}
+fn next_version(record: &Value) -> Result<u64> {
+    record
+        .get("version")
+        .and_then(Value::as_u64)
+        .and_then(|v| v.checked_add(1))
+        .ok_or(INVALID)
+}
+fn text_lines(content: &str) -> Vec<&str> {
+    // Exact Python str.splitlines(keepends=True): Unicode line separators
+    // count as lines, but only CR/LF are normalized by replace_lines.
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut iter = content.char_indices().peekable();
+    while let Some((i, c)) = iter.next() {
+        if matches!(
+            c,
+            '\n' | '\r'
+                | '\u{000b}'
+                | '\u{000c}'
+                | '\u{001c}'
+                | '\u{001d}'
+                | '\u{001e}'
+                | '\u{0085}'
+                | '\u{2028}'
+                | '\u{2029}'
+        ) {
+            let mut end = i + c.len_utf8();
+            if c == '\r' && iter.peek().is_some_and(|(_, c)| *c == '\n') {
+                let (j, c) = iter.next().unwrap();
+                end = j + c.len_utf8()
+            }
+            lines.push(&content[start..end]);
+            start = end;
+        }
+    }
+    if start < content.len() {
+        lines.push(&content[start..])
+    }
+    lines
+}
+fn first_ending(s: &str) -> Option<&str> {
+    for (i, c) in s.char_indices() {
+        if c == '\r' {
+            return Some(if s[i..].starts_with("\r\n") {
+                "\r\n"
+            } else {
+                "\r"
+            });
+        }
+        if c == '\n' {
+            return Some("\n");
+        }
+    }
+    None
+}
+fn ending(s: &str) -> &str {
+    &s[s.trim_end_matches(['\r', '\n']).len()..]
+}
+fn convert_newlines(text: &str, ending: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut iter = text.chars().peekable();
+    while let Some(c) = iter.next() {
+        match c {
+            '\r' => {
+                if iter.peek() == Some(&'\n') {
+                    iter.next();
+                }
+                out.push_str(ending)
+            }
+            '\n' => out.push_str(ending),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+pub fn replace_lines(content: &str, edits: &Value) -> Result<String> {
+    let lines = text_lines(content);
+    let first = first_ending(content);
+    let mut edits = edits
+        .as_array()
+        .ok_or(INVALID)?
+        .iter()
+        .map(|e| {
+            let start = e["startLine"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .and_then(|v| v.checked_sub(1))
+                .ok_or(INVALID)?;
+            let end = e["endLine"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or(INVALID)?;
+            Ok((start, end, str_field(e, "text")?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    edits.sort_by_key(|e| e.0);
+    let mut out = String::new();
+    let mut consumed = 0;
+    for (start, end, text) in edits {
+        if !(consumed <= start && start < end && end <= lines.len()) {
+            return Err(INVALID);
+        }
+        for s in &lines[consumed..start] {
+            out.push_str(s)
+        }
+        let mut replacement = if let Some(first) = first {
+            let last = ending(lines[start]);
+            convert_newlines(text, if last.is_empty() { first } else { last })
+        } else {
+            text.to_owned()
+        };
+        if !replacement.is_empty() && !replacement.ends_with(['\r', '\n']) {
+            replacement.push_str(ending(lines[end - 1]))
+        }
+        out.push_str(&replacement);
+        consumed = end;
+    }
+    for s in &lines[consumed..] {
+        out.push_str(s)
+    }
+    Ok(out)
+}
+fn snapshot(record: &Value) -> Result<Value> {
+    let mut out = serde_json::Map::new();
+    for key in SNAPSHOT_KEYS {
+        let value = record.get(key).ok_or(INVALID)?.clone();
+        out.insert(
+            if key == "baseVersion" {
+                "sourceVersion"
+            } else {
+                key
+            }
+            .into(),
+            value,
+        );
+    }
+    out.insert(
+        "dirty".into(),
+        json!(str_field(record, "content")? != str_field(record, "baseContent")?),
+    );
+    Ok(Value::Object(out))
+}
+fn reloaded(record: &Value, loaded: &Value) -> Result<Value> {
+    let exists = loaded
+        .get("exists")
+        .map_or(Some(true), Value::as_bool)
+        .ok_or(INVALID)?;
+    let mut patch = json!({"stat":loaded.get("stat").cloned().unwrap_or(Value::Null)});
+    let version = loaded.get("version").ok_or(INVALID)?;
+    let current_version = record.get("baseVersion").ok_or(INVALID)?;
+    if version == current_version && (str_field(record, "externalState")? == "present") == exists {
+        return Ok(json!({"changed":false,"patch":patch}));
+    }
+    patch["externalState"] = json!(if exists { "present" } else { "deleted" });
+    if str_field(record, "content")? != str_field(record, "baseContent")? {
+        patch["conflict"] = json!(true);
+    } else {
+        let content = str_field(loaded, "content")?;
+        if str_field(record, "content")? != content {
+            patch["version"] = json!(next_version(record)?)
+        }
+        patch["content"] = json!(content);
+        patch["baseContent"] = json!(content);
+        patch["baseVersion"] = version.clone();
+        patch["conflict"] = json!(false);
+    }
+    Ok(json!({"changed":true,"patch":patch}))
+}
+fn edit(record: &Value, content: &str) -> Result<Value> {
+    if str_field(record, "content")? == content {
+        return Ok(Value::Null);
+    }
+    Ok(json!({"content":content,"version":next_version(record)?}))
+}
+fn saved(content: &str, receipt: &Value, stat: &Value) -> Result<Value> {
+    let status = str_field(receipt, "status")?;
+    if status == "saved" {
+        Ok(
+            json!({"baseContent":content,"baseVersion":receipt.get("version").ok_or(INVALID)?,"conflict":false,"externalState":"present","stat":stat}),
+        )
+    } else {
+        Ok(json!({"conflict":status=="conflict"}))
+    }
+}
+pub fn decode_source(bytes: &[u8]) -> Result<&str> {
+    let raw = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    let text = std::str::from_utf8(raw).map_err(|_| "binary_resource")?;
+    if text.contains('\0') {
+        Err("binary_resource")
+    } else {
+        Ok(text)
+    }
+}
+pub fn operation(op: u32, input: &[u8]) -> Result<Value> {
+    if op == 6 {
+        return decode_source(input).map(|s| json!(s));
+    }
+    let v: Value = serde_json::from_slice(input).map_err(|_| INVALID)?;
+    match op {
+        1 => replace_lines(str_field(&v, "content")?, &v["edits"]).map(|s| json!(s)),
+        2 => snapshot(&v["record"]),
+        3 => reloaded(&v["record"], &v["loaded"]),
+        4 => edit(&v["record"], str_field(&v, "content")?),
+        5 => saved(str_field(&v, "content")?, &v["receipt"], &v["stat"]),
+        _ => Err(INVALID),
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn talyx_developer_documents_abi() -> u32 {
+    1
+}
+/// Safety: caller retains readable input (or null for zero bytes) until return.
+/// Returned allocation belongs to this library and must be freed exactly once
+/// via talyx_developer_documents_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_developer_documents_call(
+    op: u32,
+    input: *const u8,
+    len: usize,
+) -> *mut c_char {
+    let outcome = std::panic::catch_unwind(|| {
+        if len > 128 * 1024 * 1024 || (len > 0 && input.is_null()) {
+            return Err(INVALID);
+        }
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(input, len) }
+        };
+        operation(op, bytes)
+    })
+    .unwrap_or(Err("native_document_error"));
+    let answer = match outcome {
+        Ok(v) => json!({"ok":v}),
+        Err(e) => json!({"error":e}),
+    };
+    CString::new(answer.to_string())
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+/// Safety: pointer must be returned by this version of the call function and
+/// not previously freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn talyx_developer_documents_free(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        drop(unsafe { CString::from_raw(ptr) })
+    }
+}

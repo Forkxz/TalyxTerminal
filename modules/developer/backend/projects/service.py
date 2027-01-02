@@ -21,6 +21,7 @@ from talyx_sdk.i18n import mark, t
 from talyx_sdk.recycle import recycle_directory
 
 from .history import FileHistory
+from ..documents.native_domain import native_domain
 
 
 class OpenProject(BaseModel):
@@ -327,7 +328,8 @@ class ProjectService:
                 raise ContractError("resource_too_large", t("This file is too large for the text editor. Open it in an external editor."))
             data = read_bytes_shared(path)
             try:
-                content = data.decode("utf-8-sig")
+                native = native_domain()
+                content = native.decode_source(data) if native is not None else data.decode("utf-8-sig")
                 if "\x00" in content:
                     raise UnicodeError()
             except UnicodeError:

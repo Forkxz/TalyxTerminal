@@ -15,6 +15,7 @@ from talyx_sdk.i18n import mark, t
 
 from ..projects.service import atomic_json, canonical_uri, file_path
 from .changes import DocumentChanges
+from .native_domain import native_domain
 from .checkpoints import CheckpointStore, source_identity
 
 LANGUAGES = {".py": "python", ".pyi": "python", ".json": "json", ".ts": "typescript", ".tsx": "typescript", ".js": "javascript",
@@ -49,6 +50,11 @@ def disk_stat(path: Path):
 
 def replace_lines(content, edits):
     """All inclusive, 1-based ranges refer to the same original buffer."""
+    native = native_domain()
+    return native.replace_lines(content, edits) if native is not None else _replace_lines_python(content, edits)
+
+
+def _replace_lines_python(content, edits):
     lines = content.splitlines(keepends=True)
     result = []
     first_ending = re.search(r"\r\n|\r|\n", content)
@@ -75,6 +81,7 @@ class DocumentService:
     """Unsaved buffers survive restarts; clean documents are reread from their source."""
 
     def __init__(self, developer, projects, root: Path):
+        native_domain()  # Validate explicit deployment before handling any documents.
         self.developer, self.projects = developer, projects
         self.root = Path(root) / "unsaved-documents"
         self.checkpoints = CheckpointStore(Path(root))
@@ -91,6 +98,10 @@ class DocumentService:
 
     @staticmethod
     def snapshot(record):
+        native = native_domain()
+        if native is not None:
+            result = native.snapshot({key:record[key] for key in (*SNAPSHOT_KEYS, "baseVersion")})
+            return {key:result[key] for key in (*SNAPSHOT_KEYS, "sourceVersion", "dirty")}
         return copy.deepcopy({**{key: record[key] for key in SNAPSHOT_KEYS}, "sourceVersion": record["baseVersion"],
                               "dirty": record["content"] != record["baseContent"]})
 
@@ -134,6 +145,11 @@ class DocumentService:
     @staticmethod
     def reloaded(record, loaded):
         """Apply a newer source version: a clean buffer follows it, an unsaved one records a conflict."""
+        native = native_domain()
+        if native is not None:
+            result = native.reloaded(record, loaded)
+            record.update(result["patch"])
+            return result["changed"]
         exists = loaded.get("exists", True)
         record["stat"] = loaded.get("stat")
         if loaded["version"] == record["baseVersion"] and (record["externalState"] == "present") == exists:
@@ -246,6 +262,10 @@ class DocumentService:
                                 details={"documentId": record["documentId"], "version": record["version"]})
 
     def set_content(self, record, content, by):
+        native = native_domain()
+        if native is not None:
+            patch = native.edit_patch(record, content)
+            return self.snapshot(record) if patch is None else self.commit({**copy.deepcopy(record), **patch}, "changed", by)
         if content == record["content"]:
             return self.snapshot(record)
         return self.commit({**copy.deepcopy(record), "content": content, "version": record["version"] + 1}, "changed", by)
@@ -369,6 +389,11 @@ class DocumentService:
 
     def saved(self, document_id, content, saved, stat, call):
         current = copy.deepcopy(self.record(document_id))
+        native = native_domain()
+        if native is not None:
+            current.update(native.saved_patch(content, saved, stat))
+            self.commit(current, "saved" if saved["status"] == "saved" else "changed", origin(call) if saved["status"] == "saved" else "source")
+            return
         if saved["status"] == "saved":
             current.update(baseContent=content, baseVersion=saved["version"], conflict=False, externalState="present", stat=stat)
             self.commit(current, "saved", origin(call))
