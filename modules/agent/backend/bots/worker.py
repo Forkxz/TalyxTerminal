@@ -1088,32 +1088,42 @@ class BotWorker:
                 self._record_subscription_error(ws, routine["id"], signature, None, opened_at=opened_at)
 
     async def dispatch(self, ws, *, respect_coalesce: bool = False):
-        rows = self.db.execute(
-            "SELECT * FROM bot_wakes WHERE workspace=? AND turn_id IS NULL AND result IS NULL "
-            "ORDER BY queued,rowid",
-            (ws,),
-        ).fetchall()
-        busy = {
-            r[0]
-            for r in self.db.execute(
-                "SELECT DISTINCT w.bot FROM bot_wakes w JOIN turns t ON w.turn_id=t.id "
-                "WHERE w.workspace=? AND t.state IN ('queued','running','stopping')",
+        native = self.store._native_core
+        if native is not None:
+            rows = native.bot_pending_wakes(self.store, ws)
+            busy = set(native.bot_busy(self.store, ws))
+        else:
+            rows = self.db.execute(
+                "SELECT * FROM bot_wakes WHERE workspace=? AND turn_id IS NULL AND result IS NULL "
+                "ORDER BY queued,rowid",
                 (ws,),
-            )
-        }
+            ).fetchall()
+            busy = {
+                r[0]
+                for r in self.db.execute(
+                    "SELECT DISTINCT w.bot FROM bot_wakes w JOIN turns t ON w.turn_id=t.id "
+                    "WHERE w.workspace=? AND t.state IN ('queued','running','stopping')",
+                    (ws,),
+                )
+            }
         now_mono = time.monotonic()
         for row in sorted(rows, key=lambda r: PRIORITY[json.loads(r["cause"])["kind"]]):
-            if not self.db.execute("SELECT 1 FROM bot_wakes WHERE id=? AND result IS NULL AND turn_id IS NULL",
-                                   (row["id"],)).fetchone():
+            pending = (native.bot_pending(self.store, ws, row["id"]) if native is not None else
+                       self.db.execute("SELECT 1 FROM bot_wakes WHERE id=? AND result IS NULL AND turn_id IS NULL",
+                                       (row["id"],)).fetchone())
+            if not pending:
                 continue   # settled while an earlier wake started (its routine deleted)
             bot = row["bot"]
             cause = json.loads(row["cause"])
             is_user_message = cause["kind"] == "you" and not cause.get("test")
             if bot and not is_user_message and self.agent.usage.group_status(bot)["paused"]:
                 with self.store.transaction():
-                    self.db.execute(
-                        "UPDATE bot_wakes SET result='skipped' WHERE id=?", (row["id"],)
-                    )
+                    if native is not None:
+                        native.bot_pending_result(self.store, ws, row["id"], "skipped")
+                    else:
+                        self.db.execute(
+                            "UPDATE bot_wakes SET result='skipped' WHERE id=?", (row["id"],)
+                        )
                 continue
             if bot and (bot in busy or (not is_user_message and self.bots.entry(ws, bot)["paused"])):
                 continue
@@ -1155,7 +1165,10 @@ class BotWorker:
                     )
             except ContractError as error:
                 with self.store.transaction():
-                    self.db.execute("UPDATE bot_wakes SET result='failed' WHERE id=?", (row["id"],))
+                    if native is not None:
+                        native.bot_pending_result(self.store, ws, row["id"], "failed")
+                    else:
+                        self.db.execute("UPDATE bot_wakes SET result='failed' WHERE id=?", (row["id"],))
                 if bot:
                     definition = self.bots.entry(ws, bot)
                     # A deleted or missing model marks the bot unavailable rather than user-paused.
@@ -1172,9 +1185,12 @@ class BotWorker:
                 self.bots.changed(ws)
                 continue
             with self.store.transaction():
-                self.db.execute(
-                    "UPDATE bot_wakes SET turn_id=? WHERE id=?", (turn["id"], row["id"])
-                )
+                if native is not None:
+                    native.bot_link(self.store, ws, row["id"], row["conversation"], turn)
+                else:
+                    self.db.execute(
+                        "UPDATE bot_wakes SET turn_id=? WHERE id=?", (turn["id"], row["id"])
+                    )
             busy.add(bot)
             self.bots.changed(ws)
 
@@ -1225,13 +1241,15 @@ class BotWorker:
         return notice
 
     async def finish(self, ws):
-        for pending in self.db.execute(
+        native = self.store._native_core
+        waiting = native.bot_waiting_notices(self.store, ws) if native is not None else self.db.execute(
             "SELECT a.value, w.id AS wake_id, w.bot, w.line FROM approvals a "
             "JOIN bot_wakes w ON w.turn_id=a.turn_id "
             "WHERE w.workspace=? AND w.bot IS NOT NULL AND a.state='waiting' "
             "AND COALESCE(json_extract(a.value,'$.notified'),0)=0 ORDER BY w.queued",
             (ws,),
-        ).fetchall():
+        ).fetchall()
+        for pending in waiting:
             card = json.loads(pending["value"])
             with self.store.transaction():
                 card["notified"] = True
@@ -1248,7 +1266,7 @@ class BotWorker:
                 "Approval requested for " + card["action"],
                 run=pending["wake_id"],
             )
-        rows = self.db.execute(
+        rows = native.bot_finish_rows(self.store, ws) if native is not None else self.db.execute(
             "SELECT w.*,t.state,t.value FROM bot_wakes w JOIN turns t ON w.turn_id=t.id "
             "WHERE w.workspace=? AND w.result IS NULL ORDER BY w.queued",
             (ws,),
@@ -1256,26 +1274,35 @@ class BotWorker:
         for row in rows:
             bot, line = row["bot"], row["line"]
             turn = json.loads(row["value"])
-            if turn["state"] not in TERMINAL:
-                continue
-            assistant = self.db.execute(
-                "SELECT json_extract(value,'$.text') FROM cards WHERE turn_id=? AND "
-                "json_extract(value,'$.role')='assistant' ORDER BY rowid DESC LIMIT 1",
-                (turn["id"],),
-            ).fetchone()
-            answer = (assistant[0] or "").strip() if assistant else ""
-            outcome = {
-                "completed": "done" if answer and answer != "NO_REPLY" else "quiet",
-                "failed": "failed",
-                # A spending limit stops the bot until next month or a higher limit; it is not a failing run.
-                "budget_exceeded": "skipped",
-                "cancelled": "stopped",
-                "interrupted": "stopped",
-            }[turn["state"]]
+            if native is not None:
+                receipt = native.bot_terminal_projection(self.store, turn)
+                if receipt is None:
+                    continue
+                answer, outcome = receipt
+            else:
+                if turn["state"] not in TERMINAL:
+                    continue
+                assistant = self.db.execute(
+                    "SELECT json_extract(value,'$.text') FROM cards WHERE turn_id=? AND "
+                    "json_extract(value,'$.role')='assistant' ORDER BY rowid DESC LIMIT 1",
+                    (turn["id"],),
+                ).fetchone()
+                answer = (assistant[0] or "").strip() if assistant else ""
+                outcome = {
+                    "completed": "done" if answer and answer != "NO_REPLY" else "quiet",
+                    "failed": "failed",
+                    # A spending limit stops the bot until next month or a higher limit; it is not a failing run.
+                    "budget_exceeded": "skipped",
+                    "cancelled": "stopped",
+                    "interrupted": "stopped",
+                }[turn["state"]]
             notice = None
             became_paused = False
             with self.store.transaction():
-                self.db.execute("UPDATE bot_wakes SET result=? WHERE id=?", (outcome, row["id"]))
+                if native is not None:
+                    native.bot_finish_receipt(self.store, ws, row["id"], turn, outcome)
+                else:
+                    self.db.execute("UPDATE bot_wakes SET result=? WHERE id=?", (outcome, row["id"]))
                 if not bot:
                     continue
                 definition = self.bots.entry(ws, bot)

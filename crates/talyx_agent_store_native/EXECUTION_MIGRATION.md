@@ -84,8 +84,13 @@ transactional ChildRuns.save remain unchanged. Original errors propagate, no
 ambiguous receipt is replayed and an old task cannot retire a newer generation.
 The direct oracle exercises the original middleware with inert local handlers;
 the actual original Host/SDK graph fixture is a separate regression, not a live
-child/provider qualification. Continue the original checkpoint/graph state
-adapter and Bot asynchronous wake coordination with the same
+child/provider qualification. Native Bot wake receipt bookkeeping now owns the
+original scoped pending/busy reads, admitted durable turn link, terminal result
+projection and exact transaction-bound wake receipt; the original async worker
+loops, admission/budget/pause/approval, events, notifications and group authority
+remain Python. The local differential uses inert turn/notice adapters only.
+Continue the original checkpoint/graph state adapter and Bot asynchronous
+lifecycle ownership with the same
 durable/Host lifecycle. For every domain boundary, preserve cancellation,
 current generation, original usage attribution, original authorization
 scope, one-time consumptions, pause/expiry/restart and explicit failure

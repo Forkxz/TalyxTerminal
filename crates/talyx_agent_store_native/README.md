@@ -172,3 +172,12 @@ Run `tests/child_execution_differential.py <extension-directory>` with the same
 disposable guard: original/native middleware completion, Command, interrupt/resume,
 error, explicit scoped stop, parent cancellation and raw SQLite/event equivalence
 using inert local handlers. This is not live child/provider/tool qualification.
+
+Bot wake receipt ownership: native scoped pending/busy reads and exact
+transaction-bound admitted turn link, skipped/failed/terminal receipt and
+terminal answer projection. Original BotWorker authorization, budgets, pause,
+async dispatch, approval notice and group decisions stay authoritative.
+`tests/bot_receipts_differential.py <extension-directory>` uses inert turn/notice
+adapters, checks all original terminal outcomes, NO_REPLY, stale/foreign scope,
+rollback, and no write outside the original transaction. No actual Bot
+scheduler, model, tool, provider or notification starts.

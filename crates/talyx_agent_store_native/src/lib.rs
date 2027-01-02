@@ -5,6 +5,8 @@ use pyo3::{
     types::{PyDict, PyList, PyTuple},
 };
 mod bot;
+mod bot_receipts;
+use bot_receipts::*;
 mod child;
 mod child_execution;
 use child_execution::*;
@@ -791,6 +793,15 @@ fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         bot_due_run,
         bot_group_handoff,
         bot_queue,
+        bot_pending_wakes,
+        bot_busy,
+        bot_pending,
+        bot_pending_result,
+        bot_link,
+        bot_waiting_notices,
+        bot_finish_rows,
+        bot_terminal_projection,
+        bot_finish_receipt,
         child_read,
         child_store,
         child_detail,
