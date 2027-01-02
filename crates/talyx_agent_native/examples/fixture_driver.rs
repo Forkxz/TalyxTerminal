@@ -133,6 +133,17 @@ fn main() {
                 "searchChats" => c.search_chats(v["query"].as_str().unwrap()),
                 "findFiles" => accepted = json!(c.find_files(v["query"].as_str().unwrap())),
                 "attach" => accepted = json!(c.attach_file_choice(v["path"].as_str().unwrap())),
+                // Entirely synthetic fixed fixture, never accepts paths or real user bytes.
+                "pickFixtureText" => {
+                    assert!(c.request_attachment_picker());
+                    let intent = c.take_attachment_picker().expect("fixture picker");
+                    assert!(c.accept_attachment_picker(
+                        &intent,
+                        "native-picker-fixture.txt".into(),
+                        vec![b'x'; 128 * 1024 + 7]
+                    ));
+                    accepted = json!(c.upload_picked_attachment());
+                }
                 "removeAttachment" => {
                     accepted = json!(c.remove_attachment(v["id"].as_str().unwrap()))
                 }

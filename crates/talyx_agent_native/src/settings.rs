@@ -2,10 +2,11 @@
 //! Global settings have no fabricated workspace identity. Host supplies the
 //! exact view owner/session and authorized original route. No secrets are read
 //! or stored in Rust; a password typed by a user is an ephemeral request only.
+use crate::provider::{self, ModelEditDraft};
 use egui::{Color32, RichText, ScrollArea, TextEdit, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +103,14 @@ pub struct SettingsResponse {
     pub scope: SettingsScope,
     pub result: Result<Value, Value>,
 }
+/// Shell may cancel waiting for this exact original request. It must
+/// not report that an already-dispatched provider request was undone.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsCancellation {
+    pub scope: SettingsScope,
+    pub request_id: u64,
+}
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Pending {
     Read,
@@ -112,6 +121,10 @@ enum Pending {
     Usage,
     Spending,
     Mutation,
+    Profiles { offset: u64 },
+    Discovery,
+    ModelTest,
+    DeleteConnection,
 }
 
 fn string<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -169,6 +182,8 @@ pub struct SettingsController {
     next: u64,
     requests: VecDeque<SettingsRequest>,
     pending: BTreeMap<u64, Pending>,
+    cancellations: Vec<SettingsCancellation>,
+    cancelled: BTreeSet<u64>,
     dirty: bool,
     pub settings: Option<Value>,
     pub page: Option<Value>,
@@ -177,6 +192,13 @@ pub struct SettingsController {
     pub folders: Option<Value>,
     pub usage: Option<Value>,
     pub spending: Option<Value>,
+    pub provider_profiles: Vec<Value>,
+    pub profile_provider: Option<String>,
+    pub discovery: Option<Value>,
+    pub discovery_connection: Option<String>,
+    pub model_test: Option<Value>,
+    pub tested_model: Option<String>,
+    deleting_connection: Option<(String, Option<String>)>,
     pub error: Option<String>,
     usage_group: String,
     usage_month: Option<String>,
@@ -191,6 +213,8 @@ impl SettingsController {
             next: 1,
             requests: VecDeque::new(),
             pending: BTreeMap::new(),
+            cancellations: vec![],
+            cancelled: BTreeSet::new(),
             dirty: false,
             settings: None,
             page: None,
@@ -199,6 +223,13 @@ impl SettingsController {
             folders: None,
             usage: None,
             spending: None,
+            provider_profiles: vec![],
+            profile_provider: None,
+            discovery: None,
+            discovery_connection: None,
+            model_test: None,
+            tested_model: None,
+            deleting_connection: None,
             error: None,
             usage_group: "owner".into(),
             usage_month: None,
@@ -214,6 +245,35 @@ impl SettingsController {
     }
     pub fn busy(&self) -> bool {
         !self.pending.is_empty()
+    }
+    pub fn take_cancellations(&mut self) -> Vec<SettingsCancellation> {
+        std::mem::take(&mut self.cancellations)
+    }
+    pub fn model_test_running(&self) -> bool {
+        self.pending.values().any(|p| *p == Pending::ModelTest)
+    }
+    pub fn cancel_model_test(&mut self) -> bool {
+        let Some(id) = self
+            .pending
+            .iter()
+            .find_map(|(id, p)| (*p == Pending::ModelTest).then_some(*id))
+        else {
+            return false;
+        };
+        self.pending.remove(&id);
+        if self.requests.iter().any(|r| r.id == id) {
+            self.requests.retain(|r| r.id != id);
+        } else {
+            self.cancelled.insert(id);
+            self.cancellations.push(SettingsCancellation {
+                scope: self.scope.clone(),
+                request_id: id,
+            });
+            self.error=Some("Stopped waiting for the original provider test; a dispatched request may still finish".into());
+        }
+        self.model_test = None;
+        self.tested_model = None;
+        true
     }
     fn request(&mut self, p: Pending, op: &str, value: Value) {
         let Some(next) = self.next.checked_add(1) else {
@@ -421,6 +481,259 @@ impl SettingsController {
         };
         self.write("put_connection",json!({"id":id,"name":name,"providerId":provider,"kind":"local","protocol":protocol,"site":null,"baseUrl":base,"secretRef":null}))
     }
+    fn model_record(&self, id: &str) -> Option<&Value> {
+        self.settings.as_ref().and_then(|s| {
+            rows(s, "models")
+                .iter()
+                .find(|m| string(m, "id") == Some(id))
+        })
+    }
+    fn fresh_connection_id(&self, base: &str) -> Option<String> {
+        if self.settings.is_none() || base.is_empty() {
+            return None;
+        }
+        if self.connection_known(base).is_none() {
+            return Some(base.into());
+        }
+        for n in 2..=10000 {
+            let id = format!("{base}-{n}");
+            if self.connection_known(&id).is_none() {
+                return Some(id);
+            }
+        }
+        None
+    }
+    /// Store only the original connection metadata. The user can enter its
+    /// credential in the separate existing one-shot original key action.
+    pub fn add_official_connection(&mut self, provider_id: &str, site: Option<&str>) -> bool {
+        if self.scope.view != SettingsView::ModelsSettings {
+            return false;
+        }
+        let Some((name, protocol, base)) = provider::official(provider_id, site) else {
+            return false;
+        };
+        let base_id = site
+            .map(|site| format!("{provider_id}-{site}"))
+            .unwrap_or_else(|| provider_id.into());
+        let Some(id) = self.fresh_connection_id(&base_id) else {
+            return false;
+        };
+        self.write("put_connection",json!({"id":id,"name":name,"providerId":provider_id,"kind":"official","protocol":protocol,"site":site,"baseUrl":base,"secretRef":format!("model.{id}")}))
+    }
+    pub fn add_relay_connection(&mut self, name: &str, protocol: &str, base: &str) -> bool {
+        if self.scope.view != SettingsView::ModelsSettings
+            || name.trim().is_empty()
+            || !matches!(protocol, "openai" | "anthropic")
+            || !provider::valid_base(base.trim())
+        {
+            return false;
+        }
+        let seed = provider::slug(name);
+        let Some(id) = self.fresh_connection_id(if seed.is_empty() { "relay" } else { &seed })
+        else {
+            return false;
+        };
+        self.write("put_connection",json!({"id":id,"name":name.trim(),"providerId":protocol,"kind":"relay","protocol":protocol,"site":null,"baseUrl":base.trim().trim_end_matches('/'),"secretRef":format!("model.{id}")}))
+    }
+    pub fn delete_provider_connection(&mut self, id: &str) -> bool {
+        if self.scope.view != SettingsView::ModelsSettings || self.busy() {
+            return false;
+        }
+        let Some(connection) = self.connection_known(id) else {
+            return false;
+        };
+        let reference = string(connection, "secretRef").map(str::to_owned);
+        self.deleting_connection = Some((id.into(), reference));
+        self.request(
+            Pending::DeleteConnection,
+            "delete_connection",
+            json!({"id":id}),
+        );
+        true
+    }
+    pub fn load_provider_profiles(&mut self, provider_id: &str) -> bool {
+        if self.scope.view != SettingsView::ModelsSettings
+            || self.busy()
+            || !provider::PROVIDERS.contains(&provider_id)
+        {
+            return false;
+        }
+        self.profile_provider = Some(provider_id.into());
+        self.provider_profiles.clear();
+        self.request(
+            Pending::Profiles { offset: 0 },
+            "profiles",
+            json!({"provider":provider_id,"offset":0}),
+        );
+        true
+    }
+    /// Only an original presently configured local connection is probed,
+    /// and only on an explicit user click. No guessed address or discovery.
+    pub fn discover_local_models(&mut self, id: &str) -> bool {
+        if self.scope.view != SettingsView::ModelsSettings || self.busy() {
+            return false;
+        }
+        let Some(connection) = self.connection_known(id) else {
+            return false;
+        };
+        if string(connection, "kind") != Some("local") {
+            return false;
+        }
+        let Some(kind) = string(connection, "providerId")
+            .filter(|k| matches!(*k, "ollama" | "lmstudio"))
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        let Some(base) = string(connection, "baseUrl")
+            .filter(|b| provider::valid_base(b))
+            .map(|b| b.trim_end_matches("/v1").to_owned())
+        else {
+            return false;
+        };
+        self.discovery_connection = Some(id.into());
+        self.discovery = None;
+        self.request(
+            Pending::Discovery,
+            "discover_models",
+            json!({"kind":kind,"baseUrl":base}),
+        );
+        true
+    }
+    pub fn test_original_model(&mut self, id: &str, test_search: bool) -> bool {
+        if self.scope.view != SettingsView::ModelsSettings
+            || self.busy()
+            || self.model_record(id).is_none()
+        {
+            return false;
+        }
+        self.tested_model = Some(id.into());
+        self.model_test = None;
+        self.request(
+            Pending::ModelTest,
+            "test_connection",
+            json!({"modelId":id,"testSearch":test_search}),
+        );
+        true
+    }
+    pub fn add_profile_model(
+        &mut self,
+        connection_id: &str,
+        name: &str,
+        profile_provider: Option<&str>,
+        profile_model: Option<&str>,
+        window: Option<u64>,
+        output: Option<u64>,
+    ) -> bool {
+        if self.scope.view != SettingsView::ModelsSettings || name.trim().is_empty() {
+            return false;
+        }
+        let Some(connection) = self.connection_known(connection_id) else {
+            return false;
+        };
+        let kind = string(connection, "kind").unwrap_or("");
+        let provider_id = string(connection, "providerId").unwrap_or("");
+        if profile_provider.is_some_and(|p| kind != "relay" || !provider::PROVIDERS.contains(&p)) {
+            return false;
+        }
+        if self.settings.as_ref().is_some_and(|s| {
+            rows(s, "models").iter().any(|m| {
+                string(m, "connectionId") == Some(connection_id)
+                    && string(m, "model") == Some(name.trim())
+            })
+        }) {
+            return false;
+        }
+        let id = format!("{connection_id}/{}", name.trim())
+            .chars()
+            .take(160)
+            .collect::<String>();
+        if self.model_record(&id).is_some() {
+            return false;
+        }
+        let mut v = json!({"id":id,"connectionId":connection_id,"model":name.trim(),"searchMode":if kind=="official"&&provider::native_search(provider_id){"provider"}else{"talyx"}});
+        if let Some(p) = profile_provider {
+            v["profileProvider"] = json!(p);
+            v["profileModel"] = json!(
+                profile_model
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(name.trim())
+            );
+        }
+        if let Some(w) = window {
+            if w == 0 {
+                return false;
+            }
+            v["contextWindow"] = json!(w);
+        }
+        if let Some(n) = output {
+            if n == 0 {
+                return false;
+            }
+            v["maxOutputTokens"] = json!(n);
+        }
+        if kind == "local" && self.discovery_connection.as_deref() == Some(connection_id) {
+            if let Some(found) = self.discovery.as_ref().and_then(|d| {
+                rows(d, "models")
+                    .iter()
+                    .find(|m| string(m, "model") == Some(name.trim()))
+            }) {
+                if found.get("tools").and_then(Value::as_bool) == Some(false) {
+                    return false;
+                }
+                for k in ["tools", "images", "thinking"] {
+                    if let Some(value) = found.get(k) {
+                        v[k] = value.clone();
+                    }
+                }
+                if window.is_none() {
+                    if let Some(w) = found.get("contextWindow").and_then(Value::as_u64) {
+                        v["contextWindow"] = json!(w);
+                    }
+                }
+            }
+        }
+        self.write("put_model", v)
+    }
+    pub fn edit_model_overrides(&mut self, draft: &ModelEditDraft) -> bool {
+        if self.scope.view != SettingsView::ModelsSettings {
+            return false;
+        }
+        let Some(model) = self.model_record(&draft.id) else {
+            return false;
+        };
+        let Some(original) = model.get("overrides") else {
+            return false;
+        };
+        if original != &draft.expected
+            || !original.is_object()
+            || string(original, "id") != Some(&draft.id)
+            || string(original, "connectionId") != string(model, "connectionId")
+            || string(original, "model") != string(model, "model")
+        {
+            return false;
+        }
+        let Some(connection) =
+            string(model, "connectionId").and_then(|id| self.connection_known(id))
+        else {
+            return false;
+        };
+        let search_allowed = string(connection, "kind") == Some("relay")
+            || string(connection, "kind") == Some("official")
+                && string(connection, "providerId").is_some_and(provider::native_search);
+        if draft.search_mode == "provider" && !search_allowed {
+            return false;
+        }
+        let Some(changes) = draft.changes() else {
+            return false;
+        };
+        let mut value = original.clone();
+        for (k, v) in changes.as_object().expect("built object") {
+            value[k] = v.clone();
+        }
+        self.write("put_model", value)
+    }
     pub fn add_model(
         &mut self,
         id: &str,
@@ -599,12 +912,18 @@ impl SettingsController {
         if r.scope != self.scope {
             return Err("Foreign or stale settings response".into());
         }
+        if self.cancelled.remove(&r.id) {
+            return Ok(());
+        }
         let Some(p) = self.pending.remove(&r.id) else {
             return Err("Unknown or duplicate settings response".into());
         };
         let v = match r.result {
             Ok(v) => v,
             Err(e) => {
+                if p == Pending::DeleteConnection {
+                    self.deleting_connection = None;
+                }
                 let error = string(&e, "message")
                     .unwrap_or("Original settings request refused")
                     .to_owned();
@@ -668,6 +987,94 @@ impl SettingsController {
             Pending::Spending => {
                 self.spending = Some(v);
             }
+            Pending::Profiles { offset } => {
+                let items = v
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .ok_or("Invalid original model profile page")?;
+                if items.iter().any(|x| {
+                    string(x, "model").is_none() || !x.get("profile").is_some_and(Value::is_object)
+                }) {
+                    return Err("Malformed original model profile".into());
+                }
+                for item in items {
+                    let model = string(item, "model").expect("checked");
+                    if self
+                        .provider_profiles
+                        .iter()
+                        .any(|v| string(v, "model") == Some(model))
+                    {
+                        return Err("Duplicate original model profile".into());
+                    }
+                    self.provider_profiles.push(item.clone());
+                }
+                if let Some(next) = v.get("nextOffset").and_then(Value::as_u64) {
+                    if Some(next) != offset.checked_add(25) {
+                        return Err("Invalid original model profile cursor".into());
+                    }
+                    let provider = self
+                        .profile_provider
+                        .clone()
+                        .ok_or("Missing profile owner")?;
+                    self.request(
+                        Pending::Profiles { offset: next },
+                        "profiles",
+                        json!({"provider":provider,"offset":next}),
+                    );
+                }
+            }
+            Pending::Discovery => {
+                let kind = self
+                    .discovery_connection
+                    .as_deref()
+                    .and_then(|id| self.connection_known(id))
+                    .and_then(|c| string(c, "providerId"));
+                if kind.is_none()
+                    || string(&v, "kind") != kind
+                    || !v.get("models").is_some_and(Value::is_array)
+                    || !matches!(string(&v, "state"), Some("available" | "unavailable"))
+                    || rows(&v, "models")
+                        .iter()
+                        .any(|m| string(m, "model").is_none())
+                {
+                    return Err("Malformed or foreign original discovery receipt".into());
+                }
+                self.discovery = Some(v);
+            }
+            Pending::ModelTest => {
+                if string(&v, "state").is_none() || !v.get("checks").is_some_and(Value::is_object) {
+                    return Err("Malformed original connection test receipt".into());
+                }
+                self.model_test = Some(v);
+                self.refresh();
+            }
+            Pending::DeleteConnection => {
+                let Some((id, reference)) = self.deleting_connection.take() else {
+                    return Err("Missing connection deletion receipt".into());
+                };
+                if let Some(reference) = reference {
+                    // The original setup's unique credential is removed only
+                    // after its exact connection deletion ACK. Never touch a
+                    // shared or unrecognized reference.
+                    let shared = self.settings.as_ref().is_some_and(|s| {
+                        rows(s, "connections").iter().any(|c| {
+                            string(c, "id") != Some(&id)
+                                && string(c, "secretRef") == Some(&reference)
+                        })
+                    });
+                    if !shared && reference == format!("model.{id}") {
+                        self.request(
+                            Pending::Mutation,
+                            "delete_credential",
+                            json!({"reference":reference}),
+                        );
+                    } else {
+                        self.refresh();
+                    }
+                } else {
+                    self.refresh();
+                }
+            }
             Pending::Mutation => {
                 self.error = None;
                 self.refresh();
@@ -681,8 +1088,8 @@ impl SettingsController {
 }
 
 /// Functional settings view interior; outer settings navigation belongs to Shell.
-/// Advanced official/relay provider creation and model discovery still use the
-/// original view. This implementation never sends a network test automatically.
+/// Provider metadata and explicitly confirmed discovery/test requests use
+/// original routes only. This implementation never tests automatically.
 #[derive(Default)]
 pub struct AgentSettingsPane {
     pending_default: Option<(String, Value)>,
@@ -695,6 +1102,18 @@ pub struct AgentSettingsPane {
     connection_name: String,
     connection_url: String,
     connection_protocol: String,
+    official_provider: String,
+    official_site: String,
+    relay_name: String,
+    relay_url: String,
+    relay_protocol: String,
+    profile_provider: String,
+    profile_alias: String,
+    profile_window: String,
+    profile_output: String,
+    model_edit: Option<ModelEditDraft>,
+    confirm_test: Option<String>,
+    test_search: bool,
     selected_connection: String,
     model_id: String,
     model_name: String,
@@ -717,6 +1136,9 @@ impl AgentSettingsPane {
     pub fn new() -> Self {
         Self {
             connection_protocol: "openai".into(),
+            official_provider: "openai".into(),
+            official_site: "domestic".into(),
+            relay_protocol: "openai".into(),
             model_window: 32000,
             model_output: 4096,
             model_tools: true,
@@ -1007,6 +1429,16 @@ impl AgentSettingsPane {
                 {
                     ui.small("Credential configured");
                 }
+                if label(connection, "kind") == "local"
+                    && ui.button("Discover configured local models…").clicked()
+                {
+                    c.discover_local_models(&id);
+                }
+                if label(connection, "kind") == "official"
+                    && ui.button("Load provider model profiles…").clicked()
+                {
+                    c.load_provider_profiles(&label(connection, "providerId"));
+                }
                 if connection
                     .get("secretRef")
                     .and_then(Value::as_str)
@@ -1016,9 +1448,7 @@ impl AgentSettingsPane {
                     self.credential_id = Some(id.clone());
                     self.credential.clear();
                 }
-                if string(connection, "kind") == Some("local")
-                    && ui.button("Remove local connection…").clicked()
-                {
+                if ui.button("Remove connection…").clicked() {
                     self.model_delete = Some(format!("connection:{id}"));
                 }
             });
@@ -1068,6 +1498,34 @@ impl AgentSettingsPane {
                 );
             }
         });
+        ui.collapsing("Add official provider",|ui|{
+            egui::ComboBox::from_id_salt("official-provider").selected_text(&self.official_provider).show_ui(ui,|ui|{
+                for provider in provider::PROVIDERS{ui.selectable_value(&mut self.official_provider,(*provider).into(),*provider);}
+            });
+            if provider::site_required(&self.official_provider){
+                egui::ComboBox::from_id_salt("official-site").selected_text(&self.official_site).show_ui(ui,|ui|{
+                    for site in ["domestic","international"]{ui.selectable_value(&mut self.official_site,site.into(),site);}
+                });
+            }
+            let site=provider::site_required(&self.official_provider).then_some(self.official_site.as_str());
+            if let Some((name,protocol,base))=provider::official(&self.official_provider,site){ui.small(format!("{name} · {protocol} · {base}"));}
+            ui.weak("Creates only connection metadata. Enter its key separately through the original credential authority.");
+            if ui.button("Create official connection").clicked(){c.add_official_connection(&self.official_provider,site);}
+        });
+        ui.collapsing("Add relay or compatible provider", |ui| {
+            ui.add(TextEdit::singleline(&mut self.relay_name).hint_text("Relay name"));
+            ui.add(TextEdit::singleline(&mut self.relay_url).hint_text("HTTP(S) base URL"));
+            egui::ComboBox::from_id_salt("relay-protocol")
+                .selected_text(&self.relay_protocol)
+                .show_ui(ui, |ui| {
+                    for protocol in ["openai", "anthropic"] {
+                        ui.selectable_value(&mut self.relay_protocol, protocol.into(), protocol);
+                    }
+                });
+            if ui.button("Create relay connection").clicked() {
+                c.add_relay_connection(&self.relay_name, &self.relay_protocol, &self.relay_url);
+            }
+        });
         ui.heading("Models");
         for model in rows(&data, "models") {
             let id = label(model, "id");
@@ -1081,6 +1539,12 @@ impl AgentSettingsPane {
                     "Context {} · output {}",
                     model["contextWindow"], model["maxOutputTokens"]
                 ));
+                if ui.button("Edit model…").clicked() {
+                    self.model_edit = ModelEditDraft::from_model(model);
+                }
+                if ui.button("Test connection…").clicked() {
+                    self.confirm_test = Some(id.clone());
+                }
                 if ui.button("Remove…").clicked() {
                     self.model_delete = Some(format!("model:{id}"));
                 }
@@ -1118,6 +1582,224 @@ impl AgentSettingsPane {
                 );
             }
         });
+        ui.collapsing("Add profile-linked or discovered model", |ui| {
+            egui::ComboBox::from_id_salt("advanced-model-connection")
+                .selected_text(&self.selected_connection)
+                .show_ui(ui, |ui| {
+                    for conn in rows(&data, "connections") {
+                        ui.selectable_value(
+                            &mut self.selected_connection,
+                            label(conn, "id"),
+                            label(conn, "name"),
+                        );
+                    }
+                });
+            let selected = rows(&data, "connections")
+                .iter()
+                .find(|v| string(v, "id") == Some(&self.selected_connection));
+            let relay = selected.is_some_and(|v| string(v, "kind") == Some("relay"));
+            if relay {
+                egui::ComboBox::from_id_salt("profile-source")
+                    .selected_text(if self.profile_provider.is_empty() {
+                        "Other"
+                    } else {
+                        &self.profile_provider
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.profile_provider, String::new(), "Other");
+                        for provider in provider::PROVIDERS {
+                            ui.selectable_value(
+                                &mut self.profile_provider,
+                                (*provider).into(),
+                                *provider,
+                            );
+                        }
+                    });
+                ui.add(
+                    TextEdit::singleline(&mut self.profile_alias)
+                        .hint_text("Official model name (optional)"),
+                );
+                if !self.profile_provider.is_empty()
+                    && ui.button("Load official profiles…").clicked()
+                {
+                    c.load_provider_profiles(&self.profile_provider);
+                }
+            }
+            let expected_profile = if relay {
+                Some(self.profile_provider.as_str())
+            } else {
+                selected
+                    .filter(|v| string(v, "kind") == Some("official"))
+                    .and_then(|v| string(v, "providerId"))
+            };
+            if c.profile_provider.as_deref() == expected_profile && expected_profile.is_some() {
+                ScrollArea::vertical()
+                    .id_salt("original-model-profiles")
+                    .max_height(110.)
+                    .show(ui, |ui| {
+                        for item in &c.provider_profiles {
+                            let name = label(item, "model");
+                            if ui
+                                .selectable_label(self.model_name == name, &name)
+                                .clicked()
+                            {
+                                if relay {
+                                    self.profile_alias = name
+                                } else {
+                                    self.model_name = name
+                                }
+                            }
+                        }
+                    });
+            }
+            if c.discovery_connection.as_deref() == Some(&self.selected_connection) {
+                if let Some(discovered) = &c.discovery {
+                    ui.small(label(discovered, "state"));
+                    for item in rows(discovered, "models") {
+                        let name = label(item, "model");
+                        if ui
+                            .selectable_label(self.model_name == name, &name)
+                            .clicked()
+                        {
+                            self.model_name = name;
+                        }
+                    }
+                }
+            }
+            ui.add(TextEdit::singleline(&mut self.model_name).hint_text("Exact model name"));
+            ui.add(
+                TextEdit::singleline(&mut self.profile_window)
+                    .hint_text("Context override (optional)"),
+            );
+            ui.add(
+                TextEdit::singleline(&mut self.profile_output)
+                    .hint_text("Output override (optional)"),
+            );
+            if ui.button("Create profile-linked model").clicked() {
+                let optional = |s: &str| {
+                    if s.trim().is_empty() {
+                        Some(None)
+                    } else {
+                        s.trim().parse::<u64>().ok().map(Some)
+                    }
+                };
+                if let (Some(window), Some(output)) = (
+                    optional(&self.profile_window),
+                    optional(&self.profile_output),
+                ) {
+                    c.add_profile_model(
+                        &self.selected_connection,
+                        &self.model_name,
+                        (relay && !self.profile_provider.is_empty())
+                            .then_some(self.profile_provider.as_str()),
+                        (!self.profile_alias.is_empty()).then_some(self.profile_alias.as_str()),
+                        window,
+                        output,
+                    );
+                }
+            }
+        });
+        if let Some(draft) = self.model_edit.as_mut() {
+            ui.group(|ui| {
+                ui.heading(format!("Edit {}", draft.id));
+                ui.add(
+                    TextEdit::singleline(&mut draft.window)
+                        .hint_text("Context tokens (provider default if blank)"),
+                );
+                ui.add(
+                    TextEdit::singleline(&mut draft.output)
+                        .hint_text("Output tokens (automatic if blank)"),
+                );
+                for (label, value) in [
+                    ("Tools", &mut draft.tools),
+                    ("Images", &mut draft.images),
+                    ("PDF", &mut draft.pdf),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        egui::ComboBox::from_id_salt(label)
+                            .selected_text(match value {
+                                Some(true) => "Yes",
+                                Some(false) => "No",
+                                None => "Provider default",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(value, None, "Provider default");
+                                ui.selectable_value(value, Some(true), "Yes");
+                                ui.selectable_value(value, Some(false), "No");
+                            });
+                    });
+                }
+                ui.label("Price per 1M tokens (USD)");
+                ui.add(TextEdit::singleline(&mut draft.input_price).hint_text("Input price"));
+                ui.add(TextEdit::singleline(&mut draft.output_price).hint_text("Output price"));
+                ui.add(TextEdit::singleline(&mut draft.cache_read).hint_text("Cached input price"));
+                ui.add(TextEdit::singleline(&mut draft.cache_write).hint_text("Cache write price"));
+                ui.add(TextEdit::singleline(&mut draft.multiplier).hint_text("Price multiplier"));
+                ui.checkbox(&mut draft.show_price, "Show estimated usage cost");
+                egui::ComboBox::from_id_salt("original-search-mode")
+                    .selected_text(&draft.search_mode)
+                    .show_ui(ui, |ui| {
+                        for mode in ["talyx", "provider"] {
+                            ui.selectable_value(&mut draft.search_mode, mode.into(), mode);
+                        }
+                    });
+            });
+        }
+        if self.model_edit.is_some() {
+            let mut close = false;
+            ui.horizontal(|ui| {
+                if ui.button("Save model overrides").clicked() {
+                    close = c.edit_model_overrides(self.model_edit.as_ref().expect("checked"));
+                }
+                if ui.button("Cancel edit").clicked() {
+                    close = true;
+                }
+            });
+            if close {
+                self.model_edit = None;
+            }
+        }
+        if let Some(id) = self.confirm_test.clone() {
+            ui.colored_label(
+                Color32::YELLOW,
+                format!(
+                    "Test {id}? The original provider sends short requests and may incur costs."
+                ),
+            );
+            ui.checkbox(&mut self.test_search, "Include original web-search check");
+            ui.horizontal(|ui| {
+                if ui.button("Confirm original connection test").clicked()
+                    && c.test_original_model(&id, self.test_search)
+                {
+                    self.confirm_test = None;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.confirm_test = None;
+                }
+            });
+        }
+        if c.model_test_running() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.small("Original provider test in progress");
+                if ui.button("Stop waiting").clicked() {
+                    c.cancel_model_test();
+                }
+            });
+        }
+        if let (Some(id), Some(result)) = (&c.tested_model, &c.model_test) {
+            ui.heading(format!("Connection test · {id}"));
+            if let Some(checks) = result.get("checks").and_then(Value::as_object) {
+                for (key, value) in checks {
+                    ui.label(format!(
+                        "{key}: {} {}",
+                        label(value, "state"),
+                        label(value, "message")
+                    ));
+                }
+            }
+        }
         if let Some(target) = self.model_delete.clone() {
             ui.colored_label(
                 Color32::YELLOW,
@@ -1128,7 +1810,7 @@ impl AgentSettingsPane {
                     let ok = if let Some(id) = target.strip_prefix("model:") {
                         c.delete_model(id)
                     } else if let Some(id) = target.strip_prefix("connection:") {
-                        c.delete_local_connection(id)
+                        c.delete_provider_connection(id)
                     } else {
                         false
                     };
@@ -1141,7 +1823,7 @@ impl AgentSettingsPane {
                 }
             });
         }
-        ui.weak("Official/relay setup, provider discovery, connection test and advanced model pricing remain in the original settings.");
+        ui.weak("Provider discovery and tests run only after explicit user action through original settings. No native network or stored credential access.");
     }
     fn search(&mut self, ui: &mut Ui, c: &mut SettingsController) {
         let Some(data) = c.settings.clone() else {

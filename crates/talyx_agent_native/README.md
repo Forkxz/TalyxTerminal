@@ -90,11 +90,11 @@ reads and refresh after each explicit mutation, no automatic mutation retry.
 | Chats list/filter/archive, create, restore, selection, pin, rename | Functional through original authenticated routes; 26-row real pagination and selected state migration |
 | Conversation snapshot, ordered cards, events, rewind, earlier history, activity | Native authoritative reducer; history and rewind tested in reducer; ordinary original event tested with real Host |
 | Text composer, stop, one-time allow/deny, plan accept/skip | Native typed user intents to original routes; approval version/refusal tests; no-model refusal in real worker; successful live provider/tool execution not tested |
-| Basic message/approval/tool/card rendering | Native egui view, explicit unsupported card fallback; Rich original-dialect Markdown and scoped reference/source/target navigation intents; actual original authenticated reference-read and native rendering with no external open; attachment previews and full summary rail remain partial |
+| Basic message/approval/tool/card rendering | Native egui view, explicit unsupported card fallback; Rich original-dialect Markdown and scoped reference/source/target navigation intents; actual original authenticated reference-read and native rendering with no external open; original Tasks/Changes/Attached summary rail now native, with exact current-card module/file/child navigation; inline binary previews remain partial |
 | Bots and groups list/select/thread, create, rename, duty, pin/hide, group creation and deletion | Native original-route workflow; actual real worker create/patch/group/delete and bot thread tests |
 | Bot message, stop, approval, scheduled routines | Native explicit text send with original partial delivery receipt; version-checked one-time approval; scheduled recurrence create/edit/enable/pause/delete via original worker; tested real schedule lifecycle, no-model refusal; live provider execution, event-trigger editing, attachment/group replies, experience and notifications remain original workflows |
-| Settings and models | Separate native settings controller/view interiors for all ten declared views. Original real global/workspace defaults and reset, instructions, revision-bound memory editing, search settings, skills list, knowledge bind/access/unbind, usage and spending limit, model list/local setup and model config, existing connection credential replacement (untested with actual key). Official/relay creation, initial Tavily setup, provider discovery/test, advanced pricing/connection edit remain original. No actual provider/key used. |
-| Chat files, history and rules | Actual original workspace/knowledge virtual file lookup, add/remove attachment, search, Markdown export, chat deletion with pre-delete focus release, rule read/revoke, exact card fork/retry and turn revert/queue intents. Attachment-only compose and refusal preserve draft. History edit/rewrite and attachment open explicit original-route intents now implemented, actual destructive rewrite/resend and OS opening not qualified. File picker/raw binary upload, full task/change summary rail and successful provider actions remain. |
+| Settings and models | Separate native settings controller/view interiors for all ten declared views. Original real global/workspace defaults and reset, instructions, revision-bound memory editing, search settings, skills list, knowledge bind/access/unbind, usage and spending limit, model list/local setup and model config, existing connection credential replacement (untested with actual key). Official/relay metadata setup, explicit original profile/discovery/test requests, advanced model price/cache/ability/context override editor, and scoped test cancellation intent now native. Original credential authority unchanged; no actual provider/key used in fixtures. Initial Tavily setup and advanced provider transport acceptance remain original. |
+| Chat files, history and rules | Actual original workspace/knowledge virtual file lookup, add/remove attachment, search, Markdown export, chat deletion with pre-delete focus release, rule read/revoke, exact card fork/retry and turn revert/queue intents. Attachment-only compose and refusal preserve draft. History edit/rewrite and attachment open explicit original-route intents now implemented, actual destructive rewrite/resend and OS opening not qualified. Transport-free Shell picker selection and original chunked raw upload now native; test-only synthetic picker verifies actual original upload routes. Shell OS picker and inline binary previews remain integration gates; no real user file is accessed in fixtures. |
 | Child-run details | Native original child-read pages with exact owner/cursor and replacement epoch; read-only detail view and explicit stop intent. Actual original worker completed-child fixture validates two pages, 52 deduplicated details, exact foreign workspace/parent refusal and native egui frame. Running child stop route/engine remains original and no live child execution is tested. |
 | DeepAgents/LangGraph execution, MCP and provider, worker storage/migrations | Original graph execution/middleware and complete native installer migration remain; selected native runner/pass coordinator, graph stream/review/model callback projection, exact prior-call receipt lookup and business continuation now own the corresponding original execution domains. Independent `talyx_agent_store_native` crate now migrates durable conversation/turn/cards/events, approval/call/idempotency, Bot records/routine/wake, child journal, model catalog/preferences, knowledge grants/reference lookup and usage-request/group-budget data domains under its fixture-only opt-in and the original relevant sole SQLite connection/transaction lock. |
 | Shell Dock/module mount, saved workspaces, real desktop app packaging | Integration not done in this branch; Shell owns this. No standalone production Electron replacement |
@@ -102,8 +102,7 @@ reads and refresh after each explicit mutation, no automatic mutation retry.
 This remains a functional native Agent library, not complete Agent parity.
 The original store compatible native domain migration is documented in
 `../talyx_agent_store_native/README.md`. Remaining original provider/engine,
-advanced provider UI/discovery, raw upload/picker, full summary UI and Shell
-integration/OS-visible acceptance remain separate migration gates.
+original provider transport/credential acceptance, Shell OS picker/test cancellation integration, inline binary previews, remaining Bot event/experience UI and Shell/OS-visible acceptance remain separate migration gates.
 The existing original Shell bounded `agent.chat/list_metadata` contract is
 carried byte-for-byte: read-only inline workspace chat metadata, no active
 turn/card/context projection or result-file publishing. This is separate
@@ -138,3 +137,37 @@ The actual original child-thread test independently opens two original Host life
 seeds completed synthetic child detail records only while the first worker is stopped,
 then opens the exact authorized original child-read pages and renders the native child
 view. It does not run a model or child task. See `tests/live_child_thread.py`.
+
+## Additive summary, attachment and provider participant contracts
+
+- `summary::project` derives exactly the original three sections from current
+  authoritative cards (running-first work, newest non-undone change set, user
+  attachments). The egui rail can open beside a wide chat or collapse in a
+  narrow view. Every row revalidates the exact current card/target binding;
+  file and attachment navigation use only the existing original private route.
+- `take_attachment_picker()` returns a one-shot scope/conversation/selection
+  epoch/token intent. Shell owns the OS picker and must revalidate current
+  scope. `accept_attachment_picker(&intent,name,bytes)` accepts only the
+  caller's explicit selected file bytes, never any path or directory access;
+  dismissal/cancellation retires the token. Native stages one selection at a
+  time, supports repeated selections as distinct attachments, and only an
+  explicit Attach action starts the original `upload_start` → 128 KiB
+  `upload_chunk` → `upload_finish` flow (10 MiB per original file limit).
+  Validate exact original ID/name/MIME/size/offset/finish receipt before
+  exposing an attachment, no retry or guessed cleanup ID. An abandoned
+  in-flight upload may only clean its known old-conversation ID via the
+  original remove route if its response is delivered under the old scope.
+  Native Request debug redacts chunk bytes; Shell/Host must avoid payload logs.
+  Actual OS picker integration is NOT provided by this crate; the fixture
+  supplies fixed synthetic bytes and verifies original Worker storage.
+- ModelsSettings supports original official/site and relay metadata setup
+  (credential entry remains a separate explicit existing original action),
+  selected model/profile binding, pricing/cache/ability/context overrides,
+  known local-connection discovery and explicitly confirmed original model
+  tests. Only original backend grants credentials and executes provider
+  transport; the real metadata fixture runs ProviderCatalog without
+  ProviderService. Discovery/test responses in Rust tests are inert synthetic
+  receipts. `take_cancellations()` exposes exact SettingsScope/request ID
+  for Shell to stop waiting with original transport; no guarantee that a
+  dispatched provider request stopped. Shell actual cancellation integration
+  remains separate.

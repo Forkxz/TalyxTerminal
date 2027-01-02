@@ -1,3 +1,6 @@
+use crate::attachment::{
+    AttachmentPickerIntent, CHUNK_BYTES, PickedAttachment, PickedAttachmentInfo, RawUpload, base64,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -130,7 +133,7 @@ pub enum Route {
     Settings,
     Bots,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Request {
     pub id: u64,
@@ -138,6 +141,21 @@ pub struct Request {
     pub route: Route,
     pub operation: String,
     pub value: Value,
+}
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut b = f.debug_struct("Request");
+        b.field("id", &self.id)
+            .field("scope", &self.scope)
+            .field("route", &self.route)
+            .field("operation", &self.operation);
+        if self.operation == "upload_chunk" {
+            b.field("value", &"<attachment bytes omitted>");
+        } else {
+            b.field("value", &self.value);
+        }
+        b.finish()
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -223,6 +241,19 @@ enum Pending {
     RemoveAttachment {
         chat: String,
         attachment_id: String,
+    },
+    RawStart {
+        epoch: u64,
+    },
+    RawChunk {
+        epoch: u64,
+        end: usize,
+    },
+    RawFinish {
+        epoch: u64,
+    },
+    RawCleanup {
+        chat: String,
     },
     PermissionRules {
         chat: String,
@@ -429,6 +460,12 @@ pub struct AgentController {
     pub files: Vec<FileChoice>,
     file_query: String,
     attachments: BTreeMap<String, Vec<AttachmentSelection>>,
+    attachment_epoch: u64,
+    picker_next: u64,
+    picker_pending: Option<AttachmentPickerIntent>,
+    picker_outbox: Option<AttachmentPickerIntent>,
+    picked_attachment: Option<PickedAttachment>,
+    raw_upload: Option<RawUpload>,
     pub permission_rules: Vec<Value>,
     pub last_export: Option<String>,
     pub visible: bool,
@@ -470,6 +507,12 @@ impl AgentController {
             files: vec![],
             file_query: String::new(),
             attachments: BTreeMap::new(),
+            attachment_epoch: 1,
+            picker_next: 1,
+            picker_pending: None,
+            picker_outbox: None,
+            picked_attachment: None,
+            raw_upload: None,
             permission_rules: vec![],
             last_export: None,
             visible: false,
@@ -567,6 +610,7 @@ impl AgentController {
     /// Call before replacing/removing this panel, then dispatch these old-scope
     /// presence messages using the still-authorized old owner, never the new scope.
     pub fn leave(&mut self) {
+        self.retire_attachment_selection();
         self.close_child();
         self.navigation.clear();
         self.presence(false, false);
@@ -575,6 +619,7 @@ impl AgentController {
         if self.mode() == mode {
             return;
         }
+        self.retire_attachment_selection();
         if let Some(chat) = self.selected.take() {
             self.presence_for(chat, false, false);
         }
@@ -612,6 +657,7 @@ impl AgentController {
         if self.selected == chat && chat.is_some() {
             return;
         }
+        self.retire_attachment_selection();
         if let Some(old) = self.selected.take() {
             self.presence_for(old, false, false);
         }
@@ -1192,6 +1238,254 @@ impl AgentController {
         );
         true
     }
+    fn retire_attachment_selection(&mut self) {
+        self.attachment_epoch = self.attachment_epoch.checked_add(1).unwrap_or(u64::MAX);
+        self.picker_pending = None;
+        self.picker_outbox = None;
+        self.picked_attachment = None;
+        if let Some(upload) = self.raw_upload.as_mut() {
+            upload.retired = true;
+            upload.file.bytes.clear();
+        }
+    }
+    pub fn request_attachment_picker(&mut self) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if self.mode() != Mode::Chats
+            || self.snapshot.is_none()
+            || self.picker_pending.is_some()
+            || self.picked_attachment.is_some()
+            || self.raw_upload.is_some()
+            || self.attachment_epoch == u64::MAX
+        {
+            return false;
+        }
+        let Some(next) = self.picker_next.checked_add(1) else {
+            return false;
+        };
+        let intent = AttachmentPickerIntent {
+            scope: self.scope.clone(),
+            conversation_id: chat,
+            selection_epoch: self.attachment_epoch,
+            token: self.picker_next,
+        };
+        self.picker_next = next;
+        self.picker_pending = Some(intent.clone());
+        self.picker_outbox = Some(intent);
+        true
+    }
+    /// Shell takes this user click and may open the original authorized file
+    /// picker. It must revalidate scope and return only explicitly selected
+    /// file bytes (no path or directory access is requested by this crate).
+    pub fn take_attachment_picker(&mut self) -> Option<AttachmentPickerIntent> {
+        self.picker_outbox.take()
+    }
+    fn picker_current(&self, intent: &AttachmentPickerIntent) -> bool {
+        self.picker_pending.as_ref() == Some(intent)
+            && intent.scope == self.scope
+            && intent.selection_epoch == self.attachment_epoch
+            && self.selected.as_deref() == Some(&intent.conversation_id)
+            && self.mode() == Mode::Chats
+    }
+    pub fn dismiss_attachment_picker(&mut self, intent: &AttachmentPickerIntent) -> bool {
+        if !self.picker_current(intent) {
+            return false;
+        }
+        self.picker_pending = None;
+        self.picker_outbox = None;
+        true
+    }
+    pub fn accept_attachment_picker(
+        &mut self,
+        intent: &AttachmentPickerIntent,
+        name: String,
+        bytes: Vec<u8>,
+    ) -> bool {
+        if !self.dismiss_attachment_picker(intent) {
+            return false;
+        }
+        let Some(file) = PickedAttachment::new(name, bytes) else {
+            self.error =
+                Some("Use a supported image, PDF or UTF-8 text file (maximum 10 MiB)".into());
+            return false;
+        };
+        self.picked_attachment = Some(file);
+        true
+    }
+    pub fn picked_attachment(&self) -> Option<&PickedAttachmentInfo> {
+        self.picked_attachment.as_ref().map(|v| &v.info)
+    }
+    pub fn discard_picked_attachment(&mut self) -> bool {
+        self.picked_attachment.take().is_some()
+    }
+    pub fn picker_waiting(&self) -> bool {
+        self.picker_pending.is_some()
+    }
+    pub fn cancel_attachment_picker(&mut self) -> bool {
+        let Some(intent) = self.picker_pending.clone() else {
+            return false;
+        };
+        self.dismiss_attachment_picker(&intent)
+    }
+    pub fn raw_attachment_pending(&self) -> bool {
+        self.picker_pending.is_some() || self.picked_attachment.is_some() || self.raw_uploading()
+    }
+    pub fn raw_uploading(&self) -> bool {
+        self.raw_upload
+            .as_ref()
+            .is_some_and(|u| !u.retired && self.selected.as_deref() == Some(&u.chat))
+    }
+    pub fn upload_picked_attachment(&mut self) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if self.raw_upload.is_some()
+            || self.next_id == u64::MAX
+            || self.mode() != Mode::Chats
+            || self.snapshot.is_none()
+        {
+            return false;
+        }
+        let Some(file) = self.picked_attachment.take() else {
+            return false;
+        };
+        let epoch = self.attachment_epoch;
+        let value = json!({"conversationId":chat,"name":file.info.name,"mime":file.info.mime,"size":file.info.size});
+        self.raw_upload = Some(RawUpload {
+            chat,
+            epoch,
+            file,
+            id: None,
+            offset: 0,
+            retired: false,
+        });
+        self.chat_req(Pending::RawStart { epoch }, "upload_start", value);
+        true
+    }
+    fn raw_cleanup(&mut self, report: Option<String>) -> Result<(), String> {
+        let Some(upload) = self.raw_upload.take() else {
+            return Err("Missing raw upload".into());
+        };
+        if let Some(id) = upload.id {
+            self.chat_req(
+                Pending::RawCleanup {
+                    chat: upload.chat.clone(),
+                },
+                "remove_attachment",
+                json!({"conversationId":upload.chat,"attachmentId":id}),
+            );
+        }
+        if let Some(error) = report.filter(|_| !upload.retired) {
+            self.error = Some(error.clone());
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
+    fn raw_next(&mut self) -> Result<(), String> {
+        let Some(upload) = self.raw_upload.as_ref() else {
+            return Err("Missing raw upload".into());
+        };
+        if upload.retired {
+            return self.raw_cleanup(None);
+        }
+        let id = upload.id.as_ref().ok_or("Missing upload identity")?;
+        let epoch = upload.epoch;
+        let chat = upload.chat.clone();
+        if upload.offset == upload.file.info.size {
+            let value = json!({"conversationId":chat,"attachmentId":id});
+            self.chat_req(Pending::RawFinish { epoch }, "upload_finish", value);
+        } else {
+            let end = (upload.offset + CHUNK_BYTES).min(upload.file.info.size);
+            let value = json!({"conversationId":chat,"attachmentId":id,"offset":upload.offset,"data":base64(&upload.file.bytes[upload.offset..end])});
+            self.chat_req(Pending::RawChunk { epoch, end }, "upload_chunk", value);
+        }
+        Ok(())
+    }
+    fn accept_raw(&mut self, p: Pending, result: Result<Value, Value>) -> Result<(), String> {
+        if let Pending::RawCleanup { chat } = p {
+            if let Err(error) = result {
+                if self.selected.as_deref() == Some(&chat) {
+                    let message = str_at(&error, "message")
+                        .unwrap_or("Original partial attachment cleanup refused")
+                        .to_owned();
+                    self.error = Some(message.clone());
+                    return Err(message);
+                }
+            }
+            return Ok(());
+        }
+        let (epoch, expected, finish) = match p {
+            Pending::RawStart { epoch } => (epoch, 0, false),
+            Pending::RawChunk { epoch, end } => (epoch, end, false),
+            Pending::RawFinish { epoch } => (epoch, 0, true),
+            _ => return Err("Unexpected raw upload receipt".into()),
+        };
+        let Some(upload) = self.raw_upload.as_mut() else {
+            return Err("Unknown raw upload receipt".into());
+        };
+        if upload.epoch != epoch {
+            return Err("Stale raw upload receipt".into());
+        }
+        let value = match result {
+            Ok(v) => v,
+            Err(error) => {
+                let message = str_at(&error, "message")
+                    .unwrap_or("Original attachment upload refused")
+                    .to_owned();
+                return self.raw_cleanup(Some(message));
+            }
+        };
+        let identity = id(&value).filter(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        });
+        let exact = identity.is_some()
+            && str_at(&value, "name") == Some(&upload.file.info.name)
+            && str_at(&value, "mime") == Some(&upload.file.info.mime)
+            && value.get("size").and_then(Value::as_u64) == Some(upload.file.info.size as u64);
+        if !exact || upload.id.as_deref().is_some_and(|id| Some(id) != identity) {
+            return self.raw_cleanup(Some(
+                "Foreign or malformed original attachment receipt".into(),
+            ));
+        }
+        if upload.id.is_none() {
+            upload.id = identity.map(str::to_owned);
+        }
+        if upload.retired {
+            return self.raw_cleanup(None);
+        }
+        if finish {
+            if str_at(&value, "state") != Some("complete")
+                || !str_at(&value, "digest")
+                    .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return self.raw_cleanup(Some(
+                    "Original attachment completion receipt invalid".into(),
+                ));
+            }
+            let upload = self.raw_upload.take().expect("checked");
+            let id = upload.id.expect("checked");
+            let attachments = self.attachments.entry(upload.chat).or_default();
+            if !attachments.iter().any(|a| a.id == id) {
+                attachments.push(AttachmentSelection {
+                    id,
+                    label: upload.file.info.name,
+                });
+            }
+            return Ok(());
+        }
+        if str_at(&value, "state") != Some("uploading")
+            || value.get("received").and_then(Value::as_u64) != Some(expected as u64)
+        {
+            return self.raw_cleanup(Some("Original attachment offset receipt invalid".into()));
+        }
+        upload.offset = expected;
+        self.raw_next()
+    }
     pub fn current_attachments(&self) -> &[AttachmentSelection] {
         self.selected
             .as_ref()
@@ -1297,6 +1591,9 @@ impl AgentController {
         true
     }
     pub fn delete_chat(&mut self) -> bool {
+        if self.raw_attachment_pending() {
+            return false;
+        }
         let Some(chat) = self.selected.clone() else {
             return false;
         };
@@ -1432,6 +1729,65 @@ impl AgentController {
         self.enqueue_navigation(chat, target);
         true
     }
+    /// Changes open only their exact original card target or virtual path.
+    /// The original backend alone resolves and authorizes the selected file.
+    pub fn open_change_item(&mut self, card: &str, index: usize) -> bool {
+        if self.open_card_target(card, Some(index)) {
+            return true;
+        }
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        let Some(path) = self
+            .card_by_id(card)
+            .filter(|c| str_at(c, "type") == Some("changes"))
+            .and_then(|c| c.get("items"))
+            .and_then(Value::as_array)
+            .and_then(|v| v.get(index))
+            .and_then(|v| str_at(v, "objectId"))
+            .filter(|v| {
+                v.starts_with('/')
+                    && !v.contains(['\0', '\\'])
+                    && !v.split('/').any(|part| part == "..")
+            })
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        if self.any(|p| matches!(p, Pending::OpenAttachment { .. })) {
+            return false;
+        }
+        self.chat_req(
+            Pending::OpenAttachment { chat: chat.clone() },
+            "open_file",
+            json!({"conversationId":chat,"path":path}),
+        );
+        true
+    }
+    pub fn open_summary_row(&mut self, action: &crate::summary::SummaryAction) -> bool {
+        use crate::summary::SummaryAction::*;
+        // Reproject on every click; an obsolete rail row cannot open a
+        // target removed by rewind or a different conversation.
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return false;
+        };
+        let rail = crate::summary::project(&snapshot.cards);
+        if !rail
+            .tasks
+            .iter()
+            .chain(rail.changes.iter())
+            .chain(rail.attached.iter())
+            .any(|r| &r.action == action)
+        {
+            return false;
+        }
+        match action {
+            Child { card } => self.select_child(card),
+            Module { card, .. } => self.open_card_target(card, None),
+            Change { card, index, .. } => self.open_change_item(card, *index),
+            Attachment { card, id } => self.open_attachment(card, id),
+        }
+    }
     pub fn open_attachment(&mut self, card: &str, attachment: &str) -> bool {
         let Some(chat) = self.selected.clone() else {
             return false;
@@ -1457,6 +1813,9 @@ impl AgentController {
         true
     }
     pub fn rewrite_chat(&mut self, card: &str, text: &str, undo_changes: bool) -> bool {
+        if self.raw_attachment_pending() {
+            return false;
+        }
         let Some(chat) = self.selected.clone() else {
             return false;
         };
@@ -1598,7 +1957,7 @@ impl AgentController {
             return false;
         };
         let attachments = self.current_attachments().to_vec();
-        if text.trim().is_empty()&&attachments.is_empty()||text.chars().count()>30_000||self.snapshot.is_none()
+        if self.raw_attachment_pending()||text.trim().is_empty()&&attachments.is_empty()||text.chars().count()>30_000||self.snapshot.is_none()
             || self.any(|p|matches!(p,Pending::Send{chat:c,..}|Pending::Attach{chat:c,..}|Pending::RemoveAttachment{chat:c,..} if c==&chat)) { return false; }
         let actual = if text.trim().is_empty() {
             format!(
@@ -1686,6 +2045,15 @@ impl AgentController {
         let Some(p) = self.pending.remove(&r.id) else {
             return Err("Unknown or duplicate Agent response".into());
         };
+        if matches!(
+            p,
+            Pending::RawStart { .. }
+                | Pending::RawChunk { .. }
+                | Pending::RawFinish { .. }
+                | Pending::RawCleanup { .. }
+        ) {
+            return self.accept_raw(p, r.result);
+        }
         // A late child response from another selection epoch is not even
         // eligible to surface an error in the replacement child thread.
         if let Pending::ChildRead {
@@ -1737,6 +2105,12 @@ impl AgentController {
     }
     fn apply(&mut self, p: Pending, value: Value) -> Result<(), String> {
         match p {
+            Pending::RawStart { .. }
+            | Pending::RawChunk { .. }
+            | Pending::RawFinish { .. }
+            | Pending::RawCleanup { .. } => {
+                return Err("Raw attachment receipt routed incorrectly".into());
+            }
             Pending::List { offset } => {
                 let rows = value
                     .get("items")
@@ -1890,6 +2264,7 @@ impl AgentController {
                     s.watermark = seq;
                 }
                 if rewind {
+                    self.retire_attachment_selection();
                     self.navigation.clear();
                     self.close_child();
                     self.snapshot = None;
@@ -2110,6 +2485,7 @@ impl AgentController {
                 if self.selected.as_deref() == Some(&chat) {
                     // The pre-delete presence ACK already released the old
                     // focus. Do not issue any further request to the gone id.
+                    self.retire_attachment_selection();
                     self.selected = None;
                     self.navigation.clear();
                     self.close_child();

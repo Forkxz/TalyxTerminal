@@ -458,3 +458,193 @@ fn rich_markdown_parser_keeps_html_literal_and_original_block_dialect() {
         vec![Inline::Text("<script>literal</script>".into())]
     );
 }
+
+#[test]
+fn summary_rail_original_order_latest_changes_and_scoped_opening() {
+    use talyx_agent_native::summary::{SummaryAction, project};
+    let mut c = start();
+    c.snapshot.as_mut().unwrap().cards = vec![
+        json!({"id":"done-child","type":"child_run","title":"Done child","state":"completed","usage":[{"amounts":{"USD":"0.10"}}]}),
+        json!({"id":"run-child","type":"child_run","title":"Running child","state":"waiting_approval","lastAction":"Needs review"}),
+        json!({"id":"old-changes","type":"changes","undone":false,"items":[{"label":"Old","kind":"created","objectId":"/workspace/old.txt"}]}),
+        json!({"id":"result-card","type":"result","title":"Result","state":"completed","action":"chart.fixture","openTarget":{"module":"chart","panelType":"chart","objectId":"fixture-only"}}),
+        json!({"id":"task-card","type":"task","title":"Active task","state":"running","action":"quant.fixture","task":{"progress":{"stage":"fixture","progress":42}},"openTarget":{"module":"quant","panelType":"lab","objectId":"fixture-only"}}),
+        json!({"id":"latest-changes","type":"changes","undone":false,"items":[{"label":"Latest","kind":"modified","objectId":"/workspace/new.txt"}]}),
+        json!({"id":"user-attach","type":"answer","role":"user","materials":[{"id":"fixture-attachment","name":"Synthetic.txt"}]}),
+        json!({"id":"assistant-attach","type":"answer","role":"assistant","materials":[{"id":"not-user","name":"Ignored"}]}),
+    ];
+    let rail = project(&c.snapshot.as_ref().unwrap().cards);
+    assert_eq!(
+        rail.tasks
+            .iter()
+            .map(|x| x.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Running child", "Active task", "Done child", "Result"]
+    );
+    assert_eq!(rail.tasks[1].detail, "fixture · 42");
+    assert_eq!(rail.tasks[2].detail, "0.10 USD");
+    assert_eq!(rail.changes[0].title, "Latest");
+    assert_eq!(rail.attached.len(), 1);
+    let old = SummaryAction::Change {
+        card: "old-changes".into(),
+        index: 0,
+        binding: json!({"target":null,"path":"/workspace/old.txt"}).to_string(),
+    };
+    assert!(!c.open_summary_row(&old));
+    assert!(c.open_summary_row(&rail.tasks[1].action));
+    assert!(
+        matches!(&c.take_navigation()[0].target,NavigationTarget::Object{module,..} if module=="quant")
+    );
+    assert!(c.open_summary_row(&rail.changes[0].action));
+    let r = find(&c.take_requests(), "open_file");
+    assert_eq!(
+        r.value,
+        json!({"conversationId":"actual","path":"/workspace/new.txt"})
+    );
+    feed(&mut c, &r, Value::Null).unwrap();
+    c.snapshot.as_mut().unwrap().cards[5]["undone"] = json!(true);
+    assert!(!c.open_summary_row(&rail.changes[0].action));
+    assert!(
+        project(&c.snapshot.as_ref().unwrap().cards)
+            .changes
+            .is_empty()
+    );
+    assert!(c.open_summary_row(&rail.attached[0].action));
+    let r = find(&c.take_requests(), "open_file");
+    assert_eq!(r.value["path"], "/attachments/fixture-attachment");
+    feed(&mut c, &r, Value::Null).unwrap();
+    let mut pane = AgentPane::new();
+    pane.set_summary_visible(true);
+    let ctx = egui::Context::default();
+    let mut frame = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400., 900.),
+            )),
+            ..Default::default()
+        },
+        |ui| pane.show(ui, &mut c),
+    );
+    assert!(frame.shapes.len() > 15);
+    frame.textures_delta.clear();
+    assert!(c.take_requests().is_empty());
+}
+
+fn raw_receipt(id: &str, state: &str, size: usize, received: usize) -> Value {
+    if state == "complete" {
+        json!({"id":id,"name":"Synthetic.txt","mime":"text/plain","size":size,"digest":"a".repeat(64),"state":"complete"})
+    } else {
+        json!({"id":id,"name":"Synthetic.txt","mime":"text/plain","size":size,"received":received,"state":"uploading"})
+    }
+}
+#[test]
+fn picker_requires_explicit_current_selection_and_original_chunk_receipts() {
+    let mut c = start();
+    assert!(c.request_attachment_picker());
+    let intent = c.take_attachment_picker().unwrap();
+    let mut stale = intent.clone();
+    stale.scope.generation += 1;
+    assert!(!c.accept_attachment_picker(&stale, "Synthetic.txt".into(), b"bad".to_vec()));
+    let size = 128 * 1024 + 1;
+    assert!(c.accept_attachment_picker(&intent, "Synthetic.txt".into(), vec![b'a'; size]));
+    assert!(c.take_requests().is_empty()); // selecting alone uploads nothing
+    assert!(!c.send_text("Draft", false));
+    assert!(c.upload_picked_attachment());
+    let start = find(&c.take_requests(), "upload_start");
+    assert_eq!(
+        start.value,
+        json!({"conversationId":"actual","name":"Synthetic.txt","mime":"text/plain","size":size})
+    );
+    feed(&mut c, &start, raw_receipt("raw-id", "uploading", size, 0)).unwrap();
+    let chunk = find(&c.take_requests(), "upload_chunk");
+    assert_eq!(chunk.value["offset"], 0);
+    assert_eq!(
+        chunk.value["data"].as_str().unwrap().len(),
+        (128usize * 1024).div_ceil(3) * 4
+    );
+    assert!(!format!("{chunk:?}").contains(chunk.value["data"].as_str().unwrap()));
+    feed(
+        &mut c,
+        &chunk,
+        raw_receipt("raw-id", "uploading", size, 128 * 1024),
+    )
+    .unwrap();
+    let last = find(&c.take_requests(), "upload_chunk");
+    assert_eq!(last.value["offset"], 128 * 1024);
+    assert_eq!(last.value["data"], "YQ==");
+    feed(
+        &mut c,
+        &last,
+        raw_receipt("raw-id", "uploading", size, size),
+    )
+    .unwrap();
+    let finish = find(&c.take_requests(), "upload_finish");
+    assert!(c.current_attachments().is_empty());
+    feed(
+        &mut c,
+        &finish,
+        raw_receipt("raw-id", "complete", size, size),
+    )
+    .unwrap();
+    assert_eq!(c.current_attachments()[0].id, "raw-id");
+    assert!(!c.raw_attachment_pending());
+    assert!(!c.accept_attachment_picker(&intent, "Synthetic.txt".into(), vec![]));
+}
+#[test]
+fn stale_picker_and_partial_upload_cancel_no_new_chat_effect_or_retry() {
+    let mut c = start();
+    assert!(c.request_attachment_picker());
+    let intent = c.take_attachment_picker().unwrap();
+    assert!(c.cancel_attachment_picker());
+    assert!(!c.accept_attachment_picker(&intent, "Synthetic.txt".into(), b"x".to_vec()));
+    assert!(c.request_attachment_picker());
+    let intent = c.take_attachment_picker().unwrap();
+    assert!(!c.accept_attachment_picker(&intent, "../Synthetic.txt".into(), vec![1]));
+    assert!(c.take_requests().is_empty());
+    assert!(c.request_attachment_picker());
+    let intent = c.take_attachment_picker().unwrap();
+    assert!(c.accept_attachment_picker(&intent, "Synthetic.txt".into(), b"abc".to_vec()));
+    assert!(c.upload_picked_attachment());
+    let start = find(&c.take_requests(), "upload_start");
+    feed(&mut c, &start, raw_receipt("partial", "uploading", 3, 0)).unwrap();
+    let chunk = find(&c.take_requests(), "upload_chunk");
+    assert!(c.select_conversation("other"));
+    let new = c.take_requests();
+    assert!(
+        new.iter()
+            .all(|r| r.operation != "upload_chunk" && r.operation != "upload_finish")
+    );
+    feed(&mut c, &chunk, raw_receipt("partial", "uploading", 3, 3)).unwrap();
+    let cleanup = find(&c.take_requests(), "remove_attachment");
+    assert_eq!(
+        cleanup.value,
+        json!({"conversationId":"actual","attachmentId":"partial"})
+    );
+    feed(&mut c, &cleanup, Value::Null).unwrap();
+    assert!(c.current_attachments().is_empty() && !c.raw_attachment_pending());
+    assert!(c.take_requests().is_empty());
+}
+
+#[test]
+fn malformed_upload_receipt_never_creates_attachment_and_only_cleans_known_id() {
+    let mut c = start();
+    assert!(c.request_attachment_picker());
+    let intent = c.take_attachment_picker().unwrap();
+    assert!(c.accept_attachment_picker(&intent, "Synthetic.txt".into(), b"abc".to_vec()));
+    assert!(c.upload_picked_attachment());
+    let start = find(&c.take_requests(), "upload_start");
+    feed(
+        &mut c,
+        &start,
+        raw_receipt("known-partial", "uploading", 3, 0),
+    )
+    .unwrap();
+    let chunk = find(&c.take_requests(), "upload_chunk");
+    assert!(feed(&mut c, &chunk, raw_receipt("injected", "uploading", 3, 3)).is_err());
+    let cleanup = find(&c.take_requests(), "remove_attachment");
+    assert_eq!(cleanup.value["attachmentId"], "known-partial");
+    feed(&mut c, &cleanup, Value::Null).unwrap();
+    assert!(c.current_attachments().is_empty() && !c.raw_attachment_pending());
+    assert!(c.take_requests().is_empty());
+}

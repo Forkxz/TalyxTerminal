@@ -60,6 +60,52 @@ fn main() {
                             v["source"].as_str().unwrap()
                         ))
                     }
+                    // Metadata-only fixture operations, no key or external delivery.
+                    "addOfficial" => {
+                        accepted = json!(c.add_official_connection(
+                            v["provider"].as_str().unwrap(),
+                            v["site"].as_str()
+                        ))
+                    }
+                    "addRelay" => {
+                        accepted = json!(c.add_relay_connection(
+                            v["name"].as_str().unwrap(),
+                            v["protocol"].as_str().unwrap(),
+                            v["baseUrl"].as_str().unwrap()
+                        ))
+                    }
+                    "addProfileModel" => {
+                        accepted = json!(c.add_profile_model(
+                            v["connectionId"].as_str().unwrap(),
+                            v["model"].as_str().unwrap(),
+                            v["profileProvider"].as_str(),
+                            v["profileModel"].as_str(),
+                            v["window"].as_u64(),
+                            v["output"].as_u64()
+                        ))
+                    }
+                    "editFixtureModel" => {
+                        let id = v["id"].as_str().unwrap();
+                        let model = c.settings.as_ref().unwrap()["models"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|m| m["id"] == id)
+                            .unwrap();
+                        let mut draft =
+                            talyx_agent_native::provider::ModelEditDraft::from_model(model)
+                                .unwrap();
+                        draft.window = "4096".into();
+                        draft.output = "1024".into();
+                        draft.input_price = "0.123".into();
+                        draft.output_price = "0.456".into();
+                        draft.cache_read = "0.001".into();
+                        draft.tools = Some(true);
+                        draft.images = Some(false);
+                        draft.pdf = Some(false);
+                        draft.show_price = true;
+                        accepted = json!(c.edit_model_overrides(&draft));
+                    }
                     "frame" => {
                         let raw = egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(
@@ -79,7 +125,14 @@ fn main() {
         let c = ctrl.as_mut().unwrap();
         let requests = c.take_requests();
         assert!(
-            requests.iter().all(|r| r.operation != "credential"),
+            requests.iter().all(|r| !matches!(
+                r.operation.as_str(),
+                "credential"
+                    | "delete_credential"
+                    | "discover_models"
+                    | "test_connection"
+                    | "refresh_profiles"
+            )),
             "Real credential requests forbidden in fixture"
         );
         let result = json!({"requests":requests,"accepted":accepted,"error":error,"shapes":shapes,

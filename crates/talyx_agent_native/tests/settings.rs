@@ -132,3 +132,97 @@ fn native_settings_actual_egui_shapes_and_no_unrequested_write() {
     out.textures_delta.clear();
     assert!(c.take_requests().is_empty());
 }
+
+#[test]
+fn original_official_relay_metadata_and_scoped_explicit_provider_operations() {
+    let mut c =
+        SettingsController::new(scope(SettingsView::ModelsSettings, None, Level::Global)).unwrap();
+    let r = c.take_requests().pop().unwrap();
+    feed(&mut c,&r,json!({"connections":[{"id":"local","kind":"local","providerId":"ollama","baseUrl":"http://127.0.0.1:11434","secretRef":null}],"models":[]})).unwrap();
+    assert!(!c.add_official_connection("moonshotai", None));
+    assert!(c.add_official_connection("moonshotai", Some("domestic")));
+    let r = c.take_requests().pop().unwrap();
+    assert_eq!(r.operation, "put_connection");
+    assert_eq!(r.value["baseUrl"], "https://api.moonshot.cn/v1");
+    assert_eq!(r.value["secretRef"], "model.moonshotai-domestic");
+    assert!(r.value.get("credential").is_none());
+    feed(&mut c, &r, json!({})).unwrap();
+    let read = c.take_requests().pop().unwrap();
+    feed(&mut c,&read,json!({"connections":[{"id":"moonshotai-domestic","kind":"official","providerId":"moonshotai","secretRef":"model.moonshotai-domestic"},{"id":"local","kind":"local","providerId":"ollama","baseUrl":"http://127.0.0.1:11434","secretRef":null}],"models":[]})).unwrap();
+    assert!(c.add_relay_connection("Fixture relay", "anthropic", "https://fixture.invalid/api/"));
+    let r = c.take_requests().pop().unwrap();
+    assert_eq!(r.value["baseUrl"], "https://fixture.invalid/api");
+    feed(&mut c, &r, json!({})).unwrap();
+    let read = c.take_requests().pop().unwrap();
+    feed(&mut c,&read,json!({"connections":[{"id":"local","kind":"local","providerId":"ollama","baseUrl":"http://127.0.0.1:11434","secretRef":null},{"id":"fixture-relay","kind":"relay","providerId":"anthropic","secretRef":"model.fixture-relay"}],"models":[{"id":"local/model","connectionId":"local","model":"fixture","overrides":{"id":"local/model","connectionId":"local","model":"fixture"},"searchMode":"talyx"}]})).unwrap();
+    assert!(!c.discover_local_models("fixture-relay"));
+    assert!(c.discover_local_models("local"));
+    let r = c.take_requests().pop().unwrap();
+    assert_eq!(r.operation, "discover_models");
+    assert_eq!(
+        r.value,
+        json!({"kind":"ollama","baseUrl":"http://127.0.0.1:11434"})
+    );
+    feed(
+        &mut c,
+        &r,
+        json!({"kind":"ollama","state":"available","models":[{"model":"fixture","contextWindow":4096,"tools":true}]}),
+    )
+    .unwrap(); // inert receipt, no actual network
+    assert!(c.load_provider_profiles("anthropic"));
+    let r = c.take_requests().pop().unwrap();
+    assert_eq!(r.operation, "profiles");
+    feed(
+        &mut c,
+        &r,
+        json!({"items":[{"model":"fixture","profile":{}}],"nextOffset":null}),
+    )
+    .unwrap();
+    assert_eq!(c.provider_profiles.len(), 1);
+    assert!(!c.test_original_model("foreign", false));
+    assert!(c.test_original_model("local/model", false));
+    let r = c.take_requests().pop().unwrap();
+    assert_eq!(r.operation, "test_connection");
+    assert_eq!(r.value, json!({"modelId":"local/model","testSearch":false}));
+    // Explicit synthetic receipt only. No external model/tool/search.
+    feed(
+        &mut c,
+        &r,
+        json!({"state":"tested","checks":{"connection":{"state":"passed"}}}),
+    )
+    .unwrap();
+    let read = c.take_requests().pop().unwrap();
+    feed(&mut c,&read,json!({"connections":[{"id":"local","kind":"local","providerId":"ollama"}],"models":[{"id":"local/model","connectionId":"local","model":"fixture","overrides":{"id":"local/model","connectionId":"local","model":"fixture"},"searchMode":"talyx"}]})).unwrap();
+    let mut draft = talyx_agent_native::provider::ModelEditDraft::from_model(
+        &c.settings.as_ref().unwrap()["models"][0],
+    )
+    .unwrap();
+    draft.window = "4096".into();
+    draft.output = "1024".into();
+    draft.input_price = "0.123".into();
+    draft.output_price = "0.456".into();
+    draft.cache_read = "0.001".into();
+    draft.images = Some(false);
+    assert!(c.edit_model_overrides(&draft));
+    let r = c.take_requests().pop().unwrap();
+    assert_eq!(r.operation, "put_model");
+    assert_eq!(r.value["id"], "local/model");
+    assert_eq!(r.value["price"]["cache_read"], "0.001");
+    assert_eq!(r.value["images"], false);
+    feed(&mut c, &r, json!({})).unwrap();
+    let read = c.take_requests().pop().unwrap();
+    feed(
+        &mut c,
+        &read,
+        json!({"connections":[],"models":[{"id":"local/model"}]}),
+    )
+    .unwrap();
+    assert!(c.test_original_model("local/model", false));
+    let r = c.take_requests().pop().unwrap();
+    assert!(c.cancel_model_test());
+    let cancellation = c.take_cancellations().pop().unwrap();
+    assert_eq!(cancellation.scope, r.scope);
+    assert_eq!(cancellation.request_id, r.id);
+    feed(&mut c, &r, json!({"state":"tested","checks":{}})).unwrap();
+    assert!(c.model_test.is_none() && c.take_requests().is_empty());
+}

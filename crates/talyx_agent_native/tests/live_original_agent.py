@@ -202,7 +202,10 @@ async def main():
                         await bridge.send(json.dumps({"t":"sub","id":"event-open","sub":"agent-event","cap":"agent.conversation_changed","ws":ws}).encode()+b"\n{}")
                         opened=json.loads((await bridge.recv()).partition(b"\n")[0])
                         assert opened["t"]=="result" and opened["id"]=="event-open", opened
-                        driver = await asyncio.create_subprocess_exec(str(binary),stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE)
+                        # A 128 KiB original attachment chunk becomes ~175 KiB in
+                        # the fixture's base64 JSON line. Bound the test-only
+                        # reader explicitly; no original Host limit changes.
+                        driver = await asyncio.create_subprocess_exec(str(binary),stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,limit=512*1024)
                         observed=[]
                         refused=[]
                         async def command(command):
@@ -280,6 +283,18 @@ async def main():
                             assert s["attachments"][0]["id"]==attachment
                             s=await pump({"op":"removeAttachment","id":attachment})
                             assert not s["attachments"]
+                            # Real original upload routes, fixed synthetic bytes
+                            # returned by the test-only picker adapter (no OS picker).
+                            s=await pump({"op":"pickFixtureText"})
+                            assert len(s["attachments"])==1
+                            picked=s["attachments"][0]["id"]
+                            assert s["attachments"][0]["label"]=="native-picker-fixture.txt"
+                            assert (store/"attachments"/picked).read_bytes()==b"x"*(128*1024+7)
+                            wrong=await route("conversation","remove_attachment",{"conversationId":foreign_chat,"attachmentId":picked},foreign,refused=True)
+                            assert wrong["error"]["code"]=="target_gone"
+                            assert (store/"attachments"/picked).is_file()
+                            s=await pump({"op":"removeAttachment","id":picked})
+                            assert not s["attachments"] and not (store/"attachments"/picked).exists()
                             s=await pump({"op":"archived","value":True})
                             assert s["selected"] is None and next(r for r in s["conversations"] if r["id"]==first)["archived"]
                             s=await pump({"op":"create"})
@@ -356,7 +371,7 @@ async def main():
                             assert f"ready {p.process('agent').process.pid}" in audit.read_text().splitlines()
                             await pump({"op":"leave"})
                             proof={"authRefusal":unauth.status_code,"foreignRefusal":rejected["error"]["code"],
-                                   "listCountBefore":26,"nativeCreated":True,"originalEvent":True,"noModelRefusal":refused,"botManagement":True,"groupManagement":True,"scheduledRoutineLifecycle":True,"workspaceAttachmentLifecycle":True,"exportChat":True,"deleteChat":True,
+                                   "listCountBefore":26,"nativeCreated":True,"originalEvent":True,"noModelRefusal":refused,"botManagement":True,"groupManagement":True,"scheduledRoutineLifecycle":True,"workspaceAttachmentLifecycle":True,"rawPickerSyntheticUpload":True,"rawUploadChunkCount":sum(op=="upload_chunk" for _,op,_ in observed),"exportChat":True,"deleteChat":True,
                                    "chatFrameShapes":frame["shapes"],"botFrameShapes":bot_frame["shapes"],
                                    "routeCalls":observed,"networkAudit":audit.read_text()}
                             print("PASS original authenticated window + Host + official Agent: native list pagination, restore, rename, pin, authoritative event, model refusal, archive, create, bot thread/management/group/schedule, stale/foreign selection, egui frames")

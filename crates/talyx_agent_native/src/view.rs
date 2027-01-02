@@ -19,6 +19,7 @@ pub struct AgentPane {
     rewrite_editor: Option<(String, String)>,
     rewrite_undo: bool,
     show_permissions: bool,
+    show_summary: bool,
     show_archived: bool,
     rename: String,
     selected_for_rename: Option<String>,
@@ -63,6 +64,9 @@ impl AgentPane {
             routine_rrule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0;BYSECOND=0".into(),
             ..Self::default()
         }
+    }
+    pub fn set_summary_visible(&mut self, visible: bool) {
+        self.show_summary = visible;
     }
     pub fn show(&mut self, ui: &mut Ui, c: &mut AgentController) {
         if let Some((chat, text)) = c.take_sent_text() {
@@ -229,6 +233,102 @@ impl AgentPane {
         });
     }
     fn chat_thread(&mut self, ui: &mut Ui, c: &mut AgentController) {
+        if c.snapshot.is_some() {
+            ui.horizontal(|ui| {
+                if ui
+                    .button(if self.show_summary {
+                        "Hide summary"
+                    } else {
+                        "Show summary"
+                    })
+                    .clicked()
+                {
+                    self.show_summary = !self.show_summary;
+                }
+            });
+        }
+        let width = ui.available_width();
+        if self.show_summary && c.snapshot.is_some() && width >= 700.0 {
+            let rail_width = 240.0_f32.min(width * 0.34);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width((width - rail_width - 20.0).max(100.0));
+                    ui.set_max_width((width - rail_width - 20.0).max(100.0));
+                    self.chat_thread_content(ui, c);
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.set_width(rail_width);
+                    ui.set_max_width(rail_width);
+                    let max_height = ui.available_height().max(90.0);
+                    self.summary_rail(ui, c, max_height);
+                });
+            });
+        } else {
+            if self.show_summary && c.snapshot.is_some() {
+                ui.collapsing("Chat summary", |ui| {
+                    self.summary_rail(ui, c, 220.0);
+                });
+            }
+            self.chat_thread_content(ui, c);
+        }
+    }
+    fn summary_rail(&mut self, ui: &mut Ui, c: &mut AgentController, max_height: f32) {
+        let Some(snapshot) = c.snapshot.as_ref() else {
+            return;
+        };
+        let rail = crate::summary::project(&snapshot.cards);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                heading(ui, "Summary");
+                if ui.button("×").clicked() {
+                    self.show_summary = false;
+                }
+            });
+            ScrollArea::vertical()
+                .id_salt("native-agent-summary")
+                .max_height(max_height)
+                .show(ui, |ui| {
+                    for (title, rows) in [
+                        ("Tasks", &rail.tasks),
+                        ("Changes", &rail.changes),
+                        ("Attached", &rail.attached),
+                    ] {
+                        if rows.is_empty() {
+                            continue;
+                        }
+                        ui.separator();
+                        ui.weak(title);
+                        for (index, row) in rows.iter().enumerate() {
+                            ui.push_id((title, index), |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if row.state == "running" {
+                                        ui.spinner();
+                                    }
+                                    if ui.link(&row.title).clicked() {
+                                        c.open_summary_row(&row.action);
+                                    }
+                                    if !row.state.is_empty() {
+                                        ui.small(&row.state);
+                                    }
+                                    if !row.detail.is_empty() {
+                                        ui.small(&row.detail);
+                                    }
+                                    if title == "Tasks" {
+                                        ui.small(&row.kind);
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    if rail.tasks.is_empty() && rail.changes.is_empty() && rail.attached.is_empty()
+                    {
+                        ui.weak("Nothing running, changed or attached");
+                    }
+                });
+        });
+    }
+    fn chat_thread_content(&mut self, ui: &mut Ui, c: &mut AgentController) {
         let Some(s) = c.snapshot.clone() else {
             self.confirm = None;
             ui.weak("Select or create a conversation.");
@@ -346,34 +446,6 @@ impl AgentPane {
             self.child_view(ui, c);
             return;
         }
-        if s.cards.iter().any(|card| text(card, "type") == "child_run") {
-            ui.collapsing("Subagents", |ui| {
-                let mut children = s
-                    .cards
-                    .iter()
-                    .filter(|card| text(card, "type") == "child_run")
-                    .collect::<Vec<_>>();
-                children.sort_by_key(|card| {
-                    !matches!(
-                        text(card, "state").as_str(),
-                        "running" | "waiting_business" | "waiting_approval" | "stopping"
-                    )
-                });
-                for child in children {
-                    let id = text(child, "id");
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button(text(child, "title")).clicked() {
-                            c.select_child(&id);
-                        }
-                        ui.small(format!(
-                            "{} · {}",
-                            text(child, "state"),
-                            text(child, "lastAction")
-                        ));
-                    });
-                }
-            });
-        }
         let scroll_h = (ui.available_height() - 112.0).max(100.0);
         ScrollArea::vertical()
             .id_salt(("native-thread", chat_id.as_str()))
@@ -391,7 +463,18 @@ impl AgentPane {
                 }
             });
         ui.separator();
-        ui.collapsing("Workspace and knowledge attachments",|ui|{
+        ui.collapsing("Attachments",|ui|{
+            if ui.add_enabled(!c.raw_attachment_pending(),egui::Button::new("Choose file or image…")).clicked(){c.request_attachment_picker();}
+            if c.picker_waiting(){ui.horizontal_wrapped(|ui|{ui.small("Waiting for authorized Shell file selection");if ui.button("Cancel picker").clicked(){c.cancel_attachment_picker();}});}
+            if let Some(picked)=c.picked_attachment().cloned(){
+                ui.horizontal_wrapped(|ui|{
+                    ui.label(format!("{} ({} bytes)",picked.name,picked.size));
+                    if ui.button("Attach selected file").clicked(){c.upload_picked_attachment();}
+                    if ui.button("Discard").clicked(){c.discard_picked_attachment();}
+                });
+            }
+            if c.raw_uploading(){ui.spinner();ui.small("Uploading selected file through original Agent");}
+
             ui.horizontal(|ui|{
                 ui.add(TextEdit::singleline(&mut self.file_query).hint_text("File name"));
                 if ui.button("Find files").clicked(){c.find_files(&self.file_query);}
@@ -433,6 +516,7 @@ impl AgentPane {
                 .add_enabled(
                     model_available
                         && !c.sending()
+                        && !c.raw_attachment_pending()
                         && (!self.draft.trim().is_empty() || !c.current_attachments().is_empty()),
                     egui::Button::new("Send"),
                 )
@@ -759,10 +843,11 @@ impl AgentPane {
                                     text(item, "label"),
                                     text(item, "kind")
                                 ));
-                                if item.get("openTarget").is_some_and(Value::is_object)
+                                if (item.get("openTarget").is_some_and(Value::is_object)
+                                    || text(item, "objectId").starts_with('/'))
                                     && ui.button("Open").clicked()
                                 {
-                                    c.open_card_target(&id, Some(index));
+                                    c.open_change_item(&id, index);
                                 }
                             });
                         }
