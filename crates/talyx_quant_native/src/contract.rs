@@ -255,6 +255,8 @@ pub struct ObjectPatch {
     pub data: Option<Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_inputs: Option<std::collections::BTreeMap<String, Option<String>>>,
 }
 impl ObjectPatch {
     pub fn empty(&self) -> bool {
@@ -266,6 +268,7 @@ impl ObjectPatch {
             && self.params.is_none()
             && self.data.is_none()
             && self.run.is_none()
+            && self.library_inputs.is_none()
     }
 }
 
@@ -537,6 +540,12 @@ pub enum Command {
         name: String,
         note: Option<String>,
         request_id: String,
+    },
+    BrowseBindingLibrary {
+        object_id: String,
+        query: String,
+        cursor: Option<String>,
+        version_id: Option<String>,
     },
     ReadLibrary {
         item_id: Option<String>,
@@ -885,6 +894,22 @@ impl Command {
                 optional(&mut v, "cell", cell.map(|n| json!(n)));
                 optional(&mut v, "note", s(note));
                 action("publish_snapshot", v)
+            }
+            BrowseBindingLibrary {
+                query,
+                cursor,
+                version_id,
+                ..
+            } => {
+                let mut v = json!({"part":"summary","kind":"signal","limit":100});
+                optional(
+                    &mut v,
+                    "query",
+                    (!query.trim().is_empty()).then(|| json!(query.trim())),
+                );
+                optional(&mut v, "cursor", s(cursor));
+                optional(&mut v, "versionId", s(version_id));
+                action("read_library", v)
             }
             ReadLibrary {
                 item_id,

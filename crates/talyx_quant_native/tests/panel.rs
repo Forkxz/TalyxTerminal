@@ -796,3 +796,97 @@ fn source_pages_exact_unicode_offsets_and_revision_guard() {
         }
     );
 }
+
+#[test]
+fn upstream_library_binding_is_exact_scope_version_and_revision() {
+    let mut p = p(json!({}));
+    p.take_requests();
+    p.navigate(Target::Object {
+        object_id: "sig".into(),
+    })
+    .unwrap();
+    let read = get(&mut p, |c| {
+        matches!(
+            c,
+            Command::ReadObject {
+                part: ObjectPart::Summary,
+                ..
+            }
+        )
+    });
+    let mut row = object("sig", 2);
+    row["kind"] = json!("signal");
+    row["mode"] = json!("code");
+    row["libraryInputs"] = json!({});
+    assert!(ok(&mut p, &read, row.clone()));
+    let rv = p.feed().detail.as_ref().unwrap().revision().unwrap();
+    let bind = |vid: Option<&str>, revision: Revision| Command::UpdateObject {
+        object_id: "sig".into(),
+        revision,
+        patch: ObjectPatch {
+            library_inputs: Some(std::collections::BTreeMap::from([(
+                "factor".into(),
+                vid.map(str::to_owned),
+            )])),
+            ..Default::default()
+        },
+    };
+    let browse = |id: &str, version: Option<&str>| Command::BrowseBindingLibrary {
+        object_id: id.into(),
+        query: String::new(),
+        cursor: None,
+        version_id: version.map(str::to_owned),
+    };
+    assert!(p.submit(bind(Some("sv_1"), rv.clone())).is_err());
+    assert!(p.submit(browse("foreign", Some("sv_1"))).is_err());
+    p.submit(browse("sig", Some("sv_1"))).unwrap();
+    let read = get(&mut p, |c| {
+        matches!(c, Command::BrowseBindingLibrary { .. })
+    });
+    assert_eq!(
+        read.command.wire(),
+        Wire::Action {
+            name: "quant.read_library".into(),
+            input: json!({"kind":"signal","part":"summary","limit":100,"versionId":"sv_1"})
+        }
+    );
+    assert!(ok(
+        &mut p,
+        &read,
+        json!({"item":{"kind":"strategy_returns"},"selectedVersion":{"versionId":"sv_1"}})
+    ));
+    assert!(p.submit(bind(Some("sv_1"), rv.clone())).is_err());
+    p.submit(browse("sig", Some("sv_1"))).unwrap();
+    let read = get(&mut p, |c| {
+        matches!(c, Command::BrowseBindingLibrary { .. })
+    });
+    assert!(ok(
+        &mut p,
+        &read,
+        json!({"item":{"kind":"signal","name":"Fixture"},"selectedVersion":{"versionId":"sv_1"} })
+    ));
+    assert!(p.submit(bind(Some("sv_foreign"), rv.clone())).is_err());
+    p.submit(bind(Some("sv_1"), rv.clone())).unwrap();
+    let write = get(&mut p, |c| matches!(c, Command::UpdateObject { .. }));
+    assert_eq!(
+        write.command.wire(),
+        Wire::Action {
+            name: "quant.update_object".into(),
+            input: json!({"objectId":"sig","expectedVersion":2,"expectedProjectDigest":"digest","libraryInputs":{"factor":"sv_1"}})
+        }
+    );
+    row["version"] = json!(3);
+    row["libraryInputs"] = json!({"factor":"sv_1"});
+    assert!(ok(&mut p, &write, row));
+    assert!(p.submit(bind(None, rv)).is_err());
+    let rev = p.feed().detail.as_ref().unwrap().revision().unwrap();
+    p.submit(bind(None, rev)).unwrap();
+    let write = get(&mut p, |c| matches!(c, Command::UpdateObject { .. }));
+    assert_eq!(
+        write.command.wire(),
+        Wire::Action {
+            name: "quant.update_object".into(),
+            input: json!({"objectId":"sig","expectedVersion":3,"expectedProjectDigest":"digest","libraryInputs":{"factor":null}})
+        }
+    );
+}

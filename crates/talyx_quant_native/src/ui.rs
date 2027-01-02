@@ -159,6 +159,7 @@ impl QuantPanel {
                         Command::DeleteCell{..}=>"Delete this notebook cell.",
                         Command::UpdateObject{patch,..} if patch.write_as_code==Some(true)=>"Convert this saved signal formula to equivalent original generated code. The original Quant worker preserves its prior mode configuration.",
                         Command::UpdateObject{patch,..} if patch.mode.is_some()=> "Switch only the saved research mode. Original Quant retains inactive parameter settings and supplies the new mode defaults.",
+                        Command::UpdateObject{patch,..} if patch.library_inputs.is_some()=> "Change this exact saved code-Signal input reference. Original Quant checks immutable snapshot existence, kind and references.",
 
                         Command::ExpandCell{..}=>"Generate the selected completed sweep cell report from its original frozen inputs. No automatic data fills or purchases.",
                         Command::PublishImport{..}=>"Publish this preview as an original immutable snapshot. Original Quant revalidates the workspace file and every explicit resolution.",
@@ -459,6 +460,9 @@ impl QuantPanel {
                         }
                     });
                 }
+                if row.kind==Kind::Signal&&row.mode.as_deref()==Some("code") {
+                    self.binding_ui(ui,id,&row,revision.clone().unwrap());
+                }
                 if row.mode.as_deref() == Some("formula") {
                     ui.strong("Formula");
                     if ui.text_edit_multiline(&mut self.ui.formula).changed() {
@@ -658,6 +662,38 @@ impl QuantPanel {
                 }
             }
         }
+    }
+    fn binding_ui(&mut self, ui: &mut Ui, id: &str, row: &ObjectRow, revision: Revision) {
+        ui.collapsing("Immutable Library inputs",|ui|{
+            ui.label("Each input references one exact original signal snapshot version, never a live changing alias.");
+            ui.add_enabled_ui(!self.draft_dirty(),|ui|{
+                let bound=row.extra.get("libraryInputs").or_else(||row.settings.get("libraryInputs")).and_then(Value::as_object);
+                if let Some(bound)=bound {
+                    for (key,value) in bound {
+                        if value.is_string(){ui.horizontal_wrapped(|ui|{ui.label(format!("{} → {}",key,compact(value)));if ui.small_button("Remove…").clicked(){
+                            self.ui.confirm=Some(Command::UpdateObject{object_id:id.into(),revision:revision.clone(),patch:ObjectPatch{library_inputs:Some(std::collections::BTreeMap::from([(key.clone(),None)])),..Default::default()}});
+                        }});}
+                    }
+                }
+                ui.horizontal(|ui|{ui.label("Input name");ui.text_edit_singleline(&mut self.ui.binding_key);});
+                ui.horizontal(|ui|{ui.label("Find signal snapshots");ui.text_edit_singleline(&mut self.ui.binding_search);if ui.button("Search original Library").clicked(){
+                    let res=self.submit(Command::BrowseBindingLibrary{object_id:id.into(),query:self.ui.binding_search.clone(),cursor:None,version_id:None});self.report(res);
+                }});
+                ui.horizontal(|ui|{ui.label("Exact version ID");ui.text_edit_singleline(&mut self.ui.binding_version);if ui.button("Inspect version").clicked(){
+                    let res=self.submit(Command::BrowseBindingLibrary{object_id:id.into(),query:String::new(),cursor:None,version_id:Some(self.ui.binding_version.clone())});self.report(res);
+                }});
+                let Some(result)=self.feed().binding_library.clone() else{return};
+                let mut candidates=Vec::new();
+                if let Some(rows)=result["items"].as_array(){for item in rows{let version=string(item,"latestVersionId");if !version.is_empty(){candidates.push((string(item,"name"),version));}}}
+                else if let Some(version)=result["selectedVersion"]["versionId"].as_str(){candidates.push((string(&result["item"],"name"),version.to_owned()));}
+                for (name,version) in candidates {
+                    ui.horizontal_wrapped(|ui|{ui.label(format!("{} · {}",name,version));if ui.add_enabled(!self.ui.binding_key.trim().is_empty(),egui::Button::new("Bind exact version…")).clicked(){
+                        self.ui.confirm=Some(Command::UpdateObject{object_id:id.into(),revision:revision.clone(),patch:ObjectPatch{library_inputs:Some(std::collections::BTreeMap::from([(self.ui.binding_key.trim().to_owned(),Some(version))])),..Default::default()}});
+                    }});
+                }
+                if let (Some(cursor),Some(query))=(result["nextCursor"].as_str(),self.feed().binding_query.clone()){if ui.button("More original signal snapshots").clicked(){let res=self.submit(Command::BrowseBindingLibrary{object_id:id.into(),query,cursor:Some(cursor.into()),version_id:None});self.report(res);}}
+            });
+        });
     }
     fn run_modes_ui(&mut self, ui: &mut Ui, id: &str, kind: Kind) {
         egui::CollapsingHeader::new("Strategy validation and run modes").show(ui,|ui|{

@@ -69,6 +69,7 @@ enum Slot {
     RunTable,
     Library,
     LibraryValues,
+    BindingLibrary,
     Packages,
     Validation,
     Task,
@@ -103,6 +104,7 @@ impl Slot {
             ReadRun { .. } => Self::RunPart,
             ReadRunTable { .. } => Self::RunTable,
             ReadLibrary { .. } => Self::Library,
+            BrowseBindingLibrary { .. } => Self::BindingLibrary,
             ReadLibraryValues { .. } => Self::LibraryValues,
             ValidateObject { .. } | ValidateSweep { .. } | ValidateWalk { .. } => Self::Validation,
             ReadTask { .. } => Self::Task,
@@ -184,6 +186,8 @@ pub struct Feed {
     pub detail: Option<ObjectRow>,
     pub object_part: Option<Value>,
     pub source_read: Option<SourceRead>,
+    pub binding_library: Option<Value>,
+    pub binding_query: Option<String>,
     pub object_part_cursor: Option<String>,
     pub kernel: Option<Value>,
     pub last_cell_result: Option<Value>,
@@ -241,6 +245,9 @@ pub(crate) struct UiState {
     pub params: String,
     pub data: String,
     pub run_settings: String,
+    pub binding_search: String,
+    pub binding_key: String,
+    pub binding_version: String,
     pub draft_id: Option<String>,
     pub draft_revision: Option<Revision>,
     pub edit_folder: String,
@@ -1043,6 +1050,7 @@ impl QuantPanel {
                         || patch.params.is_some()
                         || patch.data.is_some()
                         || patch.run.is_some()
+                        || patch.library_inputs.is_some()
                     {
                         return Err(
                             "Save edits first, then switch one supported original research mode"
@@ -1065,6 +1073,7 @@ impl QuantPanel {
                         || patch.params.is_some()
                         || patch.data.is_some()
                         || patch.run.is_some()
+                        || patch.library_inputs.is_some()
                     {
                         return Err(
                             "Save the original signal formula before converting to code".into()
@@ -1088,6 +1097,56 @@ impl QuantPanel {
                             .into(),
                     );
                 }
+                if let Some(bindings) = patch.library_inputs.as_ref() {
+                    if self.draft_dirty
+                        || !current.is_some_and(|o| {
+                            o.kind == Kind::Signal
+                                && o.mode.as_deref() == Some("code")
+                                && o.workspace_id == self.scope.workspace_id
+                        })
+                        || bindings.len() != 1
+                        || patch.mode.is_some()
+                        || patch.write_as_code.is_some()
+                        || patch.code.is_some()
+                        || patch.formula.is_some()
+                        || patch.name.is_some()
+                        || patch.params.is_some()
+                        || patch.data.is_some()
+                        || patch.run.is_some()
+                        || !bindings.iter().all(|(key, vid)| {
+                            !key.trim().is_empty()
+                                && key.len() <= 128
+                                && key.trim() == key
+                                && !key.chars().any(char::is_control)
+                                && match vid {
+                                    None => current.is_some_and(|o| {
+                                        o.extra
+                                            .get("libraryInputs")
+                                            .or_else(|| o.settings.get("libraryInputs"))
+                                            .is_some_and(|b| {
+                                                b.get(key).is_some_and(Value::is_string)
+                                            })
+                                    }),
+                                    Some(id) => {
+                                        !id.is_empty()
+                                            && self.feed.binding_library.as_ref().is_some_and(|b| {
+                                                b["item"]["kind"] == "signal"
+                                                    && field(&b["selectedVersion"], "versionId")
+                                                        == id
+                                                    || b["items"].as_array().is_some_and(|rows| {
+                                                        rows.iter().any(|r| {
+                                                            r["kind"] == "signal"
+                                                                && field(r, "latestVersionId") == id
+                                                        })
+                                                    })
+                                            })
+                                    }
+                                }
+                        })
+                    {
+                        return Err("Choose an exact original signal snapshot version or remove an existing code-Signal binding after saving other edits".into());
+                    }
+                }
                 if patch.name.as_ref().is_some_and(|v| v.trim().is_empty()) {
                     return Err("Name cannot be empty".into());
                 }
@@ -1107,6 +1166,38 @@ impl QuantPanel {
             Command::DeleteObject { object_id } => {
                 if current_id != Some(object_id) || self.draft_dirty {
                     return Err("Open current object and finish edits before deleting".into());
+                }
+            }
+            Command::BrowseBindingLibrary {
+                object_id,
+                query,
+                cursor,
+                version_id,
+            } => {
+                if current_id != Some(object_id)
+                    || !current.is_some_and(|o| {
+                        o.kind == Kind::Signal
+                            && o.mode.as_deref() == Some("code")
+                            && o.workspace_id == self.scope.workspace_id
+                    })
+                    || self.draft_dirty
+                {
+                    return Err("Open a saved code Signal in this workspace to select upstream Library versions".into());
+                }
+                if version_id.as_ref().is_some_and(|id| id.trim().is_empty())
+                    || (version_id.is_some() && (cursor.is_some() || !query.trim().is_empty()))
+                {
+                    return Err("Choose either catalog search or exact version".into());
+                }
+                if cursor.is_some()
+                    && (self.feed.binding_query.as_deref() != Some(query.as_str())
+                        || !self
+                            .feed
+                            .binding_library
+                            .as_ref()
+                            .is_some_and(|v| text(v, "nextCursor") == *cursor))
+                {
+                    return Err("Use the exact upstream catalog cursor and query".into());
                 }
             }
             Command::ValidateObject { object_id, .. } => {
@@ -1797,6 +1888,50 @@ impl QuantPanel {
                     end.clone(),
                     as_of.clone(),
                 ));
+            }
+            BrowseBindingLibrary {
+                object_id,
+                query,
+                cursor,
+                version_id,
+            } => {
+                if !self.feed.detail.as_ref().is_some_and(|o| {
+                    o.object_id == *object_id
+                        && o.kind == Kind::Signal
+                        && o.mode.as_deref() == Some("code")
+                }) {
+                    return Err("Upstream binding target retired".into());
+                }
+                if let Some(id) = version_id {
+                    if field(&v["selectedVersion"], "versionId") != id
+                        || v["item"]["kind"] != "signal"
+                    {
+                        return Err("Original upstream signal version mismatch".into());
+                    }
+                    self.feed.binding_library = Some(v);
+                    self.feed.binding_query = None;
+                } else {
+                    let rows = v["items"]
+                        .as_array()
+                        .filter(|r| r.iter().all(|item| item["kind"] == "signal"))
+                        .ok_or("Invalid upstream signal catalog")?;
+                    if cursor.is_some() {
+                        let mut old = self
+                            .feed
+                            .binding_library
+                            .take()
+                            .ok_or("Missing previous upstream catalog")?;
+                        old["items"]
+                            .as_array_mut()
+                            .ok_or("Invalid previous upstream catalog")?
+                            .extend(rows.clone());
+                        old["nextCursor"] = v["nextCursor"].clone();
+                        self.feed.binding_library = Some(old);
+                    } else {
+                        self.feed.binding_library = Some(v);
+                    }
+                    self.feed.binding_query = Some(query.clone());
+                }
             }
             ReadLibrary {
                 item_id,

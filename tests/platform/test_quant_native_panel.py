@@ -485,6 +485,34 @@ def test_quant_native_workspace_import_original_snapshot(tmp_path: Path):
                 assert selected["sourceKind"]=="import" and selected["canRerun"] is False
                 native.frame()
                 print("QUANT_NATIVE_CSV_IMPORT",json.dumps(dict(preview=preview["counts"],receipt=receipt,calls=native.counts,frames=native.frames),sort_keys=True))
+                out=await native.op(platform,"submit",command=dict(type="create_object",kind="signal",name="Native upstream consumer",folder=None,preset="signal_momentum_20d",copy_of=None))
+                consumer=out["feed"]["detail"]
+                out=await native.op(platform,"submit",command=dict(type="update_object",object_id=consumer["objectId"],revision=revision(consumer),patch={"writeAsCode":True}))
+                consumer=out["feed"]["detail"]
+                def bind(vid,version=consumer):
+                    return dict(type="update_object",object_id=version["objectId"],revision=revision(version),patch={"libraryInputs":{"upstream":vid}})
+                unavailable=native.exchange("submit",command=bind(receipt["versionId"]))
+                assert not unavailable["ok"] and not unavailable["requests"]
+                out=await native.op(platform,"submit",command=dict(type="browse_binding_library",object_id=consumer["objectId"],query="Native imported",cursor=None,version_id=None))
+                rows=out["feed"]["binding_library"]["items"]
+                assert any(r["latestVersionId"]==receipt["versionId"] for r in rows)
+                out=await native.op(platform,"submit",command=dict(type="browse_binding_library",object_id=consumer["objectId"],query="",cursor=None,version_id=receipt["versionId"]))
+                assert out["feed"]["binding_library"]["selectedVersion"]["versionId"]==receipt["versionId"]
+                wrong=native.exchange("submit",command=bind("sv_foreign"))
+                assert not wrong["ok"] and not wrong["requests"]
+                out=await native.op(platform,"submit",command=bind(receipt["versionId"]))
+                bound=out["feed"]["detail"]
+                assert bound["libraryInputs"]["upstream"]==receipt["versionId"]
+                actual_bound=await platform.call("quant.read_object",{"objectId":bound["objectId"],"part":"summary"},workspace=ws)
+                assert actual_bound["libraryInputs"]["upstream"]==receipt["versionId"]
+                assert any(r.get("versionId")==receipt["versionId"] for r in actual_bound["refs"])
+                native.frame()
+                out=await native.op(platform,"submit",command=bind(None,bound))
+                removed=out["feed"]["detail"]
+                actual_unbound=await platform.call("quant.read_object",{"objectId":removed["objectId"],"part":"summary"},workspace=ws)
+                assert not actual_unbound["libraryInputs"].get("upstream")
+                assert not any(r.get("versionId")==receipt["versionId"] for r in actual_unbound["refs"])
+                print("QUANT_NATIVE_UPSTREAM_BINDING",json.dumps(dict(version=receipt["versionId"],before=consumer["version"],bound=bound["version"],removed=removed["version"],refs=actual_bound["refs"],calls=native.counts),sort_keys=True))
             finally:
                 native.close()
     run(scenario())
