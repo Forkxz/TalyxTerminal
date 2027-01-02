@@ -122,6 +122,8 @@ class References:
         return urls
 
     def read(self, reference_id, workspace):
+        if self.store._native_core is not None:
+            return self.store._native_core.reference_read(self.store, reference_id, workspace)
         row = self.store.db.execute("SELECT conversation,value FROM references_data WHERE id=?", (reference_id,)).fetchone()
         if row is None:
             raise ContractError("target_gone", t("This reference is unavailable"))

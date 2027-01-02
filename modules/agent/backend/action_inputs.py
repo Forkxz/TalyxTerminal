@@ -29,6 +29,11 @@ class ListChats(Model):
     offset: Page = 0
 
 
+class ListChatMetadata(Model):
+    op: Literal["list_metadata"]
+    offset: Page = 0
+
+
 class SearchChats(Model):
     op: Literal["search"]
     query: Text
@@ -101,7 +106,7 @@ class ChildStop(Model):
 
 class ChatInput(Model):
     operation: Annotated[
-        ListChats | SearchChats | CreateChat | ReadChat | ChatById | ForkChat
+        ListChats | ListChatMetadata | SearchChats | CreateChat | ReadChat | ChatById | ForkChat
         | UpdateChat | RevertTurn | AttachPaths | FindFiles | Reference | ChildRead | ChildStop, Field(discriminator="op")]
 
 

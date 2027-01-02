@@ -6,8 +6,10 @@ use pyo3::{
 };
 mod bot;
 mod child;
+mod settings_domain;
 use bot::*;
 use child::*;
+use settings_domain::*;
 type O<'p> = Bound<'p, PyAny>;
 type D<'p> = Bound<'p, PyDict>;
 fn sql<'p, P: IntoPyObject<'p>>(s: &O<'p>, query: &str, params: P) -> PyResult<O<'p>> {
@@ -782,7 +784,40 @@ fn talyx_agent_store_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         child_store,
         child_detail,
         child_details,
-        child_delete
+        child_delete,
+        catalog_connection,
+        catalog_model,
+        catalog_put_connection,
+        catalog_put_model,
+        catalog_delete_model,
+        catalog_delete_connection,
+        catalog_models,
+        catalog_connections,
+        catalog_profiles,
+        catalog_profile,
+        catalog_price,
+        catalog_known,
+        catalog_matching,
+        catalog_read_test,
+        catalog_save_test,
+        catalog_invalidate_tests,
+        knowledge_folders,
+        knowledge_bind,
+        knowledge_unbind,
+        knowledge_access,
+        reference_read,
+        usage_settings,
+        usage_group_configure,
+        usage_group_delete,
+        usage_group_ensure,
+        usage_request_insert,
+        usage_request_finish,
+        usage_request_unknown,
+        usage_request_reject,
+        prefs_overrides,
+        prefs_global,
+        prefs_write_override,
+        prefs_write_global
     );
     Ok(())
 }

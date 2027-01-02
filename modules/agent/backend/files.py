@@ -136,6 +136,8 @@ class Files:
                         "(id TEXT PRIMARY KEY, workspace TEXT, path TEXT NOT NULL, writable INTEGER NOT NULL)")
 
     def folders(self, workspace):
+        if self.service.store._native_core is not None:
+            return self.service.store._native_core.knowledge_folders(self, workspace)
         return [dict(row) for row in self.db.execute("SELECT * FROM knowledge_folders WHERE workspace IS NULL OR workspace=? "
                                                     "ORDER BY rowid", (workspace,))]
 
@@ -144,11 +146,15 @@ class Files:
         if not root.is_absolute() or not root.is_dir() or type(writable) is not bool:
             raise ContractError("invalid_input", t("Choose a local folder and its write permission"))
         with self.service.store.transaction():
+            if self.service.store._native_core is not None:
+                return self.service.store._native_core.knowledge_bind(self, uuid4().hex, workspace, str(root.resolve()), writable)
             self.db.execute("INSERT INTO knowledge_folders VALUES (?,?,?,?)",
                             (uuid4().hex, workspace, str(root.resolve()), writable))
 
     def unbind(self, workspace, identity):
         with self.service.store.transaction():
+            if self.service.store._native_core is not None:
+                return self.service.store._native_core.knowledge_unbind(self, workspace, identity)
             if not self.db.execute("DELETE FROM knowledge_folders WHERE id=? AND (workspace IS NULL OR workspace=?)",
                                    (identity, workspace)).rowcount:
                 raise ContractError("not_found", t("The knowledge folder is unavailable"))

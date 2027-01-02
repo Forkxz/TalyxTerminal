@@ -14,6 +14,7 @@ from talyx_sdk.i18n import t
 
 from ..model_settings import ConnectionFields, ModelConfig
 from ..usage import Price
+from ..store import native_core
 from .presets import OFFICIAL_SITES
 from .thinking import plan, schema
 
@@ -67,6 +68,7 @@ def validate(model, value):
 
 class ProviderCatalog:
     def __init__(self, path):
+        self._native_core = native_core()
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -85,12 +87,16 @@ class ProviderCatalog:
         self.db.commit()
 
     def connection(self, connection_id):
+        if self._native_core is not None:
+            return self._native_core.catalog_connection(self, connection_id, ConnectionConfig)
         row = self.db.execute("SELECT config FROM connections WHERE id=?", (connection_id,)).fetchone()
         if row is None:
             raise ContractError("target_gone", t("Model connection no longer exists"))
         return ConnectionConfig.model_validate_json(row[0])
 
     def model(self, model_id):
+        if self._native_core is not None:
+            return self._native_core.catalog_model(self, model_id, ModelConfig)
         row = self.db.execute("SELECT config FROM models WHERE id=?", (model_id,)).fetchone()
         if row is None:
             raise ContractError("target_gone", t("Model no longer exists"))
@@ -98,6 +104,10 @@ class ProviderCatalog:
 
     def put_connection(self, value):
         connection = validate(ConnectionConfig, value)
+        if self._native_core is not None:
+            with self.db:
+                self._native_core.catalog_put_connection(self, connection, ConnectionConfig)
+            return connection.model_dump()
         previous = self.db.execute("SELECT config FROM connections WHERE id=?", (connection.id,)).fetchone()
         if previous is not None:
             old = ConnectionConfig.model_validate_json(previous[0])
@@ -125,17 +135,25 @@ class ProviderCatalog:
         if not profile["contextWindow"]:
             raise ContractError("invalid_input", t("A model requires a context window"), {"missingFields": ["contextWindow"]})
         with self.db:
-            self.db.execute("INSERT OR REPLACE INTO models VALUES (?,?)", (model.id, model.model_dump_json()))
+            if self._native_core is not None:
+                self._native_core.catalog_put_model(self, model)
+            else:
+                self.db.execute("INSERT OR REPLACE INTO models VALUES (?,?)", (model.id, model.model_dump_json()))
         return profile
 
     def delete_model(self, model_id):
         self.model(model_id)
         with self.db:
+            if self._native_core is not None:
+                return self._native_core.catalog_delete_model(self, model_id)
             self.db.execute("DELETE FROM models WHERE id=?", (model_id,))
             self.db.execute("DELETE FROM tests WHERE model_id=?", (model_id,))
 
     def delete_connection(self, connection_id):
         self.connection(connection_id)
+        if self._native_core is not None:
+            with self.db:
+                return self._native_core.catalog_delete_connection(self, connection_id)
         models = [self.model(row[0]) for row in self.db.execute("SELECT id FROM models")]
         if any(model.connectionId == connection_id for model in models):
             raise ContractError("conflict", t("Remove this connection's models before removing the connection"))
@@ -143,14 +161,19 @@ class ProviderCatalog:
             self.db.execute("DELETE FROM connections WHERE id=?", (connection_id,))
 
     def list_connections(self):
+        if self._native_core is not None:
+            return self._native_core.catalog_connections(self)
         return [self.connection(row[0]).model_dump() for row in self.db.execute("SELECT id FROM connections ORDER BY id")]
 
     def list_models(self):
+        if self._native_core is not None:
+            return self._native_core.catalog_models(self)
         return [self.resolve(row[0]) for row in self.db.execute("SELECT id FROM models ORDER BY id")]
 
     def profiles(self, provider, *, offset=0):
         profiles = dict(PROFILES[provider]) if provider in PROFILES else {}
-        profiles.update({row[0]: json.loads(row[1]) for row in self.db.execute("SELECT model,value FROM profiles WHERE provider=?", (provider,))})
+        profiles.update(self._native_core.catalog_profiles(self, provider) if self._native_core is not None else
+                        {row[0]: json.loads(row[1]) for row in self.db.execute("SELECT model,value FROM profiles WHERE provider=?", (provider,))})
         items = sorted(profiles.items())
         return {"items": [{"model": name, "profile": profile} for name, profile in items[offset:offset + 25]],
                 "nextOffset": offset + 25 if offset + 25 < len(items) else None}
@@ -162,7 +185,8 @@ class ProviderCatalog:
 
     def known(self, provider, name):
         return (provider in PROFILES and name in PROFILES[provider] or
-                self.db.execute("SELECT 1 FROM profiles WHERE provider=? AND model=?", (provider, name)).fetchone() is not None)
+                (self._native_core.catalog_known(self, provider, name) if self._native_core is not None else
+                 self.db.execute("SELECT 1 FROM profiles WHERE provider=? AND model=?", (provider, name)).fetchone() is not None))
 
     def match(self, model, connection):
         """The models.dev entry describing a model: the official provider's own, else the same id under any provider."""
@@ -175,7 +199,7 @@ class ProviderCatalog:
         vendor, _, rest = name.partition("/")
         if rest and self.known(vendor, rest):
             return vendor, rest
-        found = {row[0] for row in self.db.execute("SELECT provider FROM profiles WHERE model=?", (name,))}
+        found = set(self._native_core.catalog_matching(self, name)) if self._native_core is not None else {row[0] for row in self.db.execute("SELECT provider FROM profiles WHERE model=?", (name,))}
         found |= {provider for provider, profiles in PROFILES.items() if name in profiles}
         for provider in (connection.providerId, *CANONICAL):
             if provider in found:
@@ -184,6 +208,9 @@ class ProviderCatalog:
 
     def profile(self, provider, name):
         bundled = PROFILES[provider][name] if provider in PROFILES and name in PROFILES[provider] else {}
+        if self._native_core is not None:
+            value = self._native_core.catalog_profile(self, provider, name)
+            return {**bundled, **value} if value is not None else dict(bundled)
         row = self.db.execute("SELECT value FROM profiles WHERE provider=? AND model=?", (provider, name)).fetchone()
         return {**bundled, **json.loads(row[0])} if row is not None else dict(bundled)
 
@@ -205,8 +232,11 @@ class ProviderCatalog:
     def resolve(self, model_id=None, *, model=None, billing=False):
         model = self.model(model_id) if model is None else model
         provider, name, profile, thinking = self._described(model)
-        price_row = self.db.execute("SELECT value FROM prices WHERE provider=? AND model=?", (provider, name)).fetchone()
-        price = model.price if model.price is not None else json.loads(price_row[0]) if price_row else None
+        if self._native_core is not None:
+            price = model.price if model.price is not None else self._native_core.catalog_price(self, provider, name)
+        else:
+            price_row = self.db.execute("SELECT value FROM prices WHERE provider=? AND model=?", (provider, name)).fetchone()
+            price = model.price if model.price is not None else json.loads(price_row[0]) if price_row else None
         if price is not None:
             price = {**price, "multiplier": model.priceMultiplier}
         window = model.contextWindow or profile.get("max_input_tokens")
@@ -234,6 +264,9 @@ class ProviderCatalog:
         return hashlib.sha256(json.dumps(value).encode()).hexdigest()
 
     def save_test(self, model_id, fingerprint, result):
+        if self._native_core is not None:
+            with self.db:
+                return self._native_core.catalog_save_test(self, model_id, fingerprint, result)
         if self.fingerprint(model_id) != fingerprint:
             raise ContractError("conflict", t("Model settings changed during the connection test"))
         with self.db:
@@ -242,11 +275,16 @@ class ProviderCatalog:
     def credentials_changed(self, connection_id):
         """Call after the credential authority replaces a key at the same reference."""
         self.connection(connection_id)
+        if self._native_core is not None:
+            with self.db:
+                return self._native_core.catalog_invalidate_tests(self, connection_id)
         model_ids = [row[0] for row in self.db.execute("SELECT id FROM models") if self.model(row[0]).connectionId == connection_id]
         with self.db:
             self.db.executemany("DELETE FROM tests WHERE model_id=?", [(model_id,) for model_id in model_ids])
 
     def read_test(self, model_id):
+        if self._native_core is not None:
+            return self._native_core.catalog_read_test(self, model_id)
         row = self.db.execute("SELECT fingerprint,result FROM tests WHERE model_id=?", (model_id,)).fetchone()
         if row is None or row[0] != self.test_fingerprint(model_id):
             return {"state": "not_tested", "checks": {}}

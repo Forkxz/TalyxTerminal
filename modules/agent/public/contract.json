@@ -205,6 +205,11 @@
        "read"
       ]
      },
+     "list_metadata": {
+      "effects": [
+       "read"
+      ]
+     },
      "search": {
       "effects": [
        "read"
@@ -794,6 +799,7 @@
        "find_files": "#/$defs/FindFiles",
        "fork": "#/$defs/ForkChat",
        "list": "#/$defs/ListChats",
+       "list_metadata": "#/$defs/ListChatMetadata",
        "permission_rules": "#/$defs/ChatById",
        "read": "#/$defs/ReadChat",
        "reference": "#/$defs/Reference",
@@ -806,6 +812,9 @@
      "oneOf": [
       {
        "$ref": "#/$defs/ListChats"
+      },
+      {
+       "$ref": "#/$defs/ListChatMetadata"
       },
       {
        "$ref": "#/$defs/SearchChats"
@@ -1489,6 +1498,27 @@
     "itemId"
    ],
    "title": "ForkChat",
+   "type": "object"
+  },
+  "ListChatMetadata": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "list_metadata",
+     "title": "Op",
+     "type": "string"
+    },
+    "offset": {
+     "default": 0,
+     "minimum": 0,
+     "title": "Offset",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "op"
+   ],
+   "title": "ListChatMetadata",
    "type": "object"
   },
   "ListChats": {

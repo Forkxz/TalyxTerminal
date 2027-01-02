@@ -14,6 +14,69 @@ impl Scope {
         !self.workspace_id.is_empty() && !self.panel_id.is_empty() && self.generation != 0
     }
 }
+/// Shell executes a navigation intent only after verifying the still-current
+/// original scope. No native browser, OS file, panel or provider calls.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum NavigationTarget {
+    Panel {
+        panel_type: String,
+        panel_id: String,
+    },
+    Object {
+        module: String,
+        panel_type: String,
+        object_id: String,
+    },
+    Source {
+        url: String,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigationIntent {
+    pub scope: Scope,
+    pub conversation_id: String,
+    pub target: NavigationTarget,
+}
+fn source_target(url: &str) -> Option<NavigationTarget> {
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(NavigationTarget::Source {
+        url: parsed.to_string(),
+    })
+}
+fn exact_target(v: &Value, kind: &str) -> Option<NavigationTarget> {
+    let required = |key: &str| {
+        v.get(key)?
+            .as_str()
+            .filter(|x| !x.is_empty())
+            .map(str::to_owned)
+    };
+    match kind {
+        "source" => source_target(v.get("url")?.as_str()?),
+        "panel" => Some(NavigationTarget::Panel {
+            panel_type: required("type")?,
+            panel_id: required("panelId")?,
+        }),
+        "object" => Some(NavigationTarget::Object {
+            module: required("module")?,
+            panel_type: required("panelType")?,
+            object_id: required("objectId")?,
+        }),
+        _ => None,
+    }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -179,6 +242,18 @@ enum Pending {
     ChatFork {
         chat: String,
     },
+    ChatRewrite {
+        chat: String,
+    },
+    Reference {
+        chat: String,
+        card: String,
+        reference: Value,
+        epoch: u64,
+    },
+    OpenAttachment {
+        chat: String,
+    },
     ChildRead {
         chat: String,
         child: String,
@@ -338,6 +413,7 @@ pub struct AgentController {
     pub conversations: Vec<Value>,
     pub snapshot: Option<Snapshot>,
     pub child_thread: Option<ChildThread>,
+    navigation: Vec<NavigationIntent>,
     selected_child: Option<String>,
     child_epoch: u64,
     child_dirty: bool,
@@ -378,6 +454,7 @@ impl AgentController {
             conversations: vec![],
             snapshot: None,
             child_thread: None,
+            navigation: vec![],
             selected_child: None,
             child_epoch: 0,
             child_dirty: false,
@@ -491,6 +568,7 @@ impl AgentController {
     /// presence messages using the still-authorized old owner, never the new scope.
     pub fn leave(&mut self) {
         self.close_child();
+        self.navigation.clear();
         self.presence(false, false);
     }
     pub fn set_mode(&mut self, mode: Mode) {
@@ -504,6 +582,7 @@ impl AgentController {
             self.issue_bot_presence(None);
         }
         self.close_child();
+        self.navigation.clear();
         self.snapshot = None;
         self.selected_bot = None;
         self.bot_thread = None;
@@ -542,6 +621,7 @@ impl AgentController {
         self.permission_rules.clear();
         self.last_export = None;
         self.close_child();
+        self.navigation.clear();
         self.snapshot = None;
         self.sync_dirty = false;
         self.state.mode = Some(Mode::Chats);
@@ -1250,6 +1330,156 @@ impl AgentController {
         );
         true
     }
+    pub fn take_navigation(&mut self) -> Vec<NavigationIntent> {
+        std::mem::take(&mut self.navigation)
+    }
+    fn card_by_id(&self, card: &str) -> Option<&Value> {
+        self.snapshot
+            .as_ref()?
+            .cards
+            .iter()
+            .find(|v| id(v) == Some(card))
+    }
+    fn enqueue_navigation(&mut self, chat: String, target: NavigationTarget) {
+        self.navigation.push(NavigationIntent {
+            scope: self.scope.clone(),
+            conversation_id: chat,
+            target,
+        });
+    }
+    pub fn open_reference(&mut self, card: &str, reference: &str) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        let Some(bound) = self
+            .card_by_id(card)
+            .and_then(|v| v.get("references"))
+            .and_then(Value::as_array)
+            .and_then(|refs| refs.iter().find(|r| id(r) == Some(reference)))
+            .cloned()
+        else {
+            return false;
+        };
+        if str_at(&bound, "workspaceId") != Some(&self.scope.workspace_id)
+            || bound
+                .get("target")
+                .and_then(|v| exact_target(v, str_at(&bound, "kind")?))
+                .is_none()
+        {
+            return false;
+        }
+        if self.any(|p| matches!(p, Pending::Reference { .. })) {
+            return false;
+        }
+        self.chat_req(
+            Pending::Reference {
+                chat,
+                card: card.into(),
+                reference: bound,
+                epoch: self.child_epoch,
+            },
+            "reference",
+            json!({"referenceId":reference}),
+        );
+        true
+    }
+    pub fn open_source(&mut self, card: &str, url: &str) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if !self
+            .card_by_id(card)
+            .and_then(|v| v.get("sources"))
+            .and_then(Value::as_array)
+            .is_some_and(|sources| {
+                sources
+                    .iter()
+                    .any(|source| str_at(source, "url") == Some(url))
+            })
+        {
+            return false;
+        }
+        let Some(target) = source_target(url) else {
+            return false;
+        };
+        self.enqueue_navigation(chat, target);
+        true
+    }
+    pub fn open_card_target(&mut self, card: &str, index: Option<usize>) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        let Some(v) = self.card_by_id(card) else {
+            return false;
+        };
+        let target = if let Some(i) = index {
+            if str_at(v, "type") != Some("changes") {
+                return false;
+            }
+            v.get("items")
+                .and_then(Value::as_array)
+                .and_then(|rows| rows.get(i))
+                .and_then(|v| v.get("openTarget"))
+        } else {
+            if !matches!(str_at(v, "type"), Some("task" | "result" | "summary")) {
+                return false;
+            }
+            v.get("openTarget")
+        };
+        let Some(target) = target.and_then(|v| exact_target(v, "object")) else {
+            return false;
+        };
+        self.enqueue_navigation(chat, target);
+        true
+    }
+    pub fn open_attachment(&mut self, card: &str, attachment: &str) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if attachment.is_empty()
+            || !attachment
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            || !self
+                .card_by_id(card)
+                .and_then(|v| v.get("materials"))
+                .and_then(Value::as_array)
+                .is_some_and(|rows| rows.iter().any(|v| id(v) == Some(attachment)))
+            || self.any(|p| matches!(p, Pending::OpenAttachment { .. }))
+        {
+            return false;
+        }
+        self.chat_req(
+            Pending::OpenAttachment { chat: chat.clone() },
+            "open_file",
+            json!({"conversationId":chat,"path":format!("/attachments/{attachment}")}),
+        );
+        true
+    }
+    pub fn rewrite_chat(&mut self, card: &str, text: &str, undo_changes: bool) -> bool {
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        if text.trim().is_empty()
+            || text.chars().count() > 100000
+            || !self.card_by_id(card).is_some_and(|v| {
+                str_at(v, "type") == Some("answer") && str_at(v, "role") == Some("user")
+            })
+            || self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| bool_at(&s.conversation["activity"], "running"))
+            || self.any(|p| matches!(p, Pending::ChatRewrite { .. }))
+        {
+            return false;
+        }
+        self.chat_req(
+            Pending::ChatRewrite { chat: chat.clone() },
+            "rewrite",
+            json!({"conversationId":chat,"itemId":card,"text":text,"undoChanges":undo_changes}),
+        );
+        true
+    }
     pub fn fork_chat(&mut self, item: &str) -> bool {
         let Some(chat) = self.selected.clone() else {
             return false;
@@ -1471,6 +1701,11 @@ impl AgentController {
                 return Ok(());
             }
         }
+        if let Pending::Reference { chat, epoch, .. } = &p {
+            if self.selected.as_deref() != Some(chat) || self.child_epoch != *epoch {
+                return Ok(());
+            }
+        }
         let value = match r.result {
             Ok(v) => v,
             Err(e) => {
@@ -1655,6 +1890,7 @@ impl AgentController {
                     s.watermark = seq;
                 }
                 if rewind {
+                    self.navigation.clear();
                     self.close_child();
                     self.snapshot = None;
                     self.read_chat(chat, None);
@@ -1875,6 +2111,7 @@ impl AgentController {
                     // The pre-delete presence ACK already released the old
                     // focus. Do not issue any further request to the gone id.
                     self.selected = None;
+                    self.navigation.clear();
                     self.close_child();
                     self.snapshot = None;
                     self.state.conversation_id = None;
@@ -2005,6 +2242,53 @@ impl AgentController {
                     // Stop receipt is not a projection. Refresh original parent and child.
                     self.refresh_current();
                     self.read_child(self.child_thread.as_ref().map(|t| t.cursor).unwrap_or(0));
+                }
+            }
+            Pending::ChatRewrite { chat } => {
+                if !valid_owned(&value, &self.scope, Some(&chat)) {
+                    return Err("Invalid rewrite receipt".into());
+                }
+                if self.selected.as_deref() == Some(&chat) {
+                    self.close_child();
+                    self.refresh_current();
+                }
+                self.refresh_list();
+            }
+            Pending::Reference {
+                chat,
+                card,
+                reference,
+                epoch,
+            } => {
+                if self.selected.as_deref() != Some(&chat) || self.child_epoch != epoch {
+                    return Ok(());
+                }
+                let still_bound = self
+                    .card_by_id(&card)
+                    .and_then(|v| v.get("references"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|refs| refs.contains(&reference));
+                if !still_bound {
+                    return Ok(());
+                }
+                if id(&value) != id(&reference)
+                    || str_at(&value, "workspaceId") != Some(&self.scope.workspace_id)
+                    || value.get("target") != reference.get("target")
+                    || str_at(&value, "kind") != str_at(&reference, "kind")
+                {
+                    return Err("Foreign or changed reference receipt".into());
+                }
+                let target = value
+                    .get("target")
+                    .and_then(|v| exact_target(v, str_at(&value, "kind")?))
+                    .ok_or("Invalid reference target")?;
+                self.enqueue_navigation(chat, target);
+            }
+            Pending::OpenAttachment { chat } => {
+                // Original file authority already processed the explicit request.
+                // No native path, local state or OS action.
+                if self.selected.as_deref() != Some(&chat) {
+                    return Ok(());
                 }
             }
             Pending::ChatQueue { chat, text } => {

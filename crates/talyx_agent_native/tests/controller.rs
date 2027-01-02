@@ -332,3 +332,129 @@ fn child_thread_only_accepts_current_owner_and_monotonic_pages() {
     assert!(c.select_conversation("other"));
     assert!(c.selected_child().is_none());
 }
+
+#[test]
+fn rich_navigation_is_exact_card_bound_scoped_and_nonexecuting() {
+    let mut c = start();
+    c.refresh_current();
+    let events = find(&c.take_requests(), "events");
+    let reference = json!({"id":"r1","workspaceId":"workspace","kind":"source","target":{"url":"https://example.invalid/observed"},"label":"Source"});
+    let answer = json!({"id":"answer","type":"answer","role":"assistant","text":"[[ref:r1]]",
+        "references":[reference.clone()],"sources":[{"url":"https://example.invalid/observed"},{"url":"https://u:p@example.invalid/unsafe"}]});
+    let user = json!({"id":"user","type":"answer","role":"user","text":"original","materials":[{"id":"fixture-attachment","name":"fixture.txt"}]});
+    let summary = json!({"id":"summary","type":"summary","openTarget":{"module":"fixture","panelType":"fixture.panel","objectId":"synthetic"}});
+    let rows:Vec<_>=[answer,user,summary].into_iter().enumerate().map(|(n,card)|json!({
+        "conversationId":"actual","workspaceId":"workspace","seq":6+n,"type":"card","turnId":"t","payload":card,
+        "activity":{"running":false,"waitingApproval":false}
+    })).collect();
+    feed(&mut c, &events, json!({"items":rows,"nextAfter":null})).unwrap();
+    assert!(!c.open_reference("answer", "unknown"));
+    assert!(!c.open_source("answer", "https://unobserved.invalid/"));
+    assert!(!c.open_source("answer", "https://u:p@example.invalid/unsafe"));
+    assert!(c.open_reference("answer", "r1"));
+    let req = find(&c.take_requests(), "reference");
+    assert_eq!(req.value, json!({"referenceId":"r1"}));
+    let mut changed = reference.clone();
+    changed["target"]["url"] = json!("https://other.invalid");
+    assert!(feed(&mut c, &req, changed).is_err());
+    assert!(c.take_navigation().is_empty());
+    assert!(c.open_reference("answer", "r1"));
+    let req = find(&c.take_requests(), "reference");
+    feed(&mut c, &req, reference.clone()).unwrap();
+    let nav = c.take_navigation();
+    assert_eq!(nav.len(), 1);
+    assert_eq!(nav[0].scope, scope());
+    assert_eq!(nav[0].conversation_id, "actual");
+    assert!(
+        matches!(&nav[0].target,NavigationTarget::Source{url} if url=="https://example.invalid/observed")
+    );
+    assert!(c.open_card_target("summary", None));
+    assert!(
+        matches!(&c.take_navigation()[0].target,NavigationTarget::Object{module,..} if module=="fixture")
+    );
+    assert!(!c.open_attachment("user", "../../not-allowed"));
+    assert!(c.open_attachment("user", "fixture-attachment"));
+    let req = find(&c.take_requests(), "open_file");
+    assert_eq!(
+        req.value,
+        json!({"conversationId":"actual","path":"/attachments/fixture-attachment"})
+    );
+    assert!(!c.rewrite_chat("answer", "not a user message", false));
+    assert!(c.rewrite_chat("user", "edited", false));
+    let req = find(&c.take_requests(), "rewrite");
+    assert_eq!(
+        req.value,
+        json!({"conversationId":"actual","itemId":"user","text":"edited","undoChanges":false})
+    );
+    // No mutation or provider execution in reducer.
+    assert_eq!(
+        c.snapshot
+            .as_ref()
+            .unwrap()
+            .cards
+            .iter()
+            .find(|x| x["id"] == "user")
+            .unwrap()["text"],
+        "original"
+    );
+    assert!(c.open_reference("answer", "r1"));
+    let req = find(&c.take_requests(), "reference");
+    assert!(c.select_conversation("other"));
+    assert!(feed(&mut c, &req, reference).is_ok());
+    assert!(c.take_navigation().is_empty());
+}
+
+#[test]
+fn rich_markdown_parser_keeps_html_literal_and_original_block_dialect() {
+    use talyx_agent_native::markdown::{Block, Inline, blocks, inlines};
+    let parsed = blocks(
+        "## Heading\n\n**bold** and *italic* [citation:3]\n\n- item\n- another\n\n| A | B |\n| -- | -- |\n| 1 | 2 |\n\n> quoted\n\n```text\n<script>literal</script>\n```\n\n---",
+    );
+    assert!(matches!(&parsed[0],Block::Heading(t) if t=="Heading"));
+    assert!(
+        parsed
+            .iter()
+            .any(|v| matches!(v,Block::List{items,..} if items.len()==2))
+    );
+    assert!(
+        parsed
+            .iter()
+            .any(|v| matches!(v,Block::Table{headers,rows} if headers.len()==2 && rows.len()==1))
+    );
+    assert!(
+        parsed
+            .iter()
+            .any(|v| matches!(v,Block::Code(t) if t=="<script>literal</script>"))
+    );
+    assert!(parsed.iter().any(|v| matches!(v, Block::Rule)));
+    let parts = inlines("**bold** *em* `code` [[ref:observed]] [label](https://example.invalid/)");
+    assert!(
+        parts
+            .iter()
+            .any(|v| matches!(v,Inline::Strong(t) if t=="bold"))
+    );
+    assert!(
+        parts
+            .iter()
+            .any(|v| matches!(v,Inline::Emphasis(t) if t=="em"))
+    );
+    assert!(
+        parts
+            .iter()
+            .any(|v| matches!(v,Inline::Code(t) if t=="code"))
+    );
+    assert!(
+        parts
+            .iter()
+            .any(|v| matches!(v,Inline::Reference(t) if t=="observed"))
+    );
+    assert!(
+        parts
+            .iter()
+            .any(|v| matches!(v,Inline::Link{url,..} if url=="https://example.invalid/"))
+    );
+    assert_eq!(
+        inlines("<script>literal</script>"),
+        vec![Inline::Text("<script>literal</script>".into())]
+    );
+}

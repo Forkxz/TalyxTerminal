@@ -34,6 +34,34 @@ fn main() {
                     }
                 }
                 "select" => accepted = json!(c.select_conversation(v["id"].as_str().unwrap())),
+                "openReference" => {
+                    accepted = json!(
+                        c.open_reference(v["card"].as_str().unwrap(), v["id"].as_str().unwrap())
+                    )
+                }
+                "openSource" => {
+                    accepted = json!(
+                        c.open_source(v["card"].as_str().unwrap(), v["url"].as_str().unwrap())
+                    )
+                }
+                "openTarget" => {
+                    accepted = json!(c.open_card_target(
+                        v["card"].as_str().unwrap(),
+                        v.get("index").and_then(Value::as_u64).map(|n| n as usize)
+                    ))
+                }
+                "openAttachment" => {
+                    accepted = json!(
+                        c.open_attachment(v["card"].as_str().unwrap(), v["id"].as_str().unwrap())
+                    )
+                }
+                "rewrite" => {
+                    accepted = json!(c.rewrite_chat(
+                        v["card"].as_str().unwrap(),
+                        v["text"].as_str().unwrap(),
+                        v["undoChanges"].as_bool().unwrap()
+                    ))
+                }
                 "selectChild" => accepted = json!(c.select_child(v["id"].as_str().unwrap())),
                 "closeChild" => c.close_child(),
                 "stopChild" => accepted = json!(c.stop_child(v["id"].as_str().unwrap())),
@@ -147,7 +175,7 @@ fn main() {
             }
         }
         let c = controller.as_mut().unwrap();
-        let output = json!({"requests":c.take_requests(),"accepted":accepted,"error":error,"shapes":shapes,
+        let output = json!({"requests":c.take_requests(),"navigation":c.take_navigation(),"accepted":accepted,"error":error,"shapes":shapes,
             "state":c.capture_state(),"selected":c.selected(),"selectedBot":c.selected_bot(),"selectedChild":c.selected_child(),"childThread":c.child_thread,
             "conversations":c.conversations,"snapshot":c.snapshot,"bots":c.bots,"botThread":c.bot_thread,"busy":c.busy(),"files":c.files,"attachments":c.current_attachments(),"rules":c.permission_rules,"search":c.search_matches,"lastExport":c.last_export});
         writeln!(out, "{output}").unwrap();

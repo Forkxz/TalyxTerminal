@@ -16,6 +16,8 @@ pub struct AgentPane {
     chat_delete_confirm: Option<String>,
     revert_confirm: Option<(String, bool)>,
     child_stop_confirm: Option<String>,
+    rewrite_editor: Option<(String, String)>,
+    rewrite_undo: bool,
     show_permissions: bool,
     show_archived: bool,
     rename: String,
@@ -108,7 +110,7 @@ impl AgentPane {
             Mode::Bots => self.bots(ui, c),
         }
         ui.separator();
-        ui.small("Native Agent • original execution and permissions • remaining settings, attachments, advanced event routines in legacy Agent");
+        ui.small("Native Agent • original execution and permissions • advanced provider and event workflows remain original");
     }
     fn chats(&mut self, ui: &mut Ui, c: &mut AgentController) {
         let rows = c.conversations.clone();
@@ -561,22 +563,61 @@ impl AgentPane {
                 "answer" => {
                     let role = text(card, "role");
                     heading(ui, if role == "user" { "You" } else { "Agent" });
-                    ui.label(text(card, "text"));
+                    if role == "user" {
+                        ui.label(text(card, "text"));
+                    } else {
+                        crate::markdown::render(ui, &text(card, "text"), card, c);
+                    }
                     if ui.button("Fork chat from message").clicked() {
                         c.fork_chat(&id);
                     }
+                    if role == "user" {
+                        if self.rewrite_editor.as_ref().is_some_and(|(k, _)| k == &id) {
+                            let mut confirmed = false;
+                            let mut cancelled = false;
+                            if let Some((_, draft)) = &mut self.rewrite_editor {
+                                ui.add(TextEdit::multiline(draft).desired_rows(3));
+                                ui.checkbox(&mut self.rewrite_undo, "Undo later original changes");
+                                ui.colored_label(
+                                    Color32::YELLOW,
+                                    "Rewind this conversation and send the edited message again?",
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui.button("Confirm edit and resend").clicked() {
+                                        confirmed = c.rewrite_chat(&id, draft, self.rewrite_undo);
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        cancelled = true;
+                                    }
+                                });
+                            }
+                            if confirmed || cancelled {
+                                self.rewrite_editor = None;
+                            }
+                        } else if ui.button("Edit and resend…").clicked() {
+                            self.rewrite_editor = Some((id.clone(), text(card, "text")));
+                            self.rewrite_undo = false;
+                        }
+                    }
                     if let Some(files) = card.get("materials").and_then(Value::as_array) {
                         for file in files {
-                            ui.small(format!("Attachment: {}", text(file, "name")));
+                            if ui
+                                .link(format!("Attachment: {}", text(file, "name")))
+                                .clicked()
+                            {
+                                c.open_attachment(&id, &text(file, "id"));
+                            }
                         }
                     }
                     if let Some(sources) = card.get("sources").and_then(Value::as_array) {
                         for source in sources {
-                            ui.small(format!(
-                                "Source: {} — {}",
-                                text(source, "title"),
-                                text(source, "url")
-                            ));
+                            let url = text(source, "url");
+                            if ui
+                                .link(format!("Source: {}", text(source, "title")))
+                                .clicked()
+                            {
+                                c.open_source(&id, &url);
+                            }
                         }
                     }
                 }
@@ -692,9 +733,40 @@ impl AgentPane {
                     if !sub.is_empty() {
                         ui.label(sub);
                     }
+                    if let Some(items) = card.get("keyNumbers").and_then(Value::as_array) {
+                        for item in items {
+                            ui.label(format!(
+                                "{}: {} {}",
+                                text(item, "label"),
+                                text(item, "value"),
+                                text(item, "unit")
+                            ));
+                        }
+                    }
+                    if card.get("openTarget").is_some_and(Value::is_object)
+                        && ui.button("Open original target").clicked()
+                    {
+                        c.open_card_target(&id, None);
+                    }
                 }
                 "changes" => {
                     heading(ui, "Changes");
+                    if let Some(items) = card.get("items").and_then(Value::as_array) {
+                        for (index, item) in items.iter().enumerate() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(format!(
+                                    "{} · {}",
+                                    text(item, "label"),
+                                    text(item, "kind")
+                                ));
+                                if item.get("openTarget").is_some_and(Value::is_object)
+                                    && ui.button("Open").clicked()
+                                {
+                                    c.open_card_target(&id, Some(index));
+                                }
+                            });
+                        }
+                    }
                     let turn = text(card, "turnId");
                     let redo = truth(card, "undone");
                     if !turn.is_empty() {

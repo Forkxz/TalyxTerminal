@@ -2,7 +2,8 @@
 
 This independent PyO3 extension implements the existing Agent conversation/turn/card
 and approval journal read and mutation operations, including call receipts and
-send-request idempotency, plus Bot/group durable directory, lines, messages, routines and queued-wake domain plus ChildRuns journal. It is not a model, provider, policy engine, MCP
+send-request idempotency, plus Bot/group durable directory, lines, messages, routines and queued-wake domain plus ChildRuns journal, settings/catalog/preferences/knowledge and usage
+journal data. It is not a model, provider, policy engine, MCP
 implementation or replacement Host.
 
 ## Ownership and compatibility
@@ -39,6 +40,18 @@ implementation or replacement Host.
   pages of 50 and deletion through the original transaction. Original usage
   and parent runtime-card projection remain the authority; ChildDisplay's
   actual model execution, interrupt and task cancellation remain Python.
+* Native settings data functions operate on the actual original
+  `models.sqlite`, `usage.sqlite` and conversation/knowledge/reference store.
+  Model/connection schema validation, profile resolution and actual provider
+  credentials remain original; Rust handles scoped read/validated write and
+  catalog dependency/test-record mutation. Usage keeps original RLock,
+  transaction, Decimal pricing, rate conversion and admission policy; Rust
+  handles request/context insertion, final/unknown/rejected records and
+  versioned group budget storage. Knowledge paths and filesystem permission
+  enforcement stay in original Files and SDK; only existing grant/list/
+  revoke/access data is native. Defaults read/write preserves original
+  validation/merging. Existing Shell bounded read-only list_metadata is
+  identical and does not read other journal tables.
 * Rust neither issues a tool call nor replays/executes an approval. A returned
   decision is durable data interpreted only by the existing execution bridge;
   original service checks remain authoritative.
@@ -66,6 +79,8 @@ TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
 python crates/talyx_agent_store_native/tests/bot_differential.py "$CARGO_TARGET_DIR/python"
 TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
 python crates/talyx_agent_store_native/tests/child_differential.py "$CARGO_TARGET_DIR/python"
+TALYX_NATIVE_DISPOSABLE_AGENT=yes PYTHONPATH="$PWD:$PWD/sdk" \
+python crates/talyx_agent_store_native/tests/settings_differential.py "$CARGO_TARGET_DIR/python"
 ```
 
 The oracle drives isolated original and native databases with deterministic
@@ -82,6 +97,11 @@ The ChildRuns oracle uses synthetic inactive records and actual original
 ChildRuns methods, proving identical sorted SQLite journals, exact parent and
 workspace refusal, detail cursor/step/business state, rollback and cleanup;
 original stop state only, no child middleware or provider executes.
+The settings oracle drives model and usage records, original scope/version/
+site/identity refusals, Decimal pricing and budget admission, synthetic
+knowledge grants, reference lookup, original metadata projection under
+SQLite read-only authorizer, and exact raw DB rows; no real credentials,
+provider requests, external rate fetch or user files.
 
 The existing native UI actual Host fixture can use the extension through the
 official worker in its temporary module root; the exact extension import and
@@ -100,7 +120,7 @@ state machines, and original private routes are exercised with all external
 network denied by the worker fixture audit. No provider credentials, actual
 tools or real user data are used.
 
-Actual migration status is conversation, Bot durable-record/scheduling, and child journal domains only. Remaining Python
+Actual migration status is conversation, Bot durable-record/scheduling, child journal, and settings/catalog/accounting/knowledge data domains only. Remaining Python
 execution, provider engines and original Host/SDK are intentionally retained and
 no performance improvement or whole Agent rewrite is claimed. macOS and
 Windows packaging/runtime qualification remains to be done.

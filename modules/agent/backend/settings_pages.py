@@ -62,10 +62,13 @@ async def page_request(service, operation, args, workspace):
         if type(args.get("writable")) is not bool:
             raise ContractError("invalid_input", t("Choose a knowledge folder access level"))
         with service.store.transaction():
-            row = service.store.db.execute("UPDATE knowledge_folders SET writable=? WHERE id=? AND (workspace IS NULL OR workspace=?)",
-                                           (args["writable"], args["id"], workspace))
-            if not row.rowcount:
-                raise ContractError("not_found", t("This knowledge folder is unavailable"))
+            if service.store._native_core is not None:
+                service.store._native_core.knowledge_access(service.store, workspace, args["id"], args["writable"])
+            else:
+                row = service.store.db.execute("UPDATE knowledge_folders SET writable=? WHERE id=? AND (workspace IS NULL OR workspace=?)",
+                                               (args["writable"], args["id"], workspace))
+                if not row.rowcount:
+                    raise ContractError("not_found", t("This knowledge folder is unavailable"))
     workspace_name = None
     if workspace:
         try:

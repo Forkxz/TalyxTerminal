@@ -17,6 +17,7 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from .context import CURRENT_USAGE
+from ..store import native_core
 
 UNLIMITED = "unlimited"  # A budget policy value, never a monetary amount.
 CURRENCY_CODE = re.compile(r"^[A-Z]{3}$")
@@ -77,6 +78,7 @@ class Price:
 
 class UsageLedger:
     def __init__(self, path, *, timezone_name="Asia/Singapore"):
+        self._native_core = native_core()
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
@@ -113,6 +115,10 @@ class UsageLedger:
                 raise ValueError("Invalid group limit")
         except (ValueError, TypeError, ArithmeticError) as error:
             raise ContractError("invalid_input", t("Group limit must be a finite non-negative amount")) from error
+        if self._native_core is not None:
+            with self.lock, self.db:
+                self._native_core.usage_group_configure(self, group_id, workspace_id, amount, expected_version, currency, UNLIMITED)
+            return self.group_status(group_id)
         with self.lock, self.db:
             row = self.db.execute("SELECT * FROM group_budgets WHERE id=?", (group_id,)).fetchone()
             if expected_version != (row["version"] if row else 0) or row and row["workspace_id"] != workspace_id:
@@ -125,6 +131,8 @@ class UsageLedger:
     def delete_groups(self, workspace_id, group_id=None):
         """A deleted bot's budget, or every bot budget of a deleted workspace."""
         with self.lock, self.db:
+            if self._native_core is not None:
+                return self._native_core.usage_group_delete(self, workspace_id, group_id)
             self.db.execute("DELETE FROM group_budgets WHERE workspace_id=? AND (? IS NULL OR id=?)", (workspace_id, group_id, group_id))
 
     def ensure_group_budgets(self, groups) -> int:
@@ -138,6 +146,8 @@ class UsageLedger:
             return 0
         with self.lock, self.db:
             currency = self.settings()["currency"]
+            if self._native_core is not None:
+                return self._native_core.usage_group_ensure(self, pairs, currency, UNLIMITED)
             inserted = 0
             for gid, ws_id in pairs:
                 cur = self.db.execute(
@@ -220,6 +230,8 @@ class UsageLedger:
 
     def settings(self):
         with self.lock:
+            if self._native_core is not None:
+                return self._native_core.usage_settings(self)
             return json.loads(self.db.execute("SELECT value FROM settings WHERE id=1").fetchone()[0])
 
     def paused_groups(self) -> set[tuple[str, str]]:
@@ -363,15 +375,19 @@ class UsageLedger:
             if failure is not None and failure.code == "budget_exceeded" and group is not None and group["paused_month"] != month:
                 self.db.execute("UPDATE group_budgets SET paused_month=?,reason='budget_exceeded' WHERE id=?", (month, context.group_id))
             if failure is None:
-                self.db.execute("INSERT INTO requests VALUES (?,?,?,?,NULL,'started',NULL,?,?,?,NULL,'[]')",
-                    (request_id, connection_id, model_id, now, json.dumps(units), json.dumps(asdict(price)) if price else None,
-                     price.currency if price else None))
-                self.db.execute(
-                    "INSERT INTO request_context (request_id, workspace_id, conversation_id, group_id, work_run_id, child_run_id, unattended) "
-                    "VALUES (?,?,?,?,?,?,?)",
-                    (request_id, context.workspace_id, context.conversation_id, context.group_id,
-                     context.work_run_id, context.child_run_id, context.unattended),
-                )
+                if self._native_core is not None:
+                    self._native_core.usage_request_insert(self, request_id, connection_id, model_id, now,
+                        json.dumps(units), json.dumps(asdict(price)) if price else None, price.currency if price else None, context)
+                else:
+                    self.db.execute("INSERT INTO requests VALUES (?,?,?,?,NULL,'started',NULL,?,?,?,NULL,'[]')",
+                        (request_id, connection_id, model_id, now, json.dumps(units), json.dumps(asdict(price)) if price else None,
+                         price.currency if price else None))
+                    self.db.execute(
+                        "INSERT INTO request_context (request_id, workspace_id, conversation_id, group_id, work_run_id, child_run_id, unattended) "
+                        "VALUES (?,?,?,?,?,?,?)",
+                        (request_id, context.workspace_id, context.conversation_id, context.group_id,
+                         context.work_run_id, context.child_run_id, context.unattended),
+                    )
         if failure is not None:
             raise failure
         return True
@@ -405,9 +421,13 @@ class UsageLedger:
             price = Price(**json.loads(row["price"])) if row["price"] is not None else None
             amount, unpriced = price.estimate(usage, units) if price is not None else (None, list(units))
             context = self.db.execute("SELECT group_id,unattended FROM request_context WHERE request_id=?", (request_id,)).fetchone()
-            self.db.execute("UPDATE requests SET state=?,finished=?,usage=?,search_units=?,amount=?,unpriced=? WHERE id=?",
-                ("final", time.time(), json.dumps(usage), json.dumps(units), str(amount) if amount is not None else None,
-                 json.dumps(unpriced), request_id))
+            if self._native_core is not None:
+                self._native_core.usage_request_finish(self, request_id, time.time(), json.dumps(usage), json.dumps(units),
+                    str(amount) if amount is not None else None, json.dumps(unpriced))
+            else:
+                self.db.execute("UPDATE requests SET state=?,finished=?,usage=?,search_units=?,amount=?,unpriced=? WHERE id=?",
+                    ("final", time.time(), json.dumps(usage), json.dumps(units), str(amount) if amount is not None else None,
+                     json.dumps(unpriced), request_id))
             if context is not None and context["group_id"] is not None:
                 group_id = context["group_id"]
                 group = self.group_status(group_id)
@@ -424,11 +444,15 @@ class UsageLedger:
 
     def unknown(self, request_id):
         with self.lock, self.db:
+            if self._native_core is not None:
+                return self._native_core.usage_request_unknown(self, request_id, time.time())
             self.db.execute("UPDATE requests SET state='unknown',finished=? WHERE id=? AND state='started'",
                             (time.time(), request_id))
 
     def reject(self, request_id):
         with self.lock, self.db:
+            if self._native_core is not None:
+                return self._native_core.usage_request_reject(self, request_id, time.time())
             self.db.execute("UPDATE requests SET state='rejected',finished=?,amount='0',search_units='{}',unpriced='[]' WHERE id=? AND state='started'",
                             (time.time(), request_id))
 

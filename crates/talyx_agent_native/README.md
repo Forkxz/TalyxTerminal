@@ -39,6 +39,18 @@ Python executor, and not enabled by any production entry point yet.
 - `presence(active, visible)` and `leave()` use original scoped presence
   semantics. Drain old-scope leave requests before replacing/dropping
   the actual authorized participant. Do not route them under a new panel.
+- Rich chat Markdown renders original text-only blocks (headings, inline
+  code, emphasis, lists, quotes, tables, fenced code and source/reference
+  labels). HTML stays literal text. Only a source explicitly bound by the
+  authoritative current card may become a source intent. A reference marker
+  resolves through the original `reference` private route and exact
+  snapshot-bound kind/target/workspace/selection epoch, not through guessed
+  URLs. `take_navigation()` drains typed `NavigationIntent` (scope, current
+  conversation, Panel/Object/Source target). Shell must validate current
+  original owner and conversation again before routing it through the
+  existing authorized panel/open-source UI. No native URL/file/panel effect.
+  Original authorized file attachment opening and history rewrite intents
+  are explicit user actions; neither is executed in the synthetic live gate.
 - Native child threads retain their own non-reused selection epoch, exact
   parent workspace/conversation/child identity, strictly increasing original
   detail cursors and authoritative card projection. Closing, rewinding,
@@ -78,20 +90,24 @@ reads and refresh after each explicit mutation, no automatic mutation retry.
 | Chats list/filter/archive, create, restore, selection, pin, rename | Functional through original authenticated routes; 26-row real pagination and selected state migration |
 | Conversation snapshot, ordered cards, events, rewind, earlier history, activity | Native authoritative reducer; history and rewind tested in reducer; ordinary original event tested with real Host |
 | Text composer, stop, one-time allow/deny, plan accept/skip | Native typed user intents to original routes; approval version/refusal tests; no-model refusal in real worker; successful live provider/tool execution not tested |
-| Basic message/approval/tool/card rendering | Native egui view, explicit unsupported card fallback; not equivalent rich Markdown, citations/navigation, attachment previews or full task summary rail; native child thread now displays authoritative detail pages |
+| Basic message/approval/tool/card rendering | Native egui view, explicit unsupported card fallback; Rich original-dialect Markdown and scoped reference/source/target navigation intents; actual original authenticated reference-read and native rendering with no external open; attachment previews and full summary rail remain partial |
 | Bots and groups list/select/thread, create, rename, duty, pin/hide, group creation and deletion | Native original-route workflow; actual real worker create/patch/group/delete and bot thread tests |
 | Bot message, stop, approval, scheduled routines | Native explicit text send with original partial delivery receipt; version-checked one-time approval; scheduled recurrence create/edit/enable/pause/delete via original worker; tested real schedule lifecycle, no-model refusal; live provider execution, event-trigger editing, attachment/group replies, experience and notifications remain original workflows |
 | Settings and models | Separate native settings controller/view interiors for all ten declared views. Original real global/workspace defaults and reset, instructions, revision-bound memory editing, search settings, skills list, knowledge bind/access/unbind, usage and spending limit, model list/local setup and model config, existing connection credential replacement (untested with actual key). Official/relay creation, initial Tavily setup, provider discovery/test, advanced pricing/connection edit remain original. No actual provider/key used. |
-| Chat files, history and rules | Actual original workspace/knowledge virtual file lookup, add/remove attachment, search, Markdown export, chat deletion with pre-delete focus release, rule read/revoke, exact card fork/retry and turn revert/queue intents. Attachment-only compose and refusal preserve draft. File picker/raw binary upload, history rewrite/edit, reference navigation/preview, full task/change summary rail and successful provider actions still need migration/qualification. |
+| Chat files, history and rules | Actual original workspace/knowledge virtual file lookup, add/remove attachment, search, Markdown export, chat deletion with pre-delete focus release, rule read/revoke, exact card fork/retry and turn revert/queue intents. Attachment-only compose and refusal preserve draft. History edit/rewrite and attachment open explicit original-route intents now implemented, actual destructive rewrite/resend and OS opening not qualified. File picker/raw binary upload, full task/change summary rail and successful provider actions remain. |
 | Child-run details | Native original child-read pages with exact owner/cursor and replacement epoch; read-only detail view and explicit stop intent. Actual original worker completed-child fixture validates two pages, 52 deduplicated details, exact foreign workspace/parent refusal and native egui frame. Running child stop route/engine remains original and no live child execution is tested. |
-| DeepAgents/LangGraph execution, MCP and provider, worker storage/migrations | Original execution/middleware and migration remain. Independent `talyx_agent_store_native` crate now migrates durable conversation/turn/cards/events, approval/call/idempotency, Bot records/routine/wake, and child journal domains under its fixture-only opt-in and original sole SQLite transaction. |
+| DeepAgents/LangGraph execution, MCP and provider, worker storage/migrations | Original execution/middleware and migration remain. Independent `talyx_agent_store_native` crate now migrates durable conversation/turn/cards/events, approval/call/idempotency, Bot records/routine/wake, child journal, model catalog/preferences, knowledge grants/reference lookup and usage-request/group-budget data domains under its fixture-only opt-in and the original relevant sole SQLite connection/transaction lock. |
 | Shell Dock/module mount, saved workspaces, real desktop app packaging | Integration not done in this branch; Shell owns this. No standalone production Electron replacement |
 
 This remains a functional native Agent library, not complete Agent parity.
 The original store compatible native domain migration is documented in
 `../talyx_agent_store_native/README.md`. Remaining original provider/engine,
-full rich UI actions, Shell integration and OS-visible acceptance remain separate
-migration gates.
+advanced provider UI/discovery, raw upload/picker, full summary UI and Shell
+integration/OS-visible acceptance remain separate migration gates.
+The existing original Shell bounded `agent.chat/list_metadata` contract is
+carried byte-for-byte: read-only inline workspace chat metadata, no active
+turn/card/context projection or result-file publishing. This is separate
+from the full authenticated native Agent private route.
 
 ## Reproduce
 
